@@ -10,6 +10,8 @@ from dingtalk_stream.handlers import CallbackHandler
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 
+logger = logging.getLogger(__name__)
+
 
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
@@ -29,11 +31,14 @@ class InboxHandler(CallbackHandler):
 
     async def process(self, callback):
         try:
-            await asyncio.to_thread(self.persist, callback.headers.topic, callback.data)
+            task_id = await asyncio.to_thread(self.persist, callback.headers.topic, callback.data)
         except (PermissionError, ValueError):
+            logger.info("stream callback outcome=rejected")
             return AckMessage.STATUS_BAD_REQUEST, "rejected"
         except psycopg.Error:
+            logger.warning("stream callback outcome=db_unavailable")
             return AckMessage.STATUS_SYSTEM_EXCEPTION, "storage unavailable"
+        logger.info("stream callback outcome=%s", "accepted" if task_id is not None else "ignored")
         return AckMessage.STATUS_OK, "ok"
 
 
@@ -44,6 +49,7 @@ class StreamLogFormatter(logging.Formatter):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO)
     binding = StreamBinding(os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"],
                             os.environ["DINGTALK_ROBOT_CODE"])
     logger = logging.getLogger("eureka.stream")

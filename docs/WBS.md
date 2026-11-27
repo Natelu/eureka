@@ -68,7 +68,7 @@ Mock 与真实验证区分：
 ### E-002 远端现场、E-003 Stream 与回复入队
 
 - E-002 IN_PROGRESS。负责人已确认 kubernetes-admin@kubernetes / eureka-dev。以显式 context、namespace 运行 kubectl get namespace、get deploy,svc,job、get pod，核实命名空间 Active，API、office-stream、office-tools 和 PostgreSQL 现有 Pod 为 Running；节点架构 amd64、运行时 containerd 2.2.1。当前命名空间使用含节点本地标签的应用镜像。尚需 V2 镜像交付路径，未修改现有发布，未部署 V2。
-- E-001 BLOCKED 仅指全部验收。获准资源为卢照旭与 Eureka 私聊、“机器人测试群”和该用户的个人知识库。Computer Use 仅在 Eureka 会话；团队知识库由负责人手工验证。第二个独立主体及目标委托权限仍待确认。
+- E-001 BLOCKED 仅指全部验收。获准资源为卢照旭与 Eureka 私聊、“机器人测试群”和该用户的个人知识库。本机钉钉客户端验证仅限 Eureka 单聊和「机器人测试群」；团队知识库由负责人手工验证。第二个独立主体及目标委托权限仍待确认。
 - E-003 IN_PROGRESS。apps/bot.py 为同镜像中的 Stream 入口（python -m eureka.apps.bot），服务端配置绑定安装、企业及机器人。当前支持私聊或群内明确 @ 的帮助文本，持久化命令类别和会话类型；原始内容、回调地址不落库。迁移 0002 为旧记录保留 unknown，0003 加入回复 Outbox。tasks/help_reply.py 在事务内处理已入队帮助命令，固定公开回复模板、目标和任务终态一起提交。发送状态独立，此次仅验证到 PENDING。
 - uv run --locked --group integration pytest -q：18 项通过，使用锁定的 Stream SDK 0.24.3 合成回调和真实临时 PostgreSQL 验证失败 ACK、提交后成功 ACK、错主体、群 @、重放、回复入队回滚。迁移升降级仅在临时库执行。继续实现 worker 出站投递及未知结果处理。当前真实消费者已运行，V2 Stream 尚未连线。变更提交可用 git log -1 -- src/eureka/apps/bot.py 定位。
 
@@ -147,3 +147,9 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。新增可选 /ask 路径，私聊原文用独立密钥加密，绑定到安装、员工和任务，读取窗口 5 分钟。每个任务先持久化模型提交标记，进程恢复时已经预留的调用不会重复提交。处理后删除问题，worker 每分钟回收过期密文。Chat Completions 兼容协议只接收问题与固定工具定义；模型只能提出一个已登记的无参数只读调用，执行身份与钉钉凭证来自网关，回复由已验证工具结果生成。
 - uv run --locked --group runtime-poc --group integration pytest -q 实测 74 项通过，覆盖未知功能、伪造身份字段、并行调用、模型超时、问句到期、重领避免重复计费以及群隐私。Helm lint 通过，渲染清单验证模型凭证仅注入 worker。未进行真实模型请求。C17 仍待真实钉钉权限和回复验证，模型提供方、数据处理和部署开关仍待配置。回滚应用保留兼容数据库，带问句记录的迁移降级须先核对清理范围。提交可通过 git log -1 -- src/eureka/agent/planner.py 定位。
+
+### 2026-11-28 客户端复测与模型 Job 收尾
+
+- E-006 暂停前创建的隔离 Job eureka-v2-db-smoke-876985011454 已确认 Complete。镜像来自 8df3384，CRI digest sha256:87698501145417f852705854f8baa67395a10d9b328b06ffc2ec2a506129cf38。日志确认 0011 迁移、合成模型工具选择、合成钉钉读回、私聊 Outbox 及过期租约回归均通过。已运行 API revision 3 的探针复查通过。
+- E-003 本机客户端观察已归档。现有机器人单聊新标记已读，观察窗口内无本轮回复；测试群普通消息已发出，未见触发；结构化 @ 正例未执行。当前无 V2 Stream 消费者，C01/C02 维持 UNVERIFIED。[脱敏客户端记录](evidence/E-003/client-2026-11-28.md)
+- V2 入站允许仅在命令末尾独立一行注明「由 AI 代发」，群聊仍要求平台提及标志。新增 SDK handler 脱敏接受、忽略、拒绝和存储失败状态。完整本地集成测试 74 项通过，回执用例验证日志仅含固定状态。此次无远端发布、业务数据库迁移或真实模型调用。提交可通过 git log -1 -- src/eureka/apps/bot.py 定位。

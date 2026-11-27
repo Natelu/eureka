@@ -46,7 +46,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     content = data["text"].get("content")
     if not isinstance(content, str):
         raise ValueError("unhandled command")
-    command = content.strip()
+    command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
     question = None
     if command in {"/help", "帮助"}:
         command = "help"

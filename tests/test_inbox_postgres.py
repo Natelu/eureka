@@ -97,7 +97,9 @@ def test_stream_callback_contract(conn):
     group = dict(message, conversationType="2", conversationId="group", msgId="group-msg")
     for mention in (False, "true", None):
         assert accept_callback(conn, binding, BOT_TOPIC, dict(group, isInAtList=mention)) is None
-    assert accept_callback(conn, binding, BOT_TOPIC, dict(group, isInAtList=True)) != task
+    attributed = dict(group, text={"content": " /help\r\n由 AI 代发"})
+    assert accept_callback(conn, binding, BOT_TOPIC, dict(attributed, isInAtList=False)) is None
+    assert accept_callback(conn, binding, BOT_TOPIC, dict(attributed, isInAtList=True)) != task
     assert accept_callback(conn, binding, BOT_TOPIC, dict(message, senderId="robot")) is None
     for key in ("senderCorpId", "chatbotCorpId", "robotCode"):
         with pytest.raises(PermissionError):
@@ -139,8 +141,9 @@ def test_help_outbox_atomic_replay(conn):
         ("A", "PENDING")]
 
 
-def test_sdk_ack_after_commit(conn, database):
+def test_sdk_ack_after_commit(conn, database, caplog):
     import asyncio
+    import logging
     from dingtalk_stream.frames import CallbackMessage, Headers
 
     from eureka.apps.bot import InboxHandler
@@ -153,7 +156,9 @@ def test_sdk_ack_after_commit(conn, database):
     callback.headers.message_id = "delivery-1"
     callback.data = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId="sdk-msg",
                          senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="dm",
-                         conversationType="1", msgtype="text", text={"content": "/help"})
+                         conversationType="1", msgtype="text", text={"content": "/help\n由 AI 代发"},
+                         sessionWebhook="https://secret.invalid/session")
+    caplog.set_level(logging.INFO, logger="eureka.apps.bot")
     conn.execute("ALTER TABLE jobs ADD CONSTRAINT fail_job CHECK (false)")
     try:
         assert asyncio.run(handler.raw_process(callback)).code == 500
@@ -165,6 +170,11 @@ def test_sdk_ack_after_commit(conn, database):
     assert counts(conn) == (1, 1, 1)
     callback.data["senderCorpId"] = "different"
     assert asyncio.run(handler.raw_process(callback)).code == 400
+    assert [record.getMessage() for record in caplog.records if record.name == "eureka.apps.bot"] == [
+        "stream callback outcome=db_unavailable",
+        "stream callback outcome=accepted",
+        "stream callback outcome=rejected",
+    ]
 
 
 def test_delivery_concurrent_workers_and_crash(conn, database):
