@@ -112,3 +112,9 @@ Mock 与真实验证区分：
 - 11 月 28 日从提交 7ff00f5 构建并推送 linux/amd64 镜像，registry digest sha256:5ceb8f6387b3331525033e9fbc2e03091c575104d40b74f406fb167e74e59d92。同一构建在既定节点预载后 CRI digest sha256:26bc3947a0a92df968b24b75c65e7112f72da9c705903130598a7f3ff2a11765。发布 eureka-v2 revision 2，rollout 成功，API 1/1，两个 Service 探针通过。revision 1 为上一健康发布。此次未开启 OAuth、bot、worker，未对远端数据库执行迁移。原 office-stream 读回时 1/1。
 - 新增独立 bot/worker 模板、OAuth Secret 引用和显式迁移 Job。所有工作负载用同一不可变镜像，bot 避免滚动升级时有两个消费者。迁移 Job 使用数据库所有者 Secret，应用使用独立运行时 Secret。默认仅 API。helm lint、三进程及迁移模板渲染、集群 server-side dry-run 通过，使用合成 Secret 名称。真实 Secret 注入、迁移和服务间互动待验。
 - 统一迁移与应用接受的 postgresql:// DSN，OAuth 启用时就绪探针检查密文表。uv run --locked --group integration pytest -q 实测 47 项通过，数据库异常路径已覆盖。运行时部署配置提交通过 git log -1 -- scripts/migrate.sh 定位。独立 Stream 应用、已核实委托权限、专用数据库与测试回调路由仍待确认。
+
+### E-004 私聊授权邀请
+
+- IN_PROGRESS。启用 OAuth 后，可信私聊 /authorize 或“授权”创建本人任务，worker 在同一事务写入一次性 state、短期密文及 Outbox。发送时仅向原员工私聊提供由固定钉钉登录端点构造的邀请，并核对当前安装、state、回调绑定及有效期。回调成功后纯授权任务终结。消费、过期和撤销会清理邀请密文。
+- uv run --locked --group integration pytest -q 实测 50 项通过。新增真实临时 PostgreSQL 测试覆盖私聊入站、重复事件、群隔离、撤销和过期后发送拦截及授权完成。钉钉发出和 OAuth 换码使用合成结果。Helm lint 和测试集群 server-side dry-run 通过。
+- 经授权读取本地环境文件，核对其应用与现有 office-stream 引用的配置一致。本地配置存在两名试点成员，但 personalScopes 没有可核对的配置项。未获得独立 V2 应用身份。避免在现有应用上同时启动第二个 Stream 消费者，后续在专用测试应用或明确批准旧版交接后实测。迁移 0008 含授权数据后不原地降级，保留数据并按前向修正或已验证的应用回滚处理。提交可通过 git log -1 -- migrations/versions/0008_authorization_replies.py 定位。

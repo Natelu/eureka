@@ -1,8 +1,10 @@
 """Persist the send intent before attempting a non-idempotent robot reply."""
 from psycopg.pq import TransactionStatus
 
+from eureka.identity.authorization import Principal
 
-def deliver_one(conn, tenant, installation, sender):
+
+def deliver_one(conn, tenant, installation, sender, *, invite=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -28,14 +30,23 @@ def deliver_one(conn, tenant, installation, sender):
     # The committed SENDING marker survives a crash in the following transaction.
     with conn.transaction():
         target = conn.execute("""
-            SELECT o.conversation_kind, o.destination_ref, i.active FROM reply_outbox o
+            SELECT o.conversation_kind, o.destination_ref, i.active, o.template FROM reply_outbox o
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND delivery_status='SENDING'
             FOR UPDATE OF o FOR SHARE OF i
         """, key).fetchone()
         if target is None:
             return False
-        status, receipt = sender.send_help(*target[:2]) if target[2] else ("FAILED", None)
+        kind, destination, active, template = target
+        status, receipt = "FAILED", None
+        if active and template == "help_v1":
+            status, receipt = sender.send_help(kind, destination)
+        elif active and kind == "private" and template == "authorize_v1" and invite is not None:
+            try:
+                status, receipt = invite(conn, Principal(tenant, installation, destination), row[0])
+            except PermissionError:
+                # Consumed, expired, revoked or undecryptable state cannot be sent.
+                pass
         conn.execute("""
             UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s

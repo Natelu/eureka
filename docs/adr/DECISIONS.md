@@ -53,3 +53,5 @@ E-002 远端 API 首测使用现有 amd64 节点 Docker 构建并推送固定 Gi
 E-004 测试凭证采用外置密钥与 cryptography AES-GCM，使用账号、安装和凭证引用作为附加认证数据。独立密文域允许凭证与本地授权和任务恢复原子提交。外部 Secret Manager 可提供集中轮换和审计，需要先核对访问授权及与数据库事务的协调。当前测试版只存有效期内的 Access Token，过期重新授权。生产密钥管理和平台撤权契约仍待评审。测试使用 HTTPX ASGI Transport，保留 FastAPI 真实请求处理且可控制合成提供方。 [官方授权回调](https://opensource.dingtalk.com/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/) · [AES-GCM 接口](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)
 
 E-002 将迁移 Job 与 Helm 常规发布分离，使用同一版本镜像和单独数据库所有者权限。这个顺序允许核验迁移之后再启动应用，也避免 Helm 失败时自动逆转数据库结构。新 bot/worker 开关需要已有 V2 专用安装 Secret，启用 OAuth 还要求单独密钥及回调配置。bot 使用 Recreate，避免 V2 自身滚动发布期间有两个消费者。独立安装用于避免与当前机器人部署争抢真实事件。
+
+E-004 通过现有 Outbox 交付私聊授权邀请。state 的短期密文和任务绑定在同一事务创建，密文和凭证使用不同的附加认证域。发送前在安装锁下复查 state，消费、到期或撤销级联删除邀请密文。当前网页登录请求选定原租户，并要求钉钉回传组织标识后再次核对。[官方登录授权契约](https://dingtalk.apifox.cn/doc-3538581)

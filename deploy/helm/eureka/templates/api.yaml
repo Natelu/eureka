@@ -39,14 +39,7 @@ spec:
             - name: EUREKA_OAUTH_ENABLED
               value: "1"
             {{- include "eureka.installationEnv" . | nindent 12 }}
-            {{- $oauthSecret := required "oauth.secretName is required for the OAuth callback" .Values.oauth.secretName }}
-            {{- range $key := list "DINGTALK_OAUTH_REDIRECT_URI" "EUREKA_CREDENTIAL_KEY" }}
-            - name: {{ $key }}
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $oauthSecret | quote }}
-                  key: {{ $key }}
-            {{- end }}
+            {{- include "eureka.oauthSecrets" . | nindent 12 }}
           {{- end }}
           ports:
             - name: http

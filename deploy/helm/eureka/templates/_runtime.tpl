@@ -8,3 +8,14 @@
       key: {{ $key }}
 {{- end }}
 {{- end -}}
+
+{{- define "eureka.oauthSecrets" -}}
+{{- $secret := required "oauth.secretName is required for the OAuth callback" .Values.oauth.secretName -}}
+{{- range $key := list "DINGTALK_OAUTH_REDIRECT_URI" "EUREKA_CREDENTIAL_KEY" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $key }}
+{{- end }}
+{{- end -}}

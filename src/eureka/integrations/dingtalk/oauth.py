@@ -1,6 +1,7 @@
 """Resolve a delegated grant to a staff ID in its bound DingTalk installation."""
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 
 import requests
 
@@ -8,6 +9,21 @@ from eureka.identity.authorization import Principal, pending_principal
 from eureka.integrations.dingtalk.reply import ORIGIN
 
 DIRECTORY = "https://oapi.dingtalk.com/topapi/user/getbyunionid"
+AUTHORIZATION_URL = "https://login.dingtalk.com/oauth2/auth"
+
+
+def send_invitation(conn, principal, task_id, *, settings, sender):
+    state = settings.cipher.read_pending_state(conn, principal, task_id, settings.redirect_uri)
+    query = urlencode({
+        "client_id": settings.client_id,
+        "redirect_uri": settings.redirect_uri,
+        "response_type": "code",
+        "scope": "openid corpid",
+        "corpId": principal.tenant,
+        "prompt": "consent",
+        "state": state,
+    })
+    return sender.send_authorization(principal.actor, AUTHORIZATION_URL + "?" + query)
 
 
 class AuthorizationRejected(PermissionError):

@@ -20,6 +20,9 @@ def database(tmp_path_factory):
             env.setenv("DATABASE_URL", uri)
             command.upgrade(Config("alembic.ini"), "head")
             yield uri
+            # Exercise schema-only downgrade after discarding this temporary fixture's test data.
+            with psycopg.connect(uri) as conn:
+                conn.execute("TRUNCATE installations CASCADE")
             command.downgrade(Config("alembic.ini"), "base")
     finally:
         server.cleanup()
@@ -427,3 +430,84 @@ def test_oauth_readiness_requires_migrated_database(conn, database, monkeypatch)
         assert api.live() == {"status": "live"}
     finally:
         conn.execute("ALTER TABLE eureka_secrets.unavailable RENAME TO delegated_tokens")
+
+
+@pytest.mark.parametrize("invalidated", [None, "revoked", "expired"])
+def test_private_stream_authorization_invitation(conn, invalidated):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from functools import partial
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from urllib.parse import parse_qs, urlsplit
+    from uuid import uuid4
+
+    from eureka.identity.authorization import (
+        Principal, complete_authorization, issue_next_authorization, pending_principal, revoke,
+    )
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.integrations.dingtalk.oauth import send_invitation
+    from eureka.tasks.delivery import deliver_one
+
+    binding = StreamBinding("T", "I", "bot")
+    data = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId="authorize",
+                conversationId="private", msgtype="text", text={"content": "/authorize"})
+    with pytest.raises(ValueError):
+        accept_callback(conn, binding, BOT_TOPIC, data)
+    assert accept_callback(conn, binding, BOT_TOPIC,
+                           dict(data, conversationType="2", isInAtList=True),
+                           authorization_enabled=True) is None
+    task = accept_callback(conn, binding, BOT_TOPIC, data, authorization_enabled=True)
+    assert accept_callback(conn, binding, BOT_TOPIC, data, authorization_enabled=True) == task
+    principal = Principal("T", "I", "A")
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    uri = "https://test.invalid/callback"
+    settings = SimpleNamespace(cipher=cipher, client_id="fixture", redirect_uri=uri)
+    assert issue_next_authorization(conn, "T", "I", uri, cipher.seal_state)
+    assert not issue_next_authorization(conn, "T", "I", uri, cipher.seal_state)
+    assert counts(conn) == (1, 1, 0)
+    assert conn.execute("SELECT status FROM tasks").fetchone() == ("WAITING_AUTH",)
+
+    if invalidated == "revoked":
+        revoke(conn, principal)
+    elif invalidated == "expired":
+        conn.execute("UPDATE oauth_states SET expires_at = now()")
+        assert not issue_next_authorization(conn, "T", "I", uri, cipher.seal_state)
+    sender = Mock()
+    sender.send_authorization.return_value = ("ACCEPTED", "synthetic-receipt")
+    invite = partial(send_invitation, settings=settings, sender=sender)
+    assert deliver_one(conn, "T", "I", sender, invite=invite)
+    assert not deliver_one(conn, "T", "I", sender, invite=invite)
+    sender.send_help.assert_not_called()
+    if invalidated:
+        sender.send_authorization.assert_not_called()
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.oauth_reply_states").fetchone() == (0,)
+        assert conn.execute("SELECT delivery_status FROM reply_outbox").fetchone() == ("FAILED",)
+        expected = "CANCELLED" if invalidated == "revoked" else "EXPIRED"
+        assert conn.execute("SELECT status FROM tasks").fetchone() == (expected,)
+        return
+
+    sender.send_authorization.assert_called_once()
+    recipient, url = sender.send_authorization.call_args.args
+    assert recipient == "A"
+    parsed = urlsplit(url)
+    assert (parsed.scheme, parsed.hostname, parsed.path) == ("https", "login.dingtalk.com", "/oauth2/auth")
+    query = parse_qs(parsed.query)
+    assert query["redirect_uri"] == [uri]
+    assert query["scope"] == ["openid corpid"] and query["corpId"] == ["T"]
+    state, = query["state"]
+    assert pending_principal(conn, "T", "I", state, uri) == principal
+    sealed, = conn.execute("SELECT sealed_state FROM eureka_secrets.oauth_reply_states").fetchone()
+    assert state.encode() not in sealed
+    ref = uuid4()
+    token = "synthetic-delegated"
+    assert complete_authorization(
+        conn, principal, state, uri, ref, datetime.now(timezone.utc) + timedelta(hours=1),
+        sealed_token=cipher.seal(principal, ref, token),
+    ) == task
+    assert conn.execute("SELECT status FROM tasks").fetchone() == ("SUCCEEDED",)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.oauth_reply_states").fetchone() == (0,)
+    assert cipher.read_active(conn, principal) == token
+    assert counts(conn) == (1, 1, 0)

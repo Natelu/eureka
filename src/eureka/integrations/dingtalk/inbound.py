@@ -16,7 +16,8 @@ class StreamBinding:
     robot_code: str
 
 
-def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict) -> UUID | None:
+def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
+                    *, authorization_enabled=False) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -43,9 +44,18 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if data.get("msgtype") != "text" or not isinstance(data.get("text"), dict):
         raise ValueError("unsupported message content")
     content = data["text"].get("content")
-    if not isinstance(content, str) or content.strip() not in {"/help", "帮助"}:
+    if not isinstance(content, str):
+        raise ValueError("unhandled command")
+    command = content.strip()
+    if command in {"/help", "帮助"}:
+        command = "help"
+    elif authorization_enabled and command in {"/authorize", "授权"}:
+        if kind != "private":
+            return None
+        command = "authorize"
+    else:
         raise ValueError("unhandled command")
     return receive(connection, InboundEvent(
         binding.tenant_id, binding.installation_id, data.get("msgId"),
-        data.get("senderStaffId"), data.get("conversationId"), kind, "help",
+        data.get("senderStaffId"), data.get("conversationId"), kind, command,
     ))

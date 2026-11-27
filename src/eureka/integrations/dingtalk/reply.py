@@ -29,6 +29,12 @@ class RobotReplies:
             return None
 
     def send_help(self, kind, destination):
+        return self._send_text(kind, destination, HELP)
+
+    def send_authorization(self, employee, url):
+        return self._send_text("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}\n由 AI 代发")
+
+    def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:
             raise ValueError("invalid reply destination")
         token = self._token()
@@ -36,7 +42,7 @@ class RobotReplies:
             return "FAILED", None
 
         body = {"robotCode": self.robot_code, "msgKey": "sampleText",
-                "msgParam": json.dumps({"content": HELP}, ensure_ascii=False)}
+                "msgParam": json.dumps({"content": text}, ensure_ascii=False)}
         if kind == "private":
             path = "/v1.0/robot/oToMessages/batchSend"
             body["userIds"] = [destination]

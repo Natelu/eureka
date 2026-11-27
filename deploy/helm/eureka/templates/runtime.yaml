@@ -38,6 +38,13 @@ spec:
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.{{ $component }}"]
           env:
             {{- include "eureka.installationEnv" $ | nindent 12 }}
+            {{- if $.Values.oauth.enabled }}
+            - name: EUREKA_OAUTH_ENABLED
+              value: "1"
+            {{- if eq $component "worker" }}
+            {{- include "eureka.oauthSecrets" $ | nindent 12 }}
+            {{- end }}
+            {{- end }}
           resources:
             requests: {cpu: 25m, memory: 64Mi}
             limits: {cpu: 250m, memory: 192Mi}

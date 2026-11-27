@@ -49,8 +49,6 @@ def _require_idle(conn):
 def begin_authorization(conn, principal, task_id, redirect_uri):
     """Issue or replace a short-lived state for the original requester."""
     _require_idle(conn)
-    redirect_hash = _redirect_hash(redirect_uri)
-    state = secrets.token_urlsafe(32)
     key = (*principal.scope[:2], task_id)
     with conn.transaction():
         _lock_installation(conn, principal)
@@ -61,18 +59,70 @@ def begin_authorization(conn, principal, task_id, redirect_uri):
         """, key).fetchone()
         if task is None or task[0] != principal.actor or task[1] not in ("QUEUED", "WAITING_AUTH"):
             raise PermissionError("task unavailable for authorization")
-        conn.execute("""
-            UPDATE tasks SET status='WAITING_AUTH' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
-        """, key)
-        conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
-        conn.execute("""
-            INSERT INTO oauth_states (tenant_id, installation_id, task_id, actor_ref, redirect_hash,
-                                     state_hash, expires_at)
-            VALUES (%s,%s,%s,%s,%s,%s,clock_timestamp()+interval '5 minutes')
-            ON CONFLICT (tenant_id, installation_id, task_id) DO UPDATE SET
-              state_hash=excluded.state_hash, redirect_hash=excluded.redirect_hash, expires_at=excluded.expires_at
-        """, (*key, principal.actor, redirect_hash, _hash(state)))
+        return _issue_state(conn, principal, task_id, redirect_uri)
+
+
+def _issue_state(conn, principal, task_id, redirect_uri):
+    state = secrets.token_urlsafe(32)
+    key = (*principal.scope[:2], task_id)
+    conn.execute("""
+        DELETE FROM eureka_secrets.oauth_reply_states WHERE state_hash IN (
+            SELECT state_hash FROM oauth_states WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+        )
+    """, key)
+    conn.execute("""
+        UPDATE tasks SET status='WAITING_AUTH' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, key)
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
+    conn.execute("""
+        INSERT INTO oauth_states (tenant_id, installation_id, task_id, actor_ref, redirect_hash,
+                                 state_hash, expires_at)
+        VALUES (%s,%s,%s,%s,%s,%s,clock_timestamp()+interval '5 minutes')
+        ON CONFLICT (tenant_id, installation_id, task_id) DO UPDATE SET
+          state_hash=excluded.state_hash, redirect_hash=excluded.redirect_hash, expires_at=excluded.expires_at
+    """, (*key, principal.actor, _redirect_hash(redirect_uri), _hash(state)))
     return state
+
+
+def issue_next_authorization(conn, tenant, installation, redirect_uri, seal_state):
+    """Issue a private invitation and place it in the outbox in one transaction."""
+    _require_idle(conn)
+    with conn.transaction():
+        enabled = conn.execute("""
+            SELECT active FROM installations WHERE tenant_id=%s AND installation_id=%s FOR UPDATE
+        """, (tenant, installation)).fetchone()
+        if enabled != (True,):
+            return False
+        conn.execute("""
+            WITH expired AS (
+                DELETE FROM oauth_states WHERE tenant_id=%s AND installation_id=%s
+                  AND expires_at<=clock_timestamp() RETURNING tenant_id, installation_id, task_id
+            )
+            UPDATE tasks t SET status='EXPIRED' FROM expired e
+            WHERE (t.tenant_id,t.installation_id,t.task_id)=(e.tenant_id,e.installation_id,e.task_id)
+              AND t.status='WAITING_AUTH'
+        """, (tenant, installation))
+        row = conn.execute("""
+            SELECT t.task_id, e.actor_ref FROM jobs j
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
+            JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+            WHERE j.tenant_id=%s AND j.installation_id=%s AND j.available_at<=clock_timestamp()
+              AND t.status='QUEUED' AND e.command='authorize' AND e.conversation_kind='private'
+            ORDER BY j.available_at, t.task_id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
+        """, (tenant, installation)).fetchone()
+        if row is None:
+            return False
+        task_id, actor = row
+        principal = Principal(tenant, installation, actor)
+        state = _issue_state(conn, principal, task_id, redirect_uri)
+        conn.execute("INSERT INTO eureka_secrets.oauth_reply_states VALUES (%s,%s)",
+                     (_hash(state), seal_state(principal, task_id, state)))
+        conn.execute("""
+            INSERT INTO reply_outbox (tenant_id, installation_id, task_id, destination_ref,
+                                      conversation_kind, template)
+            VALUES (%s,%s,%s,%s,'private','authorize_v1')
+        """, (tenant, installation, task_id, actor))
+        return True
 
 
 def pending_principal(conn, tenant, installation, state, redirect_uri):
@@ -112,8 +162,11 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
             raise PermissionError("invalid or expired authorization")
         key = (*principal.scope[:2], row[0])
         queued = conn.execute("""
-            UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s
-              AND task_id=%s AND status='WAITING_AUTH' RETURNING task_id
+            UPDATE tasks t SET status=CASE WHEN e.command='authorize' THEN 'SUCCEEDED' ELSE 'QUEUED' END
+            FROM event_inbox e
+            WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s AND t.status='WAITING_AUTH'
+              AND (e.tenant_id, e.installation_id, e.event_key)=(t.tenant_id, t.installation_id, t.event_key)
+            RETURNING t.status
         """, key).fetchone()
         if queued is None:
             raise PermissionError("task no longer waiting")
@@ -131,7 +184,8 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
         if sealed_token is not None:
             conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
                          (credential_ref, sealed_token))
-        conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+        if queued[0] == "QUEUED":
+            conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
     return row[0]
 
 
@@ -139,7 +193,14 @@ def revoke(conn, principal):
     _require_idle(conn)
     with conn.transaction():
         _lock_installation(conn, principal, require_active=False)
-        conn.execute("DELETE FROM oauth_states WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s",
-                     principal.scope)
+        conn.execute("""
+            WITH revoked AS (
+                DELETE FROM oauth_states WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
+                RETURNING tenant_id, installation_id, task_id
+            )
+            UPDATE tasks t SET status='CANCELLED' FROM revoked r
+            WHERE (t.tenant_id,t.installation_id,t.task_id)=(r.tenant_id,r.installation_id,r.task_id)
+              AND t.status='WAITING_AUTH'
+        """, principal.scope)
         conn.execute("DELETE FROM personal_grants WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s",
                      principal.scope)

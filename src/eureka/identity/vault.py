@@ -1,6 +1,7 @@
 """Encrypt delegated access tokens with a key supplied outside the database."""
 import base64
 import binascii
+import hashlib
 import json
 import secrets
 
@@ -21,8 +22,34 @@ class CredentialCipher:
         self._cipher = AESGCM(key)
 
     def seal(self, principal: Principal, credential_ref, token: str) -> bytes:
+        return self._seal("delegated-token", principal, credential_ref, token)
+
+    def seal_state(self, principal: Principal, task_id, state: str) -> bytes:
+        return self._seal("oauth-state", principal, task_id, state)
+
+    def _seal(self, purpose, principal, reference, value):
         nonce = secrets.token_bytes(12)
-        return nonce + self._cipher.encrypt(nonce, token.encode(), _binding(principal, credential_ref))
+        return nonce + self._cipher.encrypt(nonce, value.encode(), _binding(purpose, principal, reference))
+
+    def _open(self, purpose, principal, reference, value):
+        try:
+            return self._cipher.decrypt(value[:12], value[12:], _binding(purpose, principal, reference)).decode()
+        except (InvalidTag, ValueError):
+            raise PermissionError("encrypted credential cannot be read") from None
+
+    def read_pending_state(self, conn, principal: Principal, task_id, redirect_uri: str) -> str:
+        row = conn.execute("""
+            SELECT s.state_hash, q.sealed_state FROM oauth_states s
+            JOIN eureka_secrets.oauth_reply_states q USING (state_hash)
+            WHERE s.tenant_id=%s AND s.installation_id=%s AND s.actor_ref=%s
+              AND s.task_id=%s AND s.redirect_hash=%s AND s.expires_at>clock_timestamp()
+        """, (*principal.scope, task_id, hashlib.sha256(redirect_uri.encode()).digest())).fetchone()
+        if row is None:
+            raise PermissionError("authorization invitation is no longer valid")
+        state = self._open("oauth-state", principal, task_id, row[1])
+        if hashlib.sha256(state.encode()).digest() != row[0]:
+            raise PermissionError("authorization invitation changed")
+        return state
 
     def read_active(self, conn, principal: Principal) -> str:
         """Resolve a currently valid credential for this exact actor at point of use."""
@@ -37,11 +64,8 @@ class CredentialCipher:
             if row is None:
                 raise PermissionError("delegated credential unavailable")
             ref, value = row
-            try:
-                return self._cipher.decrypt(value[:12], value[12:], _binding(principal, ref)).decode()
-            except (InvalidTag, ValueError):
-                raise PermissionError("delegated credential cannot be decrypted") from None
+            return self._open("delegated-token", principal, ref, value)
 
 
-def _binding(principal, credential_ref):
-    return json.dumps(["eureka-delegated-token-v1", *principal.scope, str(credential_ref)]).encode()
+def _binding(purpose, principal, reference):
+    return json.dumps([f"eureka-{purpose}-v1", *principal.scope, str(reference)]).encode()

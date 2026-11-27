@@ -11,14 +11,16 @@ from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accep
 
 
 class InboxHandler(CallbackHandler):
-    def __init__(self, binding, database_url):
+    def __init__(self, binding, database_url, *, authorization_enabled=False):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
+        self.authorization_enabled = authorization_enabled
 
     def persist(self, topic, data):
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
-            return accept_callback(connection, self.binding, topic, data)
+            return accept_callback(connection, self.binding, topic, data,
+                                   authorization_enabled=self.authorization_enabled)
 
     async def process(self, callback):
         try:
@@ -48,7 +50,9 @@ def main():
         Credential(os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"]),
         logger=logger,
     )
-    client.register_callback_handler(BOT_TOPIC, InboxHandler(binding, os.environ["DATABASE_URL"]))
+    handler = InboxHandler(binding, os.environ["DATABASE_URL"],
+                           authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1")
+    client.register_callback_handler(BOT_TOPIC, handler)
     client.start_forever()
 
 
