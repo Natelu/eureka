@@ -50,3 +50,11 @@ Mock 与真实验证区分：
 - E-002，IN_PROGRESS。初查为未提交的 Git 仓库、零远端配置；仅有研发资料及含前导空格的本地环境文件。基线提交 b24f75c，环境文件已通过 git check-ignore 核对排除。Python 3.12.14、uv、kubectl v1.24.12、Helm v3.15.3 可用；当前 PATH 未发现 docker、podman、nerdctl 或 buildctl。集群客户端版本及本地 context 已检查，未连接集群。Helm 提示本地 kubeconfig 对组及其他用户可读，未修改本机权限。
 - 环境说明记录了建议命名空间 eureka-dev、Stream、OAuth 回调及 nginx 公网转发。发布、路由、TLS 和可用性待验证。部署前确认测试 context、namespace、镜像仓库、构建方式、不可变镜像和变更授权。确认后再执行部署、rollout 和 smoke；已有发布回滚至已验证 revision，首次安装须先记录新增资源与清理范围。此次无镜像、远端变更或数据库迁移。DB 与生产模型配置可在对应任务核对。
 - 本轮代码与测试的本地 Git 提交以 git log -- scripts/e001.py 定位。项目负责人待验收。
+
+### E-002 工程检查点与 E-001 客户端观测
+
+- E-002 IN_PROGRESS。新增 pyproject.toml、uv.lock、src/eureka/apps/api.py、tests/test_health.py、Dockerfile、.dockerignore、deploy/helm/eureka 和 scripts/{build,deploy,smoke-test}.sh。独立发布名 eureka-v2，仅提供集群内 API 进程探针。启用持久任务后须将其必要依赖纳入 readiness。
+- uv sync --locked 完成；uv run --locked pytest -q 实测 11 项通过，含独立进程 HTTP 探针和未公开路由 404。helm lint 通过，scripts/deploy.sh 离线渲染成功，缺 digest 时 Helm 拒绝渲染。本机 PATH 无 Docker 等构建工具；镜像、远端 rollout 和集群 smoke 尚未验证。
+- 复现和发布顺序：使用完整 Git SHA 作为 IMAGE_TAG，设置 TARGET_PLATFORM、IMAGE_REPOSITORY 后运行 scripts/build.sh。在获准仓库发布后取得 IMAGE_DIGEST，按明确授权设置 KUBE_CONTEXT、NAMESPACE，先运行 scripts/deploy.sh 查看资源，再以 APPLY=1 执行；运行 scripts/smoke-test.sh 验证服务。升级失败由 Helm atomic 恢复，手动回滚前检查兼容性，使用明确的上一 revision、context、namespace；首次发布无历史 revision。
+- E-001 BLOCKED。11 月 27 日在获准的 Eureka 私聊发送合成连通性标记，观察到机器人回复命令帮助，没有回显指定标记。历史会话显示最近会话查询曾返回 HTTP 403，机器人提示 AntDing.Read.Send；未复测该请求。邻近目录 eureka-bk 有旧版工程，该回复对应的服务端版本无法从客户端确定。此次验证仅覆盖现有会话的发送和回复。C01 仍待 V2 安装、请求主体、去重与服务端证据；个人资源及 A/B 权限未实测。
+- 恢复入口：git log -1 -- src/eureka/apps/api.py 定位工程检查点。优先核实镜像构建与目标，独立推进事务收件与测试数据库。远端已有机器人须保留，启用第二个 Stream 消费者前核实安装隔离。

@@ -1,0 +1,4 @@
+# Supply a registry repository and a verified immutable digest when deploying.
+image:
+  repository: ""
+  digest: ""
