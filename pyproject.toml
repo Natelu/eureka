@@ -21,6 +21,10 @@ dev = [
 integration = [
     "pgserver==0.1.4",
 ]
+runtime-poc = [
+    "langgraph>=1,<2",
+    "langgraph-checkpoint-sqlite>=3,<4",
+]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "src"]

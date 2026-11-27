@@ -130,3 +130,8 @@ Mock 与真实验证区分：
 - IN_PROGRESS。迁移 0009 增加租约到期及每次领取唯一凭据。帮助任务通过新领取路径执行，保持任务终态与回复入队原子提交。完成时根据持久化事件重新确定收件人。当前独立使用的身份、Outbox 和后台回复路径保持既有边界。
 - uv run --locked --group integration pytest -q 实测 52 项通过。新增 PostgreSQL 测试覆盖并发跳过已锁 Job、租约存续与续期、过期重领、拒绝旧 Worker 提交，以及禁用安装后拒绝完成。迁移下行只允许在应用停止领取、完成副作用账本对账后执行。原生 Loop 与 LangGraph 对照、生产模型与已准入真实工具仍待验证。
 - 远端测试用 b066dcd 构建 linux/amd64 镜像，节点预载 digest 为 sha256:ee7139e074e1fc144f18c7f8d3f3ad34e519e46f7a19cca01a7ea2731d6afb31。在已批准 eureka-dev 运行独立 Job eureka-v2-db-smoke-ee7139e074e1，Complete=True，日志确认迁移升降级、合成授权回归和过期租约恢复均通过。仅使用 Pod 内临时 PostgreSQL。API revision 3 的 Service 探针复查通过，未将 0009 迁移至现有应用数据库。
+
+### E-005 运行时合成对照
+
+- IN_PROGRESS。使用 scripts/e005_runtime.py、tests/test_e005_runtime.py 和隔离 runtime-poc 依赖组，在相同模型与外部服务夹具上运行轻量循环及 LangGraph。实际命令 uv run --locked --group runtime-poc --group integration pytest -q，60 项通过，两实现均覆盖重启、错误确认、撤权、已提交但响应丢失和查不到证据。独立进程退出通过真实进程退出码验证。详见 [E-005 实验记录](evidence/E-005/runtime-poc.md)。
+- 下一步以轻量循环作为集成候选，复用已有 PostgreSQL 租约及业务安全边界。在同一获准模型和真实只读工具上验证后再决定 V2-007。当前合成实验无需远端部署或数据迁移。生产依赖未引入 LangGraph。提交可用 git log -1 -- scripts/e005_runtime.py 定位。
