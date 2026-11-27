@@ -1,0 +1,102 @@
+"""PostgreSQL job ownership and fencing for task workers."""
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+from psycopg.pq import TransactionStatus
+
+
+@dataclass(frozen=True)
+class LeasedJob:
+    tenant: str
+    installation: str
+    task_id: UUID
+    token: UUID
+    actor: str
+    conversation: str
+    kind: str
+
+    @property
+    def key(self):
+        return self.tenant, self.installation, self.task_id
+
+
+def _lock_active_installation(conn, tenant, installation):
+    if conn.info.transaction_status != TransactionStatus.INTRANS:
+        raise ValueError("job mutation requires an explicit transaction")
+    return conn.execute("""
+        SELECT 1 FROM installations WHERE tenant_id=%s AND installation_id=%s AND active FOR SHARE
+    """, (tenant, installation)).fetchone() is not None
+
+
+def _check_duration(seconds):
+    if type(seconds) is not int or not 1 <= seconds <= 300:
+        raise ValueError("lease duration outside supported range")
+
+
+def claim(conn, tenant, installation, *, command, seconds=30):
+    """Lease one queued or expired job within the caller's transaction."""
+    _check_duration(seconds)
+    if not _lock_active_installation(conn, tenant, installation):
+        return None
+    row = conn.execute("""
+        SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind
+        FROM jobs j
+        JOIN tasks t USING (tenant_id, installation_id, task_id)
+        JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+        WHERE j.tenant_id=%s AND j.installation_id=%s AND e.command=%s
+          AND e.conversation_kind IN ('private', 'group') AND j.available_at<=clock_timestamp()
+          AND (t.status='QUEUED' AND j.lease_token IS NULL
+               OR t.status='RUNNING' AND j.lease_until<=clock_timestamp())
+        ORDER BY j.available_at, j.task_id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
+    """, (tenant, installation, command)).fetchone()
+    if row is None:
+        return None
+    task_id, actor, conversation, kind = row
+    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, kind)
+    conn.execute("""
+        UPDATE jobs SET lease_token=%s, lease_until=clock_timestamp()+%s*interval '1 second'
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, (lease.token, seconds, *lease.key))
+    conn.execute("""
+        UPDATE tasks SET status='RUNNING' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, lease.key)
+    return lease
+
+
+def renew(conn, lease, *, seconds=30):
+    _check_duration(seconds)
+    _require_owner(conn, lease)
+    conn.execute("""
+        UPDATE jobs SET lease_until=clock_timestamp()+%s*interval '1 second'
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, (seconds, *lease.key))
+
+
+def finish_with_reply(conn, lease, *, template):
+    """Finish owned work and queue its reply in the caller's transaction."""
+    actor, conversation, kind = _require_owner(conn, lease)
+    destination = actor if kind == "private" else conversation
+    conn.execute("""
+        INSERT INTO reply_outbox (tenant_id, installation_id, task_id, destination_ref,
+                                  conversation_kind, template)
+        VALUES (%s,%s,%s,%s,%s,%s)
+    """, (*lease.key, destination, kind, template))
+    conn.execute("""
+        UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, lease.key)
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+
+
+def _require_owner(conn, lease):
+    if _lock_active_installation(conn, lease.tenant, lease.installation):
+        current = conn.execute("""
+            SELECT e.actor_ref, e.conversation_ref, e.conversation_kind
+            FROM jobs j JOIN tasks t USING (tenant_id, installation_id, task_id)
+            JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+            WHERE j.tenant_id=%s AND j.installation_id=%s AND j.task_id=%s
+              AND j.lease_token=%s AND j.lease_until>clock_timestamp() AND t.status='RUNNING'
+            FOR UPDATE OF j, t
+        """, (*lease.key, lease.token)).fetchone()
+        if current:
+            return current
+    raise PermissionError("job lease expired or superseded")

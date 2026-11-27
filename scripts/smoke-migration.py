@@ -26,6 +26,7 @@ from alembic.config import Config
 from eureka.identity.authorization import Principal, complete_authorization, issue_next_authorization, revoke
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+from eureka.tasks.leases import claim, finish_with_reply
 
 dsn = "postgresql://postgres@127.0.0.1/postgres"
 os.environ["DATABASE_URL"] = dsn
@@ -74,6 +75,28 @@ with psycopg.connect(dsn, autocommit=True) as conn:
     else:
         raise AssertionError("Revoked credential remained readable")
 print("Synthetic Stream replay, authorization, and credential revocation passed")
+
+with psycopg.connect(dsn, autocommit=True) as conn:
+    event["msgId"] = "test-help"
+    event["text"] = {"content": "/help"}
+    help_task = accept_callback(conn, binding, BOT_TOPIC, event)
+    with conn.transaction():
+        first = claim(conn, *actor.scope[:2], command="help")
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+    with conn.transaction():
+        current = claim(conn, *actor.scope[:2], command="help")
+    assert current.task_id == first.task_id == help_task and current.token != first.token
+    try:
+        with conn.transaction():
+            finish_with_reply(conn, first, template="help_v1")
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("Expired worker completed a reclaimed job")
+    with conn.transaction():
+        finish_with_reply(conn, current, template="help_v1")
+    assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (help_task,)).fetchone() == (1,)
+print("Expired lease recovery and stale-worker fencing passed")
 """
 
 SECURITY = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,

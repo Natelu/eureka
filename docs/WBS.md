@@ -8,7 +8,7 @@
 | E-002 | D1–3 | 无 | 检查仓库、依赖、Git、镜像仓库、K8s、DB、TLS、模型配置；本地脚手架、Helm、CI 或脚本，参考主目录下的environment文件里的基础环境信息| 本地测试通过；经批准部署健康；回滚路径明确 | IN_PROGRESS |
 | E-003 | D2–3 | E-001 部分、E-002 | Stream、身份、Inbox、回复 Outbox | 单聊和群 @，重复事件不重复建任务；真实消息反馈 | IN_PROGRESS |
 | E-004 | D2–4 | E-001、E-002 | OAuth、授权状态与凭证隔离 | A/B 不串用，主体不匹配拒绝，撤销生效 | IN_PROGRESS |
-| E-005 | D3–5 | E-002、已准入工具 | Runtime 对照 PoC、Task/Job 最小实现、ADR | 同场景比较原生 Loop/LangGraph，确认、重启、写入未知测试；有证据决定选型 | TODO |
+| E-005 | D3–5 | E-002、已准入工具 | Runtime 对照 PoC、Task/Job 最小实现、ADR | 同场景比较原生 Loop/LangGraph，确认、重启、写入未知测试；有证据决定选型 | IN_PROGRESS |
 | E-006 | D3–5 | E-003–005 | 静态 Tool Gateway、一个真实只读工具、K8s E2E | 从机器人到模型与真实工具再回复，权限、来源正确 | TODO |
 | E-007 | D6–7 | M1、E-001 | 人员/群检索、实体消歧、QuerySpec | 重名、时间和可见范围明确；未授权拒绝 | TODO |
 | E-008 | D6–9 | M1、E-001 | 消息与文档检索 Adapter，分页和覆盖 | 真实个人可见范围准确；无匹配与无权限区别；真实来源 | TODO |
@@ -124,3 +124,8 @@ Mock 与真实验证区分：
 - 从提交 f9078e1 预载 linux/amd64 镜像，CRI digest sha256:a0ae8e3cb301ca3c634d67b3e77fa86043d18eacaa4e27ca52dbfc4e4eff4ef9。使用 scripts/smoke-migration.py 在 kubernetes-admin@kubernetes / eureka-dev 创建独立 Job eureka-v2-db-smoke-a0ae8e3cb301。Job Complete=True，check 容器日志确认 Alembic upgrade head、downgrade 0007_grant_secrets、再 upgrade head 均通过。使用 PostgreSQL 16 Alpine，在同一 Pod 内仅监听环回并使用临时卷。
 - smoke 还通过了合成 Stream 私聊去重、授权绑定、凭证加密与撤销。该 Job 使用合成数据，未接入业务数据库、真实钉钉或公网回调。现有业务数据库未执行迁移，真实 C04 维持 UNVERIFIED。全量本地集成测试重新执行，50 项通过。
 - 同一构建发布到仓库的 digest 为 sha256:7ffb77efd7727be666bf872b2722d3d61e9cc35a3b57cb73f910936a9c9b28d5。用预载 digest 将独立 eureka-v2 API 升至 Helm revision 3，rollout 与两个 Service 探针通过，V2 API 和旧版 office-stream 各有 1 个可用副本。V2 Stream、worker 和 OAuth 保持关闭。上一健康应用版本为 revision 2；回滚无需改业务数据库。
+
+### E-005 Task/Job 租约
+
+- IN_PROGRESS。迁移 0009 增加租约到期及每次领取唯一凭据。帮助任务通过新领取路径执行，保持任务终态与回复入队原子提交。完成时根据持久化事件重新确定收件人。当前独立使用的身份、Outbox 和后台回复路径保持既有边界。
+- uv run --locked --group integration pytest -q 实测 52 项通过。新增 PostgreSQL 测试覆盖并发跳过已锁 Job、租约存续与续期、过期重领、拒绝旧 Worker 提交，以及禁用安装后拒绝完成。迁移下行只允许在应用停止领取、完成副作用账本对账后执行。原生 Loop 与 LangGraph 对照、生产模型与已准入真实工具仍待验证。

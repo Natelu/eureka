@@ -511,3 +511,53 @@ def test_private_stream_authorization_invitation(conn, invalidated):
     assert conn.execute("SELECT count(*) FROM eureka_secrets.oauth_reply_states").fetchone() == (0,)
     assert cipher.read_active(conn, principal) == token
     assert counts(conn) == (1, 1, 0)
+
+
+def test_job_lease_fences_stale_workers_after_expiry(conn, database):
+    from eureka.tasks.leases import claim, finish_with_reply, renew
+
+    task = receive(conn, replace(EVENT, conversation_kind="private", command="help"))
+    with psycopg.connect(database, autocommit=True) as old, psycopg.connect(database, autocommit=True) as new:
+        with old.transaction():
+            first = claim(old, "T", "I", command="help")
+            assert first.task_id == task
+            with new.transaction():
+                assert claim(new, "T", "I", command="help") is None
+        with new.transaction():
+            assert claim(new, "T", "I", command="help") is None
+        with old.transaction():
+            renew(old, first, seconds=90)
+        assert conn.execute("SELECT lease_until>clock_timestamp()+interval '60 seconds' FROM jobs").fetchone() == (
+            True,
+        )
+        conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+        with old.transaction(), pytest.raises(PermissionError):
+            finish_with_reply(old, first, template="help_v1")
+        with new.transaction():
+            second = claim(new, "T", "I", command="help")
+            assert second.task_id == task and second.token != first.token
+        with old.transaction(), pytest.raises(PermissionError):
+            renew(old, first)
+        with old.transaction(), pytest.raises(PermissionError):
+            finish_with_reply(old, first, template="help_v1")
+        with new.transaction():
+            # Reply authority comes from the stored event, not this local object.
+            finish_with_reply(new, replace(second, actor="tampered"), template="help_v1")
+        with old.transaction(), pytest.raises(PermissionError):
+            finish_with_reply(old, first, template="help_v1")
+
+    assert counts(conn) == (1, 1, 0)
+    assert conn.execute("SELECT status FROM tasks").fetchone() == ("SUCCEEDED",)
+    assert conn.execute("SELECT destination_ref, delivery_status FROM reply_outbox").fetchall() == [("A", "PENDING")]
+
+
+def test_revoked_installation_blocks_job_completion(conn):
+    from eureka.tasks.leases import claim, finish_with_reply
+
+    receive(conn, replace(EVENT, conversation_kind="group", command="help"))
+    with conn.transaction():
+        lease = claim(conn, "T", "I", command="help")
+    conn.execute("UPDATE installations SET active=false")
+    with conn.transaction(), pytest.raises(PermissionError):
+        finish_with_reply(conn, lease, template="help_v1")
+    assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
