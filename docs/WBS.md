@@ -71,3 +71,9 @@ Mock 与真实验证区分：
 - E-001 BLOCKED 仅指全部验收。获准资源为卢照旭与 Eureka 私聊、“机器人测试群”和该用户的个人知识库。Computer Use 仅在 Eureka 会话；团队知识库由负责人手工验证。第二个独立主体及目标委托权限仍待确认。
 - E-003 IN_PROGRESS。apps/bot.py 为同镜像中的 Stream 入口（python -m eureka.apps.bot），服务端配置绑定安装、企业及机器人。当前支持私聊或群内明确 @ 的帮助文本，持久化命令类别和会话类型；原始内容、回调地址不落库。迁移 0002 为旧记录保留 unknown，0003 加入回复 Outbox。tasks/help_reply.py 在事务内处理已入队帮助命令，固定公开回复模板、目标和任务终态一起提交。发送状态独立，此次仅验证到 PENDING。
 - uv run --locked --group integration pytest -q：18 项通过，使用锁定的 Stream SDK 0.24.3 合成回调和真实临时 PostgreSQL 验证失败 ACK、提交后成功 ACK、错主体、群 @、重放、回复入队回滚。迁移升降级仅在临时库执行。继续实现 worker 出站投递及未知结果处理。当前真实消费者已运行，V2 Stream 尚未连线。变更提交可用 git log -1 -- src/eureka/apps/bot.py 定位。
+
+### E-003 回复投递检查点
+
+- IN_PROGRESS。新增 worker 进程（python -m eureka.apps.worker）、机器人固定帮助回复适配器、Outbox 投递事务及 0004_delivery_receipt 迁移。worker 按绑定租户及安装领取 PENDING，提交 SENDING 后再次核查安装；回执保存 processQueryKey 与 ACCEPTED。超时及无法归类的响应为 UNKNOWN，进程中断留下的过期 SENDING 也转 UNKNOWN。两种状态均不会自动重发。
+- uv run --locked --group integration pytest -q：25 项通过。真实临时 PostgreSQL 验证并发 worker 只调用一次发送、进程异常后不再发；HTTP 发送端使用模拟响应覆盖私聊/群目标、接收凭据、无回执、拒绝和超时。未连接生产者或调用真实发送 API，集群未迁移，真实投递与回查待验。回滚 0004 会丢失回执，远端若已有受理记录需先核对，不能直接降级。
+- 下步核验只读回查接口对 sendStatus 的正式枚举及指定收件人的语义，再推进真实私聊联测。镜像交付仍待节点导入流程或内部仓库。提交可用 git log -1 -- src/eureka/apps/worker.py 定位。

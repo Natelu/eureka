@@ -162,3 +162,38 @@ def test_sdk_ack_after_commit(conn, database):
     assert counts(conn) == (1, 1, 1)
     callback.data["senderCorpId"] = "different"
     assert asyncio.run(handler.raw_process(callback)).code == 400
+
+
+def test_delivery_concurrent_workers_and_crash(conn, database):
+    from unittest.mock import Mock
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.help_reply import process_help
+
+    event = replace(EVENT, conversation_kind="private", command="help")
+    receive(conn, event)
+    process_help(conn, "T", "I")
+    sender = Mock()
+    sender.send_help.return_value = ("ACCEPTED", "synthetic-receipt")
+    barrier = Barrier(2)
+
+    def deliver():
+        with psycopg.connect(database) as session:
+            barrier.wait(timeout=5)
+            return deliver_one(session, "T", "I", sender)
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(deliver) for _ in range(2)]
+        assert sorted(f.result() for f in futures) == [False, True]
+    sender.send_help.assert_called_once_with("private", "A")
+    assert conn.execute("SELECT delivery_status, process_query_key FROM reply_outbox").fetchone() == (
+        "ACCEPTED", "synthetic-receipt")
+
+    receive(conn, replace(event, event_key="another"))
+    process_help(conn, "T", "I")
+    sender.send_help.side_effect = RuntimeError("simulated process loss")
+    with pytest.raises(RuntimeError):
+        deliver_one(conn, "T", "I", sender)
+    conn.execute("UPDATE reply_outbox SET started_at=now()-interval '3 minutes' WHERE delivery_status='SENDING'")
+    assert not deliver_one(conn, "T", "I", sender)
+    assert conn.execute("SELECT count(*) FROM reply_outbox WHERE delivery_status='UNKNOWN'").fetchone() == (1,)
+    assert sender.send_help.call_count == 2

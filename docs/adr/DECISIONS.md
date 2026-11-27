@@ -39,3 +39,5 @@
 E-003 采用 Alembic 管理 PostgreSQL 迁移，SQLAlchemy 提供迁移连接，psycopg 执行收件事务。SQLite 难以复现 PostgreSQL 的并发冲突与锁语义；独立 integration 组的临时 PostgreSQL 增加测试下载成本，换取同引擎事务与回滚证据。此轮结果不涉及队列租约和吞吐，V2-009 继续保留 Proposed。
 
 E-003 本地采用官方 dingtalk-stream 0.24.3 作为连接适配器，复用 SDK 的帧解析、ACK 构造与重连，自行实现协议会增加兼容成本。官方 SDK 可能将连接信息或帧内容写入日志，入口为传输客户端配置只输出级别的 formatter；真实连接、负载与重连行为仍待集群验证。对照[官方 SDK](https://github.com/open-dingtalk/dingtalk-stream-sdk-python)及本地锁定包的 handlers.py、stream.py 核对 ACK 契约，未把上游 main 的实现推定为已发布版本。
+
+E-003 回复采用机器人应用凭证及固定 OpenAPI 路径，只发送经受信事件确定目标的公开帮助模板。复用已随 Stream SDK 安装的 requests，并声明直接依赖。事务先持久化 SENDING，再执行有界网络请求；进程异常可能使尚未实际发出的回复停留在 UNKNOWN，这个代价小于重复发布。受理回执与送达分开；[官方机器人 SDK](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Dingtalk.php)同时提供发送与查询方法，具体回查语义须核验。
