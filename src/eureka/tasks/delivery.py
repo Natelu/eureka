@@ -41,3 +41,28 @@ def deliver_one(conn, tenant, installation, sender):
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
         """, (status, receipt, *key))
     return True
+
+
+def verify_one(conn, tenant, installation, sender):
+    """Query an accepted receipt at most three times; never resubmit the message."""
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("verification requires its own transaction")
+    with conn.transaction():
+        row = conn.execute("""
+            SELECT o.task_id, o.conversation_kind, o.destination_ref, o.process_query_key
+            FROM reply_outbox o JOIN installations i USING (tenant_id, installation_id)
+            WHERE tenant_id=%s AND installation_id=%s AND i.active
+              AND o.delivery_status='ACCEPTED' AND o.process_query_key IS NOT NULL
+              AND o.verification_count < 3 AND o.next_verification_at <= now()
+            ORDER BY o.next_verification_at, o.task_id
+            LIMIT 1 FOR UPDATE OF o SKIP LOCKED FOR SHARE OF i
+        """, (tenant, installation)).fetchone()
+        if row is None:
+            return False
+        confirmed = sender.read_confirmed(*row[1:])
+        conn.execute("""
+            UPDATE reply_outbox SET verification_count=verification_count+1,
+                next_verification_at=clock_timestamp() + (verification_count+1) * interval '5 minutes',
+                delivery_status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+        """, ("DELIVERED" if confirmed else "ACCEPTED", tenant, installation, row[0]))
+        return True

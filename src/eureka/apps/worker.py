@@ -6,7 +6,7 @@ import time
 import psycopg
 
 from eureka.integrations.dingtalk.reply import RobotReplies
-from eureka.tasks.delivery import deliver_one
+from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.help_reply import process_help
 
 
@@ -22,7 +22,8 @@ def main():
                 while True:
                     task = process_help(conn, tenant, installation)
                     sent = deliver_one(conn, tenant, installation, sender)
-                    if task is None and not sent:
+                    checked = verify_one(conn, tenant, installation, sender)
+                    if task is None and not sent and not checked:
                         time.sleep(1)
         except psycopg.OperationalError:
             logging.error("Worker database unavailable")

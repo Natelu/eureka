@@ -197,3 +197,27 @@ def test_delivery_concurrent_workers_and_crash(conn, database):
     assert not deliver_one(conn, "T", "I", sender)
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE delivery_status='UNKNOWN'").fetchone() == (1,)
     assert sender.send_help.call_count == 2
+
+
+@pytest.mark.parametrize("read", [True, False])
+def test_bounded_receipt_verification(conn, read):
+    from unittest.mock import Mock
+    from eureka.tasks.delivery import deliver_one, verify_one
+    from eureka.tasks.help_reply import process_help
+
+    receive(conn, replace(EVENT, conversation_kind="private", command="help"))
+    process_help(conn, "T", "I")
+    sender = Mock()
+    sender.send_help.return_value = ("ACCEPTED", "synthetic-key")
+    sender.read_confirmed.return_value = read
+    deliver_one(conn, "T", "I", sender)
+    assert not verify_one(conn, "other", "I", sender)
+    assert verify_one(conn, "T", "I", sender)
+    assert not verify_one(conn, "T", "I", sender)
+    for _ in range(3):
+        conn.execute("UPDATE reply_outbox SET next_verification_at=now()")
+        verify_one(conn, "T", "I", sender)
+    assert conn.execute("SELECT delivery_status, verification_count FROM reply_outbox").fetchone() == (
+        ("DELIVERED", 1) if read else ("ACCEPTED", 3))
+    sender.send_help.assert_called_once()
+    sender.read_confirmed.assert_called_with("private", "A", "synthetic-key")

@@ -1,6 +1,6 @@
 ﻿ID,优先级,业务能力,目标身份（待验证）,候选通道（非能力承诺）,验收用例,实测通道,官方文档URL/版本,应用类型,实际scope,实际执行身份,资源ACL/历史范围,分页/限流,写入回查/幂等,测试环境/日期,脱敏证据路径,状态,缺口/降级,负责人
-C01,P0,机器人单聊接收与回复,app,Stream/OpenAPI,普通员工发起，正确身份与真实回复,,,,,,,,,,,UNVERIFIED,2026-11-27 已在现有 Eureka 私聊观察到测试回复；部署版本及服务端身份待核实。见 WBS 工程检查点；V2 出站仅完成模拟 HTTP 与本地 PostgreSQL 验证，实际送达待验,
-C02,P0,群聊@机器人,app,Stream/OpenAPI,只处理合法事件，重复投递去重,,,,,,,,,,,UNVERIFIED,SDK/临时数据库测试已验证群 @ 筛选与去重；真实测试群及 V2 Stream 待联调；V2 出站仅完成模拟 HTTP 与本地 PostgreSQL 验证，实际送达待验,
+C01,P0,机器人单聊接收与回复,app,Stream/OpenAPI,普通员工发起，正确身份与真实回复,,,,,,,,,,,UNVERIFIED,2026-11-27 已在现有 Eureka 私聊观察到测试回复；部署版本及服务端身份待核实。见 WBS 工程检查点；V2 出站仅完成模拟 HTTP 与本地 PostgreSQL 验证，实际送达待验；只读回查与次数上限已在合成响应验证,
+C02,P0,群聊@机器人,app,Stream/OpenAPI,只处理合法事件，重复投递去重,,,,,,,,,,,UNVERIFIED,SDK/临时数据库测试已验证群 @ 筛选与去重；真实测试群及 V2 Stream 待联调；V2 出站仅完成模拟 HTTP 与本地 PostgreSQL 验证，实际送达待验；只读回查与次数上限已在合成响应验证,
 C03,P1,互动卡片及回调,app,OpenAPI/官方回调,点击主体和参数绑定，重复点击拒绝,,,,,,,,,,,UNVERIFIED,,
 C04,P0,个人授权与身份绑定,delegated_user,OAuth/候选授权,A/B 主体不串用，撤销和过期失效,,https://opensource.dingtalk.com/developerpedia/docs/learn/permission/token/user_app_token/,,,,,,,,,UNVERIFIED,真实联调 BLOCKED；待核实应用委托权限与 A/B 资源。用例见 docs/evidence/E-001/README.md,
 C05,P0,联系人搜索,待核验,OpenAPI/MCP/DWS,按授权查找重名、部门与可见范围,,,,,,,,,,,UNVERIFIED,,

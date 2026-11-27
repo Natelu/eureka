@@ -13,20 +13,26 @@ class RobotReplies:
         self.client_secret = client_secret
         self.robot_code = robot_code
 
-    def send_help(self, kind, destination):
-        if kind not in {"private", "group"} or not destination:
-            raise ValueError("invalid reply destination")
+    def _token(self):
         try:
             grant = requests.post(
                 ORIGIN + "/v1.0/oauth2/accessToken",
                 json={"appKey": self.client_id, "appSecret": self.client_secret},
                 allow_redirects=False, timeout=(3, 8))
             if grant.status_code != 200:
-                return "FAILED", None
+                return None
             token = grant.json()["accessToken"]
             if not isinstance(token, str) or not token.strip():
-                return "FAILED", None
+                return None
+            return token
         except (requests.RequestException, ValueError, KeyError, TypeError):
+            return None
+
+    def send_help(self, kind, destination):
+        if kind not in {"private", "group"} or not destination:
+            raise ValueError("invalid reply destination")
+        token = self._token()
+        if token is None:
             return "FAILED", None
 
         body = {"robotCode": self.robot_code, "msgKey": "sampleText",
@@ -60,3 +66,36 @@ class RobotReplies:
         except (requests.RequestException, ValueError):
             pass  # The platform may already have accepted the message.
         return "UNKNOWN", None
+
+    def read_confirmed(self, kind, destination, receipt):
+        """True requires recipient-specific private evidence or a read in the target group."""
+        if kind not in {"private", "group"} or not destination or not receipt:
+            raise ValueError("invalid receipt binding")
+        token = self._token()
+        if token is None:
+            return False
+        query = {"robotCode": self.robot_code, "processQueryKey": receipt}
+        options = {"headers": {"x-acs-dingtalk-access-token": token},
+                   "allow_redirects": False, "timeout": (3, 8)}
+        try:
+            if kind == "private":
+                response = requests.get(ORIGIN + "/v1.0/robot/oToMessages/readStatus",
+                                        params=query, **options)
+            else:
+                query.update(openConversationId=destination, maxResults=1)
+                response = requests.post(ORIGIN + "/v1.0/robot/groupMessages/query",
+                                         json=query, **options)
+            if response.status_code != 200:
+                return False
+            data = response.json()
+            if not isinstance(data, dict):
+                return False
+            if kind == "group":
+                readers = data.get("readUserIds")
+                return isinstance(readers, list) and any(isinstance(r, str) and r.strip() for r in readers)
+            readers = data.get("messageReadInfoList")
+            return isinstance(readers, list) and any(
+                isinstance(r, dict) and r.get("userId") == destination and r.get("readStatus") == "READ"
+                for r in readers)
+        except (requests.RequestException, ValueError):
+            return False

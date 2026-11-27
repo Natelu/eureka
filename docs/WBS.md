@@ -77,3 +77,8 @@ Mock 与真实验证区分：
 - IN_PROGRESS。新增 worker 进程（python -m eureka.apps.worker）、机器人固定帮助回复适配器、Outbox 投递事务及 0004_delivery_receipt 迁移。worker 按绑定租户及安装领取 PENDING，提交 SENDING 后再次核查安装；回执保存 processQueryKey 与 ACCEPTED。超时及无法归类的响应为 UNKNOWN，进程中断留下的过期 SENDING 也转 UNKNOWN。两种状态均不会自动重发。
 - uv run --locked --group integration pytest -q：25 项通过。真实临时 PostgreSQL 验证并发 worker 只调用一次发送、进程异常后不再发；HTTP 发送端使用模拟响应覆盖私聊/群目标、接收凭据、无回执、拒绝和超时。未连接生产者或调用真实发送 API，集群未迁移，真实投递与回查待验。回滚 0004 会丢失回执，远端若已有受理记录需先核对，不能直接降级。
 - 下步核验只读回查接口对 sendStatus 的正式枚举及指定收件人的语义，再推进真实私聊联测。镜像交付仍待节点导入流程或内部仓库。提交可用 git log -1 -- src/eureka/apps/worker.py 定位。
+
+### E-003 回复回查
+
+- IN_PROGRESS。worker 接入私聊 readStatus 与群聊 query，查询绑定安装、机器人、已保存回执和目标。私聊要求目标用户 READ；群聊要求该会话该回执已有读者，表示消息已出现在群内。未读、错误、缺字段和只返回发送状态均保留 ACCEPTED。最多三轮正常提交的回查，间隔递增。崩溃回滚时可重复只读查询，不触发重发。
+- 迁移 0005 增加核查计数及下次查询时间。uv run --locked --group integration pytest -q 实测 33 项通过，覆盖错误读者、未读、群查询范围、延迟和预算。钉钉响应均为合成；临时真实 PostgreSQL 验证迁移升降级和状态转换。线上 scope、读状态时延、真实回查与 V2 部署待验。提交由 git log -1 -- migrations/versions/0005_receipt_checks.py 定位。

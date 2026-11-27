@@ -41,3 +41,5 @@ E-003 采用 Alembic 管理 PostgreSQL 迁移，SQLAlchemy 提供迁移连接，
 E-003 本地采用官方 dingtalk-stream 0.24.3 作为连接适配器，复用 SDK 的帧解析、ACK 构造与重连，自行实现协议会增加兼容成本。官方 SDK 可能将连接信息或帧内容写入日志，入口为传输客户端配置只输出级别的 formatter；真实连接、负载与重连行为仍待集群验证。对照[官方 SDK](https://github.com/open-dingtalk/dingtalk-stream-sdk-python)及本地锁定包的 handlers.py、stream.py 核对 ACK 契约，未把上游 main 的实现推定为已发布版本。
 
 E-003 回复采用机器人应用凭证及固定 OpenAPI 路径，只发送经受信事件确定目标的公开帮助模板。复用已随 Stream SDK 安装的 requests，并声明直接依赖。事务先持久化 SENDING，再执行有界网络请求；进程异常可能使尚未实际发出的回复停留在 UNKNOWN，这个代价小于重复发布。受理回执与送达分开；[官方机器人 SDK](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Dingtalk.php)同时提供发送与查询方法，具体回查语义须核验。
+
+E-003 将目标收件人已读作为私聊送达的充分证据；群内出现一名已读成员即可验证消息到达该群。当前 SDK 仅提供 sendStatus 示例且单聊与群聊示例拼写不同，无法据此认定枚举和终端送达语义。请求绑定 processQueryKey；回查只持久化判定及次数，不保留读者名单。[单聊已读字段](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Models/BatchOTOQueryResponseBody/messageReadInfoList.php) · [群聊回查字段](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Models/OrgGroupQueryResponseBody.php)
