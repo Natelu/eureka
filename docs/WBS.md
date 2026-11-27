@@ -129,3 +129,4 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。迁移 0009 增加租约到期及每次领取唯一凭据。帮助任务通过新领取路径执行，保持任务终态与回复入队原子提交。完成时根据持久化事件重新确定收件人。当前独立使用的身份、Outbox 和后台回复路径保持既有边界。
 - uv run --locked --group integration pytest -q 实测 52 项通过。新增 PostgreSQL 测试覆盖并发跳过已锁 Job、租约存续与续期、过期重领、拒绝旧 Worker 提交，以及禁用安装后拒绝完成。迁移下行只允许在应用停止领取、完成副作用账本对账后执行。原生 Loop 与 LangGraph 对照、生产模型与已准入真实工具仍待验证。
+- 远端测试用 b066dcd 构建 linux/amd64 镜像，节点预载 digest 为 sha256:ee7139e074e1fc144f18c7f8d3f3ad34e519e46f7a19cca01a7ea2731d6afb31。在已批准 eureka-dev 运行独立 Job eureka-v2-db-smoke-ee7139e074e1，Complete=True，日志确认迁移升降级、合成授权回归和过期租约恢复均通过。仅使用 Pod 内临时 PostgreSQL。API revision 3 的 Service 探针复查通过，未将 0009 迁移至现有应用数据库。
