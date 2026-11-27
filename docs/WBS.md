@@ -64,3 +64,10 @@ Mock 与真实验证区分：
 - IN_PROGRESS。src/eureka/tasks/inbox.py 接受已由入站适配器核实的事件，校验活动安装，原子写入 Inbox、任务与 Job。相同事件重放返回原任务，主体或会话冲突拒绝。平台 ACK 只能在事务成功返回后发送。迁移 0001_event_inbox 随镜像打包。
 - uv run --locked --group integration pytest -q 在临时真实 PostgreSQL 上运行；共 15 项通过，含并发重放、Job 插入失败后回滚与重新投递、错租户/禁用安装及主体冲突。Alembic upgrade head 和 downgrade base 仅在这次临时库执行。测试用 pgserver 仅进入 integration 依赖组，生产使用 PostgreSQL 服务。远端尚未迁移。
 - 下一步为受信 Stream 事件适配、消息内容安全引用、回复 Outbox 和发送回查；连接真实机器人前绑定已确认的安装，避免与现有消费者争用。提交以 git log -1 -- src/eureka/tasks/inbox.py 定位。
+
+### E-002 远端现场、E-003 Stream 与回复入队
+
+- E-002 IN_PROGRESS。负责人已确认 kubernetes-admin@kubernetes / eureka-dev。以显式 context、namespace 运行 kubectl get namespace、get deploy,svc,job、get pod，核实命名空间 Active，API、office-stream、office-tools 和 PostgreSQL 现有 Pod 为 Running；节点架构 amd64、运行时 containerd 2.2.1。当前命名空间使用含节点本地标签的应用镜像。尚需 V2 镜像交付路径，未修改现有发布，未部署 V2。
+- E-001 BLOCKED 仅指全部验收。获准资源为卢照旭与 Eureka 私聊、“机器人测试群”和该用户的个人知识库。Computer Use 仅在 Eureka 会话；团队知识库由负责人手工验证。第二个独立主体及目标委托权限仍待确认。
+- E-003 IN_PROGRESS。apps/bot.py 为同镜像中的 Stream 入口（python -m eureka.apps.bot），服务端配置绑定安装、企业及机器人。当前支持私聊或群内明确 @ 的帮助文本，持久化命令类别和会话类型；原始内容、回调地址不落库。迁移 0002 为旧记录保留 unknown，0003 加入回复 Outbox。tasks/help_reply.py 在事务内处理已入队帮助命令，固定公开回复模板、目标和任务终态一起提交。发送状态独立，此次仅验证到 PENDING。
+- uv run --locked --group integration pytest -q：18 项通过，使用锁定的 Stream SDK 0.24.3 合成回调和真实临时 PostgreSQL 验证失败 ACK、提交后成功 ACK、错主体、群 @、重放、回复入队回滚。迁移升降级仅在临时库执行。继续实现 worker 出站投递及未知结果处理。当前真实消费者已运行，V2 Stream 尚未连线。变更提交可用 git log -1 -- src/eureka/apps/bot.py 定位。

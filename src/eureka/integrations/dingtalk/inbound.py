@@ -1,0 +1,51 @@
+"""Normalize the supported command from an authenticated Stream connection."""
+from dataclasses import dataclass
+from uuid import UUID
+
+from psycopg import Connection
+
+from eureka.tasks.inbox import InboundEvent, receive
+
+BOT_TOPIC = "/v1.0/im/bot/messages/get"
+
+
+@dataclass(frozen=True)
+class StreamBinding:
+    tenant_id: str
+    installation_id: str
+    robot_code: str
+
+
+def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict) -> UUID | None:
+    """Return a committed task or None for an intentionally ignored event."""
+    if not isinstance(data, dict):
+        raise ValueError("invalid callback data")
+    if topic != BOT_TOPIC:
+        raise ValueError("unexpected Stream topic")
+    if not all(isinstance(v, str) and v.strip() for v in (
+        binding.tenant_id, binding.installation_id, binding.robot_code
+    )):
+        raise ValueError("incomplete Stream binding")
+    if (data.get("senderCorpId") != binding.tenant_id
+            or data.get("chatbotCorpId") != binding.tenant_id
+            or data.get("robotCode") != binding.robot_code):
+        raise PermissionError("callback identity differs from Stream binding")
+    if not all(isinstance(data.get(k), str) and data[k].strip() for k in ("senderId", "chatbotUserId")):
+        raise ValueError("missing sender or chatbot identity")
+    if data["senderId"] == data["chatbotUserId"]:
+        return None
+    conversation_type = data.get("conversationType")
+    if conversation_type not in ("1", "2"):
+        raise ValueError("unsupported conversation type")
+    kind = "private" if conversation_type == "1" else "group"
+    if kind == "group" and data.get("isInAtList") is not True:
+        return None
+    if data.get("msgtype") != "text" or not isinstance(data.get("text"), dict):
+        raise ValueError("unsupported message content")
+    content = data["text"].get("content")
+    if not isinstance(content, str) or content.strip() not in {"/help", "帮助"}:
+        raise ValueError("unhandled command")
+    return receive(connection, InboundEvent(
+        binding.tenant_id, binding.installation_id, data.get("msgId"),
+        data.get("senderStaffId"), data.get("conversationId"), kind, "help",
+    ))

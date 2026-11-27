@@ -13,6 +13,8 @@ class InboundEvent:
     event_key: str
     actor_ref: str
     conversation_ref: str
+    conversation_kind: str = "unknown"
+    command: str | None = None
 
 
 def receive(connection: Connection, event: InboundEvent) -> UUID:
@@ -25,6 +27,7 @@ def receive(connection: Connection, event: InboundEvent) -> UUID:
         raise ValueError("incomplete event identity")
     installation = fields[:2]
     identity = fields[:3]
+    content = (*fields, event.conversation_kind, event.command)
     with connection.transaction():
         allowed = connection.execute("""
             SELECT 1 FROM installations
@@ -33,16 +36,17 @@ def receive(connection: Connection, event: InboundEvent) -> UUID:
         if not allowed:
             raise PermissionError("inactive or unknown installation")
         inserted = connection.execute("""
-            INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref)
-            VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING event_key
-        """, fields).fetchone()
+            INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
+                                     conversation_kind, command)
+            VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING event_key
+        """, content).fetchone()
         if not inserted:
             row = connection.execute("""
-                SELECT t.task_id, e.actor_ref, e.conversation_ref
+                SELECT t.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, e.command
                 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
                 WHERE tenant_id = %s AND installation_id = %s AND event_key = %s
             """, identity).fetchone()
-            if row is None or row[1:] != fields[3:]:
+            if row is None or row[1:] != content[3:]:
                 raise ValueError("conflicting event replay")
             return row[0]
         task_id = uuid4()

@@ -1,0 +1,56 @@
+"""Stream process entry point for one explicitly configured installation."""
+import asyncio
+import logging
+import os
+
+import psycopg
+from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
+from dingtalk_stream.handlers import CallbackHandler
+
+from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+
+
+class InboxHandler(CallbackHandler):
+    def __init__(self, binding, database_url):
+        super().__init__()
+        self.binding = binding
+        self.database_url = database_url
+
+    def persist(self, topic, data):
+        with psycopg.connect(self.database_url, connect_timeout=5) as connection:
+            return accept_callback(connection, self.binding, topic, data)
+
+    async def process(self, callback):
+        try:
+            await asyncio.to_thread(self.persist, callback.headers.topic, callback.data)
+        except (PermissionError, ValueError):
+            return AckMessage.STATUS_BAD_REQUEST, "rejected"
+        except psycopg.Error:
+            return AckMessage.STATUS_SYSTEM_EXCEPTION, "storage unavailable"
+        return AckMessage.STATUS_OK, "ok"
+
+
+class StreamLogFormatter(logging.Formatter):
+    def format(self, record):
+        # SDK messages can include connection tickets and entire callback payloads.
+        return f"Stream transport: {record.levelname}"
+
+
+def main():
+    binding = StreamBinding(os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"],
+                            os.environ["DINGTALK_ROBOT_CODE"])
+    logger = logging.getLogger("eureka.stream")
+    logger.propagate = False
+    handler = logging.StreamHandler()
+    handler.setFormatter(StreamLogFormatter())
+    logger.addHandler(handler)
+    client = DingTalkStreamClient(
+        Credential(os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"]),
+        logger=logger,
+    )
+    client.register_callback_handler(BOT_TOPIC, InboxHandler(binding, os.environ["DATABASE_URL"]))
+    client.start_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -37,3 +37,5 @@
 首个进程按建议采用 FastAPI、Uvicorn 与 uv 锁文件。相较标准库 HTTP 服务，引入 ASGI 依赖需要持续更新并随镜像发布，可复用在随后需要输入校验的回调路由。镜像构建上下文仅允许锁文件、项目元数据和 src；Helm 按 digest 渲染。现有 Eureka 私聊可达，V2 采用独立 release，暂只部署有实现的 API 进程。待远端回归核实后再评估部署验收。
 
 E-003 采用 Alembic 管理 PostgreSQL 迁移，SQLAlchemy 提供迁移连接，psycopg 执行收件事务。SQLite 难以复现 PostgreSQL 的并发冲突与锁语义；独立 integration 组的临时 PostgreSQL 增加测试下载成本，换取同引擎事务与回滚证据。此轮结果不涉及队列租约和吞吐，V2-009 继续保留 Proposed。
+
+E-003 本地采用官方 dingtalk-stream 0.24.3 作为连接适配器，复用 SDK 的帧解析、ACK 构造与重连，自行实现协议会增加兼容成本。官方 SDK 可能将连接信息或帧内容写入日志，入口为传输客户端配置只输出级别的 formatter；真实连接、负载与重连行为仍待集群验证。对照[官方 SDK](https://github.com/open-dingtalk/dingtalk-stream-sdk-python)及本地锁定包的 handlers.py、stream.py 核对 ACK 契约，未把上游 main 的实现推定为已发布版本。

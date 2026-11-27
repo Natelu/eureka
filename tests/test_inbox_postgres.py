@@ -80,3 +80,85 @@ def test_actor_or_conversation_collision(conn):
         with pytest.raises(ValueError):
             receive(conn, event)
     assert counts(conn) == (1, 1, 1)
+
+
+def test_stream_callback_contract(conn):
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+
+    binding = StreamBinding("T", "I", "bot")
+    message = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId="private-msg",
+                   senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="dm",
+                   conversationType="1", msgtype="text", text={"content": "/help"})
+    task = accept_callback(conn, binding, BOT_TOPIC, message)
+    assert task == accept_callback(conn, binding, BOT_TOPIC, message)
+    group = dict(message, conversationType="2", conversationId="group", msgId="group-msg")
+    for mention in (False, "true", None):
+        assert accept_callback(conn, binding, BOT_TOPIC, dict(group, isInAtList=mention)) is None
+    assert accept_callback(conn, binding, BOT_TOPIC, dict(group, isInAtList=True)) != task
+    assert accept_callback(conn, binding, BOT_TOPIC, dict(message, senderId="robot")) is None
+    for key in ("senderCorpId", "chatbotCorpId", "robotCode"):
+        with pytest.raises(PermissionError):
+            accept_callback(conn, binding, BOT_TOPIC, dict(message, **{key: "other"}))
+    for key, invalid in (("senderStaffId", None), ("msgId", ""), ("text", {"content": "other"}),
+                         ("conversationType", "unknown")):
+        with pytest.raises(ValueError):
+            accept_callback(conn, binding, BOT_TOPIC, dict(message, **{key: invalid}))
+    with pytest.raises(ValueError):
+        accept_callback(conn, binding, BOT_TOPIC,
+                        dict(message, conversationType="2", isInAtList=True))
+    assert counts(conn) == (2, 2, 2)
+    assert conn.execute("SELECT conversation_kind, command FROM event_inbox ORDER BY 1").fetchall() == [
+        ("group", "help"), ("private", "help")]
+
+
+def test_help_outbox_atomic_replay(conn):
+    from eureka.tasks.help_reply import process_help
+
+    event = replace(EVENT, conversation_kind="private", command="help")
+    task = receive(conn, event)
+    conn.execute("ALTER TABLE reply_outbox ADD CONSTRAINT reject_reply CHECK (false)")
+    try:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            process_help(conn, "T", "I")
+        assert counts(conn) == (1, 1, 1)
+        assert conn.execute("SELECT status FROM tasks").fetchone() == ("QUEUED",)
+    finally:
+        conn.execute("ALTER TABLE reply_outbox DROP CONSTRAINT reject_reply")
+    assert process_help(conn, "wrong", "I") is None
+    conn.execute("UPDATE installations SET active=false")
+    assert process_help(conn, "T", "I") is None
+    conn.execute("UPDATE installations SET active=true")
+    assert process_help(conn, "T", "I") == task
+    assert receive(conn, event) == task
+    assert process_help(conn, "T", "I") is None
+    assert counts(conn) == (1, 1, 0)
+    assert conn.execute("SELECT destination_ref, delivery_status FROM reply_outbox").fetchall() == [
+        ("A", "PENDING")]
+
+
+def test_sdk_ack_after_commit(conn, database):
+    import asyncio
+    from dingtalk_stream.frames import CallbackMessage, Headers
+
+    from eureka.apps.bot import InboxHandler
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding
+
+    handler = InboxHandler(StreamBinding("T", "I", "bot"), database)
+    callback = CallbackMessage()
+    callback.headers = Headers()
+    callback.headers.topic = BOT_TOPIC
+    callback.headers.message_id = "delivery-1"
+    callback.data = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId="sdk-msg",
+                         senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="dm",
+                         conversationType="1", msgtype="text", text={"content": "/help"})
+    conn.execute("ALTER TABLE jobs ADD CONSTRAINT fail_job CHECK (false)")
+    try:
+        assert asyncio.run(handler.raw_process(callback)).code == 500
+        assert counts(conn) == (0, 0, 0)
+    finally:
+        conn.execute("ALTER TABLE jobs DROP CONSTRAINT fail_job")
+    ack = asyncio.run(handler.raw_process(callback))
+    assert ack.code == 200 and ack.headers.message_id == "delivery-1"
+    assert counts(conn) == (1, 1, 1)
+    callback.data["senderCorpId"] = "different"
+    assert asyncio.run(handler.raw_process(callback)).code == 400
