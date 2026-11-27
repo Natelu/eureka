@@ -1,3 +1,6 @@
+{{- if and .Values.model.askEnabled (not (and .Values.oauth.enabled .Values.oauth.selfProfile)) }}
+{{- fail "model.askEnabled requires oauth.enabled and oauth.selfProfile" }}
+{{- end }}
 {{- range $component := list "bot" "worker" }}
 {{- if index $.Values.runtime $component }}
 ---
@@ -47,6 +50,25 @@ spec:
             {{- end }}
             {{- if eq $component "worker" }}
             {{- include "eureka.oauthSecrets" $ | nindent 12 }}
+            {{- end }}
+            {{- end }}
+            {{- if $.Values.model.askEnabled }}
+            - name: EUREKA_MODEL_ASK_ENABLED
+              value: "1"
+            - name: EUREKA_MODEL_QUESTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "model.questionSecretName is required" $.Values.model.questionSecretName | quote }}
+                  key: EUREKA_MODEL_QUESTION_KEY
+            {{- if eq $component "worker" }}
+            {{- $secret := required "model.providerSecretName is required" $.Values.model.providerSecretName }}
+            {{- range $key := list "MODEL_CHAT_COMPLETIONS_URL" "MODEL_NAME" "MODEL_API_KEY" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: {{ $key }}
+            {{- end }}
             {{- end }}
             {{- end }}
           resources:

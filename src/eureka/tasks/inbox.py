@@ -5,6 +5,8 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
+from eureka.identity.authorization import Principal
+
 
 @dataclass(frozen=True)
 class InboundEvent:
@@ -17,10 +19,17 @@ class InboundEvent:
     command: str | None = None
 
 
-def receive(connection: Connection, event: InboundEvent) -> UUID:
+def receive(connection: Connection, event: InboundEvent, *, question=None, cipher=None) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
+    if (event.command == "model_query") != (question is not None):
+        raise ValueError("unexpected task payload")
+    if question is not None and (
+        event.conversation_kind != "private" or cipher is None
+        or not isinstance(question, str) or not 1 <= len(question.encode()) <= 2048
+    ):
+        raise ValueError("invalid private model question")
     fields = (event.tenant_id, event.installation_id, event.event_key,
               event.actor_ref, event.conversation_ref)
     if not all(isinstance(value, str) and value.strip() for value in fields):
@@ -57,4 +66,10 @@ def receive(connection: Connection, event: InboundEvent) -> UUID:
         connection.execute("""
             INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s, %s, %s)
         """, (*installation, task_id))
+        if question is not None:
+            sealed = cipher.seal_question(Principal(*installation, event.actor_ref), task_id, question)
+            connection.execute("""
+                INSERT INTO eureka_secrets.model_questions (tenant_id, installation_id, task_id, ciphertext)
+                VALUES (%s,%s,%s,%s)
+            """, (*installation, task_id, sealed))
     return task_id

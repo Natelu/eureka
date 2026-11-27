@@ -24,11 +24,12 @@ import psycopg
 from alembic import command
 from alembic.config import Config
 
+from eureka.agent.planner import ChatPlanner, FUNCTION
 from eureka.identity.authorization import Principal, complete_authorization, issue_next_authorization, revoke
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
-from eureka.tasks.profile_check import process_profile_check
+from eureka.tasks.profile_check import process_model_query, process_profile_check
 
 dsn = "postgresql://postgres@127.0.0.1/postgres"
 os.environ["DATABASE_URL"] = dsn
@@ -82,6 +83,23 @@ with psycopg.connect(dsn, autocommit=True) as conn:
     assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (profile_task,)).fetchone() == (
         "profile_ok_v1",
     )
+    prompt_cipher = CredentialCipher(base64.b64encode(os.urandom(32)).decode())
+    event["msgId"] = "test-model-profile"
+    event["text"] = {"content": "/ask synthetic directory question"}
+    model_task = accept_callback(conn, binding, BOT_TOPIC, event, authorization_enabled=True,
+                                 profile_enabled=True, model_cipher=prompt_cipher)
+    completion = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+        {"type": "function", "function": {"name": FUNCTION, "arguments": "{}"}},
+    ]}}]}
+    planner = ChatPlanner("https://synthetic.invalid/v1/chat/completions", "synthetic-model", "synthetic-key")
+    with patch("requests.post", return_value=Mock(status_code=200, json=lambda: completion)) as model_request:
+        with patch("requests.get", return_value=response) as directory_request:
+            assert process_model_query(conn, *actor.scope[:2], cipher, planner, prompt_cipher) == model_task
+            assert model_request.call_count == directory_request.call_count == 1
+    assert conn.execute("SELECT result_code FROM self_profile_checks WHERE task_id=%s", (model_task,)).fetchone() == (
+        "OK",
+    )
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)
@@ -91,6 +109,7 @@ with psycopg.connect(dsn, autocommit=True) as conn:
         raise AssertionError("Revoked credential remained readable")
 print("Synthetic Stream replay, authorization, and credential revocation passed")
 print("Self-profile gateway and private outbox passed with simulated DingTalk HTTP")
+print("Model tool selection passed with separate simulated model and DingTalk responses")
 
 with psycopg.connect(dsn, autocommit=True) as conn:
     event["msgId"] = "test-help"

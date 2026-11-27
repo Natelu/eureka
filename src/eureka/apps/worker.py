@@ -6,13 +6,15 @@ from functools import partial
 
 import psycopg
 
+from eureka.agent.planner import ChatPlanner
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import issue_next_authorization
+from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.oauth import send_invitation
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.help_reply import process_help
-from eureka.tasks.profile_check import process_profile_check
+from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
 
 
 def main():
@@ -23,21 +25,30 @@ def main():
                           os.environ["DINGTALK_ROBOT_CODE"])
     oauth = OAuthSettings.from_env()
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
+    planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
+    question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
     invite = partial(send_invitation, settings=oauth, sender=sender,
                      profile_enabled=profile_enabled) if oauth else None
     while True:
         try:
             with psycopg.connect(database, connect_timeout=5) as conn:
+                next_cleanup = 0.0
                 while True:
+                    if time.monotonic() >= next_cleanup:
+                        discard_expired_questions(conn, tenant, installation)
+                        next_cleanup = time.monotonic() + 60
                     task = process_help(conn, tenant, installation)
                     issued = oauth and issue_next_authorization(
                         conn, tenant, installation, oauth.redirect_uri, oauth.cipher.seal_state,
                     )
                     checked_profile = profile_enabled and process_profile_check(conn, tenant, installation, oauth.cipher)
+                    model_task = planner and process_model_query(
+                        conn, tenant, installation, oauth.cipher, planner, question_cipher,
+                    )
                     sent = deliver_one(conn, tenant, installation, sender, invite=invite,
                                        profile_enabled=profile_enabled)
                     checked = verify_one(conn, tenant, installation, sender)
-                    if task is None and not issued and not checked_profile and not sent and not checked:
+                    if task is None and not any((issued, checked_profile, model_task, sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:
             logging.error("Worker database unavailable")

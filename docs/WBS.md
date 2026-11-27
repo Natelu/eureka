@@ -142,3 +142,8 @@ Mock 与真实验证区分：
 - 使用私聊 /authorize 获取授权后，通过 /whoami 验证。默认关闭，集群部署配置需单独开启 oauth.selfProfile，并核对 Contact.User.Read 与真实用户委托。此次使用合成 HTTP 结果验证完整工作台路径。uv run --locked --group runtime-poc --group integration pytest -q 实测 66 项通过，覆盖群隐私、未准入参数和调用版本、员工与安装隔离、上游 403/429、调用期间撤销及回复幂等。Helm 开启路径 lint 通过。
 - C17 仍 UNVERIFIED，真实模型到工具的交互和独立 Stream 测试待验证。迁移 0010 测试在临时库执行；存在新类型事件后回退应用无需删除新数据，数据库原地降级需要确认旧约束和数据兼容性。提交可用 git log -1 -- src/eureka/tools/gateway.py 定位。
 - 从 a8f94cb 构建 linux/amd64 镜像并预载至已批准测试节点，CRI digest sha256:699655ef34a491249d6005fc1df6667d99345b81024d2d9f5e70efa62af0c7d7。在 eureka-dev 运行独立 Job eureka-v2-db-smoke-699655ef34a4，Complete 条件满足。日志确认 0010 随全量迁移完成、合成钉钉响应经过本人资料网关并生成私聊 Outbox，既有租约及授权链路回归一并通过。已运行的 API revision 3 健康探针通过，本轮未启用线上 /whoami 或执行应用数据库迁移。
+
+### E-006 私聊模型工具选择
+
+- IN_PROGRESS。新增可选 /ask 路径，私聊原文用独立密钥加密，绑定到安装、员工和任务，读取窗口 5 分钟。每个任务先持久化模型提交标记，进程恢复时已经预留的调用不会重复提交。处理后删除问题，worker 每分钟回收过期密文。Chat Completions 兼容协议只接收问题与固定工具定义；模型只能提出一个已登记的无参数只读调用，执行身份与钉钉凭证来自网关，回复由已验证工具结果生成。
+- uv run --locked --group runtime-poc --group integration pytest -q 实测 74 项通过，覆盖未知功能、伪造身份字段、并行调用、模型超时、问句到期、重领避免重复计费以及群隐私。Helm lint 通过，渲染清单验证模型凭证仅注入 worker。未进行真实模型请求。C17 仍待真实钉钉权限和回复验证，模型提供方、数据处理和部署开关仍待配置。回滚应用保留兼容数据库，带问句记录的迁移降级须先核对清理范围。提交可通过 git log -1 -- src/eureka/agent/planner.py 定位。

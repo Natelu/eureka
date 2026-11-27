@@ -17,7 +17,7 @@ class StreamBinding:
 
 
 def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
-                    *, authorization_enabled=False, profile_enabled=False) -> UUID | None:
+                    *, authorization_enabled=False, profile_enabled=False, model_cipher=None) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -47,6 +47,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if not isinstance(content, str):
         raise ValueError("unhandled command")
     command = content.strip()
+    question = None
     if command in {"/help", "帮助"}:
         command = "help"
     elif authorization_enabled and command in {"/authorize", "授权"}:
@@ -57,9 +58,14 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         if kind != "private":
             return None
         command = "self_profile"
+    elif authorization_enabled and profile_enabled and model_cipher is not None and command.startswith("/ask "):
+        if kind != "private":
+            return None
+        question = command.removeprefix("/ask ").strip()
+        command = "model_query"
     else:
         raise ValueError("unhandled command")
     return receive(connection, InboundEvent(
         binding.tenant_id, binding.installation_id, data.get("msgId"),
         data.get("senderStaffId"), data.get("conversationId"), kind, command,
-    ))
+    ), question=question, cipher=model_cipher)

@@ -665,3 +665,92 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
                admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher)
     request.assert_not_called()
     cipher.active_credential.assert_not_called()
+
+
+@pytest.mark.parametrize(("outcome", "expected_calls", "code"), [
+    ("valid", 1, "OK"),
+    ("no_tool", 0, "Unsupported"),
+    ("identity_injection", 0, "Transient"),
+    ("unregistered_tool", 0, "Transient"),
+    ("parallel_tools", 0, "Transient"),
+    ("expired", 0, "InvalidArgument"),
+    ("dispatched_before_restart", 0, "InvalidArgument"),
+    ("timeout", 0, "Transient"),
+])
+def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, outcome, expected_calls, code):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    import requests
+
+    from eureka.agent.planner import FUNCTION, ChatPlanner
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.tasks.profile_check import process_model_query
+
+    vault = CredentialCipher(b64encode(bytes(32)).decode())
+    prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
+    principal = Principal("T", "I", "A")
+    auth_task = receive(conn, replace(EVENT, event_key="grant"))
+    redirect = "https://test.invalid/oauth"
+    nonce = begin_authorization(conn, principal, auth_task, redirect)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=5),
+                           sealed_token=vault.seal(principal, ref, "fixture-dingtalk-token"))
+    question = "synthetic directory permission question"
+    message = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                   senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId="ask",
+                   conversationId="private", msgtype="text", text={"content": "/ask " + question})
+    binding = StreamBinding("T", "I", "bot")
+    with pytest.raises(ValueError):
+        accept_callback(conn, binding, BOT_TOPIC, message, authorization_enabled=True, profile_enabled=True)
+    flags = dict(authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault)
+    assert accept_callback(conn, binding, BOT_TOPIC,
+                           dict(message, conversationType="2", isInAtList=True), **flags) is None
+    task = accept_callback(conn, binding, BOT_TOPIC, message, **flags)
+    assert accept_callback(conn, binding, BOT_TOPIC, message, **flags) == task
+    ciphertext, = conn.execute("SELECT ciphertext FROM eureka_secrets.model_questions").fetchone()
+    assert question.encode() not in ciphertext
+    with pytest.raises(PermissionError), conn.transaction():
+        vault.take_question(conn, principal, task)
+    if outcome == "expired":
+        conn.execute("UPDATE eureka_secrets.model_questions SET expires_at=clock_timestamp()")
+    if outcome == "dispatched_before_restart":
+        with conn.transaction():
+            assert prompt_vault.take_question(conn, principal, task) == question
+
+    call = {"type": "function", "function": {"name": FUNCTION, "arguments": "{}"}}
+    if outcome == "identity_injection":
+        call["function"]["arguments"] = '{"actor":"B","url":"https://fixture.invalid/"}'
+    elif outcome == "unregistered_tool":
+        call["function"]["name"] = "write_calendar"
+    calls = [call, call] if outcome == "parallel_tools" else [call]
+    candidate = {"finish_reason": "tool_calls", "message": {"tool_calls": calls}}
+    if outcome == "no_tool":
+        candidate = {"finish_reason": "stop", "message": {"content": "untrusted model text"}}
+    model_http = Mock(return_value=Mock(status_code=200, json=Mock(return_value={"choices": [candidate]})))
+    if outcome == "timeout":
+        model_http.side_effect = requests.Timeout("do not disclose fixture key or URL")
+    office_http = Mock(return_value=Mock(status_code=200, json=Mock(return_value={"unionId": "synthetic"})))
+    monkeypatch.setattr("requests.post", model_http)
+    monkeypatch.setattr("requests.get", office_http)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-model-token")
+    assert process_model_query(conn, "T", "I", vault, planner, prompt_vault) == task
+    assert process_model_query(conn, "T", "I", vault, planner, prompt_vault) is None
+    assert model_http.call_count == (0 if outcome in {"expired", "dispatched_before_restart"} else 1)
+    assert office_http.call_count == expected_calls
+    if model_http.call_count:
+        provider_request = model_http.call_args.kwargs
+        assert provider_request["headers"] == {"Authorization": "Bearer fixture-model-token"}
+        assert provider_request["json"]["messages"][-1]["content"] == question
+        assert "fixture-dingtalk-token" not in str(provider_request)
+        assert provider_request["json"]["parallel_tool_calls"] is False
+    if expected_calls:
+        assert office_http.call_args.kwargs["headers"] == {"x-acs-dingtalk-access-token": "fixture-dingtalk-token"}
+    assert conn.execute("SELECT result_code FROM self_profile_checks WHERE task_id=%s", (task,)).fetchone() == (code,)
+    assert conn.execute("SELECT destination_ref FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == ("A",)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)

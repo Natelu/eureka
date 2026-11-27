@@ -7,22 +7,25 @@ import psycopg
 from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
 from dingtalk_stream.handlers import CallbackHandler
 
+from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 
 
 class InboxHandler(CallbackHandler):
-    def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False):
+    def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
+                 model_cipher=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
         self.authorization_enabled = authorization_enabled
         self.profile_enabled = profile_enabled
+        self.model_cipher = model_cipher
 
     def persist(self, topic, data):
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
             return accept_callback(connection, self.binding, topic, data,
                                    authorization_enabled=self.authorization_enabled,
-                                   profile_enabled=self.profile_enabled)
+                                   profile_enabled=self.profile_enabled, model_cipher=self.model_cipher)
 
     async def process(self, callback):
         try:
@@ -52,9 +55,12 @@ def main():
         Credential(os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"]),
         logger=logger,
     )
+    model_cipher = (CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"])
+                    if os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None)
     handler = InboxHandler(binding, os.environ["DATABASE_URL"],
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
-                           profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1")
+                           profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
+                           model_cipher=model_cipher)
     client.register_callback_handler(BOT_TOPIC, handler)
     client.start_forever()
 

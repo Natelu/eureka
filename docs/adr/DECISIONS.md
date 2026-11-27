@@ -63,3 +63,5 @@ E-005 Task/Job 将数据库时钟和每次领取的 UUID 用于运行时所有�
 E-005 合成对照完成后，V2-007 仍为 Pending。轻量循环和 LangGraph 均依赖同一套业务校验、持久状态与副作用账本通过故障场景。当前线性流程采用轻量循环作为集成候选，以减少检查点存储和恢复对账。LangGraph 保留为复杂分支或人工暂停场景的候选。以实际准入模型及工具的同场景效果、常驻延迟和恢复维护成本作为复评依据。[实验记录](../evidence/E-005/runtime-poc.md) · [LangGraph 持久化](https://docs.langchain.com/oss/python/langgraph/persistence)
 
 E-006 首项只读工具选择委托本人通讯录查询，固定 /me 路径的授权范围小，且便于用 A/B 复核。安装显式开启后，浏览器授权链接请求已申请的 Contact.User.Read，工具仍以当前委托凭证和 OpenAPI 实际结果为准。固定命令先验证权限和可靠回复，后续再接入模型。工具结果、权限失败和平台复核状态可审计，原始资料不持久化。[钉钉本人资料 API](https://dingtalk.apifox.cn/api-9093503) · [钉钉委托权限说明](https://open-dingtalk.github.io/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/)
+
+E-006 按 OpenAI Docs 的 Chat Completions 函数调用契约提供可选协议适配，具体模型和服务地址由获准部署配置提供。该阶段模型仅负责单次工具选择，权限检查、执行、结果解释和回复由服务端执行。相比将工具响应重新发送给模型，此路径减少模型调用并避免向模型传递通讯录数据。临时问句使用独立密钥，模型凭证仅限 worker。生产提供方及数据治理决策仍待验证。[OpenAI Docs 函数调用](https://developers.openai.com/api/docs/guides/function-calling)

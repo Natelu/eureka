@@ -27,6 +27,20 @@ class CredentialCipher:
     def seal_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("oauth-state", principal, task_id, state)
 
+    def seal_question(self, principal: Principal, task_id, question: str) -> bytes:
+        return self._seal("model-question", principal, task_id, question)
+
+    def take_question(self, conn, principal: Principal, task_id):
+        """Reserve the only model dispatch before leaving database transaction scope."""
+        row = conn.execute("""
+            UPDATE eureka_secrets.model_questions SET dispatched_at=clock_timestamp()
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND expires_at>clock_timestamp()
+              AND dispatched_at IS NULL RETURNING ciphertext
+        """, (*principal.scope[:2], task_id)).fetchone()
+        if row is None:
+            return None
+        return self._open("model-question", principal, task_id, row[0])
+
     def _seal(self, purpose, principal, reference, value):
         nonce = secrets.token_bytes(12)
         return nonce + self._cipher.encrypt(nonce, value.encode(), _binding(purpose, principal, reference))

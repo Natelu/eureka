@@ -106,6 +106,6 @@ def _require_owner(conn, lease):
 
 def profile_subject(conn, lease):
     actor, _, kind, command = _require_owner(conn, lease)
-    if kind != "private" or command != "self_profile":
+    if kind != "private" or command not in ("self_profile", "model_query"):
         raise PermissionError("self-profile requires its original private task")
     return actor
