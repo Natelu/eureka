@@ -22,3 +22,7 @@ uv run --locked --group integration pytest -q
 设置 KUBE_CONTEXT、NAMESPACE、IMAGE_REPOSITORY 和 IMAGE_DIGEST。scripts/deploy.sh 默认渲染清单，APPLY=1 时执行 Helm 发布与 rollout。随后运行 scripts/smoke-test.sh，通过 Kubernetes Service 验证存活和就绪端点。
 
 私有仓库认证不可用时，可用 PRELOADED_IMAGE_NODE 验证已有本地镜像的测试节点。由节点管理员将已构建镜像导入 containerd 的 k8s.io 命名空间，并让 CRI 按部署引用解析本地内容。Docker 归档导入后的 digest 由 containerd 实测获取，可能不同于仓库 digest。该模式限定调度到预载节点。常规调度使用仓库 digest 和集群的只读拉取授权。
+
+为独立 V2 安装启用 bot、worker 或 OAuth 时，用 DEPLOY_VALUES 传入仅含 Secret 名称及开关的 values 文件。installationSecretName 绑定应用与运行时数据库。oauth.secretName 单独提供 DINGTALK_OAUTH_REDIRECT_URI 和 EUREKA_CREDENTIAL_KEY。live 探针验证进程。启用 OAuth 后，ready 探针还验证迁移后的凭证表可访问。
+
+运行时启用前，设置 MIGRATION_SECRET_NAME 为拥有专用 V2 数据库迁移权限的 Secret，并沿用部署的 context、namespace、镜像和预载节点变量。scripts/migrate.sh 默认渲染 Job，APPLY=1 时创建 Job 并等待成功。Job 每个镜像 digest 执行一次，由专用迁移权限运行，正常发布保持 migration.enabled=false。数据库迁移按向前兼容方式执行。回滚 Helm 应用不等同于降级数据库。

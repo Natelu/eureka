@@ -106,3 +106,9 @@ Mock 与真实验证区分：
 - IN_PROGRESS。新增 apps/oauth_callback.py、identity/vault.py 和迁移 0007。按钉钉网页登录授权契约处理 GET 的 authCode 与 state，从可信配置解析安装，完成校验后将密文写入单独数据库 schema。state 消费、凭证替换和任务恢复同一事务提交。点用时检查账号、安装、过期状态与密文完整性。撤销删除凭证绑定、密文及待用 state。
 - uv run --locked --group integration pytest -q 实测 46 项通过。ASGI 请求与临时真实 PostgreSQL 覆盖授权拒绝、重复参数、Job 插入故障导致整笔回滚、重放、跨员工、错密钥、重新授权和撤销。换码使用合成响应。迁移 0007 的升降级只在临时数据库测试。使用 PostgreSQL 密文域及 AES-GCM 为测试实现。KMS 或生产密钥轮换、平台撤权同步和真实回调仍待验证。
 - 默认关闭回调。启用需按环境单独配置 EUREKA_OAUTH_ENABLED、DINGTALK_OAUTH_REDIRECT_URI、EUREKA_CREDENTIAL_KEY、DATABASE_URL 和绑定安装变量。启用前先运行升级迁移并检查代理不记录查询串。新镜像可在回调关闭时回退至上一健康发布，远端无需迁移。提交通过 git log -1 -- src/eureka/apps/oauth_callback.py 定位。
+
+### E-002/E-003 运行时发布准备与远端回归
+
+- 11 月 28 日从提交 7ff00f5 构建并推送 linux/amd64 镜像，registry digest sha256:5ceb8f6387b3331525033e9fbc2e03091c575104d40b74f406fb167e74e59d92。同一构建在既定节点预载后 CRI digest sha256:26bc3947a0a92df968b24b75c65e7112f72da9c705903130598a7f3ff2a11765。发布 eureka-v2 revision 2，rollout 成功，API 1/1，两个 Service 探针通过。revision 1 为上一健康发布。此次未开启 OAuth、bot、worker，未对远端数据库执行迁移。原 office-stream 读回时 1/1。
+- 新增独立 bot/worker 模板、OAuth Secret 引用和显式迁移 Job。所有工作负载用同一不可变镜像，bot 避免滚动升级时有两个消费者。迁移 Job 使用数据库所有者 Secret，应用使用独立运行时 Secret。默认仅 API。helm lint、三进程及迁移模板渲染、集群 server-side dry-run 通过，使用合成 Secret 名称。真实 Secret 注入、迁移和服务间互动待验。
+- 统一迁移与应用接受的 postgresql:// DSN，OAuth 启用时就绪探针检查密文表。uv run --locked --group integration pytest -q 实测 47 项通过，数据库异常路径已覆盖。运行时部署配置提交通过 git log -1 -- scripts/migrate.sh 定位。独立 Stream 应用、已核实委托权限、专用数据库与测试回调路由仍待确认。

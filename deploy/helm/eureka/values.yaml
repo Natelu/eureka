@@ -4,3 +4,17 @@ image:
   digest: ""
   # Only for diagnostics on a node where this exact local digest was preloaded.
   preloadedNode: ""
+
+# Name of the existing Secret for the dedicated V2 installation.
+installationSecretName: ""
+runtime:
+  bot: false
+  worker: false
+oauth:
+  enabled: false
+  # This separate existing Secret holds the callback URI and encryption key.
+  secretName: ""
+migration:
+  enabled: false
+  # Existing database-owner Secret with DATABASE_URL for the dedicated V2 database.
+  secretName: ""

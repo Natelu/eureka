@@ -1,5 +1,7 @@
 """Eureka API process. Process-health and optional DingTalk OAuth callback."""
+import psycopg
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from eureka.apps.oauth_callback import OAuthSettings, oauth_router
 
@@ -15,6 +17,12 @@ def live() -> dict[str, str]:
 
 
 @app.get("/health/ready")
-def ready() -> dict[str, str]:
-    # This process currently serves only probes and has no external dependencies.
+def ready():
+    if oauth_settings is not None:
+        try:
+            with psycopg.connect(oauth_settings.dsn, connect_timeout=3,
+                                 options="-c statement_timeout=3000") as conn:
+                conn.execute("SELECT sealed_token FROM eureka_secrets.delegated_tokens LIMIT 0")
+        except psycopg.Error:
+            return JSONResponse({"status": "unavailable"}, status_code=503)
     return {"status": "ready"}

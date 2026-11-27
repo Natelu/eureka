@@ -51,3 +51,5 @@ E-004 委托凭证只用于获取授权本人资料。企业员工映射使用�
 E-002 远端 API 首测使用现有 amd64 节点 Docker 构建并推送固定 Git 提交。由于测试集群对私库拉取被拒，独立发布临时绑定预载节点并使用 CRI 实测 digest。该选择验证了容器与 Kubernetes Service 链路，同时牺牲跨节点调度。常规发布仍通过仓库 digest 和集群只读拉取授权。
 
 E-004 测试凭证采用外置密钥与 cryptography AES-GCM，使用账号、安装和凭证引用作为附加认证数据。独立密文域允许凭证与本地授权和任务恢复原子提交。外部 Secret Manager 可提供集中轮换和审计，需要先核对访问授权及与数据库事务的协调。当前测试版只存有效期内的 Access Token，过期重新授权。生产密钥管理和平台撤权契约仍待评审。测试使用 HTTPX ASGI Transport，保留 FastAPI 真实请求处理且可控制合成提供方。 [官方授权回调](https://opensource.dingtalk.com/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/) · [AES-GCM 接口](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)
+
+E-002 将迁移 Job 与 Helm 常规发布分离，使用同一版本镜像和单独数据库所有者权限。这个顺序允许核验迁移之后再启动应用，也避免 Helm 失败时自动逆转数据库结构。新 bot/worker 开关需要已有 V2 专用安装 Secret，启用 OAuth 还要求单独密钥及回调配置。bot 使用 Recreate，避免 V2 自身滚动发布期间有两个消费者。独立安装用于避免与当前机器人部署争抢真实事件。

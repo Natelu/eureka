@@ -6,6 +6,9 @@ set -- eureka-v2 deploy/helm/eureka --namespace "$NAMESPACE" --set-string "image
 if [ -n "${PRELOADED_IMAGE_NODE:-}" ]; then
   set -- "$@" --set-string "image.preloadedNode=$PRELOADED_IMAGE_NODE"
 fi
+if [ -n "${DEPLOY_VALUES:-}" ]; then
+  set -- "$@" --values "$DEPLOY_VALUES"
+fi
 echo "Context=$KUBE_CONTEXT namespace=$NAMESPACE image=$IMAGE_REPOSITORY@$IMAGE_DIGEST"
 helm template "$@"
 if [ "${APPLY:-0}" = 1 ]; then

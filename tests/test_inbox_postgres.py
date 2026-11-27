@@ -17,7 +17,7 @@ def database(tmp_path_factory):
     try:
         uri = server.get_uri()
         with pytest.MonkeyPatch.context() as env:
-            env.setenv("DATABASE_URL", uri.replace("postgresql://", "postgresql+psycopg://", 1))
+            env.setenv("DATABASE_URL", uri)
             command.upgrade(Config("alembic.ini"), "head")
             yield uri
             command.downgrade(Config("alembic.ini"), "base")
@@ -412,3 +412,18 @@ def test_renewed_oauth_grant_removes_old_ciphertext(conn):
     conn.execute("UPDATE personal_grants SET expires_at=clock_timestamp()")
     with pytest.raises(PermissionError):
         cipher.read_active(conn, principal)
+
+
+def test_oauth_readiness_requires_migrated_database(conn, database, monkeypatch):
+    from types import SimpleNamespace
+
+    from eureka.apps import api
+
+    monkeypatch.setattr(api, "oauth_settings", SimpleNamespace(dsn=database))
+    assert api.ready() == {"status": "ready"}
+    conn.execute("ALTER TABLE eureka_secrets.delegated_tokens RENAME TO unavailable")
+    try:
+        assert api.ready().status_code == 503
+        assert api.live() == {"status": "live"}
+    finally:
+        conn.execute("ALTER TABLE eureka_secrets.unavailable RENAME TO delegated_tokens")
