@@ -5,6 +5,11 @@ import requests
 
 ORIGIN = "https://api.dingtalk.com"
 HELP = "Eureka 在线。当前测试版本支持发送 /help 查看帮助。由 AI 代发"
+PROFILE_REPLIES = {
+    "profile_ok_v1": "已验证可以用你的委托授权读取本人资料。来源为钉钉通讯录。由 AI 代发",
+    "profile_denied_v1": "本次读取缺少有效的个人授权。请先检查权限或发送 /authorize。由 AI 代发",
+    "profile_unavailable_v1": "本次未能验证本人资料读取能力。请稍后重试。由 AI 代发",
+}
 
 
 class RobotReplies:
@@ -33,6 +38,9 @@ class RobotReplies:
 
     def send_authorization(self, employee, url):
         return self._send_text("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}\n由 AI 代发")
+
+    def send_profile_result(self, employee, template):
+        return self._send_text("private", employee, PROFILE_REPLIES[template])
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

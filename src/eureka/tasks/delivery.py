@@ -4,7 +4,7 @@ from psycopg.pq import TransactionStatus
 from eureka.identity.authorization import Principal
 
 
-def deliver_one(conn, tenant, installation, sender, *, invite=None):
+def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -41,6 +41,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None):
         status, receipt = "FAILED", None
         if active and template == "help_v1":
             status, receipt = sender.send_help(kind, destination)
+        elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
+            status, receipt = sender.send_profile_result(destination, template)
         elif active and kind == "private" and template == "authorize_v1" and invite is not None:
             try:
                 status, receipt = invite(conn, Principal(tenant, installation, destination), row[0])

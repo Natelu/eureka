@@ -53,6 +53,9 @@ class CredentialCipher:
 
     def read_active(self, conn, principal: Principal) -> str:
         """Resolve a currently valid credential for this exact actor at point of use."""
+        return self.active_credential(conn, principal)[1]
+
+    def active_credential(self, conn, principal: Principal):
         with conn.transaction():
             row = conn.execute("""
                 SELECT g.credential_ref, c.sealed_token FROM personal_grants g
@@ -64,7 +67,16 @@ class CredentialCipher:
             if row is None:
                 raise PermissionError("delegated credential unavailable")
             ref, value = row
-            return self._open("delegated-token", principal, ref, value)
+            return ref, self._open("delegated-token", principal, ref, value)
+
+    def credential_is_current(self, conn, principal: Principal, credential_ref) -> bool:
+        return conn.execute("""
+            SELECT 1 FROM personal_grants g
+            JOIN installations i USING (tenant_id, installation_id)
+            JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
+            WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND g.credential_ref=%s
+              AND i.active AND g.expires_at>clock_timestamp()
+        """, (*principal.scope, credential_ref)).fetchone() is not None
 
 
 def _binding(purpose, principal, reference):

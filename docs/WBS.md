@@ -9,7 +9,7 @@
 | E-003 | D2–3 | E-001 部分、E-002 | Stream、身份、Inbox、回复 Outbox | 单聊和群 @，重复事件不重复建任务；真实消息反馈 | IN_PROGRESS |
 | E-004 | D2–4 | E-001、E-002 | OAuth、授权状态与凭证隔离 | A/B 不串用，主体不匹配拒绝，撤销生效 | IN_PROGRESS |
 | E-005 | D3–5 | E-002、已准入工具 | Runtime 对照 PoC、Task/Job 最小实现、ADR | 同场景比较原生 Loop/LangGraph，确认、重启、写入未知测试；有证据决定选型 | IN_PROGRESS |
-| E-006 | D3–5 | E-003–005 | 静态 Tool Gateway、一个真实只读工具、K8s E2E | 从机器人到模型与真实工具再回复，权限、来源正确 | TODO |
+| E-006 | D3–5 | E-003–005 | 静态 Tool Gateway、一个真实只读工具、K8s E2E | 从机器人到模型与真实工具再回复，权限、来源正确 | IN_PROGRESS |
 | E-007 | D6–7 | M1、E-001 | 人员/群检索、实体消歧、QuerySpec | 重名、时间和可见范围明确；未授权拒绝 | TODO |
 | E-008 | D6–9 | M1、E-001 | 消息与文档检索 Adapter，分页和覆盖 | 真实个人可见范围准确；无匹配与无权限区别；真实来源 | TODO |
 | E-009 | D8–10 | E-007、008 | 排序、群聊/文档总结、上下文引用、多轮追问 | 标注样本测试、引用校验、群隐私；M2 通过 | TODO |
@@ -135,3 +135,9 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。使用 scripts/e005_runtime.py、tests/test_e005_runtime.py 和隔离 runtime-poc 依赖组，在相同模型与外部服务夹具上运行轻量循环及 LangGraph。实际命令 uv run --locked --group runtime-poc --group integration pytest -q，60 项通过，两实现均覆盖重启、错误确认、撤权、已提交但响应丢失和查不到证据。独立进程退出通过真实进程退出码验证。详见 [E-005 实验记录](evidence/E-005/runtime-poc.md)。
 - 下一步以轻量循环作为集成候选，复用已有 PostgreSQL 租约及业务安全边界。在同一获准模型和真实只读工具上验证后再决定 V2-007。当前合成实验无需远端部署或数据迁移。生产依赖未引入 LangGraph。提交可用 git log -1 -- scripts/e005_runtime.py 定位。
+
+### E-006 第一项只读工具与私聊链路
+
+- IN_PROGRESS。静态网关绑定真实任务租约、租户、安装、原员工和当前委托凭证。仅启用固定本人通讯录读取，不接受 URL、目标员工或额外参数。范围须由专用安装配置显式启用。调用结束后重新核验凭证引用，原始通讯录字段不写入任务、日志及回复。迁移 0010 增加安全审计状态码，与任务终态和私聊回复同事务完成。
+- 使用私聊 /authorize 获取授权后，通过 /whoami 验证。默认关闭，集群部署配置需单独开启 oauth.selfProfile，并核对 Contact.User.Read 与真实用户委托。此次使用合成 HTTP 结果验证完整工作台路径。uv run --locked --group runtime-poc --group integration pytest -q 实测 66 项通过，覆盖群隐私、未准入参数和调用版本、员工与安装隔离、上游 403/429、调用期间撤销及回复幂等。Helm 开启路径 lint 通过。
+- C17 仍 UNVERIFIED，真实模型到工具的交互和独立 Stream 测试待验证。迁移 0010 测试在临时库执行；存在新类型事件后回退应用无需删除新数据，数据库原地降级需要确认旧约束和数据兼容性。提交可用 git log -1 -- src/eureka/tools/gateway.py 定位。

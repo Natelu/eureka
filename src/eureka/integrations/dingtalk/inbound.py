@@ -17,7 +17,7 @@ class StreamBinding:
 
 
 def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
-                    *, authorization_enabled=False) -> UUID | None:
+                    *, authorization_enabled=False, profile_enabled=False) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -53,6 +53,10 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         if kind != "private":
             return None
         command = "authorize"
+    elif authorization_enabled and profile_enabled and command == "/whoami":
+        if kind != "private":
+            return None
+        command = "self_profile"
     else:
         raise ValueError("unhandled command")
     return receive(connection, InboundEvent(

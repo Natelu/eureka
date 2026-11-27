@@ -561,3 +561,107 @@ def test_revoked_installation_blocks_job_completion(conn):
     with conn.transaction(), pytest.raises(PermissionError):
         finish_with_reply(conn, lease, template="help_v1")
     assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(("outcome", "expected", "status"), [
+    ("ok", "profile_ok_v1", "SUCCEEDED"),
+    ("revoked", "profile_denied_v1", "FAILED"),
+    ("wrong_user_only", "profile_denied_v1", "FAILED"),
+    ("403", "profile_denied_v1", "FAILED"),
+    ("429", "profile_unavailable_v1", "FAILED"),
+])
+def test_delegated_self_profile_chain(conn, database, monkeypatch, outcome, expected, status):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.profile_check import process_profile_check
+
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    authorized_user = "B" if outcome == "wrong_user_only" else "A"
+    principal = Principal("T", "I", authorized_user)
+    auth_task = receive(conn, replace(EVENT, event_key="grant", actor_ref=authorized_user))
+    uri = "https://test.invalid/callback"
+    nonce = begin_authorization(conn, principal, auth_task, uri)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, uri, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=5),
+                           sealed_token=cipher.seal(principal, ref, "fixture-token"))
+
+    binding = StreamBinding("T", "I", "bot")
+    data = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId="check",
+                conversationId="private", msgtype="text", text={"content": "/whoami"})
+    with pytest.raises(ValueError):
+        accept_callback(conn, binding, BOT_TOPIC, data, authorization_enabled=True)
+    assert accept_callback(conn, binding, BOT_TOPIC,
+                           dict(data, conversationType="2", isInAtList=True),
+                           authorization_enabled=True, profile_enabled=True) is None
+    task = accept_callback(conn, binding, BOT_TOPIC, data, authorization_enabled=True, profile_enabled=True)
+
+    def get(*args, **kwargs):
+        assert args == ("https://api.dingtalk.com/v1.0/contact/users/me",)
+        assert kwargs["headers"] == {"x-acs-dingtalk-access-token": "fixture-token"}
+        assert kwargs["allow_redirects"] is False
+        if outcome == "revoked":
+            with psycopg.connect(database) as external:
+                revoke(external, principal)
+        code = int(outcome) if outcome.isdigit() else 200
+        return Mock(status_code=code, json=Mock(return_value={"unionId": "fixture-user", "mobile": "fixture-mobile"}))
+
+    request = Mock(side_effect=get)
+    monkeypatch.setattr("requests.get", request)
+    assert process_profile_check(conn, "T", "wrong", cipher) is None
+    assert process_profile_check(conn, "T", "I", cipher) == task
+    assert process_profile_check(conn, "T", "I", cipher) is None
+    assert request.call_count == (0 if outcome == "wrong_user_only" else 1)
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == (status,)
+    assert conn.execute("SELECT template, destination_ref FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (
+        expected, "A",
+    )
+    result_code = {
+        "ok": "OK", "revoked": "CredentialRevoked", "wrong_user_only": "CredentialRevoked",
+        "403": "PermissionDenied", "429": "RateLimited",
+    }[outcome]
+    assert conn.execute("SELECT result_code FROM self_profile_checks WHERE task_id=%s", (task,)).fetchone() == (
+        result_code,
+    )
+    sender = Mock()
+    sender.send_profile_result.return_value = ("ACCEPTED", "receipt")
+    assert deliver_one(conn, "T", "I", sender, profile_enabled=True)
+    sender.send_profile_result.assert_called_once_with("A", expected)
+
+
+def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
+    from unittest.mock import Mock
+
+    from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE
+    from eureka.tasks.leases import claim
+    from eureka.tools.gateway import SELF_PROFILE_TOOL, invoke
+
+    receive(conn, replace(EVENT, conversation_kind="private", command="help"))
+    with conn.transaction():
+        lease = claim(conn, "T", "I", command="help")
+    request = Mock()
+    cipher = Mock()
+    monkeypatch.setattr("requests.get", request)
+    cases = [
+        ("/v1.0/contact/users/me", {}, 1, {SELF_PROFILE_SCOPE}, "Unsupported"),
+        (SELF_PROFILE_TOOL, {}, True, {SELF_PROFILE_SCOPE}, "Unsupported"),
+        (SELF_PROFILE_TOOL, {}, 1, set(), "Unsupported"),
+        (SELF_PROFILE_TOOL, {"actor": "B", "url": "https://fixture.invalid"}, 1,
+         {SELF_PROFILE_SCOPE}, "InvalidArgument"),
+    ]
+    for tool, args, version, scopes, expected in cases:
+        assert invoke(conn, lease, tool, args, version=version,
+                      admitted_scopes=scopes, cipher=cipher).check.status == expected
+    with pytest.raises(PermissionError):
+        invoke(conn, lease, SELF_PROFILE_TOOL, {}, version=1,
+               admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher)
+    request.assert_not_called()
+    cipher.active_credential.assert_not_called()

@@ -41,6 +41,10 @@ spec:
             {{- if $.Values.oauth.enabled }}
             - name: EUREKA_OAUTH_ENABLED
               value: "1"
+            {{- if $.Values.oauth.selfProfile }}
+            - name: EUREKA_SELF_PROFILE_ENABLED
+              value: "1"
+            {{- end }}
             {{- if eq $component "worker" }}
             {{- include "eureka.oauthSecrets" $ | nindent 12 }}
             {{- end }}

@@ -72,9 +72,11 @@ def renew(conn, lease, *, seconds=30):
     """, (seconds, *lease.key))
 
 
-def finish_with_reply(conn, lease, *, template):
+def finish_with_reply(conn, lease, *, template, status="SUCCEEDED"):
     """Finish owned work and queue its reply in the caller's transaction."""
-    actor, conversation, kind = _require_owner(conn, lease)
+    if status not in ("SUCCEEDED", "FAILED"):
+        raise ValueError("invalid terminal status")
+    actor, conversation, kind, _ = _require_owner(conn, lease)
     destination = actor if kind == "private" else conversation
     conn.execute("""
         INSERT INTO reply_outbox (tenant_id, installation_id, task_id, destination_ref,
@@ -82,15 +84,15 @@ def finish_with_reply(conn, lease, *, template):
         VALUES (%s,%s,%s,%s,%s,%s)
     """, (*lease.key, destination, kind, template))
     conn.execute("""
-        UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
-    """, lease.key)
+        UPDATE tasks SET status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, (status, *lease.key))
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
 
 
 def _require_owner(conn, lease):
     if _lock_active_installation(conn, lease.tenant, lease.installation):
         current = conn.execute("""
-            SELECT e.actor_ref, e.conversation_ref, e.conversation_kind
+            SELECT e.actor_ref, e.conversation_ref, e.conversation_kind, e.command
             FROM jobs j JOIN tasks t USING (tenant_id, installation_id, task_id)
             JOIN event_inbox e USING (tenant_id, installation_id, event_key)
             WHERE j.tenant_id=%s AND j.installation_id=%s AND j.task_id=%s
@@ -100,3 +102,10 @@ def _require_owner(conn, lease):
         if current:
             return current
     raise PermissionError("job lease expired or superseded")
+
+
+def profile_subject(conn, lease):
+    actor, _, kind, command = _require_owner(conn, lease)
+    if kind != "private" or command != "self_profile":
+        raise PermissionError("self-profile requires its original private task")
+    return actor

@@ -15,3 +15,4 @@ C13,P1,日程创建及回查,待核验,OpenAPI/MCP/DWS,确认后创建测试会�
 C14,P1,待办查询,待核验,OpenAPI/MCP/DWS,本人和已授权待办范围,,,,,,,,,,,UNVERIFIED,,
 C15,P1,待办创建及回查,待核验,OpenAPI/MCP/DWS,确认、负责人、回查、重试语义,,,,,,,,,,,UNVERIFIED,,
 C16,P1,个人未读及@我,delegated_user 优先,OpenAPI/MCP/DWS,核验未读状态、覆盖和用户身份,,,,,,,,,,,UNVERIFIED,,
+C17,P0,读取本人通讯录资料,delegated_user,OpenAPI,私聊请求只使用原请求者凭证，撤销或失败拒绝，回复仅保留来源和结果,,https://dingtalk.apifox.cn/api-9093503,,,,,,,,,UNVERIFIED,已通过合成响应与 PostgreSQL 授权及 Outbox 验证；独立 V2 应用委托权限及真实钉钉调用待验证,

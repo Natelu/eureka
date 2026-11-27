@@ -17,6 +17,7 @@ import base64
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import psycopg
@@ -27,6 +28,7 @@ from eureka.identity.authorization import Principal, complete_authorization, iss
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
+from eureka.tasks.profile_check import process_profile_check
 
 dsn = "postgresql://postgres@127.0.0.1/postgres"
 os.environ["DATABASE_URL"] = dsn
@@ -67,6 +69,19 @@ with psycopg.connect(dsn, autocommit=True) as conn:
                                              sealed_token=cipher.seal(actor, ref, "synthetic-token"))
     assert conn.execute("SELECT status FROM tasks").fetchone() == ("SUCCEEDED",)
     assert cipher.read_active(conn, actor) == "synthetic-token"
+    event["msgId"] = "test-profile"
+    event["text"] = {"content": "/whoami"}
+    profile_task = accept_callback(conn, binding, BOT_TOPIC, event,
+                                   authorization_enabled=True, profile_enabled=True)
+    response = Mock(status_code=200, json=Mock(return_value={"unionId": "synthetic-user"}))
+    with patch("requests.get", return_value=response) as request:
+        assert process_profile_check(conn, *actor.scope[:2], cipher) == profile_task
+        assert request.call_count == 1
+        assert request.call_args.kwargs["headers"] == {"x-acs-dingtalk-access-token": "synthetic-token"}
+    assert conn.execute("SELECT result_code FROM self_profile_checks").fetchone() == ("OK",)
+    assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (profile_task,)).fetchone() == (
+        "profile_ok_v1",
+    )
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)
@@ -75,6 +90,7 @@ with psycopg.connect(dsn, autocommit=True) as conn:
     else:
         raise AssertionError("Revoked credential remained readable")
 print("Synthetic Stream replay, authorization, and credential revocation passed")
+print("Self-profile gateway and private outbox passed with simulated DingTalk HTTP")
 
 with psycopg.connect(dsn, autocommit=True) as conn:
     event["msgId"] = "test-help"
