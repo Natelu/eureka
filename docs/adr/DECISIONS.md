@@ -35,3 +35,5 @@
 ### E-002 工程实施（关联 V2-004、V2-010）
 
 首个进程按建议采用 FastAPI、Uvicorn 与 uv 锁文件。相较标准库 HTTP 服务，引入 ASGI 依赖需要持续更新并随镜像发布，可复用在随后需要输入校验的回调路由。镜像构建上下文仅允许锁文件、项目元数据和 src；Helm 按 digest 渲染。现有 Eureka 私聊可达，V2 采用独立 release，暂只部署有实现的 API 进程。待远端回归核实后再评估部署验收。
+
+E-003 采用 Alembic 管理 PostgreSQL 迁移，SQLAlchemy 提供迁移连接，psycopg 执行收件事务。SQLite 难以复现 PostgreSQL 的并发冲突与锁语义；独立 integration 组的临时 PostgreSQL 增加测试下载成本，换取同引擎事务与回滚证据。此轮结果不涉及队列租约和吞吐，V2-009 继续保留 Proposed。

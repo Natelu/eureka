@@ -1,0 +1,56 @@
+"""Transactional boundary for events normalized by a trusted inbound adapter."""
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+from psycopg import Connection
+from psycopg.pq import TransactionStatus
+
+
+@dataclass(frozen=True)
+class InboundEvent:
+    tenant_id: str
+    installation_id: str
+    event_key: str
+    actor_ref: str
+    conversation_ref: str
+
+
+def receive(connection: Connection, event: InboundEvent) -> UUID:
+    """Commit before returning to an ACK sender. A replay returns its original task."""
+    if connection.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("receive requires its own transaction")
+    fields = (event.tenant_id, event.installation_id, event.event_key,
+              event.actor_ref, event.conversation_ref)
+    if not all(isinstance(value, str) and value.strip() for value in fields):
+        raise ValueError("incomplete event identity")
+    installation = fields[:2]
+    identity = fields[:3]
+    with connection.transaction():
+        allowed = connection.execute("""
+            SELECT 1 FROM installations
+            WHERE tenant_id = %s AND installation_id = %s AND active FOR SHARE
+        """, installation).fetchone()
+        if not allowed:
+            raise PermissionError("inactive or unknown installation")
+        inserted = connection.execute("""
+            INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref)
+            VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING event_key
+        """, fields).fetchone()
+        if not inserted:
+            row = connection.execute("""
+                SELECT t.task_id, e.actor_ref, e.conversation_ref
+                FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+                WHERE tenant_id = %s AND installation_id = %s AND event_key = %s
+            """, identity).fetchone()
+            if row is None or row[1:] != fields[3:]:
+                raise ValueError("conflicting event replay")
+            return row[0]
+        task_id = uuid4()
+        connection.execute("""
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
+            VALUES (%s, %s, %s, %s, 'QUEUED')
+        """, (*identity, task_id))
+        connection.execute("""
+            INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s, %s, %s)
+        """, (*installation, task_id))
+    return task_id

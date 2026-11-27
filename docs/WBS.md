@@ -6,7 +6,7 @@
 |---|---|---|---|---|---|
 | E-001 | D1–2 | 无 | 钉钉关键能力 PoC，官方接口与权限台账；A/B 用户及未入群验证 | 消息、群、文档检索范围有实测证据；授权/撤销测试；记录缺口并作 go/no-go | BLOCKED |
 | E-002 | D1–3 | 无 | 检查仓库、依赖、Git、镜像仓库、K8s、DB、TLS、模型配置；本地脚手架、Helm、CI 或脚本，参考主目录下的environment文件里的基础环境信息| 本地测试通过；经批准部署健康；回滚路径明确 | IN_PROGRESS |
-| E-003 | D2–3 | E-001 部分、E-002 | Stream、身份、Inbox、回复 Outbox | 单聊和群 @，重复事件不重复建任务；真实消息反馈 | TODO |
+| E-003 | D2–3 | E-001 部分、E-002 | Stream、身份、Inbox、回复 Outbox | 单聊和群 @，重复事件不重复建任务；真实消息反馈 | IN_PROGRESS |
 | E-004 | D2–4 | E-001、E-002 | OAuth、授权状态与凭证隔离 | A/B 不串用，主体不匹配拒绝，撤销生效 | TODO |
 | E-005 | D3–5 | E-002、已准入工具 | Runtime 对照 PoC、Task/Job 最小实现、ADR | 同场景比较原生 Loop/LangGraph，确认、重启、写入未知测试；有证据决定选型 | TODO |
 | E-006 | D3–5 | E-003–005 | 静态 Tool Gateway、一个真实只读工具、K8s E2E | 从机器人到模型与真实工具再回复，权限、来源正确 | TODO |
@@ -58,3 +58,9 @@ Mock 与真实验证区分：
 - 复现和发布顺序：使用完整 Git SHA 作为 IMAGE_TAG，设置 TARGET_PLATFORM、IMAGE_REPOSITORY 后运行 scripts/build.sh。在获准仓库发布后取得 IMAGE_DIGEST，按明确授权设置 KUBE_CONTEXT、NAMESPACE，先运行 scripts/deploy.sh 查看资源，再以 APPLY=1 执行；运行 scripts/smoke-test.sh 验证服务。升级失败由 Helm atomic 恢复，手动回滚前检查兼容性，使用明确的上一 revision、context、namespace；首次发布无历史 revision。
 - E-001 BLOCKED。11 月 27 日在获准的 Eureka 私聊发送合成连通性标记，观察到机器人回复命令帮助，没有回显指定标记。历史会话显示最近会话查询曾返回 HTTP 403，机器人提示 AntDing.Read.Send；未复测该请求。邻近目录 eureka-bk 有旧版工程，该回复对应的服务端版本无法从客户端确定。此次验证仅覆盖现有会话的发送和回复。C01 仍待 V2 安装、请求主体、去重与服务端证据；个人资源及 A/B 权限未实测。
 - 恢复入口：git log -1 -- src/eureka/apps/api.py 定位工程检查点。优先核实镜像构建与目标，独立推进事务收件与测试数据库。远端已有机器人须保留，启用第二个 Stream 消费者前核实安装隔离。
+
+### E-003 PostgreSQL 收件事务
+
+- IN_PROGRESS。src/eureka/tasks/inbox.py 接受已由入站适配器核实的事件，校验活动安装，原子写入 Inbox、任务与 Job。相同事件重放返回原任务，主体或会话冲突拒绝。平台 ACK 只能在事务成功返回后发送。迁移 0001_event_inbox 随镜像打包。
+- uv run --locked --group integration pytest -q 在临时真实 PostgreSQL 上运行；共 15 项通过，含并发重放、Job 插入失败后回滚与重新投递、错租户/禁用安装及主体冲突。Alembic upgrade head 和 downgrade base 仅在这次临时库执行。测试用 pgserver 仅进入 integration 依赖组，生产使用 PostgreSQL 服务。远端尚未迁移。
+- 下一步为受信 Stream 事件适配、消息内容安全引用、回复 Outbox 和发送回查；连接真实机器人前绑定已确认的安装，避免与现有消费者争用。提交以 git log -1 -- src/eureka/tasks/inbox.py 定位。
