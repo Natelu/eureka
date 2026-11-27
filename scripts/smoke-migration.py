@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Render an isolated Kubernetes migration smoke Job. Apply it on an approved test context."""
+import argparse
+import json
+import re
+
+POSTGRES_START = """
+set -eu
+initdb -D /database/data -U postgres --auth-host=trust --auth-local=trust
+pg_ctl -D /database/data -l /database/postgres.log -o "-h 127.0.0.1 -k /database" -w start
+trap 'pg_ctl -D /database/data -m fast -w stop' EXIT
+while [ ! -e /test/done ]; do sleep 1; done
+"""
+
+SMOKE = """
+import base64
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import psycopg
+from alembic import command
+from alembic.config import Config
+
+from eureka.identity.authorization import Principal, complete_authorization, issue_next_authorization, revoke
+from eureka.identity.vault import CredentialCipher
+from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+
+dsn = "postgresql://postgres@127.0.0.1/postgres"
+os.environ["DATABASE_URL"] = dsn
+for _ in range(45):
+    try:
+        with psycopg.connect(dsn, connect_timeout=1):
+            break
+    except psycopg.OperationalError:
+        time.sleep(1)
+else:
+    raise SystemExit("Isolated PostgreSQL did not become ready")
+
+config = Config("alembic.ini")
+command.upgrade(config, "head")
+command.downgrade(config, "0007_grant_secrets")
+command.upgrade(config, "head")
+print("Migration upgrade, downgrade and re-upgrade passed on the isolated database")
+
+with psycopg.connect(dsn, autocommit=True) as conn:
+    binding = StreamBinding("test-org", "test-install", "test-bot")
+    actor = Principal(binding.tenant_id, binding.installation_id, "employee-a")
+    conn.execute("INSERT INTO installations VALUES (%s,%s,true)", actor.scope[:2])
+    event = {
+        "senderCorpId": binding.tenant_id, "chatbotCorpId": binding.tenant_id,
+        "robotCode": binding.robot_code, "conversationType": "1", "senderId": "test-sender",
+        "chatbotUserId": "test-robot", "senderStaffId": actor.actor, "msgId": "test-event",
+        "conversationId": "test-conversation", "msgtype": "text", "text": {"content": "/authorize"},
+    }
+    task_id = accept_callback(conn, binding, BOT_TOPIC, event, authorization_enabled=True)
+    assert task_id == accept_callback(conn, binding, BOT_TOPIC, event, authorization_enabled=True)
+    cipher = CredentialCipher(base64.b64encode(os.urandom(32)).decode())
+    redirect = "https://synthetic.invalid/callback"
+    assert issue_next_authorization(conn, actor.tenant, actor.installation, redirect, cipher.seal_state)
+    state = cipher.read_pending_state(conn, actor, task_id, redirect)
+    ref = uuid4()
+    expiry = datetime.now(timezone.utc) + timedelta(minutes=5)
+    assert task_id == complete_authorization(conn, actor, state, redirect, ref, expiry,
+                                             sealed_token=cipher.seal(actor, ref, "synthetic-token"))
+    assert conn.execute("SELECT status FROM tasks").fetchone() == ("SUCCEEDED",)
+    assert cipher.read_active(conn, actor) == "synthetic-token"
+    revoke(conn, actor)
+    try:
+        cipher.read_active(conn, actor)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("Revoked credential remained readable")
+print("Synthetic Stream replay, authorization, and credential revocation passed")
+"""
+
+SECURITY = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]}}
+
+
+def render(image, node, postgres_image):
+    return {
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": f"eureka-v2-db-smoke-{image.rsplit(':', 1)[-1][:12]}"},
+        "spec": {
+            "backoffLimit": 0, "activeDeadlineSeconds": 150,
+            "template": {"spec": {
+                "nodeSelector": {"kubernetes.io/hostname": node},
+                "restartPolicy": "Never", "automountServiceAccountToken": False,
+                "securityContext": {"runAsNonRoot": True, "fsGroup": 70, "seccompProfile": {"type": "RuntimeDefault"}},
+                "containers": [
+                    {
+                        "name": "postgres", "image": postgres_image, "imagePullPolicy": "Never",
+                        "command": ["/bin/sh", "-ec", POSTGRES_START],
+                        "securityContext": SECURITY | {"runAsUser": 70},
+                        "volumeMounts": [{"name": "postgres-data", "mountPath": "/database"},
+                                         {"name": "control", "mountPath": "/test"}],
+                    },
+                    {
+                        "name": "check", "image": image, "imagePullPolicy": "Never",
+                        "command": ["/bin/sh", "-ec",
+                                    "trap 'touch /test/done' EXIT\n/app/.venv/bin/python - <<'PY'\n" + SMOKE + "\nPY"],
+                        "securityContext": SECURITY | {"runAsUser": 65532},
+                        "volumeMounts": [{"name": "control", "mountPath": "/test"}],
+                    },
+                ],
+                "volumes": [{"name": "control", "emptyDir": {}}, {"name": "postgres-data", "emptyDir": {}}],
+            }},
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", required=True, help="Preloaded V2 image pinned by digest")
+    parser.add_argument("--node", required=True)
+    parser.add_argument("--postgres-image", default="docker.io/library/postgres:16-alpine",
+                        help="Preloaded Alpine PostgreSQL image, with postgres UID 70")
+    args = parser.parse_args()
+    if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", args.image):
+        parser.error("--image must be pinned by SHA-256 digest")
+    print(json.dumps(render(args.image, args.node, args.postgres_image)))
+
+
+if __name__ == "__main__":
+    main()

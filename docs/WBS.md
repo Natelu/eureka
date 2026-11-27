@@ -118,3 +118,9 @@ Mock 与真实验证区分：
 - IN_PROGRESS。启用 OAuth 后，可信私聊 /authorize 或“授权”创建本人任务，worker 在同一事务写入一次性 state、短期密文及 Outbox。发送时仅向原员工私聊提供由固定钉钉登录端点构造的邀请，并核对当前安装、state、回调绑定及有效期。回调成功后纯授权任务终结。消费、过期和撤销会清理邀请密文。
 - uv run --locked --group integration pytest -q 实测 50 项通过。新增真实临时 PostgreSQL 测试覆盖私聊入站、重复事件、群隔离、撤销和过期后发送拦截及授权完成。钉钉发出和 OAuth 换码使用合成结果。Helm lint 和测试集群 server-side dry-run 通过。
 - 经授权读取本地环境文件，核对其应用与现有 office-stream 引用的配置一致。本地配置存在两名试点成员，但 personalScopes 没有可核对的配置项。未获得独立 V2 应用身份。避免在现有应用上同时启动第二个 Stream 消费者，后续在专用测试应用或明确批准旧版交接后实测。迁移 0008 含授权数据后不原地降级，保留数据并按前向修正或已验证的应用回滚处理。提交可通过 git log -1 -- migrations/versions/0008_authorization_replies.py 定位。
+
+### E-002/E-004 测试集群独立数据库验证
+
+- 从提交 f9078e1 预载 linux/amd64 镜像，CRI digest sha256:a0ae8e3cb301ca3c634d67b3e77fa86043d18eacaa4e27ca52dbfc4e4eff4ef9。使用 scripts/smoke-migration.py 在 kubernetes-admin@kubernetes / eureka-dev 创建独立 Job eureka-v2-db-smoke-a0ae8e3cb301。Job Complete=True，check 容器日志确认 Alembic upgrade head、downgrade 0007_grant_secrets、再 upgrade head 均通过。使用 PostgreSQL 16 Alpine，在同一 Pod 内仅监听环回并使用临时卷。
+- smoke 还通过了合成 Stream 私聊去重、授权绑定、凭证加密与撤销。该 Job 使用合成数据，未接入业务数据库、真实钉钉或公网回调。现有业务数据库未执行迁移，真实 C04 维持 UNVERIFIED。全量本地集成测试重新执行，50 项通过。
+- 同一构建发布到仓库的 digest 为 sha256:7ffb77efd7727be666bf872b2722d3d61e9cc35a3b57cb73f910936a9c9b28d5。用预载 digest 将独立 eureka-v2 API 升至 Helm revision 3，rollout 与两个 Service 探针通过，V2 API 和旧版 office-stream 各有 1 个可用副本。V2 Stream、worker 和 OAuth 保持关闭。上一健康应用版本为 revision 2；回滚无需改业务数据库。

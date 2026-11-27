@@ -26,3 +26,5 @@ uv run --locked --group integration pytest -q
 为独立 V2 安装启用 bot、worker 或 OAuth 时，用 DEPLOY_VALUES 传入仅含 Secret 名称及开关的 values 文件。installationSecretName 绑定应用与运行时数据库。oauth.secretName 单独提供 DINGTALK_OAUTH_REDIRECT_URI 和 EUREKA_CREDENTIAL_KEY。live 探针验证进程。启用 OAuth 后，ready 探针还验证迁移后的凭证表可访问。
 
 运行时启用前，设置 MIGRATION_SECRET_NAME 为拥有专用 V2 数据库迁移权限的 Secret，并沿用部署的 context、namespace、镜像和预载节点变量。scripts/migrate.sh 默认渲染 Job，APPLY=1 时创建 Job 并等待成功。Job 每个镜像 digest 执行一次，由专用迁移权限运行，正常发布保持 migration.enabled=false。数据库迁移按向前兼容方式执行。回滚 Helm 应用不等同于降级数据库。
+
+在预载节点上可运行独立迁移 smoke。使用 `python3 scripts/smoke-migration.py --image <V2 镜像及 digest> --node <已预载节点>` 渲染 Job，检查后通过批准的 context 和 namespace 创建。Job 在 Pod 内启动仅监听环回的 PostgreSQL，使用临时卷和合成数据。查看 Job 的 Complete 状态与 check 容器日志。这项测试无需业务数据库、钉钉凭证或外部回调。
