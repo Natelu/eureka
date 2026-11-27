@@ -141,3 +141,4 @@ Mock 与真实验证区分：
 - IN_PROGRESS。静态网关绑定真实任务租约、租户、安装、原员工和当前委托凭证。仅启用固定本人通讯录读取，不接受 URL、目标员工或额外参数。范围须由专用安装配置显式启用。调用结束后重新核验凭证引用，原始通讯录字段不写入任务、日志及回复。迁移 0010 增加安全审计状态码，与任务终态和私聊回复同事务完成。
 - 使用私聊 /authorize 获取授权后，通过 /whoami 验证。默认关闭，集群部署配置需单独开启 oauth.selfProfile，并核对 Contact.User.Read 与真实用户委托。此次使用合成 HTTP 结果验证完整工作台路径。uv run --locked --group runtime-poc --group integration pytest -q 实测 66 项通过，覆盖群隐私、未准入参数和调用版本、员工与安装隔离、上游 403/429、调用期间撤销及回复幂等。Helm 开启路径 lint 通过。
 - C17 仍 UNVERIFIED，真实模型到工具的交互和独立 Stream 测试待验证。迁移 0010 测试在临时库执行；存在新类型事件后回退应用无需删除新数据，数据库原地降级需要确认旧约束和数据兼容性。提交可用 git log -1 -- src/eureka/tools/gateway.py 定位。
+- 从 a8f94cb 构建 linux/amd64 镜像并预载至已批准测试节点，CRI digest sha256:699655ef34a491249d6005fc1df6667d99345b81024d2d9f5e70efa62af0c7d7。在 eureka-dev 运行独立 Job eureka-v2-db-smoke-699655ef34a4，Complete 条件满足。日志确认 0010 随全量迁移完成、合成钉钉响应经过本人资料网关并生成私聊 Outbox，既有租约及授权链路回归一并通过。已运行的 API revision 3 健康探针通过，本轮未启用线上 /whoami 或执行应用数据库迁移。
