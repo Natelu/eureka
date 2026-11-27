@@ -98,3 +98,5 @@ Mock 与真实验证区分：
 - IN_PROGRESS。使用已批准的 amd64 测试节点 Docker，以 Git 归档构建 140960de00ce6d19572edd12263391af715f204f，并通过节点已有认证推送。仓库 digest 为 sha256:0d5cafdef633b3388ed9104cf40d49751430034563c6ff8ab3736cbe5b8409ac。首次发布直接拉取私库失败，事件为 ImagePullBackOff、仓库拒绝，Helm atomic 超时后卸载了此次发布。
 - 用 docker save 和 ctr -n k8s.io images import 预载同一个构建产物，CRI 确认可解析本地 digest sha256:2fd10859a848d934c70507ee5e6598702e6e593601b9c5fd380db039fee0be8b。指定 PRELOADED_IMAGE_NODE=ecs-qrz-test 后安装 eureka-v2 revision 1。在 kubernetes-admin@kubernetes / eureka-dev 执行 rollout 已成功，可用实例 1/1。scripts/smoke-test.sh 通过 Service 核验 live、ready 均成功。此次仅部署 API，无数据库迁移，也未启动 V2 Stream 和 worker。
 - scripts/build.sh 支持获准 SSH 主机构建，deploy.sh 与 Helm 支持显式预载模式；通过 bash -n、sh -n、helm lint 及离线渲染。常规发布仍需集群只读拉取授权。当前单节点为诊断发布，节点重新调度或镜像回收后需重新预载。首次失败已验证 Helm 自动清理；当前成功的首版没有更早的 revision。独立的 V2 测试安装、数据库连接、Secret 注入与回调链路仍待验证。
+
+- 后续核验通过 scripts/build.sh 的 SSH 模式重新构建了 6cdb930，未发布该镜像。当前线上仍为上一条记录中的 API 构建。授权回调已接入本地预检，依据系统配置的租户、安装和回调地址查找待授权任务主体，错误状态或已撤销 state 在换码前被拒绝。事务提交时仍会重新校验并原子消费 state。完整集成测试 44 项通过。公开回调与加密存储待接入。

@@ -288,3 +288,30 @@ def test_concurrent_grant_completion_and_expired_state(conn, database):
         results = [pool.submit(submit) for _ in range(2)]
         assert {r.result() for r in results} == {task, None}
     assert counts(conn) == (1, 1, 1)
+
+
+def test_redeem_callback_requires_pending_bound_state(conn):
+    from unittest.mock import patch
+
+    from eureka.identity.authorization import Principal, begin_authorization, revoke
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.integrations.dingtalk.oauth import redeem_callback
+
+    principal = Principal("T", "I", "A")
+    binding = StreamBinding("T", "I", "bot")
+    uri = "https://test.invalid/callback"
+    state = begin_authorization(conn, principal, receive(conn, EVENT), uri)
+
+    with patch("eureka.integrations.dingtalk.oauth.redeem_code") as redeem:
+        for target, redirect in ((replace(binding, tenant_id="other"), uri),
+                                 (replace(binding, installation_id="off"), uri),
+                                 (binding, uri + "/other")):
+            with pytest.raises(PermissionError):
+                redeem_callback(conn, target, redirect, state, "code", "client", "fixture")
+        redeem.assert_not_called()
+        redeem_callback(conn, binding, uri, state, "code", "client", "fixture")
+        redeem.assert_called_once_with(principal, "client", "fixture", "code")
+        revoke(conn, principal)
+        with pytest.raises(PermissionError):
+            redeem_callback(conn, binding, uri, state, "code", "client", "fixture")
+        assert redeem.call_count == 1

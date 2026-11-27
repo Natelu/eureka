@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from eureka.identity.authorization import Principal
+from eureka.identity.authorization import Principal, pending_principal
 from eureka.integrations.dingtalk.reply import ORIGIN
 
 DIRECTORY = "https://oapi.dingtalk.com/topapi/user/getbyunionid"
@@ -73,3 +73,10 @@ def redeem_code(expected: Principal, client_id: str, client_secret: str, code: s
     if _required_string(employee, "userid") != expected.actor:
         raise AuthorizationRejected("authorized employee differs from the task requester")
     return VerifiedGrant(expected, issued_at + timedelta(seconds=lifetime), token)
+
+
+def redeem_callback(conn, binding, redirect_uri: str, state: str, code: str,
+                    client_id: str, client_secret: str) -> VerifiedGrant:
+    """Use the stored requester as the expected subject, then verify with DingTalk."""
+    principal = pending_principal(conn, binding.tenant_id, binding.installation_id, state, redirect_uri)
+    return redeem_code(principal, client_id, client_secret, code)

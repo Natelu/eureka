@@ -75,6 +75,25 @@ def begin_authorization(conn, principal, task_id, redirect_uri):
     return state
 
 
+def pending_principal(conn, tenant, installation, state, redirect_uri):
+    """Reject unknown callbacks before exchanging a code with the platform."""
+    _require_idle(conn)
+    if not isinstance(state, str) or len(state) != 43 or not state.isascii():
+        raise PermissionError("invalid authorization state")
+    with conn.transaction():
+        row = conn.execute("""
+            SELECT s.actor_ref FROM oauth_states s
+            JOIN installations i USING (tenant_id, installation_id)
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
+            WHERE tenant_id=%s AND installation_id=%s AND i.active
+              AND t.status='WAITING_AUTH' AND s.state_hash=%s AND s.redirect_hash=%s
+              AND s.expires_at>clock_timestamp()
+        """, (tenant, installation, _hash(state), _redirect_hash(redirect_uri))).fetchone()
+        if row is None:
+            raise PermissionError("invalid or expired authorization")
+        return Principal(tenant, installation, row[0])
+
+
 def complete_authorization(conn, verified_principal, state, redirect_uri, credential_ref: UUID, expires_at: datetime):
     """Called only after provider-side subject verification and secure credential storage."""
     _require_idle(conn)
