@@ -1,7 +1,12 @@
-"""Eureka API process. Only process-health routes are enabled at this stage."""
+"""Eureka API process. Process-health and optional DingTalk OAuth callback."""
 from fastapi import FastAPI
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+from eureka.apps.oauth_callback import OAuthSettings, oauth_router
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+oauth_settings = OAuthSettings.from_env()
+if oauth_settings is not None:
+    app.include_router(oauth_router(oauth_settings))
 
 
 @app.get("/health/live")

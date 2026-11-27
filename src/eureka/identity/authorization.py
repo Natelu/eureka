@@ -1,4 +1,4 @@
-"""Trusted service operations for delegated grants; no tokens or HTTP entry points."""
+"""Trusted service operations for delegated grants and their task bindings."""
 import hashlib
 import secrets
 from dataclasses import dataclass
@@ -94,7 +94,8 @@ def pending_principal(conn, tenant, installation, state, redirect_uri):
         return Principal(tenant, installation, row[0])
 
 
-def complete_authorization(conn, verified_principal, state, redirect_uri, credential_ref: UUID, expires_at: datetime):
+def complete_authorization(conn, verified_principal, state, redirect_uri, credential_ref: UUID,
+                           expires_at: datetime, *, sealed_token: bytes | None = None):
     """Called only after provider-side subject verification and secure credential storage."""
     _require_idle(conn)
     if not isinstance(credential_ref, UUID) or expires_at.tzinfo is None:
@@ -117,10 +118,19 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
         if queued is None:
             raise PermissionError("task no longer waiting")
         conn.execute("""
+            DELETE FROM eureka_secrets.delegated_tokens WHERE credential_ref IN (
+                SELECT credential_ref FROM personal_grants
+                WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
+            )
+        """, principal.scope)
+        conn.execute("""
             INSERT INTO personal_grants VALUES (%s,%s,%s,%s,%s)
             ON CONFLICT (tenant_id, installation_id, actor_ref) DO UPDATE SET
               credential_ref=excluded.credential_ref, expires_at=excluded.expires_at
         """, (*principal.scope, credential_ref, expires_at))
+        if sealed_token is not None:
+            conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
+                         (credential_ref, sealed_token))
         conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
     return row[0]
 

@@ -315,3 +315,100 @@ def test_redeem_callback_requires_pending_bound_state(conn):
         with pytest.raises(PermissionError):
             redeem_callback(conn, binding, uri, state, "code", "client", "fixture")
         assert redeem.call_count == 1
+
+
+def test_oauth_http_callback_commits_encrypted_grant_and_requeues(conn, database, monkeypatch):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi import FastAPI
+    import asyncio
+    import httpx
+
+    from eureka.apps.oauth_callback import CALLBACK_PATH, OAuthSettings, oauth_router
+    from eureka.identity.authorization import Principal, begin_authorization, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.integrations.dingtalk.oauth import VerifiedGrant
+
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    uri = "https://test.invalid" + CALLBACK_PATH
+    principal = Principal("T", "I", "A")
+    task = receive(conn, EVENT)
+    state = begin_authorization(conn, principal, task, uri)
+    token = "synthetic-oauth-access-token"
+    settings = OAuthSettings(StreamBinding("T", "I", "bot"), uri, "app", "fixture", database, cipher)
+    app = FastAPI()
+    app.include_router(oauth_router(settings))
+    def get(path, *, params):
+        async def request():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="https://test.invalid") as client:
+                return await client.get(path, params=params)
+        return asyncio.run(request())
+
+    assert get(CALLBACK_PATH, params={"state": state, "error": "denied"}).status_code == 400
+    assert get(CALLBACK_PATH, params={"state": state, "authCode": ["a", "b"]}).status_code == 400
+
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    calls = []
+
+    def redeem(expected, client_id, client_secret, code):
+        calls.append((expected, code))
+        assert expected == principal
+        return VerifiedGrant(expected, expires_at, token)
+
+    monkeypatch.setattr("eureka.integrations.dingtalk.oauth.redeem_code", redeem)
+    params = {"state": state, "authCode": "synthetic-code"}
+    # Fail the final job insert to prove state, binding and ciphertext are committed together.
+    conn.execute("ALTER TABLE jobs ADD CONSTRAINT reject_oauth_job CHECK (false)")
+    try:
+        response = get(CALLBACK_PATH, params=params)
+        assert response.status_code == 503
+        assert conn.execute("SELECT count(*) FROM oauth_states").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM personal_grants").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.delegated_tokens").fetchone() == (0,)
+    finally:
+        conn.execute("ALTER TABLE jobs DROP CONSTRAINT reject_oauth_job")
+    response = get(CALLBACK_PATH, params=params)
+    assert response.status_code == 200
+    assert get(CALLBACK_PATH, params=params).status_code == 400
+    assert response.headers["cache-control"] == "no-store" and token not in response.text
+    assert calls == [(principal, "synthetic-code")] * 2
+    assert conn.execute("SELECT task_id FROM jobs").fetchone() == (task,)
+    sealed, = conn.execute("SELECT sealed_token FROM eureka_secrets.delegated_tokens").fetchone()
+    assert token.encode() not in sealed
+    assert cipher.read_active(conn, principal) == token
+    with pytest.raises(PermissionError):
+        cipher.read_active(conn, replace(principal, actor="B"))
+    with pytest.raises(PermissionError):
+        CredentialCipher(b64encode(b"a" * 32).decode()).read_active(conn, principal)
+    revoke(conn, principal)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.delegated_tokens").fetchone() == (0,)
+    with pytest.raises(PermissionError):
+        cipher.read_active(conn, principal)
+
+
+def test_renewed_oauth_grant_removes_old_ciphertext(conn):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+    from eureka.identity.vault import CredentialCipher
+
+    principal = Principal("T", "I", "A")
+    uri = "https://test.invalid/callback"
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    for event_key, token in [("first", "synthetic-one"), ("second", "synthetic-two")]:
+        task = receive(conn, replace(EVENT, event_key=event_key))
+        nonce = begin_authorization(conn, principal, task, uri)
+        ref = uuid4()
+        complete_authorization(conn, principal, nonce, uri, ref, expiry,
+                               sealed_token=cipher.seal(principal, ref, token))
+    assert conn.execute("SELECT credential_ref FROM eureka_secrets.delegated_tokens").fetchall() == [(ref,)]
+    assert cipher.read_active(conn, principal) == "synthetic-two"
+    conn.execute("UPDATE personal_grants SET expires_at=clock_timestamp()")
+    with pytest.raises(PermissionError):
+        cipher.read_active(conn, principal)

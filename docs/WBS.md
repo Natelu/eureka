@@ -100,3 +100,9 @@ Mock 与真实验证区分：
 - scripts/build.sh 支持获准 SSH 主机构建，deploy.sh 与 Helm 支持显式预载模式；通过 bash -n、sh -n、helm lint 及离线渲染。常规发布仍需集群只读拉取授权。当前单节点为诊断发布，节点重新调度或镜像回收后需重新预载。首次失败已验证 Helm 自动清理；当前成功的首版没有更早的 revision。独立的 V2 测试安装、数据库连接、Secret 注入与回调链路仍待验证。
 
 - 后续核验通过 scripts/build.sh 的 SSH 模式重新构建了 6cdb930，未发布该镜像。当前线上仍为上一条记录中的 API 构建。授权回调已接入本地预检，依据系统配置的租户、安装和回调地址查找待授权任务主体，错误状态或已撤销 state 在换码前被拒绝。事务提交时仍会重新校验并原子消费 state。完整集成测试 44 项通过。公开回调与加密存储待接入。
+
+### E-004 本地 OAuth 回调与加密凭证
+
+- IN_PROGRESS。新增 apps/oauth_callback.py、identity/vault.py 和迁移 0007。按钉钉网页登录授权契约处理 GET 的 authCode 与 state，从可信配置解析安装，完成校验后将密文写入单独数据库 schema。state 消费、凭证替换和任务恢复同一事务提交。点用时检查账号、安装、过期状态与密文完整性。撤销删除凭证绑定、密文及待用 state。
+- uv run --locked --group integration pytest -q 实测 46 项通过。ASGI 请求与临时真实 PostgreSQL 覆盖授权拒绝、重复参数、Job 插入故障导致整笔回滚、重放、跨员工、错密钥、重新授权和撤销。换码使用合成响应。迁移 0007 的升降级只在临时数据库测试。使用 PostgreSQL 密文域及 AES-GCM 为测试实现。KMS 或生产密钥轮换、平台撤权同步和真实回调仍待验证。
+- 默认关闭回调。启用需按环境单独配置 EUREKA_OAUTH_ENABLED、DINGTALK_OAUTH_REDIRECT_URI、EUREKA_CREDENTIAL_KEY、DATABASE_URL 和绑定安装变量。启用前先运行升级迁移并检查代理不记录查询串。新镜像可在回调关闭时回退至上一健康发布，远端无需迁移。提交通过 git log -1 -- src/eureka/apps/oauth_callback.py 定位。

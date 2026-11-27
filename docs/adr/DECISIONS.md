@@ -49,3 +49,5 @@ E-004 先用安装行锁串行化低频授权生命周期变更，避免撤销�
 E-004 委托凭证只用于获取授权本人资料。企业员工映射使用同一安装的应用凭证调用通讯录接口，映射结果必须为内部员工且与原请求一致。当前实施按换码响应含 corpId 的模式失败即拒绝。同一安装若在实测返回无 corpId，须重新核实授权模式和可信企业证据。[授权响应模型](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/oauth2_1_0/Models/GetUserTokenResponseBody.php) · [官方员工映射接口](https://developer.alibaba.com/docs/api.htm?apiId=52234)
 
 E-002 远端 API 首测使用现有 amd64 节点 Docker 构建并推送固定 Git 提交。由于测试集群对私库拉取被拒，独立发布临时绑定预载节点并使用 CRI 实测 digest。该选择验证了容器与 Kubernetes Service 链路，同时牺牲跨节点调度。常规发布仍通过仓库 digest 和集群只读拉取授权。
+
+E-004 测试凭证采用外置密钥与 cryptography AES-GCM，使用账号、安装和凭证引用作为附加认证数据。独立密文域允许凭证与本地授权和任务恢复原子提交。外部 Secret Manager 可提供集中轮换和审计，需要先核对访问授权及与数据库事务的协调。当前测试版只存有效期内的 Access Token，过期重新授权。生产密钥管理和平台撤权契约仍待评审。测试使用 HTTPX ASGI Transport，保留 FastAPI 真实请求处理且可控制合成提供方。 [官方授权回调](https://opensource.dingtalk.com/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/) · [AES-GCM 接口](https://cryptography.io/en/latest/hazmat/primitives/aead/#cryptography.hazmat.primitives.ciphers.aead.AESGCM)
