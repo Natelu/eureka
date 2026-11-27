@@ -45,3 +45,5 @@ E-003 回复采用机器人应用凭证及固定 OpenAPI 路径，只发送经�
 E-003 将目标收件人已读作为私聊送达的充分证据；群内出现一名已读成员即可验证消息到达该群。当前 SDK 仅提供 sendStatus 示例且单聊与群聊示例拼写不同，无法据此认定枚举和终端送达语义。请求绑定 processQueryKey；回查只持久化判定及次数，不保留读者名单。[单聊已读字段](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Models/BatchOTOQueryResponseBody/messageReadInfoList.php) · [群聊回查字段](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Models/OrgGroupQueryResponseBody.php)
 
 E-004 先用安装行锁串行化低频授权生命周期变更，避免撤销与旧回调竞争；相比每用户锁，实现较简单，同安装下不同员工的授权会短暂竞争。只在短数据库事务内处理绑定和任务恢复，网络换码应置于事务之外。数据库仅接受 UUID 凭证引用，实际安全存储及刷新方案待联调。
+
+E-004 委托凭证只用于获取授权本人资料。企业员工映射使用同一安装的应用凭证调用通讯录接口，映射结果必须为内部员工且与原请求一致。当前实施按换码响应含 corpId 的模式失败即拒绝。同一安装若在实测返回无 corpId，须重新核实授权模式和可信企业证据。[授权响应模型](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/oauth2_1_0/Models/GetUserTokenResponseBody.php) · [官方员工映射接口](https://developer.alibaba.com/docs/api.htm?apiId=52234)

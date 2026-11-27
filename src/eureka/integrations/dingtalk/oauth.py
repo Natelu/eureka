@@ -1,0 +1,75 @@
+"""Resolve a delegated grant to a staff ID in its bound DingTalk installation."""
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.reply import ORIGIN
+
+DIRECTORY = "https://oapi.dingtalk.com/topapi/user/getbyunionid"
+
+
+class AuthorizationRejected(PermissionError):
+    """A grant or identity could not be verified."""
+
+
+@dataclass(frozen=True)
+class VerifiedGrant:
+    principal: Principal
+    expires_at: datetime
+    access_token: str = field(repr=False)
+
+
+def _object_request(method, url, **kwargs):
+    try:
+        response = method(url, timeout=(3, 8), allow_redirects=False, **kwargs)
+        if response.status_code == 200:
+            result = response.json()
+            if isinstance(result, dict):
+                return result
+    except (ValueError, requests.RequestException):
+        pass
+    raise AuthorizationRejected("DingTalk identity request failed")
+
+
+def _required_string(data, key):
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise AuthorizationRejected("DingTalk identity response incomplete")
+    return value
+
+
+def redeem_code(expected: Principal, client_id: str, client_secret: str, code: str) -> VerifiedGrant:
+    """Redeem only for a pre-resolved installation and the original task requester."""
+    if not all(isinstance(v, str) and v.strip() for v in (*expected.scope, client_id, client_secret, code)):
+        raise AuthorizationRejected("incomplete authorization context")
+
+    # Start the lifetime before exchanging the code so network latency cannot extend it.
+    issued_at = datetime.now(timezone.utc)
+    grant = _object_request(requests.post, ORIGIN + "/v1.0/oauth2/userAccessToken", json={
+        "clientId": client_id, "clientSecret": client_secret,
+        "code": code, "grantType": "authorization_code",
+    })
+    if grant.get("corpId") != expected.tenant:
+        raise AuthorizationRejected("grant organization differs from the task")
+    lifetime = grant.get("expireIn")
+    if type(lifetime) is not int or not 0 < lifetime <= 86400:
+        raise AuthorizationRejected("invalid delegated credential lifetime")
+    token = _required_string(grant, "accessToken")
+    profile = _object_request(requests.get, ORIGIN + "/v1.0/contact/users/me",
+                              headers={"x-acs-dingtalk-access-token": token})
+    union_id = _required_string(profile, "unionId")
+    app_grant = _object_request(requests.post, ORIGIN + "/v1.0/oauth2/accessToken",
+                                json={"appKey": client_id, "appSecret": client_secret})
+    record = _object_request(requests.post, DIRECTORY,
+                             params={"access_token": _required_string(app_grant, "accessToken")},
+                             json={"unionid": union_id})
+    employee = record.get("result")
+    if record.get("errcode") != 0 or not isinstance(employee, dict):
+        raise AuthorizationRejected("staff mapping unavailable")
+    if type(employee.get("contact_type")) is not int or employee["contact_type"] != 0:
+        raise AuthorizationRejected("mapped identity is not an internal employee")
+    if _required_string(employee, "userid") != expected.actor:
+        raise AuthorizationRejected("authorized employee differs from the task requester")
+    return VerifiedGrant(expected, issued_at + timedelta(seconds=lifetime), token)

@@ -87,3 +87,8 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。新增迁移 0006 和 identity/authorization.py。可信服务端为请求员工的任务签发 5 分钟 state，数据库保留摘要并绑定租户、安装、员工、任务和回调地址摘要。重新签发使旧 state 失效。授权完成时，在一个事务内校验等待状态、消费 state、绑定凭证 UUID、恢复唯一 Job。撤销在同一安装锁下清理个人绑定和待用 state。此处处理业务库的凭证引用；平台换码、可信身份映射、安全凭证存取和平台撤权联动尚待接入。
 - uv run --locked --group integration pytest -q：35 项通过。真实临时 PostgreSQL 实测跨员工、跨安装、错误回调、过期 state/凭证、重签发、撤销及同一 state 并发两次提交。迁移升降级仅在临时库执行；远端无变更。本地代码提交通过 git log -1 -- src/eureka/identity/authorization.py 定位。
+
+### 2026-11-28 E-004 钉钉授权身份核验
+
+- IN_PROGRESS。新增钉钉换码适配器，先校验令牌返回的 corpId，再用委托凭证读取当前人的 unionId，以同一安装的应用凭证将其解析为企业内部员工 userid，并逐一比对任务绑定员工。未知企业、外部联系人及缺失字段均拒绝，委托凭证不出现在对象 repr 或错误消息里。
+- uv run --locked --group integration pytest -q 实测 43 项通过，新增 8 项合成 HTTP 用例，含企业/员工不匹配、过期值结构错误、外部联系人和脱敏异常。平台换码、实际字段覆盖、公开回调和凭证存储尚未联调。提交可通过 git log -1 -- src/eureka/integrations/dingtalk/oauth.py 定位。

@@ -1,0 +1,58 @@
+from unittest.mock import Mock, patch
+
+import pytest
+import requests
+
+from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.oauth import AuthorizationRejected, redeem_code
+
+ACTOR = Principal("tenant", "install", "employee")
+GRANT = {"corpId": "tenant", "expireIn": 7200, "accessToken": "synthetic-delegated"}
+
+
+def ok(data):
+    return Mock(status_code=200, json=Mock(return_value=data))
+
+
+def redeem(mapping):
+    with patch("requests.post", side_effect=[
+        ok(GRANT), ok({"accessToken": "synthetic-app"}), ok(mapping),
+    ]) as post, patch("requests.get", return_value=ok({"unionId": "synthetic-union"})) as get:
+        grant = redeem_code(ACTOR, "app", "fixture", "code")
+        assert get.call_args.kwargs["headers"]["x-acs-dingtalk-access-token"] == "synthetic-delegated"
+        assert post.call_args.kwargs["params"] == {"access_token": "synthetic-app"}
+        assert all(c.kwargs["allow_redirects"] is False for c in post.call_args_list)
+        return grant
+
+
+def test_subject_verified_with_distinct_token_purposes():
+    grant = redeem({"errcode": 0, "result": {"userid": "employee", "contact_type": 0}})
+    assert grant.principal == ACTOR
+    assert grant.access_token == "synthetic-delegated"
+    assert grant.access_token not in repr(grant)
+
+
+@pytest.mark.parametrize("metadata", [
+    {"userid": "someone-else", "contact_type": 0},
+    {"userid": "employee", "contact_type": 1},
+    {"userid": "employee"},
+])
+def test_reject_unverified_actor(metadata):
+    with pytest.raises(AuthorizationRejected):
+        redeem({"errcode": 0, "result": metadata})
+
+
+@pytest.mark.parametrize("changes", [{"corpId": "other"}, {"corpId": None}, {"expireIn": True}])
+def test_reject_unverified_grant_before_profile(changes):
+    with patch("requests.get") as get, patch("requests.post", return_value=ok(GRANT | changes)):
+        with pytest.raises(AuthorizationRejected):
+            redeem_code(ACTOR, "app", "fixture", "code")
+    get.assert_not_called()
+
+
+def test_sanitizes_transport_failure():
+    with patch("requests.post", side_effect=requests.Timeout("private URL and token")):
+        with pytest.raises(AuthorizationRejected) as error:
+            redeem_code(ACTOR, "app", "fixture", "code")
+    assert "private" not in str(error.value)
+    assert error.value.__context__ is None
