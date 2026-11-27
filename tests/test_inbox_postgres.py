@@ -221,3 +221,70 @@ def test_bounded_receipt_verification(conn, read):
         ("DELIVERED", 1) if read else ("ACCEPTED", 3))
     sender.send_help.assert_called_once()
     sender.read_confirmed.assert_called_with("private", "A", "synthetic-key")
+
+
+def test_grant_binding_revocation_and_replay(conn):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization, revoke
+
+    a, b = Principal("T", "I", "A"), Principal("T", "I", "B")
+    uri = "https://test.invalid/callback"
+    task = receive(conn, EVENT)
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    ref = uuid4()
+    with pytest.raises(PermissionError):
+        begin_authorization(conn, b, task, uri)
+    old = begin_authorization(conn, a, task, uri)
+    state = begin_authorization(conn, a, task, uri)
+    for actor, nonce, callback, end in (
+            (a, old, uri, expiry), (b, state, uri, expiry), (a, state, uri + "/other", expiry),
+            (a, state, uri, expiry - timedelta(days=1))):
+        with pytest.raises(PermissionError):
+            complete_authorization(conn, actor, nonce, callback, ref, end)
+    assert counts(conn) == (1, 1, 0)
+    assert complete_authorization(conn, a, state, uri, ref, expiry) == task
+    assert counts(conn) == (1, 1, 1)
+    with pytest.raises(PermissionError):
+        complete_authorization(conn, a, state, uri, ref, expiry)
+    second = receive(conn, replace(EVENT, event_key="second"))
+    pending = begin_authorization(conn, a, second, uri)
+    revoke(conn, b)
+    assert conn.execute("SELECT credential_ref FROM personal_grants").fetchone() == (ref,)
+    revoke(conn, a)
+    assert conn.execute("SELECT count(*) FROM personal_grants").fetchone() == (0,)
+    with pytest.raises(PermissionError):
+        complete_authorization(conn, a, pending, uri, ref, expiry)
+
+
+def test_concurrent_grant_completion_and_expired_state(conn, database):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+
+    actor = Principal("T", "I", "A")
+    task = receive(conn, EVENT)
+    uri = "https://test.invalid/callback"
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    nonce = begin_authorization(conn, actor, task, uri)
+    conn.execute("UPDATE oauth_states SET expires_at=now()")
+    with pytest.raises(PermissionError):
+        complete_authorization(conn, actor, nonce, uri, uuid4(), expiry)
+    nonce = begin_authorization(conn, actor, task, uri)
+    conn.execute("INSERT INTO installations VALUES ('T','other',true)")
+    with pytest.raises(PermissionError):
+        complete_authorization(conn, replace(actor, installation="other"), nonce, uri, uuid4(), expiry)
+    barrier = Barrier(2)
+
+    def submit():
+        with psycopg.connect(database) as session:
+            barrier.wait(timeout=5)
+            try:
+                return complete_authorization(session, actor, nonce, uri, uuid4(), expiry)
+            except PermissionError:
+                return None
+
+    with ThreadPoolExecutor(2) as pool:
+        results = [pool.submit(submit) for _ in range(2)]
+        assert {r.result() for r in results} == {task, None}
+    assert counts(conn) == (1, 1, 1)

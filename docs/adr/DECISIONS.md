@@ -43,3 +43,5 @@ E-003 本地采用官方 dingtalk-stream 0.24.3 作为连接适配器，复用 S
 E-003 回复采用机器人应用凭证及固定 OpenAPI 路径，只发送经受信事件确定目标的公开帮助模板。复用已随 Stream SDK 安装的 requests，并声明直接依赖。事务先持久化 SENDING，再执行有界网络请求；进程异常可能使尚未实际发出的回复停留在 UNKNOWN，这个代价小于重复发布。受理回执与送达分开；[官方机器人 SDK](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Dingtalk.php)同时提供发送与查询方法，具体回查语义须核验。
 
 E-003 将目标收件人已读作为私聊送达的充分证据；群内出现一名已读成员即可验证消息到达该群。当前 SDK 仅提供 sendStatus 示例且单聊与群聊示例拼写不同，无法据此认定枚举和终端送达语义。请求绑定 processQueryKey；回查只持久化判定及次数，不保留读者名单。[单聊已读字段](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Models/BatchOTOQueryResponseBody/messageReadInfoList.php) · [群聊回查字段](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Models/OrgGroupQueryResponseBody.php)
+
+E-004 先用安装行锁串行化低频授权生命周期变更，避免撤销与旧回调竞争；相比每用户锁，实现较简单，同安装下不同员工的授权会短暂竞争。只在短数据库事务内处理绑定和任务恢复，网络换码应置于事务之外。数据库仅接受 UUID 凭证引用，实际安全存储及刷新方案待联调。

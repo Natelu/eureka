@@ -7,7 +7,7 @@
 | E-001 | D1–2 | 无 | 钉钉关键能力 PoC，官方接口与权限台账；A/B 用户及未入群验证 | 消息、群、文档检索范围有实测证据；授权/撤销测试；记录缺口并作 go/no-go | BLOCKED |
 | E-002 | D1–3 | 无 | 检查仓库、依赖、Git、镜像仓库、K8s、DB、TLS、模型配置；本地脚手架、Helm、CI 或脚本，参考主目录下的environment文件里的基础环境信息| 本地测试通过；经批准部署健康；回滚路径明确 | IN_PROGRESS |
 | E-003 | D2–3 | E-001 部分、E-002 | Stream、身份、Inbox、回复 Outbox | 单聊和群 @，重复事件不重复建任务；真实消息反馈 | IN_PROGRESS |
-| E-004 | D2–4 | E-001、E-002 | OAuth、授权状态与凭证隔离 | A/B 不串用，主体不匹配拒绝，撤销生效 | TODO |
+| E-004 | D2–4 | E-001、E-002 | OAuth、授权状态与凭证隔离 | A/B 不串用，主体不匹配拒绝，撤销生效 | IN_PROGRESS |
 | E-005 | D3–5 | E-002、已准入工具 | Runtime 对照 PoC、Task/Job 最小实现、ADR | 同场景比较原生 Loop/LangGraph，确认、重启、写入未知测试；有证据决定选型 | TODO |
 | E-006 | D3–5 | E-003–005 | 静态 Tool Gateway、一个真实只读工具、K8s E2E | 从机器人到模型与真实工具再回复，权限、来源正确 | TODO |
 | E-007 | D6–7 | M1、E-001 | 人员/群检索、实体消歧、QuerySpec | 重名、时间和可见范围明确；未授权拒绝 | TODO |
@@ -82,3 +82,8 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。worker 接入私聊 readStatus 与群聊 query，查询绑定安装、机器人、已保存回执和目标。私聊要求目标用户 READ；群聊要求该会话该回执已有读者，表示消息已出现在群内。未读、错误、缺字段和只返回发送状态均保留 ACCEPTED。最多三轮正常提交的回查，间隔递增。崩溃回滚时可重复只读查询，不触发重发。
 - 迁移 0005 增加核查计数及下次查询时间。uv run --locked --group integration pytest -q 实测 33 项通过，覆盖错误读者、未读、群查询范围、延迟和预算。钉钉响应均为合成；临时真实 PostgreSQL 验证迁移升降级和状态转换。线上 scope、读状态时延、真实回查与 V2 部署待验。提交由 git log -1 -- migrations/versions/0005_receipt_checks.py 定位。
+
+### E-004 一次性授权状态与凭证绑定
+
+- IN_PROGRESS。新增迁移 0006 和 identity/authorization.py。可信服务端为请求员工的任务签发 5 分钟 state，数据库保留摘要并绑定租户、安装、员工、任务和回调地址摘要。重新签发使旧 state 失效。授权完成时，在一个事务内校验等待状态、消费 state、绑定凭证 UUID、恢复唯一 Job。撤销在同一安装锁下清理个人绑定和待用 state。此处处理业务库的凭证引用；平台换码、可信身份映射、安全凭证存取和平台撤权联动尚待接入。
+- uv run --locked --group integration pytest -q：35 项通过。真实临时 PostgreSQL 实测跨员工、跨安装、错误回调、过期 state/凭证、重签发、撤销及同一 state 并发两次提交。迁移升降级仅在临时库执行；远端无变更。本地代码提交通过 git log -1 -- src/eureka/identity/authorization.py 定位。
