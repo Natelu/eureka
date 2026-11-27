@@ -92,3 +92,9 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。新增钉钉换码适配器，先校验令牌返回的 corpId，再用委托凭证读取当前人的 unionId，以同一安装的应用凭证将其解析为企业内部员工 userid，并逐一比对任务绑定员工。未知企业、外部联系人及缺失字段均拒绝，委托凭证不出现在对象 repr 或错误消息里。
 - uv run --locked --group integration pytest -q 实测 43 项通过，新增 8 项合成 HTTP 用例，含企业/员工不匹配、过期值结构错误、外部联系人和脱敏异常。平台换码、实际字段覆盖、公开回调和凭证存储尚未联调。提交可通过 git log -1 -- src/eureka/integrations/dingtalk/oauth.py 定位。
+
+### 2026-11-28 E-002 镜像与远端 API 实测
+
+- IN_PROGRESS。使用已批准的 amd64 测试节点 Docker，以 Git 归档构建 140960de00ce6d19572edd12263391af715f204f，并通过节点已有认证推送。仓库 digest 为 sha256:0d5cafdef633b3388ed9104cf40d49751430034563c6ff8ab3736cbe5b8409ac。首次发布直接拉取私库失败，事件为 ImagePullBackOff、仓库拒绝，Helm atomic 超时后卸载了此次发布。
+- 用 docker save 和 ctr -n k8s.io images import 预载同一个构建产物，CRI 确认可解析本地 digest sha256:2fd10859a848d934c70507ee5e6598702e6e593601b9c5fd380db039fee0be8b。指定 PRELOADED_IMAGE_NODE=ecs-qrz-test 后安装 eureka-v2 revision 1。在 kubernetes-admin@kubernetes / eureka-dev 执行 rollout 已成功，可用实例 1/1。scripts/smoke-test.sh 通过 Service 核验 live、ready 均成功。此次仅部署 API，无数据库迁移，也未启动 V2 Stream 和 worker。
+- scripts/build.sh 支持获准 SSH 主机构建，deploy.sh 与 Helm 支持显式预载模式；通过 bash -n、sh -n、helm lint 及离线渲染。常规发布仍需集群只读拉取授权。当前单节点为诊断发布，节点重新调度或镜像回收后需重新预载。首次失败已验证 Helm 自动清理；当前成功的首版没有更早的 revision。独立的 V2 测试安装、数据库连接、Secret 注入与回调链路仍待验证。

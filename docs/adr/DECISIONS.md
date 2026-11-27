@@ -47,3 +47,5 @@ E-003 将目标收件人已读作为私聊送达的充分证据；群内出现�
 E-004 先用安装行锁串行化低频授权生命周期变更，避免撤销与旧回调竞争；相比每用户锁，实现较简单，同安装下不同员工的授权会短暂竞争。只在短数据库事务内处理绑定和任务恢复，网络换码应置于事务之外。数据库仅接受 UUID 凭证引用，实际安全存储及刷新方案待联调。
 
 E-004 委托凭证只用于获取授权本人资料。企业员工映射使用同一安装的应用凭证调用通讯录接口，映射结果必须为内部员工且与原请求一致。当前实施按换码响应含 corpId 的模式失败即拒绝。同一安装若在实测返回无 corpId，须重新核实授权模式和可信企业证据。[授权响应模型](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/oauth2_1_0/Models/GetUserTokenResponseBody.php) · [官方员工映射接口](https://developer.alibaba.com/docs/api.htm?apiId=52234)
+
+E-002 远端 API 首测使用现有 amd64 节点 Docker 构建并推送固定 Git 提交。由于测试集群对私库拉取被拒，独立发布临时绑定预载节点并使用 CRI 实测 digest。该选择验证了容器与 Kubernetes Service 链路，同时牺牲跨节点调度。常规发布仍通过仓库 digest 和集群只读拉取授权。

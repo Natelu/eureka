@@ -19,6 +19,10 @@ spec:
         app.kubernetes.io/component: api
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.image.preloadedNode }}
+      nodeSelector:
+        kubernetes.io/hostname: {{ . | quote }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -27,6 +31,9 @@ spec:
       containers:
         - name: api
           image: {{ printf "%s@%s" $repo .Values.image.digest | quote }}
+          {{- if .Values.image.preloadedNode }}
+          imagePullPolicy: Never
+          {{- end }}
           ports:
             - name: http
               containerPort: 8080
