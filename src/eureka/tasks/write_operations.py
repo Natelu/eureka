@@ -97,11 +97,28 @@ def load_write_plan(conn, lease, cipher):
 
 
 def discard_expired_write_plans(conn, tenant, installation):
+    """Close overdue unconfirmed tasks and purge write plans beyond their retention."""
     with conn.transaction():
         conn.execute("""
-            DELETE FROM eureka_secrets.calendar_confirmation_messages m USING write_operations w
-            WHERE m.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s
-              AND w.expires_at<=clock_timestamp()
+            WITH expired AS (
+                SELECT w.tenant_id, w.installation_id, w.task_id, w.operation_id
+                FROM write_operations w JOIN tasks t USING (tenant_id, installation_id, task_id)
+                WHERE w.tenant_id=%s AND w.installation_id=%s
+                  AND w.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+                  AND w.expires_at<=clock_timestamp()
+                ORDER BY w.expires_at, w.operation_id
+                LIMIT 100 FOR UPDATE OF w, t SKIP LOCKED
+            ), closed AS (
+                UPDATE write_operations w SET status='EXPIRED' FROM expired e
+                WHERE w.operation_id=e.operation_id
+                RETURNING w.tenant_id, w.installation_id, w.task_id, w.operation_id
+            ), finished AS (
+                UPDATE tasks t SET status='EXPIRED' FROM closed c
+                WHERE (t.tenant_id,t.installation_id,t.task_id)=(c.tenant_id,c.installation_id,c.task_id)
+                RETURNING c.operation_id
+            )
+            DELETE FROM eureka_secrets.write_plans p USING finished f
+            WHERE p.operation_id=f.operation_id
         """, (tenant, installation))
         conn.execute("""
             DELETE FROM eureka_secrets.write_plans p USING write_operations w
@@ -128,9 +145,16 @@ def confirm_write(conn, principal, conversation, plan, offer):
     if row is None or not _grant_current(conn, principal, row[1]):
         return False
     key = (*principal.scope[:2], row[0])
-    conn.execute("UPDATE write_operations SET status='CONFIRMED' WHERE operation_id=%s", (offer.operation_id,))
+    marked = conn.execute("""
+        UPDATE write_operations SET status='CONFIRMED'
+        WHERE operation_id=%s AND expires_at>clock_timestamp() RETURNING operation_id
+    """, (offer.operation_id,)).fetchone()
+    if marked is None:
+        return False
     conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
     conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+    conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s",
+                 (offer.operation_id,))
     return True
 
 

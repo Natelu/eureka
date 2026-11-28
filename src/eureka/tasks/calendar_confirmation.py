@@ -35,7 +35,7 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         f"开始：{body['start']['dateTime']}\n"
         f"结束：{body['end']['dateTime']}\n"
         f"时区：{body['start']['timeZone']}\n"
-        "不会邀请其他人。请在 5 分钟内于本私聊回复：\n"
+        "不会邀请其他人。口令自生成起 5 分钟内有效。请在本私聊回复：\n"
         f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}\n"
         "由 AI 代发"
     )
@@ -99,7 +99,5 @@ def accept_calendar_confirmation(conn, principal, conversation, command, cipher)
         if (plan.tool, plan.provider) != (TOOL, PROVIDER):
             return None
         if confirm_write(conn, principal, conversation, plan, WriteConfirmation(operation, nonce)):
-            conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s",
-                         (operation,))
             return task_id
         return None

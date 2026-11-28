@@ -50,6 +50,7 @@ from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
+from eureka.tasks.write_operations import discard_expired_write_plans
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -259,6 +260,24 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         ("calendar_verified_v1", "DELIVERED"),
     ]
     print("Verified calendar result and confirmation kept separate private delivery receipts")
+    expired_task = receive(conn, InboundEvent(*actor.scope[:2], "test-expired-proposal", actor.actor,
+                                             "test-conversation", "private", COMMAND))
+    with conn.transaction():
+        lease = claim(conn, *actor.scope[:2], command=COMMAND)
+        assert lease.task_id == expired_task
+        prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher)
+    conn.execute("UPDATE write_operations SET expires_at=clock_timestamp() WHERE task_id=%s", (expired_task,))
+    discard_expired_write_plans(conn, *actor.scope[:2])
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (expired_task,)).fetchone() == ("EXPIRED",)
+    assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (expired_task,)).fetchone() == (
+        "EXPIRED",
+    )
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_confirmation_messages").fetchone() == (0,)
+    with patch.object(sender, "send_calendar_confirmation") as send:
+        assert deliver_one(conn, *actor.scope[:2], sender, calendar_confirmation_cipher=cipher)
+        send.assert_not_called()
+    print("Expired calendar proposal closed and its private payload was purged before delivery")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)

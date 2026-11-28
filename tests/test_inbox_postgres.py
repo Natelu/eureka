@@ -1006,6 +1006,60 @@ def test_write_dispatch_rechecks_confirmed_authorization(conn, invalidate):
     assert conn.execute("SELECT dispatch_lease FROM write_operations").fetchone() == (None,)
 
 
+def test_expiry_sweep_skips_locked_offer_then_closes_only_unconfirmed_task(conn, database):
+    from base64 import b64encode
+
+    from eureka.identity.vault import CredentialCipher
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import confirm_write, discard_expired_write_plans, offer_write
+
+    actor, plan, offer = _stage_write(conn)
+    second = receive(conn, replace(EVENT, event_key="pending-expiry", conversation_kind="private", command="help"))
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    with conn.transaction():
+        credential_ref, _ = cipher.active_credential(conn, actor)
+        lease = claim(conn, "T", "I", command="help")
+        assert lease.task_id == second
+        pending = offer_write(conn, lease, plan, credential_ref, cipher)
+        assert confirm_write(conn, actor, "private", plan, offer)
+    conn.execute("UPDATE write_operations SET expires_at=clock_timestamp()")
+    with psycopg.connect(database, autocommit=True) as sweeper:
+        sweeper.execute("SET statement_timeout='3s'")
+        with conn.transaction():
+            conn.execute("SELECT 1 FROM write_operations WHERE operation_id=%s FOR UPDATE", (pending.operation_id,))
+            discard_expired_write_plans(sweeper, "T", "I")
+            assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (second,)).fetchone() == (
+                "WAITING_CONFIRMATION",
+            )
+            assert not confirm_write(conn, actor, "private", plan, pending)
+        discard_expired_write_plans(sweeper, "T", "I")
+        discard_expired_write_plans(sweeper, "T", "I")
+    assert conn.execute("""
+        SELECT w.status,t.status FROM write_operations w JOIN tasks t USING (tenant_id,installation_id,task_id)
+        WHERE w.operation_id=%s
+    """, (pending.operation_id,)).fetchone() == ("EXPIRED", "EXPIRED")
+    assert conn.execute("SELECT operation_id FROM eureka_secrets.write_plans").fetchall() == [(offer.operation_id,)]
+    assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s",
+                        (offer.operation_id,)).fetchone() == ("CONFIRMED",)
+    assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (second,)).fetchone() == (0,)
+
+
+def test_confirmation_rechecks_deadline_at_state_update(conn, monkeypatch):
+    from eureka.tasks import write_operations
+
+    actor, plan, offer = _stage_write(conn)
+    def grant_checked(session, principal, ref):
+        assert principal == actor
+        session.execute("UPDATE write_operations SET expires_at=clock_timestamp() WHERE operation_id=%s",
+                        (offer.operation_id,))
+        return True
+    monkeypatch.setattr(write_operations, "_grant_current", grant_checked)
+    with conn.transaction():
+        assert not write_operations.confirm_write(conn, actor, "private", plan, offer)
+    assert conn.execute("SELECT status FROM write_operations").fetchone() == ("WAITING",)
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+
+
 @pytest.mark.parametrize("scenario", ["matching", "revoked", "timeout"])
 def test_write_receipt_needs_independent_readback(conn, scenario):
     from eureka.identity.authorization import revoke
