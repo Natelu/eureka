@@ -212,3 +212,8 @@ Mock 与真实验证区分：
 - IN_PROGRESS。按官方 SDK 实现单库文档请求、逐页游标和 `nodeBO`、`workspaceBO` 字段提取。调用绑定员工、安装、操作人和知识库。授权失效或范围不符不发布结果，文档可见性单独判断。适配器待经过 Gateway 准入后启用。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 166 项通过，新增 19 项合成契约用例。C09 保持 UNVERIFIED。现有应用权限目录显示已开通文档读权限，但未确认该 SDK 方法的 scope 对应关系、真实凭证类型及操作人标识。无数据库修改。代码提交通过 `git log -1 -- src/eureka/integrations/dingtalk/documents.py` 定位。[验证记录](evidence/E-008/retrieval.md)
 - 提交 839244b 的镜像通过隔离 Job eureka-v2-db-smoke-9f96a83e6f29。日志确认请求路径、文档归属校验和已有回归均通过，使用模拟 HTTP 与临时库。V2 API revision 9 的 Service 探针通过，无应用发布或数据库回滚操作。
+
+### E-004 回调 HTTP 故障语义
+
+- IN_PROGRESS。回调配置要求路径与实际路由完全一致。钉钉限流、服务端错误、传输失败和无法解码的响应按暂不可用处理，回调返回脱敏 503 并提示重新发起授权。身份不匹配、无效 state 和拒绝维持 400。失败不会写入部分授权。
+- `uv run --locked --group runtime-poc --group integration pytest -q` 实测 170 项通过。覆盖真实临时 PostgreSQL 中授权原子性和故障后的状态，钉钉响应为合成。C04 保持 UNVERIFIED，专用安装及外部 HTTPS 回调待验证，无数据库结构变更。

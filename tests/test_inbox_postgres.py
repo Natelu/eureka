@@ -470,7 +470,7 @@ def test_oauth_http_callback_commits_encrypted_grant_and_requeues(conn, database
     from eureka.identity.authorization import Principal, begin_authorization, revoke
     from eureka.identity.vault import CredentialCipher
     from eureka.integrations.dingtalk.inbound import StreamBinding
-    from eureka.integrations.dingtalk.oauth import VerifiedGrant
+    from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, VerifiedGrant
 
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
     uri = "https://test.invalid" + CALLBACK_PATH
@@ -479,6 +479,8 @@ def test_oauth_http_callback_commits_encrypted_grant_and_requeues(conn, database
     state = begin_authorization(conn, principal, task, uri)
     token = "synthetic-oauth-access-token"
     settings = OAuthSettings(StreamBinding("T", "I", "bot"), uri, "app", "fixture", database, cipher)
+    with pytest.raises(ValueError, match="invalid OAuth callback configuration"):
+        replace(settings, redirect_uri="https://test.invalid/prefix" + CALLBACK_PATH)
     app = FastAPI()
     app.include_router(oauth_router(settings))
     def get(path, *, params):
@@ -501,6 +503,15 @@ def test_oauth_http_callback_commits_encrypted_grant_and_requeues(conn, database
 
     monkeypatch.setattr("eureka.integrations.dingtalk.oauth.redeem_code", redeem)
     params = {"state": state, "authCode": "synthetic-code"}
+    with monkeypatch.context() as temp:
+        def offline(*args):
+            raise AuthorizationUnavailable("synthetic private details")
+        temp.setattr("eureka.integrations.dingtalk.oauth.redeem_code", offline)
+        response = get(CALLBACK_PATH, params=params)
+        assert response.status_code == 503 and "private" not in response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert conn.execute("SELECT count(*) FROM oauth_states").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM personal_grants").fetchone() == (0,)
     # Fail the final job insert to prove state, binding and ciphertext are committed together.
     conn.execute("ALTER TABLE jobs ADD CONSTRAINT reject_oauth_job CHECK (false)")
     try:

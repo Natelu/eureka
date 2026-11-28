@@ -11,7 +11,7 @@ from fastapi.responses import PlainTextResponse
 from eureka.identity.authorization import complete_authorization
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import StreamBinding
-from eureka.integrations.dingtalk.oauth import redeem_callback
+from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, redeem_callback
 
 CALLBACK_PATH = "/callbacks/dingtalk/oauth"
 
@@ -41,7 +41,7 @@ class OAuthSettings:
         uri = urlsplit(self.redirect_uri)
         if (uri.scheme != "https" or not uri.hostname or uri.username is not None
                 or uri.password is not None or uri.query or uri.fragment
-                or not uri.path.endswith(CALLBACK_PATH)):
+                or uri.path != CALLBACK_PATH or any(char.isspace() for char in self.redirect_uri)):
             raise ValueError("invalid OAuth callback configuration")
 
 
@@ -67,8 +67,10 @@ def oauth_router(settings: OAuthSettings):
                                        grant.expires_at, sealed_token=sealed_token)
         except PermissionError:
             return _response(rejected, 400)
+        except AuthorizationUnavailable:
+            return _response("钉钉授权服务暂时不可用，请返回钉钉后重新发起授权。", 503)
         except psycopg.Error:
-            return _response("暂时无法保存授权，请返回钉钉后重试。", 503)
+            return _response("暂时无法保存授权，请返回钉钉后重新发起授权。", 503)
         return _response("授权已完成，请返回钉钉。", 200)
 
     return router

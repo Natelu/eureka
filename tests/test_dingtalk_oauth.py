@@ -4,7 +4,7 @@ import pytest
 import requests
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.oauth import AuthorizationRejected, redeem_code
+from eureka.integrations.dingtalk.oauth import AuthorizationRejected, AuthorizationUnavailable, redeem_code
 
 ACTOR = Principal("tenant", "install", "employee")
 GRANT = {"corpId": "tenant", "expireIn": 7200, "accessToken": "synthetic-delegated"}
@@ -52,7 +52,15 @@ def test_reject_unverified_grant_before_profile(changes):
 
 def test_sanitizes_transport_failure():
     with patch("requests.post", side_effect=requests.Timeout("private URL and token")):
-        with pytest.raises(AuthorizationRejected) as error:
+        with pytest.raises(AuthorizationUnavailable) as error:
             redeem_code(ACTOR, "app", "fixture", "code")
     assert "private" not in str(error.value)
     assert error.value.__context__ is None
+
+
+@pytest.mark.parametrize("status,expected", [(403, AuthorizationRejected), (429, AuthorizationUnavailable),
+                                              (502, AuthorizationUnavailable), (200, AuthorizationUnavailable)])
+def test_exchange_distinguishes_provider_failure_and_denial(status, expected):
+    with patch("requests.post", return_value=Mock(status_code=status, json=lambda: [])):
+        with pytest.raises(expected):
+            redeem_code(ACTOR, "app", "fixture", "code")

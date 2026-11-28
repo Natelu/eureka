@@ -31,6 +31,10 @@ class AuthorizationRejected(PermissionError):
     """A grant or identity could not be verified."""
 
 
+class AuthorizationUnavailable(Exception):
+    """The identity provider failed to return a usable response."""
+
+
 @dataclass(frozen=True)
 class VerifiedGrant:
     principal: Principal
@@ -41,13 +45,18 @@ class VerifiedGrant:
 def _object_request(method, url, **kwargs):
     try:
         response = method(url, timeout=(3, 8), allow_redirects=False, **kwargs)
+        if response.status_code == 429 or response.status_code >= 500:
+            raise AuthorizationUnavailable("DingTalk identity service unavailable")
         if response.status_code == 200:
             result = response.json()
             if isinstance(result, dict):
                 return result
+            raise AuthorizationUnavailable("DingTalk identity response invalid")
     except (ValueError, requests.RequestException):
         pass
-    raise AuthorizationRejected("DingTalk identity request failed")
+    else:
+        raise AuthorizationRejected("DingTalk identity request failed")
+    raise AuthorizationUnavailable("DingTalk identity service unavailable")
 
 
 def _required_string(data, key):

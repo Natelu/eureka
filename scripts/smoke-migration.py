@@ -15,19 +15,26 @@ while [ ! -e /test/done ]; do sleep 1; done
 SMOKE = """
 import base64
 import os
+import socket
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+from threading import Thread
 from unittest.mock import Mock, patch
-from uuid import uuid4
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 import psycopg
+import uvicorn
 from alembic import command
 from alembic.config import Config
+from fastapi import FastAPI
 
 from eureka.agent.planner import ChatPlanner, FUNCTION
 from eureka.apps.grant_runtime import main as grant_runtime
+from eureka.apps.oauth_callback import CALLBACK_PATH, OAuthSettings, oauth_router
 from eureka.apps.register_installation import main as register_installation
-from eureka.identity.authorization import Principal, complete_authorization, issue_next_authorization, revoke
+from eureka.identity.authorization import Principal, issue_next_authorization, revoke
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
@@ -70,7 +77,8 @@ os.environ["EUREKA_DATABASE_RUNTIME_ROLE"] = "eureka_smoke_runtime"
 grant_runtime()
 grant_runtime()
 
-with psycopg.connect(dsn, user="eureka_smoke_runtime", autocommit=True) as conn:
+runtime_dsn = "postgresql://eureka_smoke_runtime@127.0.0.1/postgres"
+with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     try:
         conn.execute("UPDATE installations SET active=false")
     except psycopg.errors.InsufficientPrivilege:
@@ -87,13 +95,48 @@ with psycopg.connect(dsn, user="eureka_smoke_runtime", autocommit=True) as conn:
     task_id = accept_callback(conn, binding, BOT_TOPIC, event, authorization_enabled=True)
     assert task_id == accept_callback(conn, binding, BOT_TOPIC, event, authorization_enabled=True)
     cipher = CredentialCipher(base64.b64encode(os.urandom(32)).decode())
-    redirect = "https://synthetic.invalid/callback"
+    redirect = "https://synthetic.invalid" + CALLBACK_PATH
     assert issue_next_authorization(conn, actor.tenant, actor.installation, redirect, cipher.seal_state)
     state = cipher.read_pending_state(conn, actor, task_id, redirect)
-    ref = uuid4()
-    expiry = datetime.now(timezone.utc) + timedelta(minutes=5)
-    assert task_id == complete_authorization(conn, actor, state, redirect, ref, expiry,
-                                             sealed_token=cipher.seal(actor, ref, "synthetic-token"))
+    app = FastAPI()
+    app.include_router(oauth_router(OAuthSettings(binding, redirect, "synthetic-app", "fixture", runtime_dsn, cipher)))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        endpoint = f"http://127.0.0.1:{listener.getsockname()[1]}" + CALLBACK_PATH
+        server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="warning"))
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                time.sleep(0.05)
+            assert server.started
+            url = endpoint + "?" + urlencode({"state": state, "authCode": "fixture-code"})
+            with patch("requests.post", return_value=Mock(status_code=429)):
+                try:
+                    urlopen(url, timeout=5).close()
+                except HTTPError as failure:
+                    with failure:
+                        assert failure.code == 503 and failure.headers["cache-control"] == "no-store"
+                else:
+                    raise AssertionError("Provider throttling did not return HTTP 503")
+            assert conn.execute("SELECT count(*) FROM personal_grants").fetchone() == (0,)
+            def ok(body):
+                return Mock(status_code=200, json=lambda: body)
+            url = endpoint + "?" + urlencode({"state": state, "authCode": "fresh-fixture-code"})
+            with patch("requests.post", side_effect=(
+                ok({"corpId": actor.tenant, "expireIn": 300, "accessToken": "synthetic-token"}),
+                ok({"accessToken": "synthetic-app-token"}),
+                ok({"errcode": 0, "result": {"userid": actor.actor, "contact_type": 0}}),
+            )), patch("requests.get", return_value=ok({"unionId": "synthetic-union"})):
+                with urlopen(url, timeout=5) as completed:
+                    assert completed.status == 200 and completed.headers["cache-control"] == "no-store"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+    print("OAuth callback HTTP: throttling, no partial grant, and bound grant success passed")
     assert conn.execute("SELECT status FROM tasks").fetchone() == ("SUCCEEDED",)
     assert cipher.read_active(conn, actor) == "synthetic-token"
     event["msgId"] = "test-profile"
