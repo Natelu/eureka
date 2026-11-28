@@ -6,7 +6,7 @@ from eureka.tasks.calendar_confirmation import TEMPLATE, take_confirmation_messa
 
 
 def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False,
-                calendar_confirmation_cipher=None):
+                calendar_confirmation_cipher=None, calendar_pilot_actor=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -20,9 +20,10 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             SELECT o.task_id, o.template FROM reply_outbox o
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
-              AND (%s OR o.template<>%s)
+              AND (o.template<>%s OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
-        """, (*scope, calendar_confirmation_cipher is not None, TEMPLATE)).fetchone()
+        """, (*scope, TEMPLATE, calendar_confirmation_cipher is not None,
+              calendar_pilot_actor, calendar_pilot_actor)).fetchone()
         if row is None:
             return False
         key = (*scope, *row)

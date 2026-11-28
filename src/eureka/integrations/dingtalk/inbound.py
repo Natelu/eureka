@@ -63,6 +63,8 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         if kind != "private":
             return None
         actor, conversation = data.get("senderStaffId"), data.get("conversationId")
+        if calendar_pilot_actor and actor != calendar_pilot_actor:
+            return None
         if not all(isinstance(value, str) and value.strip() for value in (actor, conversation)):
             raise ValueError("missing calendar confirmation identity")
         return accept_calendar_confirmation(

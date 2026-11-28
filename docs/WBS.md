@@ -295,3 +295,8 @@ Mock 与真实验证区分：
 - Worker 按原请求人解析个人委托主日历，生成待确认提议和私聊提醒。提议阶段只读取主日历，不写钉钉日程。候选函数已覆盖，运行配置仍未启用该入口，C13 保持 UNVERIFIED。
 - 提交 `4ea75b1` 共 221 项本地测试通过，`eureka-dev` 隔离 Job `eureka-v2-db-smoke-2a7e2b93820d` 验证了迁移升降级、合成回调重放、模拟主日历绑定、确认和模拟创建回查。现有 API 冒烟通过。本次只运行临时库 Job。
 - E-004/E-011 联调前核查。网页登录授权文档的 scope 只列 `openid` 与 `openid corpid`，同意页内容取决于应用已配置权限。现有候选本人资料邀请额外拼接 `Contact.User.Read`，合成回调不能证明钉钉接受该值。后续按明确的网页登录契约复核，日历权限独立看安装配置和个人同意证据。[网页登录授权契约](https://dingtalk.apifox.cn/doc-3538581)
+
+### E-004/E-011 日程试点运行配置
+
+- 复核钉钉的两份官方资料。登录凭证说明列出两种身份 scope，开发者百科的浏览器委托流程明确支持经过申请的个人权限项拼接，并指出 `openid corpid` 对组织字段回传的作用。保留现有本人资料邀请参数和回调组织、员工校验。实际接受范围、同意页面和日历委托继续以隔离安装实测为准。[登录凭证说明](https://dingtalk.apifox.cn/doc-3538581) · [浏览器委托流程](https://open-dingtalk.github.io/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/) · [换码响应](https://dingtalk.apifox.cn/api-9093497)
+- Helm 新增默认关闭的 `calendarPilot.enabled`。试点需启用 OAuth、bot、worker，并由专用 Secret 提供一个获准员工和独立载荷加密密钥。Bot 校验提议与确认，Worker 经 Gateway 只领取该员工的日程任务。222 项本地测试与 Helm lint 通过。真实 V2 安装未启用，C13 保持 UNVERIFIED。

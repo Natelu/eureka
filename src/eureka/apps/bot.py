@@ -7,6 +7,7 @@ import psycopg
 from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
 from dingtalk_stream.handlers import CallbackHandler
 
+from eureka.apps.calendar_pilot import CalendarPilot
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
@@ -16,19 +17,22 @@ logger = logging.getLogger(__name__)
 
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
-                 model_cipher=None):
+                 model_cipher=None, calendar_pilot=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
         self.authorization_enabled = authorization_enabled
         self.profile_enabled = profile_enabled
         self.model_cipher = model_cipher
+        self.calendar_pilot = calendar_pilot
 
     def persist(self, topic, data):
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
             return accept_callback(connection, self.binding, topic, data,
                                    authorization_enabled=self.authorization_enabled,
-                                   profile_enabled=self.profile_enabled, model_cipher=self.model_cipher)
+                                   profile_enabled=self.profile_enabled, model_cipher=self.model_cipher,
+                                   calendar_confirmation_cipher=self.calendar_pilot.cipher if self.calendar_pilot else None,
+                                   calendar_pilot_actor=self.calendar_pilot.actor if self.calendar_pilot else None)
 
     async def process(self, callback):
         try:
@@ -74,7 +78,7 @@ def main():
     handler = InboxHandler(binding, database_url,
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
-                           model_cipher=model_cipher)
+                           model_cipher=model_cipher, calendar_pilot=CalendarPilot.from_env())
     client.register_callback_handler(BOT_TOPIC, handler)
     client.start_forever()
 

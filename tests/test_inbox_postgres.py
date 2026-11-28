@@ -1524,7 +1524,9 @@ def test_pilot_proposal_only_creates_private_confirmation_with_current_grant(con
             source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "fixture-token",
                                        lambda: True, credential_ref)
             resolve = Mock(return_value=source)
-            assert process_calendar_write(conn, "T", "I", cipher, resolve) == task
+            assert process_calendar_write(conn, "T", "I", cipher, resolve, pilot_actor="B") is None
+            resolve.assert_not_called()
+            assert process_calendar_write(conn, "T", "I", cipher, resolve, pilot_actor="A") == task
             if scenario == "valid":
                 resolve.assert_called_once_with(actor, None)
                 assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (

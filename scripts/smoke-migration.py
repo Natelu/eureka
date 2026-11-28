@@ -32,6 +32,8 @@ from alembic.config import Config
 from fastapi import FastAPI
 
 from eureka.agent.planner import ChatPlanner, FUNCTION
+from eureka.apps.bot import InboxHandler
+from eureka.apps.calendar_pilot import CalendarPilot
 from eureka.apps.grant_runtime import main as grant_runtime
 from eureka.apps.oauth_callback import CALLBACK_PATH, OAuthSettings, oauth_router
 from eureka.apps.register_installation import main as register_installation
@@ -39,7 +41,6 @@ from eureka.identity.authorization import Principal, issue_next_authorization, r
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
-from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
@@ -51,6 +52,7 @@ from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
 from eureka.tasks.write_operations import discard_expired_write_plans
+from eureka.tools.gateway import run_calendar_pilot
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -109,7 +111,8 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     assert issue_next_authorization(conn, actor.tenant, actor.installation, redirect, cipher.seal_state)
     state = cipher.read_pending_state(conn, actor, task_id, redirect)
     app = FastAPI()
-    app.include_router(oauth_router(OAuthSettings(binding, redirect, "synthetic-app", "fixture", runtime_dsn, cipher)))
+    oauth = OAuthSettings(binding, redirect, "synthetic-app", "fixture", runtime_dsn, cipher)
+    app.include_router(oauth_router(oauth))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         endpoint = f"http://127.0.0.1:{listener.getsockname()[1]}" + CALLBACK_PATH
@@ -181,14 +184,13 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
     proposal = dict(event, msgId="test-write-confirmation", text={"content":
         "/propose-calendar 2026-11-28T09:00:00+08:00 2026-11-28T10:00:00+08:00 Asia/Shanghai Synthetic event"})
-    write_task = accept_callback(conn, binding, BOT_TOPIC, proposal, calendar_confirmation_cipher=cipher,
-                                 calendar_pilot_actor=actor.actor)
+    calendar_cipher = CredentialCipher(base64.b64encode(os.urandom(32)).decode())
+    pilot = CalendarPilot(actor.actor, calendar_cipher)
+    handler = InboxHandler(binding, runtime_dsn, authorization_enabled=True, calendar_pilot=pilot)
+    assert handler.persist(BOT_TOPIC, dict(proposal, senderStaffId="employee-b")) is None
+    write_task = handler.persist(BOT_TOPIC, proposal)
     assert write_task is not None
-    assert accept_callback(conn, binding, BOT_TOPIC, proposal, calendar_confirmation_cipher=cipher,
-                           calendar_pilot_actor=actor.actor) == write_task
-    def resolve_proposal(subject, recovered):
-        assert subject == actor and recovered is None
-        return resolve_own_calendar(conn, subject, cipher, "fixture-app", "fixture-secret", admitted=True)
+    assert handler.persist(BOT_TOPIC, proposal) == write_task
     start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
     with patch("requests.post", side_effect=(
         Mock(status_code=200, json=lambda: {"accessToken": "fixture-app-token"}),
@@ -197,7 +199,7 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         Mock(status_code=200, json=lambda: {"unionId": "fixture-user"}),
         Mock(status_code=200, json=lambda: {"response": {"calendars": [{"id": "fixture-calendar", "type": "primary"}]}}),
     )):
-        assert process_calendar_write(conn, *actor.scope[:2], cipher, resolve_proposal) == write_task
+        assert run_calendar_pilot(conn, oauth, pilot) == write_task
     assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
     source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "synthetic-token", lambda: True)
     assert source.calendar_user_id == "fixture-user" and source.primary_calendar_id == "fixture-calendar"
@@ -210,7 +212,8 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         Mock(status_code=200, json=lambda: {"accessToken": "fixture-app-token"}),
         Mock(status_code=200, json=lambda: {"processQueryKey": "fixture-preview-receipt"}),
     )) as post:
-        while deliver_one(conn, *actor.scope[:2], sender, calendar_confirmation_cipher=cipher):
+        while deliver_one(conn, *actor.scope[:2], sender, calendar_confirmation_cipher=calendar_cipher,
+                          calendar_pilot_actor=pilot.actor):
             pass
     assert post.call_count == 2
     assert post.call_args.args[0].endswith("/v1.0/robot/oToMessages/batchSend")
@@ -221,8 +224,8 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_confirmation_messages").fetchone() == (0,)
     confirmation, = [line for line in preview.splitlines() if line.startswith("/confirm-calendar ")]
     approval = dict(event, msgId="fixture-approval", text={"content": confirmation})
-    assert accept_callback(conn, binding, BOT_TOPIC, approval, calendar_confirmation_cipher=cipher) == write_task
-    assert accept_callback(conn, binding, BOT_TOPIC, approval, calendar_confirmation_cipher=cipher) is None
+    assert handler.persist(BOT_TOPIC, approval) == write_task
+    assert handler.persist(BOT_TOPIC, approval) is None
     print("Private calendar confirmation used the outbox and consumed the matching input once")
     with conn.transaction():
         original = claim(conn, *actor.scope[:2], command=COMMAND)
@@ -237,9 +240,9 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         return source
     with patch("requests.post", return_value=Mock(status_code=200, json=lambda: {"id": fixture_id})) as post, \
             patch("requests.get", side_effect=(Mock(status_code=503), Mock(status_code=200, json=lambda: details))) as get:
-        assert process_calendar_write(conn, *actor.scope[:2], cipher, resolve) == write_task
+        assert process_calendar_write(conn, *actor.scope[:2], calendar_cipher, resolve) == write_task
         conn.execute("UPDATE jobs SET available_at=clock_timestamp() WHERE task_id=%s", (write_task,))
-        assert process_calendar_write(conn, *actor.scope[:2], cipher, resolve) == write_task
+        assert process_calendar_write(conn, *actor.scope[:2], calendar_cipher, resolve) == write_task
         post.assert_called_once()
         assert get.call_count == 2
     print("Calendar worker recovered the plan and retried readback without submitting a second write")
@@ -271,7 +274,7 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     with conn.transaction():
         lease = claim(conn, *actor.scope[:2], command=COMMAND)
         assert lease.task_id == expired_task
-        prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher)
+        prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, calendar_cipher)
     conn.execute("UPDATE write_operations SET expires_at=clock_timestamp() WHERE task_id=%s", (expired_task,))
     discard_expired_write_plans(conn, *actor.scope[:2])
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (expired_task,)).fetchone() == ("EXPIRED",)
@@ -281,7 +284,7 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)
     assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_confirmation_messages").fetchone() == (0,)
     with patch.object(sender, "send_calendar_confirmation") as send:
-        assert deliver_one(conn, *actor.scope[:2], sender, calendar_confirmation_cipher=cipher)
+        assert deliver_one(conn, *actor.scope[:2], sender, calendar_confirmation_cipher=calendar_cipher)
         send.assert_not_called()
     print("Expired calendar proposal closed and its private payload was purged before delivery")
     revoke(conn, actor)

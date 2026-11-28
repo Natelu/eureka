@@ -1,6 +1,9 @@
 {{- if and .Values.model.askEnabled (not (and .Values.oauth.enabled .Values.oauth.selfProfile)) }}
 {{- fail "model.askEnabled requires oauth.enabled and oauth.selfProfile" }}
 {{- end }}
+{{- if and .Values.calendarPilot.enabled (not (and .Values.oauth.enabled .Values.runtime.bot .Values.runtime.worker)) }}
+{{- fail "calendarPilot.enabled requires oauth.enabled, runtime.bot and runtime.worker" }}
+{{- end }}
 {{- range $component := list "bot" "worker" }}
 {{- if index $.Values.runtime $component }}
 ---
@@ -68,6 +71,18 @@ spec:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
             {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if $.Values.calendarPilot.enabled }}
+            - name: EUREKA_CALENDAR_PILOT_ENABLED
+              value: "1"
+            {{- $secret := required "calendarPilot.secretName is required" $.Values.calendarPilot.secretName }}
+            {{- range $key := list "EUREKA_CALENDAR_PILOT_ACTOR" "EUREKA_CALENDAR_PILOT_KEY" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: {{ $key }}
             {{- end }}
             {{- end }}
           resources:

@@ -30,3 +30,8 @@ model:
   askEnabled: false
   questionSecretName: ""
   providerSecretName: ""
+calendarPilot:
+  # Enable only after verifying delegated calendar access and approving a test employee and calendar.
+  enabled: false
+  # Dedicated Secret holds the employee ID and an independent 256-bit encryption key.
+  secretName: ""

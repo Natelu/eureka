@@ -2,7 +2,9 @@
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.calendar_write import calendar_write_plan, submit_calendar_write, verify_calendar_write
+from eureka.integrations.dingtalk.calendar_write import (
+    _request_body, calendar_write_plan, submit_calendar_write, verify_calendar_write,
+)
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND, parse_calendar_request
 from eureka.tasks.leases import _require_owner, claim
@@ -56,12 +58,12 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source):
                 _park(conn, lease, "FAILED")
 
 
-def process_calendar_write(conn, tenant, installation, cipher, resolve_source):
+def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *, pilot_actor=None):
     """Prepare a private proposal or resume a confirmed job with a verified calendar binding."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("calendar worker requires its own transactions")
     with conn.transaction():
-        lease = claim(conn, tenant, installation, command=COMMAND, seconds=60)
+        lease = claim(conn, tenant, installation, command=COMMAND, seconds=60, actor=pilot_actor)
         if lease is None:
             return None
         recovered = load_write_plan(conn, lease, cipher)
@@ -94,7 +96,11 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source):
         return lease.task_id
     operation_id, plan = recovered
     source = resolve_source(principal, plan)
-    if source is None:
+    try:
+        if source is None or source.principal != principal:
+            raise ValueError("missing authorized calendar binding")
+        _request_body(source, plan)
+    except ValueError:
         with conn.transaction():
             _park(conn, lease, "UNKNOWN" if status == "VERIFYING" else "FAILED")
         return lease.task_id

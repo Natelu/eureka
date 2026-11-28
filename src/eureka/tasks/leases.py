@@ -33,7 +33,7 @@ def _check_duration(seconds):
         raise ValueError("lease duration outside supported range")
 
 
-def claim(conn, tenant, installation, *, command, seconds=30):
+def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
     """Lease one queued or expired job within the caller's transaction."""
     _check_duration(seconds)
     if not _lock_active_installation(conn, tenant, installation):
@@ -44,11 +44,12 @@ def claim(conn, tenant, installation, *, command, seconds=30):
         JOIN tasks t USING (tenant_id, installation_id, task_id)
         JOIN event_inbox e USING (tenant_id, installation_id, event_key)
         WHERE j.tenant_id=%s AND j.installation_id=%s AND e.command=%s
+          AND (%s::text IS NULL OR e.actor_ref=%s)
           AND e.conversation_kind IN ('private', 'group') AND j.available_at<=clock_timestamp()
           AND (t.status='QUEUED' AND j.lease_token IS NULL
                OR t.status='RUNNING' AND j.lease_until<=clock_timestamp())
         ORDER BY j.available_at, j.task_id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
-    """, (tenant, installation, command)).fetchone()
+    """, (tenant, installation, command, actor, actor)).fetchone()
     if row is None:
         return None
     task_id, actor, conversation, kind = row
