@@ -20,6 +20,7 @@ oauth:
   secretName: ""
 migration:
   enabled: false
+  registerInstallation: false
   # Existing database-owner Secret with DATABASE_URL for the dedicated V2 database.
   secretName: ""
 model:

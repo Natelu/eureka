@@ -3,7 +3,11 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
+  {{- if .Values.migration.registerInstallation }}
+  generateName: {{ .Release.Name }}-register-
+  {{- else }}
   name: {{ .Release.Name }}-migrate-{{ .Values.image.digest | trimPrefix "sha256:" | trunc 12 }}
+  {{- end }}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 180
@@ -25,13 +29,27 @@ spec:
           {{- if .Values.image.preloadedNode }}
           imagePullPolicy: Never
           {{- end }}
+          {{- if .Values.migration.registerInstallation }}
+          command: ["/app/.venv/bin/python", "-m", "eureka.apps.register_installation"]
+          {{- else }}
           command: ["/app/.venv/bin/alembic", "upgrade", "head"]
+          {{- end }}
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ $secret | quote }}
                   key: DATABASE_URL
+            {{- if .Values.migration.registerInstallation }}
+            {{- $binding := required "installationSecretName is required for registration" .Values.installationSecretName }}
+            {{- range $key := list "DINGTALK_TENANT_ID" "DINGTALK_INSTALLATION_ID" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $binding | quote }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

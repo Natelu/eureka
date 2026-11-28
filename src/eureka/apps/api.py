@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from eureka.apps.oauth_callback import OAuthSettings, oauth_router
+from eureka.identity.installations import is_active_installation
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 oauth_settings = OAuthSettings.from_env()
@@ -22,6 +23,9 @@ def ready():
         try:
             with psycopg.connect(oauth_settings.dsn, connect_timeout=3,
                                  options="-c statement_timeout=3000") as conn:
+                binding = oauth_settings.binding
+                if not is_active_installation(conn, binding.tenant_id, binding.installation_id):
+                    return JSONResponse({"status": "unavailable"}, status_code=503)
                 conn.execute("SELECT sealed_token FROM eureka_secrets.delegated_tokens LIMIT 0")
         except psycopg.Error:
             return JSONResponse({"status": "unavailable"}, status_code=503)

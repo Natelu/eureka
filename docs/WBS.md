@@ -193,3 +193,8 @@ Mock 与真实验证区分：
 
 - 开发平台只读核对现有 Eureka 应用。应用已发布，版本列表有 3 条 `RELEASE`，机器人配置为 `STREAM`、`ONLINE`。应用身份与项目环境文件及现有 office-stream 引用一致。应用权限目录确认 `Contact.User.Read`、`Document.WorkspaceDocument.Read`、`Wiki.Workspace.Search`、`Wiki.Node.Read`、`Calendar.Event.Read` 已开通。按「历史消息」「最近会话」查询各 0 条，尚无证据证明此应用的个人委托历史接口权限。[脱敏证据](evidence/E-001/current-app-2026-11-28.md)
 - 既有 Stream 日志抽样有心跳活动，未出现可与客户端测试对应的回调标记。V2 仍未启动独立 Stream。现有应用的权限目录与版本证据不能验证任一员工委托、OAuth 回调登记或实际历史覆盖，E-001 保持 BLOCKED，C01/C02/C04/C07–C09/C11/C17 保持 UNVERIFIED。
+
+### E-002/E-003 显式注册 V2 安装
+
+- IN_PROGRESS。新库迁移后由显式 Job 注册批准的租户和安装。Job 只读取独立数据库管理员连接和安装身份，重复运行不会创建重复记录，已停用行不能被重启或注册覆盖。Stream 和 worker 启动检查当前安装。OAuth 启用时 Service readiness 也检查该安装及凭证表。API-only 模式保持健康端点。
+- `uv run --locked --group runtime-poc --group integration pytest -q` 实测 141 项通过，新增 8 项覆盖注册并发、重复注册、禁用拒绝、绑定错误和运行时检查。注册 Job 通过测试集群 server-side dry-run。既有业务库无需迁移或注册。提交通过 `git log -1 -- src/eureka/apps/register_installation.py` 定位。C01、C02、C04 的真实验证仍待独立安装与授权。

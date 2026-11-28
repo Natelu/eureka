@@ -31,6 +31,8 @@ uv run --locked --group integration pytest -q
 
 运行时启用前，设置 MIGRATION_SECRET_NAME 为拥有专用 V2 数据库迁移权限的 Secret，并沿用部署的 context、namespace、镜像和预载节点变量。scripts/migrate.sh 默认渲染 Job，APPLY=1 时创建 Job 并等待成功。Job 每个镜像 digest 执行一次，由专用迁移权限运行，正常发布保持 migration.enabled=false。数据库迁移按向前兼容方式执行。回滚 Helm 应用不等同于降级数据库。
 
+迁移成功后，设置 INSTALLATION_SECRET_NAME 为运行时 `installationSecretName` 使用的同一 Secret。运行 `scripts/migrate.sh --register-installation` 检查 Job，再用 `APPLY=1` 注册安装。注册 Job 从迁移 Secret 取数据库连接，只从安装 Secret 取租户与安装 ID。重复执行时已启用记录可复用，已停用记录保持停用并返回错误。注册成功后再启动 bot、worker 或 OAuth 回调。运行时数据库连接须指向同一专用 V2 数据库。
+
 在预载节点上可运行独立迁移 smoke。使用 `python3 scripts/smoke-migration.py --image <V2 镜像及 digest> --node <已预载节点>` 渲染 Job，检查后通过批准的 context 和 namespace 创建。Job 在 Pod 内启动仅监听环回的 PostgreSQL，使用临时卷和合成数据。查看 Job 的 Complete 状态与 check 容器日志。这项测试无需业务数据库、钉钉凭证或外部回调。
 
 测试模型路径使用私聊 `/ask <合成问题>`。开关 model.askEnabled 默认关闭，且依赖已准入的 OAuth 本人资料能力。启用前确认模型提供方、模型名称及数据处理范围。model.questionSecretName 提供单独的 EUREKA_MODEL_QUESTION_KEY，model.providerSecretName 提供 MODEL_CHAT_COMPLETIONS_URL、MODEL_NAME 和 MODEL_API_KEY。提供方凭证只注入 worker。该路径目前用于验证本人通讯录工具选择。

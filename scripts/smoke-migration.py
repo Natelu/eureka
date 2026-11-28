@@ -25,7 +25,9 @@ from alembic import command
 from alembic.config import Config
 
 from eureka.agent.planner import ChatPlanner, FUNCTION
+from eureka.apps.register_installation import main as register_installation
 from eureka.identity.authorization import Principal, complete_authorization, issue_next_authorization, revoke
+from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
@@ -52,10 +54,15 @@ command.downgrade(config, "0007_grant_secrets")
 command.upgrade(config, "head")
 print("Migration upgrade, downgrade and re-upgrade passed on the isolated database")
 
+binding = StreamBinding("test-org", "test-install", "test-bot")
+actor = Principal(binding.tenant_id, binding.installation_id, "employee-a")
+os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"] = actor.scope[:2]
 with psycopg.connect(dsn, autocommit=True) as conn:
-    binding = StreamBinding("test-org", "test-install", "test-bot")
-    actor = Principal(binding.tenant_id, binding.installation_id, "employee-a")
-    conn.execute("INSERT INTO installations VALUES (%s,%s,true)", actor.scope[:2])
+    assert not is_active_installation(conn, *actor.scope[:2])
+    register_installation()
+    register_installation()
+    assert is_active_installation(conn, *actor.scope[:2])
+    print("Explicit installation registration and rerun passed on the isolated database")
     event = {
         "senderCorpId": binding.tenant_id, "chatbotCorpId": binding.tenant_id,
         "robotCode": binding.robot_code, "conversationType": "1", "senderId": "test-sender",

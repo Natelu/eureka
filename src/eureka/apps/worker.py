@@ -9,6 +9,7 @@ import psycopg
 from eureka.agent.planner import ChatPlanner
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import issue_next_authorization
+from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.oauth import send_invitation
 from eureka.integrations.dingtalk.reply import RobotReplies
@@ -32,6 +33,9 @@ def main():
     while True:
         try:
             with psycopg.connect(database, connect_timeout=5) as conn:
+                with conn.transaction():
+                    if not is_active_installation(conn, tenant, installation):
+                        raise SystemExit("Worker installation is unregistered or inactive")
                 next_cleanup = 0.0
                 while True:
                     if time.monotonic() >= next_cleanup:

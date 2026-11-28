@@ -58,6 +58,85 @@ def test_concurrent_replay(conn, database):
     assert counts(conn) == (1, 1, 1)
 
 
+def test_concurrent_installation_registration_has_one_active_binding(conn, database):
+    from eureka.identity.installations import register_installation
+
+    barrier = Barrier(2)
+
+    def register():
+        with psycopg.connect(database) as session:
+            barrier.wait(timeout=5)
+            register_installation(session, "new-tenant", "new-install")
+
+    with ThreadPoolExecutor(2) as pool:
+        for job in [pool.submit(register) for _ in range(2)]:
+            job.result(timeout=10)
+    rows = conn.execute("""
+        SELECT active FROM installations WHERE tenant_id=%s AND installation_id=%s
+    """, ("new-tenant", "new-install")).fetchall()
+    assert rows == [(True,)]
+
+
+@pytest.mark.parametrize("tenant,installation", [("", "new"), ("T", " off"), ("T", "new\0")])
+def test_installation_registration_rejects_invalid_binding(conn, tenant, installation):
+    from eureka.identity.installations import register_installation
+
+    with pytest.raises(ValueError):
+        register_installation(conn, tenant, installation)
+    assert conn.execute("SELECT count(*) FROM installations").fetchone() == (2,)
+
+
+def test_registration_entry_point_and_oauth_readiness_share_the_same_binding(conn, database, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from eureka.apps import api, register_installation
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+
+    binding = StreamBinding("T", "new", "test-robot")
+    monkeypatch.setattr(api, "oauth_settings", SimpleNamespace(dsn=database, binding=binding))
+    monkeypatch.setenv("DATABASE_URL", database)
+    monkeypatch.setenv("DINGTALK_TENANT_ID", binding.tenant_id)
+    monkeypatch.setenv("DINGTALK_INSTALLATION_ID", binding.installation_id)
+    with TestClient(api.app) as client:
+        assert client.get("/health/ready").status_code == 503
+        register_installation.main()
+        register_installation.main()
+        assert capsys.readouterr().out.splitlines() == ["Installation is active"] * 2
+        assert client.get("/health/ready").json() == {"status": "ready"}
+        conn.execute("UPDATE installations SET active=false WHERE installation_id='new'")
+        with pytest.raises(SystemExit, match="^Installation is inactive$"):
+            register_installation.main()
+        assert client.get("/health/ready").status_code == 503
+    assert conn.execute("SELECT active FROM installations WHERE installation_id='new'").fetchall() == [(False,)]
+
+
+@pytest.mark.parametrize("installation", ["unregistered", "off"])
+def test_runtime_refuses_unregistered_or_inactive_installation(conn, database, monkeypatch, installation):
+    from unittest.mock import Mock
+
+    from eureka.apps import bot, worker
+
+    monkeypatch.setenv("DATABASE_URL", database)
+    monkeypatch.setenv("DINGTALK_TENANT_ID", "T")
+    monkeypatch.setenv("DINGTALK_INSTALLATION_ID", installation)
+    monkeypatch.setenv("DINGTALK_ROBOT_CODE", "fixture")
+    monkeypatch.setenv("DINGTALK_CLIENT_ID", "fixture")
+    monkeypatch.setenv("DINGTALK_CLIENT_SECRET", "fixture")
+    monkeypatch.setenv("EUREKA_OAUTH_ENABLED", "0")
+    stream = Mock()
+    process = Mock()
+    monkeypatch.setattr(bot, "DingTalkStreamClient", stream)
+    monkeypatch.setattr(worker, "process_help", process)
+    with pytest.raises(SystemExit, match="Stream installation is unregistered or inactive"):
+        bot.main()
+    with pytest.raises(SystemExit, match="Worker installation is unregistered or inactive"):
+        worker.main()
+    stream.assert_not_called()
+    process.assert_not_called()
+
+
 def test_rollback_on_job_failure(conn):
     conn.execute("ALTER TABLE jobs ADD CONSTRAINT reject_jobs CHECK (false)")
     try:
@@ -431,8 +510,9 @@ def test_oauth_readiness_requires_migrated_database(conn, database, monkeypatch)
     from types import SimpleNamespace
 
     from eureka.apps import api
+    from eureka.integrations.dingtalk.inbound import StreamBinding
 
-    monkeypatch.setattr(api, "oauth_settings", SimpleNamespace(dsn=database))
+    monkeypatch.setattr(api, "oauth_settings", SimpleNamespace(dsn=database, binding=StreamBinding("T", "I", "bot")))
     assert api.ready() == {"status": "ready"}
     conn.execute("ALTER TABLE eureka_secrets.delegated_tokens RENAME TO unavailable")
     try:

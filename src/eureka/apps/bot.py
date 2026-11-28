@@ -7,6 +7,7 @@ import psycopg
 from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
 from dingtalk_stream.handlers import CallbackHandler
 
+from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 
@@ -52,6 +53,13 @@ def main():
     logging.basicConfig(level=logging.INFO)
     binding = StreamBinding(os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"],
                             os.environ["DINGTALK_ROBOT_CODE"])
+    database_url = os.environ["DATABASE_URL"]
+    try:
+        with psycopg.connect(database_url, connect_timeout=5) as conn:
+            if not is_active_installation(conn, binding.tenant_id, binding.installation_id):
+                raise SystemExit("Stream installation is unregistered or inactive")
+    except psycopg.Error:
+        raise SystemExit("Stream database unavailable") from None
     logger = logging.getLogger("eureka.stream")
     logger.propagate = False
     handler = logging.StreamHandler()
@@ -63,7 +71,7 @@ def main():
     )
     model_cipher = (CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"])
                     if os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None)
-    handler = InboxHandler(binding, os.environ["DATABASE_URL"],
+    handler = InboxHandler(binding, database_url,
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
                            model_cipher=model_cipher)
