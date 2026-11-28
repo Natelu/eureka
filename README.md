@@ -21,7 +21,11 @@ uv run --locked --group integration pytest -q
 
 设置 KUBE_CONTEXT、NAMESPACE、IMAGE_REPOSITORY 和 IMAGE_DIGEST。scripts/deploy.sh 默认渲染清单，APPLY=1 时执行 Helm 发布与 rollout。随后运行 scripts/smoke-test.sh，通过 Kubernetes Service 验证存活和就绪端点。
 
-私有仓库认证不可用时，可用 PRELOADED_IMAGE_NODE 验证已有本地镜像的测试节点。由节点管理员将已构建镜像导入 containerd 的 k8s.io 命名空间，并让 CRI 按部署引用解析本地内容。Docker 归档导入后的 digest 由 containerd 实测获取，可能不同于仓库 digest。该模式限定调度到预载节点。常规调度使用仓库 digest 和集群的只读拉取授权。
+通过私有仓库发布时，将 IMAGE_PULL_SECRET_NAME 指向发布命名空间内已有的只读仓库 Secret，IMAGE_DIGEST 使用仓库返回值。部署脚本和迁移脚本会给 Pod 配置 `imagePullSecrets`。也可用 Chart 的 `image.pullSecretName` 配置部署。
+
+私有仓库认证不可用时，可用 PRELOADED_IMAGE_NODE 验证已有本地镜像的测试节点。由节点管理员将已构建镜像导入 containerd 的 k8s.io 命名空间，并让 CRI 按部署引用解析本地内容。Docker 归档导入后的 digest 由 containerd 实测获取，可能不同于仓库 digest。预载配置启用时，Pod 调度至该节点并使用 `imagePullPolicy: Never`。
+
+回滚前用 `helm --kube-context "$KUBE_CONTEXT" -n "$NAMESPACE" history eureka-v2` 确认健康 revision 和对应镜像仍可用。执行 `helm --kube-context "$KUBE_CONTEXT" -n "$NAMESPACE" rollback eureka-v2 <revision> --wait --timeout 3m`，再用 `kubectl rollout status` 和 `scripts/smoke-test.sh` 核对就绪及 Service 探针。
 
 为独立 V2 安装启用 bot、worker 或 OAuth 时，用 DEPLOY_VALUES 传入仅含 Secret 名称及开关的 values 文件。installationSecretName 绑定应用与运行时数据库。oauth.secretName 单独提供 DINGTALK_OAUTH_REDIRECT_URI 和 EUREKA_CREDENTIAL_KEY。live 探针验证进程。启用 OAuth 后，ready 探针还验证迁移后的凭证表可访问。
 

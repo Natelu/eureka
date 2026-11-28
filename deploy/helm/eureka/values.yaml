@@ -2,6 +2,8 @@
 image:
   repository: ""
   digest: ""
+  # Existing read-only registry Secret in the release namespace.
+  pullSecretName: ""
   # Only for diagnostics on a node where this exact local digest was preloaded.
   preloadedNode: ""
 

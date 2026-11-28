@@ -23,9 +23,8 @@ spec:
         app.kubernetes.io/component: {{ $component }}
     spec:
       automountServiceAccountToken: false
-      {{- with $.Values.image.preloadedNode }}
-      nodeSelector:
-        kubernetes.io/hostname: {{ . | quote }}
+      {{- with include "eureka.imagePlacement" $ }}
+      {{- . | nindent 6 }}
       {{- end }}
       securityContext:
         runAsNonRoot: true

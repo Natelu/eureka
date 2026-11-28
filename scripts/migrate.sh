@@ -9,6 +9,9 @@ set -- eureka-v2 deploy/helm/eureka --namespace "$NAMESPACE" --show-only templat
 if [ -n "${PRELOADED_IMAGE_NODE:-}" ]; then
   set -- "$@" --set-string "image.preloadedNode=$PRELOADED_IMAGE_NODE"
 fi
+if [ -n "${IMAGE_PULL_SECRET_NAME:-}" ]; then
+  set -- "$@" --set-string "image.pullSecretName=$IMAGE_PULL_SECRET_NAME"
+fi
 manifest=$(helm template "$@")
 printf 'Context=%s namespace=%s migration image=%s@%s\n' "$KUBE_CONTEXT" "$NAMESPACE" "$IMAGE_REPOSITORY" "$IMAGE_DIGEST"
 printf '%s\n' "$manifest"

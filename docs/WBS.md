@@ -182,3 +182,14 @@ Mock 与真实验证区分：
 - IN_PROGRESS。`/ask` 领取任务后，在解密问句和模型派发之前复核该任务原员工的委托凭证。不可用时直接进入权限失败状态，清理问句密文。模型请求期间发生撤权时，后续钉钉调用仍由 Tool Gateway 再次拒绝。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 130 项通过，新增派发前撤销、凭证过期、模型请求期间撤销三项 PostgreSQL 回归。外部调用使用合成 HTTP 结果。此轮没有数据库变更，模型数据治理与真实撤销传播仍待验证。提交使用 `git log -1 -- src/eureka/tasks/profile_check.py` 定位。
 - 从 2cbdc40 构建的 linux/amd64 镜像通过 eureka-dev 的独立 Job eureka-v2-db-smoke-cf763650bab8。CRI digest sha256:cf763650bab8fcccf76898fbd3d60e96bf9c670dfb3f625dbb45c9c108b867bd。检查容器确认撤销后模型与钉钉调用次数均为零、问句密文清理，前序 smoke 全部通过。现有 V2 API 两个 Service 探针通过。本次无需回滚应用。
+
+### E-002 镜像拉取配置和 API 回滚演练
+
+- 在已批准的 eureka-dev 对独立 API 实际验证 Helm revision 3 → 4 → 5 → 6。回滚到 revision 3 后 Helm 产生 revision 5，观察到镜像恢复，Service 存活与就绪检查通过。相同候选镜像重新发布后两项检查通过。[环境记录](evidence/E-002/release-2026-11-28.md)
+- API、bot、worker 和迁移 Job 支持引用现有只读仓库 Secret。未提供配置时沿用既有行为，显式节点预载使用本地镜像。`uv run --locked --group runtime-poc --group integration pytest -q` 实测 133 项通过，Helm lint 与四种工作负载的 Kubernetes 服务端预检通过。更新 Chart 后以预载模式发布 revision 7，API 两项探针通过，`office-stream` 仍为 1 个就绪副本。
+- E-002 保持 IN_PROGRESS。仓库推送和节点预载已实测。部署命名空间暂无只读仓库拉取 Secret，真实私库拉取仍待验证。现有配置尚未提供可用于 V2 验证的 TLS 回调目标，专用运行时数据库与模型配置仍待核实。代码用 `git log -1 -- deploy/helm/eureka/templates/_image.tpl` 定位。
+
+### E-001/E-003 钉钉应用现状核验
+
+- 开发平台只读核对现有 Eureka 应用。应用已发布，版本列表有 3 条 `RELEASE`，机器人配置为 `STREAM`、`ONLINE`。应用身份与项目环境文件及现有 office-stream 引用一致。应用权限目录确认 `Contact.User.Read`、`Document.WorkspaceDocument.Read`、`Wiki.Workspace.Search`、`Wiki.Node.Read`、`Calendar.Event.Read` 已开通。按「历史消息」「最近会话」查询各 0 条，尚无证据证明此应用的个人委托历史接口权限。[脱敏证据](evidence/E-001/current-app-2026-11-28.md)
+- 既有 Stream 日志抽样有心跳活动，未出现可与客户端测试对应的回调标记。V2 仍未启动独立 Stream。现有应用的权限目录与版本证据不能验证任一员工委托、OAuth 回调登记或实际历史覆盖，E-001 保持 BLOCKED，C01/C02/C04/C07–C09/C11/C17 保持 UNVERIFIED。
