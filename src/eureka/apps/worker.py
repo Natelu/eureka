@@ -40,7 +40,7 @@ def main():
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
     invite = partial(send_invitation, settings=oauth, sender=sender,
                      profile_enabled=profile_enabled,
-                     calendar_read_enabled=os.getenv("EUREKA_CALENDAR_READ_ENABLED") == "1") if oauth else None
+                     calendar_read_actor=os.getenv("EUREKA_CALENDAR_READ_ACTOR")) if oauth else None
     while True:
         try:
             with psycopg.connect(database, connect_timeout=5) as conn:
