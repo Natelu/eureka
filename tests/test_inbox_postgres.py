@@ -685,6 +685,9 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("parallel_tools", 0, "Transient"),
     ("expired", 0, "InvalidArgument"),
     ("dispatched_before_restart", 0, "InvalidArgument"),
+    ("expired_grant", 0, "CredentialRevoked"),
+    ("revoked_before_dispatch", 0, "CredentialRevoked"),
+    ("revoked_during_dispatch", 0, "CredentialRevoked"),
     ("timeout", 0, "Transient"),
 ])
 def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, outcome, expected_calls, code):
@@ -696,7 +699,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     import requests
 
     from eureka.agent.planner import FUNCTION, ChatPlanner
-    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization, revoke
     from eureka.identity.vault import CredentialCipher
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
     from eureka.tasks.profile_check import process_model_query
@@ -732,6 +735,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     if outcome == "dispatched_before_restart":
         with conn.transaction():
             assert prompt_vault.take_question(conn, principal, task) == question
+    if outcome == "expired_grant":
+        conn.execute("UPDATE personal_grants SET expires_at=clock_timestamp()")
+    if outcome == "revoked_before_dispatch":
+        revoke(conn, principal)
 
     call = {"type": "function", "function": {"name": FUNCTION, "arguments": "{}"}}
     if outcome == "identity_injection":
@@ -745,13 +752,21 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     model_http = Mock(return_value=Mock(status_code=200, json=Mock(return_value={"choices": [candidate]})))
     if outcome == "timeout":
         model_http.side_effect = requests.Timeout("do not disclose fixture key or URL")
+    if outcome == "revoked_during_dispatch":
+        def revoke_during_request(*args, **kwargs):
+            revoke(conn, principal)
+            return model_http.return_value
+
+        model_http.side_effect = revoke_during_request
     office_http = Mock(return_value=Mock(status_code=200, json=Mock(return_value={"unionId": "synthetic"})))
     monkeypatch.setattr("requests.post", model_http)
     monkeypatch.setattr("requests.get", office_http)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-model-token")
     assert process_model_query(conn, "T", "I", vault, planner, prompt_vault) == task
     assert process_model_query(conn, "T", "I", vault, planner, prompt_vault) is None
-    assert model_http.call_count == (0 if outcome in {"expired", "dispatched_before_restart"} else 1)
+    assert model_http.call_count == (0 if outcome in {
+        "expired", "dispatched_before_restart", "expired_grant", "revoked_before_dispatch",
+    } else 1)
     assert office_http.call_count == expected_calls
     if model_http.call_count:
         provider_request = model_http.call_args.kwargs

@@ -55,8 +55,12 @@ def _read(conn, lease, cipher, planner, question_cipher):
     if planner is not None:
         with conn.transaction():
             actor = profile_subject(conn, lease)
+            principal = Principal(lease.tenant, lease.installation, actor)
             try:
-                principal = Principal(lease.tenant, lease.installation, actor)
+                cipher.active_credential(conn, principal)
+            except PermissionError:
+                return ReadResult(ProfileCheck("CredentialRevoked"))
+            try:
                 question = question_cipher.take_question(conn, principal, lease.task_id)
             except PermissionError:
                 return ReadResult(ProfileCheck("InvalidArgument"))

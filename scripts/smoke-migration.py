@@ -111,9 +111,21 @@ with psycopg.connect(dsn, autocommit=True) as conn:
         pass
     else:
         raise AssertionError("Revoked credential remained readable")
+    event["msgId"] = "test-revoked-model-profile"
+    denied_task = accept_callback(conn, binding, BOT_TOPIC, event, authorization_enabled=True,
+                                  profile_enabled=True, model_cipher=prompt_cipher)
+    with patch("requests.post") as model_request, patch("requests.get") as directory_request:
+        assert process_model_query(conn, *actor.scope[:2], cipher, planner, prompt_cipher) == denied_task
+        model_request.assert_not_called()
+        directory_request.assert_not_called()
+    assert conn.execute("SELECT result_code FROM self_profile_checks WHERE task_id=%s", (denied_task,)).fetchone() == (
+        "CredentialRevoked",
+    )
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
 print("Synthetic Stream replay, authorization, and credential revocation passed")
 print("Self-profile gateway and private outbox passed with simulated DingTalk HTTP")
 print("Model tool selection passed with separate simulated model and DingTalk responses")
+print("Revoked grant blocked model and DingTalk calls before dispatch")
 
 with psycopg.connect(dsn, autocommit=True) as conn:
     event["msgId"] = "test-help"
