@@ -249,3 +249,4 @@ Mock 与真实验证区分：
 
 - 迁移 0015 增加固定私聊结果模板。匹配读回、账本 VERIFIED、任务 SUCCEEDED、释放 Job 和写入私聊 Outbox 在同一事务提交。投递前复核已完成任务、已核验操作与原请求人。回复不携带日程标题、时间或参与人详情。
 - 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 共 192 项通过，覆盖 Outbox 写入失败回滚、重试读回、重复投递、群聊及未核验账本拦截。C13 的真实钉钉创建与结果收件待验。Goal 的 RESUME_REQUIRED 保持。
+- 镜像提交 894b53a 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-05f77b6efe87。独立运行账号在临时库用模拟 HTTP 读回后原子完成任务并写入一条私聊 Outbox。现有 API 探针通过，业务库未迁移，实际钉钉消息未发送。
