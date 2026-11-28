@@ -13,7 +13,7 @@
 | E-007 | D6–7 | M1、E-001 | 人员/群检索、实体消歧、QuerySpec | 重名、时间和可见范围明确；未授权拒绝 | IN_PROGRESS |
 | E-008 | D6–9 | M1、E-001 | 消息与文档检索 Adapter，分页和覆盖 | 真实个人可见范围准确；无匹配与无权限区别；真实来源 | IN_PROGRESS |
 | E-009 | D8–10 | E-007、008 | 排序、群聊/文档总结、上下文引用、多轮追问 | 标注样本测试、引用校验、群隐私；M2 通过 | IN_PROGRESS |
-| E-010 | D11–12 | M2 | 日程查询及人员/时区解析，忙闲按准入 | 真实日程查询、无忙闲权限不作假 | TODO |
+| E-010 | D11–12 | M2 | 日程查询及人员/时区解析，忙闲按准入 | 真实日程查询、无忙闲权限不作假 | IN_PROGRESS |
 | E-011 | D11–14 | E-005、010 | 任务持久状态、确认、幂等账本、回查、故障恢复；日程创建 | 确认绑定、重复点击、响应丢失、Pod 重启测试；UNKNOWN 不盲重试 | TODO |
 | E-012 | D13–15 | E-011、待办准入 | 待办查询/创建，未读重点按需（不阻塞） | 结果真实回查，无重复副作用；M3 范围核对 | TODO |
 | E-013 | D3–20 | 贯穿 | 安全、权限、数据最小化、日志脱敏、模型治理 | 每阶段负向测试；无未解决高危问题；撤销与跨用户测试通过 | IN_PROGRESS |
@@ -219,3 +219,8 @@ Mock 与真实验证区分：
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 170 项通过。覆盖真实临时 PostgreSQL 中授权原子性和故障后的状态，钉钉响应为合成。C04 保持 UNVERIFIED，专用安装及外部 HTTPS 回调待验证，无数据库结构变更。
 - 提交 df2aff6 镜像以 CRI digest sha256:193a9a9c95a45edda492e47e872ef784580a356b939ceee916467dad8fca9c49 通过 eureka-dev 独立 Job eureka-v2-db-smoke-193a9a9c95a4。以容器内环回 HTTP 请求真实 ASGI 路由，并使用独立数据库运行登录。合成钉钉限流返回 503 且未写入授权，随后的合成成功响应写入已绑定员工的凭证。测试集群未列出 IngressClass，公网 HTTPS 仍待通过实际反代环境验证。
 - 同一镜像发布为 V2 API Helm revision 10。rollout、存活及就绪探针通过，office-stream 仍为 1 个就绪副本。API 发布模式仍只启用健康端点，可回滚到 revision 9，无迁移操作。
+
+### E-010 本人主日历视图候选
+
+- 按官方日程视图契约实现 `eventsview` 候选适配器。按服务端已验证的本人日历身份构造请求，每页与发布结果前复查授权。保留全天日期，带偏移的时间统一转换为 UTC。拒绝跨员工、跨安装及不可信时间数据，分页中断与真实空结果分别表示。[钉钉查询日程视图](https://s.apifox.cn/apidoc/docs-site/467052/api-141374914)
+- `uv run --locked --group runtime-poc --group integration pytest -q` 实测 180 项通过，含 10 项新增合成用例。现有应用的 `Calendar.Event.Read` 已在目录核实，日历身份映射、个人委托和真实响应待验。M2 与 C11 验收要求保持，业务入口及忙闲尚未启用。代码提交以 `git log -1 -- src/eureka/integrations/dingtalk/calendar.py` 定位。

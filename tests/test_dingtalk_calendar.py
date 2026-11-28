@@ -1,0 +1,78 @@
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from unittest.mock import Mock
+
+import pytest
+
+from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+from eureka.workplace.query import DateRange
+
+ACTOR = Principal("tenant", "installation", "employee")
+START = datetime(2026, 11, 28, tzinfo=timezone.utc)
+DATES = DateRange(START, START + timedelta(days=2), "Asia/Shanghai")
+SOURCE = OwnCalendarSource(ACTOR, "calendar-user", "main-calendar", "fixture-token", lambda: True)
+
+
+def response(events, *, cursor=None, code=200):
+    return Mock(status_code=code, json=lambda: {"events": events, "nextToken": cursor})
+
+
+def event(start, end, *, all_day=False, ref="event"):
+    field = "date" if all_day else "dateTime"
+    return {"id": ref, "summary": "synthetic title", "isAllDay": all_day,
+            "start": {field: start}, "end": {field: end}, "description": "omitted"}
+
+
+def test_own_calendar_paginates_timed_and_all_day_events(monkeypatch):
+    timed = event("2026-11-28T11:00:00+08:00", "2026-11-28T12:00:00+08:00")
+    day = event("2026-11-28", "2026-11-29", all_day=True, ref="all-day")
+    http = Mock(side_effect=[response([timed], cursor="server-token"), response([timed, day])])
+    monkeypatch.setattr("requests.get", http)
+    result = SOURCE.list_events(ACTOR, DATES)
+    assert result.status == "ok"
+    first, second = result.events
+    assert first.start == START + timedelta(hours=3)
+    assert (second.start, second.end) == (date(2026, 11, 28), date(2026, 11, 29))
+    assert "synthetic title" not in repr(result) and "fixture-token" not in repr(SOURCE)
+    initial, followup = http.call_args_list
+    assert initial.args == ("https://api.dingtalk.com/v1.0/calendar/users/calendar-user/calendars/main-calendar/eventsview",)
+    assert initial.kwargs["params"]["timeMin"] == START.isoformat()
+    assert initial.kwargs["params"]["timeMax"] == DATES.end_utc.isoformat()
+    assert initial.kwargs["allow_redirects"] is False
+    assert followup.kwargs["params"] == initial.kwargs["params"] | {"nextToken": "server-token"}
+
+
+@pytest.mark.parametrize("actor", [replace(ACTOR, actor="other"), replace(ACTOR, installation="other")])
+def test_other_actor_does_not_call_provider(monkeypatch, actor):
+    http = Mock()
+    monkeypatch.setattr("requests.get", http)
+    assert SOURCE.list_events(actor, DATES).status == "denied"
+    http.assert_not_called()
+
+
+@pytest.mark.parametrize("page, status", [
+    (response([]), "no_match"),
+    (response(None), "unavailable"),
+    (response([], code=429), "unavailable"),
+    (response([], code=403), "denied"),
+    (response([event("2026-11-28T11:00:00", "2026-11-28T12:00:00")]), "unavailable"),
+])
+def test_empty_denied_and_unverifiable_results_remain_distinct(monkeypatch, page, status):
+    monkeypatch.setattr("requests.get", Mock(return_value=page))
+    result = SOURCE.list_events(ACTOR, DATES)
+    assert result.status == status and not result.events
+
+
+def test_repeated_cursor_is_partial(monkeypatch):
+    monkeypatch.setattr("requests.get", Mock(return_value=response([], cursor="repeat")))
+    assert SOURCE.list_events(ACTOR, DATES).status == "partial"
+
+
+def test_revoked_during_request_discards_page(monkeypatch):
+    check = Mock(side_effect=[True, False])
+    http = Mock(return_value=response([event("2026-11-28", "2026-11-29", all_day=True)], cursor="next"))
+    monkeypatch.setattr("requests.get", http)
+    result = replace(SOURCE, grant_is_current=check).list_events(ACTOR, DATES)
+    assert result.status == "denied" and not result.events
+    http.assert_called_once()

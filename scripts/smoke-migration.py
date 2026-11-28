@@ -37,6 +37,7 @@ from eureka.apps.register_installation import main as register_installation
 from eureka.identity.authorization import Principal, issue_next_authorization, revoke
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
+from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
@@ -232,6 +233,17 @@ class Groups:
 resolution = resolve_entities(Groups(), actor, query)
 assert resolution.status == "resolved" and [item.ref for item in resolution.candidates] == ["visible"]
 print("Calendar timezone and authorized entity resolution passed")
+
+calendar = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "fixture-token", lambda: True)
+scheduled = {"id": "fixture-event", "summary": "Synthetic event", "isAllDay": False,
+             "start": {"dateTime": "2026-03-08T10:00:00-04:00"},
+             "end": {"dateTime": "2026-03-08T11:00:00-04:00"}}
+with patch("requests.get", return_value=Mock(status_code=200, json=lambda: {"events": [scheduled]})) as http:
+    result = calendar.list_events(actor, query.dates)
+    assert result.status == "ok" and result.events[0].start.hour == 14
+    assert calendar.list_events(Principal(actor.tenant, actor.installation, "employee-b"), query.dates).status == "denied"
+    http.assert_called_once()
+print("Own calendar UTC conversion and actor fencing passed with simulated HTTP")
 
 scope = SearchScope(actor.tenant, actor.installation, "document", "synthetic-workspace")
 request = SearchRequest(scope, keyword="synthetic")
