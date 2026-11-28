@@ -97,8 +97,8 @@ def test_runtime_database_secret_is_independent_of_installation_secret():
     assert rendered.count('name: "fixture-install"') == 15
 
 
-@pytest.mark.parametrize("kind", ["calendar", "todo"])
-def test_write_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot(kind):
+@pytest.mark.parametrize("kind", ["calendar", "todo", "document"])
+def test_office_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot(kind):
     render = [
         "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
         "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
@@ -121,3 +121,5 @@ def test_write_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot(kind):
         assert 'name: "fixture-pilot"' in workload
         assert f"key: EUREKA_{kind.upper()}_PILOT_KEY" in workload
         assert f"key: EUREKA_{kind.upper()}_PILOT_ACTOR" in workload
+        if kind == "document":
+            assert "key: EUREKA_DOCUMENT_PILOT_WORKSPACE" in workload

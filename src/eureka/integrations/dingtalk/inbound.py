@@ -8,6 +8,7 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, PROPOSE_COMMAND
+from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, VERB as FIND_DOCUMENT
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.todo_confirmation import (
     CONFIRM_COMMAND as CONFIRM_TODO, PROPOSE_COMMAND as PROPOSE_TODO, accept_todo_confirmation,
@@ -26,7 +27,7 @@ class StreamBinding:
 def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
                     calendar_confirmation_cipher=None, calendar_pilot_actor=None,
-                    todo_confirmation_cipher=None, todo_pilot_actor=None) -> UUID | None:
+                    todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -56,6 +57,14 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if not isinstance(content, str):
         raise ValueError("unhandled command")
     command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
+    if document_pilot is not None and command.startswith(FIND_DOCUMENT + " "):
+        actor = data.get("senderStaffId")
+        if kind != "private" or actor != document_pilot.actor:
+            return None
+        return receive(connection, InboundEvent(
+            binding.tenant_id, binding.installation_id, data.get("msgId"),
+            actor, data.get("conversationId"), kind, DOCUMENT_COMMAND,
+        ), document_query=command.removeprefix(FIND_DOCUMENT + " "), cipher=document_pilot.cipher)
     if todo_confirmation_cipher is not None and command.startswith((PROPOSE_TODO + " ", CONFIRM_TODO + " ")):
         actor, conversation = data.get("senderStaffId"), data.get("conversationId")
         if kind != "private" or not todo_pilot_actor or actor != todo_pilot_actor:

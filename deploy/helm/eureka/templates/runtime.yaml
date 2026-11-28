@@ -1,7 +1,7 @@
 {{- if and .Values.model.askEnabled (not (and .Values.oauth.enabled .Values.oauth.selfProfile)) }}
 {{- fail "model.askEnabled requires oauth.enabled and oauth.selfProfile" }}
 {{- end }}
-{{- range $kind := list "calendar" "todo" }}
+{{- range $kind := list "calendar" "todo" "document" }}
 {{- $pilot := index $.Values (printf "%sPilot" $kind) }}
 {{- if and $pilot.enabled (not (and $.Values.oauth.enabled $.Values.runtime.bot $.Values.runtime.worker)) }}
 {{- fail (printf "%sPilot.enabled requires oauth.enabled, runtime.bot and runtime.worker" $kind) }}
@@ -76,14 +76,18 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- range $kind := list "calendar" "todo" }}
+            {{- range $kind := list "calendar" "todo" "document" }}
             {{- $pilot := index $.Values (printf "%sPilot" $kind) }}
             {{- if $pilot.enabled }}
             {{- $prefix := printf "EUREKA_%s_PILOT" (upper $kind) }}
             - name: {{ $prefix }}_ENABLED
               value: "1"
             {{- $secret := required (printf "%sPilot.secretName is required" $kind) $pilot.secretName }}
-            {{- range $suffix := list "ACTOR" "KEY" }}
+            {{- $suffixes := list "ACTOR" "KEY" }}
+            {{- if eq $kind "document" }}
+            {{- $suffixes = append $suffixes "WORKSPACE" }}
+            {{- end }}
+            {{- range $suffix := $suffixes }}
             {{- $key := printf "%s_%s" $prefix $suffix }}
             - name: {{ $key }}
               valueFrom:

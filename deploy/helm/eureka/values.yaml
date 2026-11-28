@@ -39,3 +39,7 @@ todoPilot:
   # Enable only after verifying the personal todo grant and approving test resources.
   enabled: false
   secretName: ""
+documentPilot:
+  # Enable only after verifying delegated access to the configured test knowledge base.
+  enabled: false
+  secretName: ""

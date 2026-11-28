@@ -1982,3 +1982,70 @@ def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(con
         assert result.status == "partial"
         assert [item.resource_ref for item in result.items] == [f"fixture-{i}" for i in range(4)]
         assert get.call_count == 5
+
+
+@pytest.mark.parametrize("scenario", ["ok", "revoked", "different_workspace", "wrong_destination", "no_grant"])
+def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, database, monkeypatch, scenario):
+    from base64 import b64encode
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from eureka.apps.bot import InboxHandler
+    from eureka.apps.document_pilot import DocumentPilot
+    from eureka.identity.authorization import revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.document_jobs import process_document_search
+    from eureka.workplace.retrieval import Evidence, SearchResult, SearchScope
+
+    actor, _, _ = _stage_write(conn)
+    oauth_cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    pilot = DocumentPilot("A", "fixture-workspace", CredentialCipher(b64encode(b"P" * 32).decode()))
+    binding = StreamBinding("T", "I", "bot")
+    oauth = SimpleNamespace(binding=binding, cipher=oauth_cipher)
+    handler = InboxHandler(binding, database, authorization_enabled=True, document_pilot=pilot)
+    callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                    senderId="sender", chatbotUserId="bot-user", senderStaffId="A", msgId="doc-query",
+                    conversationId="private", msgtype="text", text={"content": "/find-doc synthetic keyword"})
+    assert handler.persist(BOT_TOPIC, dict(callback, senderStaffId="B")) is None
+    assert handler.persist(BOT_TOPIC, dict(callback, conversationType="2", isInAtList=True)) is None
+    task = handler.persist(BOT_TOPIC, callback)
+    assert handler.persist(BOT_TOPIC, callback) == task
+    row = conn.execute("SELECT reply,ciphertext FROM eureka_secrets.document_payloads").fetchone()
+    assert row[0] is False and b"synthetic keyword" not in row[1]
+    if scenario == "no_grant":
+        revoke(conn, actor)
+    item = Evidence(SearchScope("T", "I", "document", pilot.workspace), "node-a", title="Synthetic document")
+    query = Mock(return_value=SearchResult("partial", (item,)))
+    monkeypatch.setattr("eureka.tasks.document_jobs.search_document_pilot", query)
+    assert process_document_search(conn, oauth, pilot) == task
+    if scenario == "no_grant":
+        query.assert_not_called()
+    else:
+        query.assert_called_once_with(conn, oauth, actor, "synthetic keyword", admitted=True,
+                                      pilot_actor="A", workspace="fixture-workspace")
+    row = conn.execute("SELECT reply,ciphertext FROM eureka_secrets.document_payloads").fetchone()
+    assert row[0] is True and b"Synthetic document" not in row[1]
+    if scenario == "revoked":
+        revoke(conn, actor)
+    if scenario == "different_workspace":
+        pilot = replace(pilot, workspace="other")
+    if scenario == "wrong_destination":
+        conn.execute("UPDATE reply_outbox SET destination_ref='B'")
+        pilot = replace(pilot, actor="B")  # Persisted actor still must match the task.
+    sender = Mock()
+    sender.send_document_reply.return_value = ("ACCEPTED", "fixture-receipt")
+    assert not deliver_one(conn, "T", "I", sender)
+    assert deliver_one(conn, "T", "I", sender, document_pilot=pilot)
+    assert not deliver_one(conn, "T", "I", sender, document_pilot=pilot)
+    if scenario in ("ok", "no_grant"):
+        sender.send_document_reply.assert_called_once()
+        recipient, message = sender.send_document_reply.call_args.args
+        assert recipient == "A"
+        assert ("Synthetic document" in message) == (scenario == "ok")
+        assert ("部分结果" in message) == (scenario == "ok")
+        assert ("缺少有效的个人授权" in message) == (scenario == "no_grant")
+    else:
+        sender.send_document_reply.assert_not_called()

@@ -21,6 +21,14 @@ class CredentialCipher:
             raise ValueError("expected a 256-bit credential encryption key")
         self._cipher = AESGCM(key)
 
+    def seal_document_payload(self, principal, task_id, text, *, workspace=None):
+        purpose = f"document-reply:{workspace}" if workspace is not None else "document-query"
+        return self._seal(purpose, principal, task_id, text)
+
+    def open_document_payload(self, principal, task_id, ciphertext, *, workspace=None):
+        purpose = f"document-reply:{workspace}" if workspace is not None else "document-query"
+        return self._open(purpose, principal, task_id, ciphertext)
+
     def seal(self, principal: Principal, credential_ref, token: str) -> bytes:
         return self._seal("delegated-token", principal, credential_ref, token)
 

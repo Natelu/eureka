@@ -8,6 +8,7 @@ from psycopg.pq import TransactionStatus
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, validate_todo_subject
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
+from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, validate_document_keyword
 
 
 @dataclass(frozen=True)
@@ -22,7 +23,7 @@ class InboundEvent:
 
 
 def receive(connection: Connection, event: InboundEvent, *, question=None, calendar_request=None, todo_request=None,
-            cipher=None) -> UUID:
+            document_query=None, cipher=None) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
@@ -41,6 +42,12 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
         if event.command != TODO_COMMAND or event.conversation_kind != "private" or cipher is None:
             raise ValueError("unexpected todo request")
         validate_todo_subject(todo_request)
+    if (event.command == DOCUMENT_COMMAND) != (document_query is not None):
+        raise ValueError("unexpected document task payload")
+    if document_query is not None:
+        if event.conversation_kind != "private" or cipher is None:
+            raise ValueError("unexpected document query")
+        validate_document_keyword(document_query)
     fields = (event.tenant_id, event.installation_id, event.event_key,
               event.actor_ref, event.conversation_ref)
     if not all(isinstance(value, str) and value.strip() for value in fields):
@@ -94,5 +101,12 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
             connection.execute("""
                 INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)
+            """, (*installation, task_id, sealed))
+        if document_query is not None:
+            principal = Principal(*installation, event.actor_ref)
+            sealed = cipher.seal_document_payload(principal, task_id, document_query)
+            connection.execute("""
+                INSERT INTO eureka_secrets.document_payloads (tenant_id, installation_id, task_id, reply, ciphertext)
+                VALUES (%s,%s,%s,false,%s)
             """, (*installation, task_id, sealed))
     return task_id

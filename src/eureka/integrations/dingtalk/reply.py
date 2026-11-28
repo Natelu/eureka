@@ -59,6 +59,9 @@ class RobotReplies:
     def send_todo_confirmation(self, employee, message):
         return self._send_text("private", employee, message)
 
+    def send_document_reply(self, employee, message):
+        return self._send_text("private", employee, message)
+
     def send_calendar_confirmation(self, employee, message):
         return self._send_text("private", employee, message)
 

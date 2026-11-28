@@ -34,6 +34,7 @@ from fastapi import FastAPI
 
 from eureka.agent.planner import ChatPlanner, FUNCTION
 from eureka.apps.bot import InboxHandler
+from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.grant_runtime import main as grant_runtime
 from eureka.apps.oauth_callback import CALLBACK_PATH, OAuthSettings, oauth_router
@@ -52,6 +53,7 @@ from eureka.integrations.dingtalk.todo import (
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
 from eureka.tasks.delivery import deliver_one, verify_one
+from eureka.tasks.document_jobs import process_document_search
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
@@ -381,6 +383,33 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert deliver_one(conn, *actor.scope[:2], sender)
         send.assert_called_once_with(actor.actor, "todo_unknown_v1")
     print("Personal todo timeout queued one uncertain private outcome")
+    doc_cipher = CredentialCipher(base64.b64encode(os.urandom(32)).decode())
+    doc_pilot = DocumentPilot(actor.actor, "fixture-doc-scope", doc_cipher)
+    doc_handler = InboxHandler(binding, runtime_dsn, authorization_enabled=True, document_pilot=doc_pilot)
+    doc_event = dict(event, msgId="test-doc-search", text={"content": "/find-doc synthetic query"})
+    doc_task = doc_handler.persist(BOT_TOPIC, doc_event)
+    assert doc_task is not None and doc_handler.persist(BOT_TOPIC, doc_event) == doc_task
+    with patch("requests.post", side_effect=(
+        Mock(status_code=200, json=lambda: {"accessToken": "fixture-app-token"}),
+        Mock(status_code=200, json=lambda: {"errcode": 0, "result": {"userid": actor.actor, "contact_type": 0}}),
+    )), patch("requests.get", side_effect=(
+        Mock(status_code=200, json=lambda: {"unionId": "fixture-union"}),
+        Mock(status_code=200, json=lambda: {"hasMore": False, "docs": [{
+            "nodeBO": {"nodeId": "fixture-doc-node", "originName": "Synthetic document"},
+            "workspaceBO": {"workspaceId": doc_pilot.workspace},
+        }]}),
+        Mock(status_code=200, json=lambda: {"node": {
+            "nodeId": "fixture-doc-node", "workspaceId": doc_pilot.workspace, "permissionRole": "READER",
+        }}),
+    )):
+        assert process_document_search(conn, oauth, doc_pilot) == doc_task
+    with patch.object(sender, "send_document_reply",
+                      return_value=("ACCEPTED", "fixture-doc-receipt")) as send:
+        assert deliver_one(conn, *actor.scope[:2], sender, document_pilot=doc_pilot)
+        recipient, preview = send.call_args.args
+        assert recipient == actor.actor and "Synthetic document" in preview
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.document_payloads").fetchone() == (0,)
+    print("Private document query used the delegated gateway and one encrypted outbox reply")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)

@@ -7,6 +7,7 @@ import psycopg
 from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
 from dingtalk_stream.handlers import CallbackHandler
 
+from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
@@ -17,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
-                 model_cipher=None, calendar_pilot=None, todo_pilot=None):
+                 model_cipher=None, calendar_pilot=None, todo_pilot=None, document_pilot=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
@@ -26,6 +27,7 @@ class InboxHandler(CallbackHandler):
         self.model_cipher = model_cipher
         self.calendar_pilot = calendar_pilot
         self.todo_pilot = todo_pilot
+        self.document_pilot = document_pilot
 
     def persist(self, topic, data):
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
@@ -35,7 +37,8 @@ class InboxHandler(CallbackHandler):
                                    calendar_confirmation_cipher=self.calendar_pilot.cipher if self.calendar_pilot else None,
                                    calendar_pilot_actor=self.calendar_pilot.actor if self.calendar_pilot else None,
                                    todo_confirmation_cipher=self.todo_pilot.cipher if self.todo_pilot else None,
-                                   todo_pilot_actor=self.todo_pilot.actor if self.todo_pilot else None)
+                                   todo_pilot_actor=self.todo_pilot.actor if self.todo_pilot else None,
+                                   document_pilot=self.document_pilot)
 
     async def process(self, callback):
         try:
@@ -82,7 +85,7 @@ def main():
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
                            model_cipher=model_cipher, calendar_pilot=WritePilot.from_env("CALENDAR"),
-                           todo_pilot=WritePilot.from_env("TODO"))
+                           todo_pilot=WritePilot.from_env("TODO"), document_pilot=DocumentPilot.from_env())
     client.register_callback_handler(BOT_TOPIC, handler)
     client.start_forever()
 

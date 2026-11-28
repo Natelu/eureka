@@ -3,6 +3,7 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
+from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
 from eureka.tasks.private_confirmation import take_confirmation_message
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 
@@ -16,7 +17,7 @@ OUTCOMES = {
 
 def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
-                todo_confirmation_cipher=None, todo_pilot_actor=None):
+                todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -32,10 +33,11 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
               AND (o.template<>%s OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
               AND (o.template<>%s OR (%s AND o.destination_ref=%s))
+              AND (o.template<>%s OR o.destination_ref=%s)
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
         """, (*scope, CALENDAR_CONFIRMATION, calendar_confirmation_cipher is not None,
               calendar_pilot_actor, calendar_pilot_actor, TODO_CONFIRMATION, todo_confirmation_cipher is not None,
-              todo_pilot_actor)).fetchone()
+              todo_pilot_actor, DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
         if row is None:
             return False
         key = (*scope, *row)
@@ -60,6 +62,15 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             status, receipt = sender.send_help(kind, destination)
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
+        elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:
+            if destination == document_pilot.actor:
+                try:
+                    message = take_document_reply(conn, Principal(tenant, installation, destination),
+                                                  row[0], document_pilot)
+                except PermissionError:
+                    message = None
+                if message is not None:
+                    status, receipt = sender.send_document_reply(destination, message)
         elif active and kind == "private" and template in (CALENDAR_CONFIRMATION, TODO_CONFIRMATION):
             calendar = template == CALENDAR_CONFIRMATION
             cipher = calendar_confirmation_cipher if calendar else todo_confirmation_cipher
