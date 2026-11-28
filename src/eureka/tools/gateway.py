@@ -5,6 +5,7 @@ from uuid import UUID
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, resolve_employee_union_id
@@ -38,6 +39,18 @@ def invoke(conn, lease, tool_id, arguments, *, version, admitted_scopes, cipher)
         except PermissionError:
             return ReadResult(ProfileCheck("CredentialRevoked"))
     return ReadResult(check_self_profile(token), credential_ref)
+
+
+def read_calendar_pilot(conn, oauth, principal, dates, *, pilot_actor):
+    """Read the approved employee's main calendar using their delegated credential."""
+    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
+    if not pilot_actor or principal != expected:
+        return CalendarResult("denied")
+    source = resolve_own_calendar(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
+                                  admitted=True)
+    if source is None:
+        return CalendarResult("unavailable")
+    return source.list_events(principal, dates)
 
 
 def run_calendar_pilot(conn, oauth, pilot):

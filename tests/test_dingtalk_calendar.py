@@ -76,3 +76,25 @@ def test_revoked_during_request_discards_page(monkeypatch):
     result = replace(SOURCE, grant_is_current=check).list_events(ACTOR, DATES)
     assert result.status == "denied" and not result.events
     http.assert_called_once()
+
+
+def test_calendar_read_gateway_admits_only_configured_employee(monkeypatch):
+    from types import SimpleNamespace
+
+    from eureka.tools.gateway import read_calendar_pilot
+
+    oauth = SimpleNamespace(binding=SimpleNamespace(tenant_id=ACTOR.tenant, installation_id=ACTOR.installation),
+                            cipher=object(), client_id="fixture-app", client_secret="fixture-secret")
+    resolve = Mock(return_value=SOURCE)
+    monkeypatch.setattr("eureka.tools.gateway.resolve_own_calendar", resolve)
+    http = Mock(return_value=response([]))
+    monkeypatch.setattr("requests.get", http)
+
+    assert read_calendar_pilot(None, oauth, ACTOR, DATES, pilot_actor=None).status == "denied"
+    assert read_calendar_pilot(None, oauth, ACTOR, DATES, pilot_actor="other").status == "denied"
+    resolve.assert_not_called()
+    http.assert_not_called()
+
+    assert read_calendar_pilot(None, oauth, ACTOR, DATES, pilot_actor=ACTOR.actor).status == "no_match"
+    resolve.assert_called_once_with(None, ACTOR, oauth.cipher, "fixture-app", "fixture-secret", admitted=True)
+    http.assert_called_once()
