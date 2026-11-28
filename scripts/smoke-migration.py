@@ -30,6 +30,7 @@ from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
+from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
 from eureka.workplace.retrieval import Evidence, Page as RetrievalPage, SearchRequest, SearchScope, retrieve
@@ -169,6 +170,21 @@ source.search.side_effect = (RetrievalPage((item,), complete=True),)
 result = retrieve(source, actor, request)
 assert result.status == "denied" and not result.items
 print("Scoped retrieval coverage and grant recheck passed with synthetic data")
+
+source.reset_mock()
+context = assemble_private_context(source, actor, request, conversation="group")
+assert context.action == "private_required" and not source.mock_calls
+source.authorized.side_effect = None
+source.search.side_effect = (RetrievalPage((item,), complete=True),)
+context = assemble_private_context(source, actor, request, conversation="private")
+assert context.retrieval_status == "ok" and context.citations([1])[0].evidence == item
+try:
+    context.citations([2])
+except ValueError:
+    pass
+else:
+    raise AssertionError("Context accepted an unknown citation")
+print("Private context and citation bounds passed with synthetic data")
 """
 
 SECURITY = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,

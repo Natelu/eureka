@@ -7,6 +7,7 @@ from eureka.identity.authorization import Principal
 from eureka.workplace.query import DateRange
 
 Kind = Literal["message", "document"]
+SearchStatus = Literal["ok", "no_match", "denied", "unavailable", "unsupported", "partial"]
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,7 @@ class Page:
 
 @dataclass(frozen=True)
 class SearchResult:
-    status: Literal["ok", "no_match", "denied", "unavailable", "unsupported", "partial"]
+    status: SearchStatus
     items: tuple[Evidence, ...] = field(default=(), repr=False)
 
 
