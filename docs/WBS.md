@@ -366,3 +366,8 @@ Mock 与真实验证区分：
 ### E-003/E-014 Bot 重启后真实钉钉收发
 
 - 在 eureka-dev 对 Helm revision 12 已运行的 V2 Bot 做一次 rollout restart，完成单 Pod 替换。使用本机钉钉在新 Pod 就绪后发送一次只读帮助请求，客户端出现一条回复。新 Bot 日志接受一次，数据库的收件、成功任务及受理回执各增加 1。API 两项探针仍通过。已有 C01 的真实证据补充一次重启恢复，尚未观测重启窗口内发送的事件。C02/C04 及 M3 的业务写入验收仍待验证。[脱敏联调记录](evidence/E-003/client-2026-11-28.md)
+
+### E-004 公网回调补丁预检
+
+- 现有 Eureka 边缘 Pod 通过集群 DNS 连通 V2 API Service，健康探针返回 live。候选补丁仅新增精确回调 location，保留其他现有路由，禁用该路径访问及错误日志，并禁用上游自动重试。
+- Nginx 在独立临时配置中通过语法与上游解析检查。按现有资源版本生成 ConfigMap 补丁，Kubernetes 服务端 dry-run 通过。回读确认实际 ConfigMap 尚未应用补丁。下一步仍需获准变更 default 下的 Eureka 网关，以及在钉钉现有回调列表保留原条目的前提下登记 V2 路径。
