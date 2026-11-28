@@ -583,7 +583,8 @@ def test_oauth_readiness_requires_migrated_database(conn, database, monkeypatch)
 
 
 @pytest.mark.parametrize("invalidated", [None, "revoked", "expired"])
-def test_private_stream_authorization_invitation(conn, invalidated):
+@pytest.mark.parametrize("calendar_read", [False, True])
+def test_private_stream_authorization_invitation(conn, invalidated, calendar_read):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
     from functools import partial
@@ -627,7 +628,7 @@ def test_private_stream_authorization_invitation(conn, invalidated):
         assert not issue_next_authorization(conn, "T", "I", uri, cipher.seal_state)
     sender = Mock()
     sender.send_authorization.return_value = ("ACCEPTED", "synthetic-receipt")
-    invite = partial(send_invitation, settings=settings, sender=sender)
+    invite = partial(send_invitation, settings=settings, sender=sender, calendar_read_enabled=calendar_read)
     assert deliver_one(conn, "T", "I", sender, invite=invite)
     assert not deliver_one(conn, "T", "I", sender, invite=invite)
     sender.send_help.assert_not_called()
@@ -646,7 +647,10 @@ def test_private_stream_authorization_invitation(conn, invalidated):
     assert (parsed.scheme, parsed.hostname, parsed.path) == ("https", "login.dingtalk.com", "/oauth2/auth")
     query = parse_qs(parsed.query)
     assert query["redirect_uri"] == [uri]
-    assert query["scope"] == ["openid corpid"] and query["corpId"] == ["T"]
+    expected_scope = "openid corpid"
+    if calendar_read:
+        expected_scope += " Calendar.Calendar.Read Calendar.Event.Read"
+    assert query["scope"] == [expected_scope] and query["corpId"] == ["T"]
     state, = query["state"]
     assert pending_principal(conn, "T", "I", state, uri) == principal
     sealed, = conn.execute("SELECT sealed_state FROM eureka_secrets.oauth_reply_states").fetchone()

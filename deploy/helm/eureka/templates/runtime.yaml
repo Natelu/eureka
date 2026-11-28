@@ -54,6 +54,10 @@ spec:
               value: "1"
             {{- end }}
             {{- if eq $component "worker" }}
+            {{- if $.Values.oauth.calendarRead }}
+            - name: EUREKA_CALENDAR_READ_ENABLED
+              value: "1"
+            {{- end }}
             {{- include "eureka.oauthSecrets" $ | nindent 12 }}
             {{- end }}
             {{- end }}

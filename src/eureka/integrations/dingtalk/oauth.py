@@ -13,13 +13,18 @@ DIRECTORY = "https://oapi.dingtalk.com/topapi/user/getbyunionid"
 AUTHORIZATION_URL = "https://login.dingtalk.com/oauth2/auth"
 
 
-def send_invitation(conn, principal, task_id, *, settings, sender, profile_enabled=False):
+def send_invitation(conn, principal, task_id, *, settings, sender, profile_enabled=False, calendar_read_enabled=False):
     state = settings.cipher.read_pending_state(conn, principal, task_id, settings.redirect_uri)
+    scopes = ["openid", "corpid"]
+    if profile_enabled:
+        scopes.append(SELF_PROFILE_SCOPE)
+    if calendar_read_enabled:
+        scopes.extend(("Calendar.Calendar.Read", "Calendar.Event.Read"))
     query = urlencode({
         "client_id": settings.client_id,
         "redirect_uri": settings.redirect_uri,
         "response_type": "code",
-        "scope": f"openid corpid {SELF_PROFILE_SCOPE}" if profile_enabled else "openid corpid",
+        "scope": " ".join(scopes),
         "corpId": principal.tenant,
         "prompt": "consent",
         "state": state,

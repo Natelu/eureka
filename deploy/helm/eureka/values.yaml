@@ -18,6 +18,7 @@ oauth:
   enabled: false
   # Enable only after approving Contact.User.Read on the dedicated installation.
   selfProfile: false
+  calendarRead: false
   # This separate existing Secret holds the callback URI and encryption key.
   secretName: ""
 migration:
