@@ -2,14 +2,18 @@
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from psycopg.pq import TransactionStatus
+
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
+from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, resolve_employee_union_id
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck, check_self_profile
 from eureka.integrations.dingtalk.todo import OwnTodoSource
 from eureka.tasks.calendar_jobs import process_calendar_write
 from eureka.tasks.leases import profile_subject
 from eureka.tasks.todo_jobs import process_todo_write
+from eureka.workplace.retrieval import SearchRequest, SearchResult, SearchScope, retrieve
 
 SELF_PROFILE_TOOL = "workplace.people.self_profile"
 
@@ -45,6 +49,34 @@ def run_calendar_pilot(conn, oauth, pilot):
                                     admitted=principal == Principal(tenant, installation, pilot.actor))
 
     return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
+
+
+def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace):
+    """Search a workspace selected by trusted pilot configuration using only the employee's grant."""
+    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
+    if admitted is not True or not pilot_actor or principal != expected:
+        return SearchResult("denied")
+    if (not isinstance(workspace, str) or not workspace.strip() or workspace.strip() != workspace
+            or not isinstance(keyword, str) or not keyword.strip()
+            or not keyword.isprintable() or len(keyword.encode()) > 256):
+        raise ValueError("invalid document pilot scope or keyword")
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("document pilot requires its own transactions")
+    try:
+        ref, token = oauth.cipher.active_credential(conn, principal)
+        operator = resolve_employee_union_id(principal, oauth.client_id, oauth.client_secret, token)
+    except PermissionError:
+        return SearchResult("denied")
+    except AuthorizationUnavailable:
+        return SearchResult("unavailable")
+
+    def current():
+        with conn.transaction():
+            return oauth.cipher.credential_is_current(conn, principal, ref)
+
+    scope = SearchScope(*principal.scope[:2], "document", workspace)
+    source = WorkspaceDocumentSource(principal, scope, operator, token, current)
+    return retrieve(source, principal, SearchRequest(scope, keyword=keyword.strip()), page_budget=1, visibility_budget=4)
 
 
 def run_todo_pilot(conn, oauth, pilot):

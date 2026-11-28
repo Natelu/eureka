@@ -58,10 +58,13 @@ class RetrievalSource(Protocol):
     def visible(self, actor: Principal, item: Evidence) -> bool | None: ...
 
 
-def retrieve(source: RetrievalSource, actor: Principal, request: SearchRequest, *, page_budget=3):
+def retrieve(source: RetrievalSource, actor: Principal, request: SearchRequest, *, page_budget=3,
+             visibility_budget=None):
     """Use server-resolved scope, bound provider paging, and verify before releasing evidence."""
     if type(page_budget) is not int or not 1 <= page_budget <= 10:
         raise ValueError("expected a page budget between 1 and 10")
+    if visibility_budget is not None and (type(visibility_budget) is not int or visibility_budget < 1):
+        raise ValueError("expected a positive visibility budget")
     scope, dates = request.scope, request.dates
     if (not all(isinstance(value, str) and value.strip() for value in actor.scope)
             or (scope.tenant, scope.installation) != actor.scope[:2]):
@@ -110,6 +113,7 @@ def retrieve(source: RetrievalSource, actor: Principal, request: SearchRequest, 
         cursor = page.cursor
 
     visible = []
+    checked = 0
     for item in candidates.values():
         if dates is not None:
             if item.occurred_at is None or item.occurred_at.utcoffset() is None:
@@ -117,7 +121,11 @@ def retrieve(source: RetrievalSource, actor: Principal, request: SearchRequest, 
                 continue
             if not dates.start_utc <= item.occurred_at < dates.end_utc:
                 continue
+        if checked == visibility_budget:
+            complete = False
+            break
         allowed = source.visible(actor, item)
+        checked += 1
         if allowed is True:
             visible.append(item)
         elif allowed is not False:

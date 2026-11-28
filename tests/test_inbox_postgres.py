@@ -1926,3 +1926,59 @@ def test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work(c
     finally:
         conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(clone)))
         conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+@pytest.mark.parametrize("scenario", ["not_admitted", "other_actor", "revoked", "cross_workspace", "bounded"])
+def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(conn, monkeypatch, scenario):
+    from base64 import b64encode
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from eureka.identity.authorization import Principal, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.tools.gateway import search_document_pilot
+
+    actor, _, _ = _stage_write(conn)
+    if scenario == "revoked":
+        revoke(conn, actor)
+    who = Principal("T", "I", "B") if scenario == "other_actor" else actor
+    oauth = SimpleNamespace(binding=StreamBinding("T", "I", "bot"), client_id="synthetic-app",
+                            client_secret="synthetic-secret", cipher=CredentialCipher(b64encode(bytes(32)).decode()))
+    resolve = Mock(return_value="synthetic-union")
+    monkeypatch.setattr("eureka.tools.gateway.resolve_employee_union_id", resolve)
+    found_workspace = "other-workspace" if scenario == "cross_workspace" else "fixture-workspace"
+
+    def provider_get(url, *, params, headers, allow_redirects, timeout):
+        assert headers == {"x-acs-dingtalk-access-token": "fixture-write-token"}
+        assert timeout == (3, 8) and allow_redirects is False
+        if url.endswith("/v1.0/doc/docs"):
+            assert params == {"keyword": "pilot fixture", "maxResults": 20,
+                              "operatorId": "synthetic-union", "workspaceId": "fixture-workspace"}
+            return Mock(status_code=200, json=lambda: {
+                "docs": [{"nodeBO": {"nodeId": f"fixture-{i}", "originName": f"Synthetic document {i}"},
+                          "workspaceBO": {"workspaceId": found_workspace}} for i in range(5)],
+                "hasMore": False,
+            })
+        assert params == {"operatorId": "synthetic-union", "withPermissionRole": "true"}
+        node_id = url.rsplit("/", 1)[-1]
+        return Mock(status_code=200, json=lambda: {
+            "node": {"nodeId": node_id, "workspaceId": "fixture-workspace", "permissionRole": "READER"},
+        })
+
+    get = Mock(side_effect=provider_get)
+    monkeypatch.setattr("requests.get", get)
+    result = search_document_pilot(conn, oauth, who, "pilot fixture", admitted=scenario != "not_admitted",
+                                   pilot_actor="A", workspace="fixture-workspace")
+    if scenario in ("not_admitted", "other_actor", "revoked"):
+        assert result.status == "denied" and result.items == ()
+        resolve.assert_not_called()
+        get.assert_not_called()
+    elif scenario == "cross_workspace":
+        assert result.status == "unavailable" and result.items == ()
+        get.assert_called_once()
+    else:
+        resolve.assert_called_once_with(actor, "synthetic-app", "synthetic-secret", "fixture-write-token")
+        assert result.status == "partial"
+        assert [item.resource_ref for item in result.items] == [f"fixture-{i}" for i in range(4)]
+        assert get.call_count == 5
