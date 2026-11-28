@@ -300,3 +300,4 @@ Mock 与真实验证区分：
 
 - 复核钉钉的两份官方资料。登录凭证说明列出两种身份 scope，开发者百科的浏览器委托流程明确支持经过申请的个人权限项拼接，并指出 `openid corpid` 对组织字段回传的作用。保留现有本人资料邀请参数和回调组织、员工校验。实际接受范围、同意页面和日历委托继续以隔离安装实测为准。[登录凭证说明](https://dingtalk.apifox.cn/doc-3538581) · [浏览器委托流程](https://open-dingtalk.github.io/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/) · [换码响应](https://dingtalk.apifox.cn/api-9093497)
 - Helm 新增默认关闭的 `calendarPilot.enabled`。试点需启用 OAuth、bot、worker，并由专用 Secret 提供一个获准员工和独立载荷加密密钥。Bot 校验提议与确认，Worker 经 Gateway 只领取该员工的日程任务。222 项本地测试与 Helm lint 通过。真实 V2 安装未启用，C13 保持 UNVERIFIED。
+- 提交 `f4fc966` 通过 `eureka-dev` 的 Helm 服务端预检和隔离 Job `eureka-v2-db-smoke-b9bc7f0a7a76`。运行账号经 Stream Handler 和 Gateway 接收一次合成提议、解析模拟个人主日历，并用分开的日程密钥完成确认。模拟写入回查、现有 API 冒烟均通过。集群尚无运行中的 V2 bot/worker，V2 前缀只查到两个数据库 Secret。真实试点仍需独立钉钉安装及 OAuth 回调、试点员工与明确获准的日历资源。
