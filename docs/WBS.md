@@ -275,3 +275,4 @@ Mock 与真实验证区分：
 
 - 按确认计划生成含标题、起止、时区和本人主日历的私聊文案。候选 `/confirm-calendar` 命令从可信 Stream 上下文取得员工和会话，再从短期密文读取原计划并原子消费凭证。原确认口令仅出现在待交付文案中，数据库保存摘要。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 共 210 项通过。默认入口未启用，跨员工、不同会话、群聊、篡改、过期和重放均不创建第二次派发资格。真实文案送达、交互卡片及真实创建 C13 仍待完成，无数据库结构修改。
+- 提交 `5b4c90a` 通过 `eureka-dev` 隔离 Job `eureka-v2-db-smoke-977df7649179`。使用合成 Stream 输入仅消费一次匹配凭证，模拟日程链路完成回查并生成一条私聊 Outbox。现有 API 冒烟通过。真实钉钉投递和写入未执行，C13 保持 UNVERIFIED。
