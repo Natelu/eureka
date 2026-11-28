@@ -46,6 +46,7 @@ from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.integrations.dingtalk.reply import RobotReplies
+from eureka.integrations.dingtalk.todo import OwnTodoSource
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
 from eureka.tasks.delivery import deliver_one, verify_one
@@ -351,6 +352,18 @@ with psycopg.connect(dsn, user="eureka_smoke_runtime", autocommit=True) as conn:
         finish_with_reply(conn, current, template="help_v1")
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (help_task,)).fetchone() == (1,)
 print("Expired lease recovery and stale-worker fencing passed")
+
+todo = OwnTodoSource(actor, "fixture-union", "fixture-user-token", lambda: True)
+todo_body = {"id": "fixture-task", "subject": "Synthetic todo", "creatorId": "fixture-union",
+             "executorIds": ["fixture-union"], "participantIds": [], "done": False}
+with patch("requests.get", return_value=Mock(status_code=200, json=lambda: todo_body)) as get:
+    assert todo.read_back(Principal(*actor.scope[:2], "employee-b"), "fixture-task", "Synthetic todo").status == "denied"
+    get.assert_not_called()
+    assert todo.read_back(actor, "fixture-task", "Synthetic todo").status == "ok"
+    assert get.call_args.args[0].endswith("/v1.0/todo/users/fixture-union/tasks/fixture-task")
+    todo_body["participantIds"] = ["employee-b"]
+    assert todo.read_back(actor, "fixture-task", "Synthetic todo").status == "mismatch"
+print("Candidate personal todo detail checked receipt, owner and caller against simulated HTTP")
 
 query = parse_query({
     "kind": "group", "name": "synthetic team", "timezone": "America/New_York",
