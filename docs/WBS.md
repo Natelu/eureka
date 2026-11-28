@@ -356,3 +356,4 @@ Mock 与真实验证区分：
 - 对现有 Eureka 公网入口进行无参数 HTTPS 请求，8443 端口 TLS 校验通过，V2 回调请求返回 502。现有 Eureka 边缘代理为 default 命名空间的 eureka-edge-nginx，只有一个就绪副本。代理容器直连 eureka-dev 的 V2 API，健康端点返回 live。
 - 边缘 ConfigMap 未配置 V2 精确回调路由。宿主机 Nginx 配置另有语法错误，而实际占用 HTTPS 端口的是边缘 Pod。本次只读检查，未改动两处配置。
 - 对启用 OAuth 和个人资料的 V2 Helm 清单完成 eureka-dev 服务端预检。当前部署保持 revision 12，Bot、Worker 与 API 各一个就绪副本。授权链路待在现有 Eureka 网关添加精确 HTTPS 路由并在对应钉钉应用登记。回调路由不记录查询串，公开请求的无凭证拒绝响应先验收，再于 Eureka 单聊完成实际个人授权。C04 维持 UNVERIFIED。
+- 钉钉开发平台 DWS 只读核查返回唯一 Eureka 应用，应用凭证标识与当前 V2 安装一致。应用详情可读取且显示可编辑，但不返回重定向白名单，开发平台 CLI 无安全配置只读接口。待修改前通过获准方式核对现有登记，避免安全配置命令整组覆盖。未发送配置写入请求。
