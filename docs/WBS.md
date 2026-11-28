@@ -204,3 +204,5 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。新增迁移 0012、`scripts/migrate.sh --grant-runtime` 及独立运行时数据库 Secret 配置。运行角色能锁行和执行已实现的任务，但不能注册、停用或删除安装，不能维护 schema 或读取迁移版本表。承载安装行锁的列被约束为固定值。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 147 项通过。真实本地 PostgreSQL 以独立运行账号贯通合成 Inbox、租约、Outbox 投递和回查；覆盖禁用越权、改列、DDL 和不合格角色。远端钉钉真实授权未启用。代码用 `git log -1 -- src/eureka/apps/grant_runtime.py` 定位。
+- 在 eureka-dev 现有 PostgreSQL 服务新增独立 V2 数据库 `eureka_v2_dev` 和两套登录。临时库 Job `eureka-v2-db-smoke-8b5e49e866cb` 成功，专用库迁移与授权通过。实际运行登录通过连接、行锁和范围检查，拒绝安装状态更新与管理员操作。安装表为空，现有数据库连接未启用 TLS。[数据库验证记录](evidence/E-002/runtime-db-2026-11-28.md)
+- V2 API Helm revision 9 发布及两项健康探针通过。仍为 API-only 发布，现有 office-stream 有 1 个就绪副本。可回滚应用至 revision 8，专用 V2 库无需降级。E-002、E-013 保持 IN_PROGRESS，真实 Stream、个人授权和模型路径尚待联调。
