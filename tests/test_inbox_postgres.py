@@ -1765,3 +1765,96 @@ def test_todo_private_confirmation_is_scoped_to_employee_conversation_and_comman
     assert handler.persist(BOT_TOPIC, confirmation) == task
     assert handler.persist(BOT_TOPIC, confirmation) is None
     assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (task,)).fetchone() == (1,)
+
+
+def _todo_worker_at_fault(database, checkpoint, signals, actor, credential_ref):
+    import signal
+    from base64 import b64encode
+    from unittest.mock import Mock, patch
+
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.todo import OwnTodoSource
+    from eureka.tasks.todo_jobs import process_todo_write
+
+    def provider_post(*args, **kwargs):
+        signals.send("post")
+        if checkpoint == "post":
+            signal.pause()
+        return Mock(status_code=200, json=lambda: {"taskId": "fixture-fault-task"})
+
+    def provider_get(*args, **kwargs):
+        signals.send("get")
+        signal.pause()
+        raise AssertionError("fault worker should have been terminated during readback")
+
+    source = OwnTodoSource(actor, "fixture-user", "fixture-write-token", lambda: True, credential_ref)
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    with psycopg.connect(database, autocommit=True) as session, patch("requests.post", provider_post), \
+            patch("requests.get", provider_get):
+        process_todo_write(session, *actor.scope[:2], cipher, lambda _: source,
+                           admitted=True, pilot_actor=actor.actor)
+
+
+@pytest.mark.parametrize("checkpoint", ["post", "get"])
+def test_killed_todo_worker_never_dispatches_a_second_create(conn, database, checkpoint):
+    import multiprocessing
+    import os
+    import signal
+    from base64 import b64encode
+    from unittest.mock import Mock, patch
+
+    if os.name != "posix":
+        pytest.skip("requires POSIX SIGKILL")
+    from eureka.identity.authorization import Principal
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.todo import COMMAND, OwnTodoSource, personal_todo_plan
+    from eureka.tasks.todo_jobs import process_todo_write
+    from eureka.tasks.write_operations import confirm_write
+
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "fixture-user", "fixture-write-token", lambda: True)
+    plan = personal_todo_plan(source, "synthetic fault case")
+    _, _, offer = _stage_write(conn, plan, command=COMMAND)
+    credential_ref, = conn.execute("SELECT credential_ref FROM personal_grants").fetchone()
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+
+    spawn = multiprocessing.get_context("spawn")
+    reader, writer = spawn.Pipe(duplex=False)
+    worker = spawn.Process(target=_todo_worker_at_fault, args=(database, checkpoint, writer, actor, credential_ref))
+    worker.start()
+    writer.close()
+    try:
+        for operation in (("post",) if checkpoint == "post" else ("post", "get")):
+            assert reader.poll(10), f"worker did not reach {operation}"
+            assert reader.recv() == operation
+        assert conn.execute("SELECT status, readback_attempts FROM write_operations").fetchone() == (
+            ("DISPATCHED", 0) if checkpoint == "post" else ("VERIFYING", 1)
+        )
+    finally:
+        if worker.is_alive():
+            worker.kill()
+        worker.join(timeout=5)
+        reader.close()
+    assert worker.exitcode == -signal.SIGKILL
+
+    # Advance only the fixture lease, so PostgreSQL issues a new lease to the next worker.
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+    fixture = {"id": "fixture-fault-task", "subject": "synthetic fault case", "creatorId": "fixture-user",
+               "executorIds": ["fixture-user"], "participantIds": [], "done": False}
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    source = replace(source, credential_ref=credential_ref)
+    with psycopg.connect(database, autocommit=True) as replacement, patch("requests.post") as post, \
+            patch("requests.get", return_value=Mock(status_code=200, json=lambda: fixture)) as get:
+        task = process_todo_write(replacement, *actor.scope[:2], cipher, lambda _: source,
+                                  admitted=True, pilot_actor=actor.actor)
+        assert task is not None
+        assert process_todo_write(replacement, *actor.scope[:2], cipher, lambda _: source,
+                                  admitted=True, pilot_actor=actor.actor) is None
+        post.assert_not_called()
+        assert get.call_count == int(checkpoint == "get")
+    outcome = ("UNKNOWN", "todo_unknown_v1") if checkpoint == "post" else ("SUCCEEDED", "todo_verified_v1")
+    assert conn.execute("""
+        SELECT t.status,o.template FROM tasks t JOIN reply_outbox o USING (tenant_id,installation_id,task_id)
+        WHERE t.task_id=%s
+    """, (task,)).fetchall() == [outcome]
