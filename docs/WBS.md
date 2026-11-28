@@ -224,3 +224,4 @@ Mock 与真实验证区分：
 
 - 按官方日程视图契约实现 `eventsview` 候选适配器。按服务端已验证的本人日历身份构造请求，每页与发布结果前复查授权。保留全天日期，带偏移的时间统一转换为 UTC。拒绝跨员工、跨安装及不可信时间数据，分页中断与真实空结果分别表示。[钉钉查询日程视图](https://s.apifox.cn/apidoc/docs-site/467052/api-141374914)
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 180 项通过，含 10 项新增合成用例。现有应用的 `Calendar.Event.Read` 已在目录核实，日历身份映射、个人委托和真实响应待验。M2 与 C11 验收要求保持，业务入口及忙闲尚未启用。代码提交以 `git log -1 -- src/eureka/integrations/dingtalk/calendar.py` 定位。
+- 提交 dc7f64f 构建镜像在 eureka-dev 的隔离 Job eureka-v2-db-smoke-82d8605901e5 完成。模拟 HTTP 验证日程时区转换与跨员工拒绝，API 两项 Service 探针通过。候选仅随测试 Job 部署，因此无需回滚现有发布或迁移数据库。
