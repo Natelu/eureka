@@ -217,7 +217,7 @@ with psycopg.connect(dsn, user="eureka_smoke_runtime", autocommit=True) as conn:
     help_task = accept_callback(conn, binding, BOT_TOPIC, event)
     with conn.transaction():
         first = claim(conn, *actor.scope[:2], command="help")
-    conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (help_task,))
     with conn.transaction():
         current = claim(conn, *actor.scope[:2], command="help")
     assert current.task_id == first.task_id == help_task and current.token != first.token
