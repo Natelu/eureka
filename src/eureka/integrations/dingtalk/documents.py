@@ -11,6 +11,7 @@ from eureka.workplace.retrieval import Evidence, Page, SearchRequest, SearchScop
 
 SEARCH_WORKSPACE_DOCS = "/v1.0/doc/docs"
 PAGE_SIZE = 20
+READABLE_NODE_ROLES = frozenset({"OWNER", "MANAGER", "EDITOR", "DOWNLOADER", "READER"})
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,12 @@ class WorkspaceDocumentSource:
         if (not isinstance(node, dict) or node.get("nodeId") != node_id
                 or node.get("workspaceId") != self.scope.container_ref):
             return None
-        return True if node.get("permissionRole") == "READER" else None
+        role = node.get("permissionRole")
+        if role == "NONE":
+            return False
+        if isinstance(role, str) and role in READABLE_NODE_ROLES:
+            return True
+        return None
 
     def search(self, actor: Principal, request: SearchRequest, cursor: str | None) -> Page:
         allowed = self.authorized(actor, request.scope)

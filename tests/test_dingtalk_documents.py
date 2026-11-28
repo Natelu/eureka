@@ -132,6 +132,11 @@ def test_date_filter_is_unsupported_until_timestamp_semantics_are_verified(monke
 
 @pytest.mark.parametrize(("status", "body", "expected"), [
     (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "READER"}}, "ok"),
+    (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "DOWNLOADER"}}, "ok"),
+    (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "EDITOR"}}, "ok"),
+    (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "MANAGER"}}, "ok"),
+    (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "OWNER"}}, "ok"),
+    (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "NONE"}}, "no_match"),
     (200, {"node": {"nodeId": "different", "workspaceId": "workspace-a", "permissionRole": "READER"}}, "partial"),
     (200, {"node": {"nodeId": "doc/a", "workspaceId": "other", "permissionRole": "READER"}}, "partial"),
     (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "undocumented"}}, "partial"),
