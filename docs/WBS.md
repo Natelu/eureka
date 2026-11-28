@@ -158,3 +158,4 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。QuerySpec 严格解析人员/群名和半开日历区间，过滤模型侧身份字段，按时区归一到 UTC。候选查询显式绑定租户、安装、员工。完成分页后复核每条候选可见性，精确同名需用户选择，单个模糊匹配也需确认。分页被截断、游标循环或可见性不明返回 partial。真实空结果、拒绝和不可用分开。
 - uv run --locked --group runtime-poc --group integration pytest -q 实测 91 项通过。新增 17 项用例，覆盖 A/B 隔离、跨安装、模糊和同名、分页覆盖、夏令时及不存在的日期边界。没有数据库迁移。候选适配器与实际资源的 ACL 和调用权限仍待验，C05/C06 保持 UNVERIFIED。[官方接口核验](evidence/E-007/provider-candidates.md)
+- 从 93af081 构建的 linux/amd64 镜像在 eureka-dev 独立 Job eureka-v2-db-smoke-1751c5d31b0e 完成。CRI digest 为 sha256:1751c5d31b0e377b288214fc3573a8ca317f2014bd33c915214825cbb9f48ae4。日志确认容器时区数据可用、跨夏令时区间正确、合成权限筛选只返回可见候选，迁移和前序回归一并通过。未接入实际群和通讯录来源，也未变更现有 API 或机器人发布。
