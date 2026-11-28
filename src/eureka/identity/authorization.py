@@ -8,6 +8,8 @@ from uuid import UUID
 
 from psycopg.pq import TransactionStatus
 
+from eureka.tasks.leases import claim, finish_with_reply
+
 
 @dataclass(frozen=True)
 class Principal:
@@ -193,36 +195,77 @@ def revoke(conn, principal):
     _require_idle(conn)
     with conn.transaction():
         _lock_installation(conn, principal, require_active=False)
-        conn.execute("""
-            WITH revoked AS (
-                DELETE FROM oauth_states WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
-                RETURNING tenant_id, installation_id, task_id
-            )
-            UPDATE tasks t SET status='CANCELLED' FROM revoked r
-            WHERE (t.tenant_id,t.installation_id,t.task_id)=(r.tenant_id,r.installation_id,r.task_id)
-              AND t.status='WAITING_AUTH'
-        """, principal.scope)
-        conn.execute("DELETE FROM personal_grants WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s",
-                     principal.scope)
-        conn.execute("""
-            DELETE FROM eureka_secrets.calendar_requests q USING tasks t, event_inbox e
-            WHERE (q.tenant_id,q.installation_id,q.task_id)=(t.tenant_id,t.installation_id,t.task_id)
-              AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
-              AND q.tenant_id=%s AND q.installation_id=%s AND e.actor_ref=%s
-        """, principal.scope)
-        conn.execute("""
-            DELETE FROM eureka_secrets.todo_requests q USING tasks t, event_inbox e
-            WHERE (q.tenant_id,q.installation_id,q.task_id)=(t.tenant_id,t.installation_id,t.task_id)
-              AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
-              AND q.tenant_id=%s AND q.installation_id=%s AND e.actor_ref=%s
-        """, principal.scope)
-        conn.execute("""
-            DELETE FROM eureka_secrets.document_payloads p USING tasks t, event_inbox e
-            WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
-              AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
-              AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s
-        """, principal.scope)
-        conn.execute("""
-            DELETE FROM eureka_secrets.write_plans p USING write_operations w
-            WHERE p.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
-        """, principal.scope)
+        _revoke_locked(conn, principal)
+
+
+def process_revocation(conn, tenant, installation):
+    """Clear the original requester's grant and queue the acknowledgment atomically."""
+    _require_idle(conn)
+    with conn.transaction():
+        # Take the exclusive installation lock before taking job locks. OAuth
+        # callbacks and credential use already serialize on that installation.
+        pending = conn.execute("""
+            SELECT 1 FROM installations i
+            WHERE i.tenant_id=%s AND i.installation_id=%s AND i.active AND EXISTS (
+                SELECT 1 FROM jobs j
+                JOIN tasks t USING (tenant_id, installation_id, task_id)
+                JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+                WHERE j.tenant_id=i.tenant_id AND j.installation_id=i.installation_id
+                  AND e.command='revoke' AND e.conversation_kind='private'
+            ) FOR UPDATE OF i
+        """, (tenant, installation)).fetchone()
+        if pending is None:
+            return None
+        lease = claim(conn, tenant, installation, command="revoke")
+        if lease is None:
+            return None
+        _revoke_locked(conn, Principal(tenant, installation, lease.actor))
+        finish_with_reply(conn, lease, template="revoked_v1")
+        return lease.task_id
+
+
+def _revoke_locked(conn, principal):
+    conn.execute("""
+        WITH revoked AS (
+            DELETE FROM oauth_states WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
+            RETURNING tenant_id, installation_id, task_id
+        )
+        UPDATE tasks t SET status='CANCELLED' FROM revoked r
+        WHERE (t.tenant_id,t.installation_id,t.task_id)=(r.tenant_id,r.installation_id,r.task_id)
+          AND t.status='WAITING_AUTH'
+    """, principal.scope)
+    conn.execute("""
+        WITH cancelled AS (
+            UPDATE tasks t SET status='CANCELLED' FROM event_inbox e
+            WHERE (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+              AND t.tenant_id=%s AND t.installation_id=%s AND e.actor_ref=%s
+              AND e.command='authorize' AND t.status='QUEUED'
+            RETURNING t.tenant_id, t.installation_id, t.task_id
+        )
+        DELETE FROM jobs j USING cancelled c
+        WHERE (j.tenant_id,j.installation_id,j.task_id)=(c.tenant_id,c.installation_id,c.task_id)
+    """, principal.scope)
+    conn.execute("DELETE FROM personal_grants WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s",
+                 principal.scope)
+    conn.execute("""
+        DELETE FROM eureka_secrets.calendar_requests q USING tasks t, event_inbox e
+        WHERE (q.tenant_id,q.installation_id,q.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+          AND q.tenant_id=%s AND q.installation_id=%s AND e.actor_ref=%s
+    """, principal.scope)
+    conn.execute("""
+        DELETE FROM eureka_secrets.todo_requests q USING tasks t, event_inbox e
+        WHERE (q.tenant_id,q.installation_id,q.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+          AND q.tenant_id=%s AND q.installation_id=%s AND e.actor_ref=%s
+    """, principal.scope)
+    conn.execute("""
+        DELETE FROM eureka_secrets.document_payloads p USING tasks t, event_inbox e
+        WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+          AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s
+    """, principal.scope)
+    conn.execute("""
+        DELETE FROM eureka_secrets.write_plans p USING write_operations w
+        WHERE p.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
+    """, principal.scope)

@@ -60,6 +60,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
         status, receipt = "FAILED", None
         if active and template == "help_v1":
             status, receipt = sender.send_help(kind, destination)
+        elif active and kind == "private" and template == "revoked_v1":
+            bound = conn.execute("""
+                SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+                WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s AND e.actor_ref=%s
+                  AND e.command='revoke' AND e.conversation_kind='private' AND t.status='SUCCEEDED'
+            """, (*key[:3], destination)).fetchone()
+            if bound is not None:
+                status, receipt = sender.send_revocation(destination)
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
         elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:

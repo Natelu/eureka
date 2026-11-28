@@ -2049,3 +2049,90 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
         assert ("缺少有效的个人授权" in message) == (scenario == "no_grant")
     else:
         sender.send_document_reply.assert_not_called()
+
+
+@pytest.mark.parametrize("tamper_destination", [False, True])
+def test_private_stream_revokes_only_requester_and_binds_reply(conn, database, monkeypatch, tamper_destination):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.identity import authorization
+    from eureka.identity.authorization import (
+        Principal, begin_authorization, complete_authorization, pending_principal, process_revocation,
+    )
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.tasks.delivery import deliver_one
+
+    conn.execute("""
+        DO $$ BEGIN
+            CREATE ROLE fixture_revoke_runtime LOGIN;
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END $$
+    """)
+    grant_runtime(conn, "fixture_revoke_runtime")
+    a, b = Principal("T", "I", "A"), Principal("T", "I", "B")
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    uri = "https://test.invalid/callback"
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    refs = {}
+    for actor in (a, b):
+        original = receive(conn, replace(EVENT, event_key=f"auth-{actor.actor}", actor_ref=actor.actor,
+                                         conversation_kind="private", command="authorize"))
+        state = begin_authorization(conn, actor, original, uri)
+        ref = refs[actor.actor] = uuid4()
+        complete_authorization(conn, actor, state, uri, ref, expiry,
+                               sealed_token=cipher.seal(actor, ref, "fixture-user-grant"))
+    pending_task = receive(conn, replace(EVENT, event_key="pending", conversation_kind="private", command="authorize"))
+    pending_state = begin_authorization(conn, a, pending_task, uri)
+    queued_task = receive(conn, replace(EVENT, event_key="queued", conversation_kind="private", command="authorize"))
+
+    binding = StreamBinding("T", "I", "bot")
+    data = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId="revoke",
+                conversationId="private", msgtype="text", text={"content": "/revoke"})
+    sender = Mock()
+    sender.send_revocation.return_value = ("ACCEPTED", "fixture-receipt")
+    with psycopg.connect(database, user="fixture_revoke_runtime", autocommit=True) as runtime:
+        with pytest.raises(ValueError):
+            accept_callback(runtime, binding, BOT_TOPIC, data)
+        assert accept_callback(runtime, binding, BOT_TOPIC, dict(data, conversationType="2", isInAtList=True),
+                               authorization_enabled=True) is None
+        with pytest.raises(psycopg.errors.CheckViolation):
+            receive(runtime, replace(EVENT, conversation_kind="group", command="revoke"))
+        task = accept_callback(runtime, binding, BOT_TOPIC, data, authorization_enabled=True)
+        if not tamper_destination:
+            with monkeypatch.context() as patch:
+                fail_reply = Mock(side_effect=RuntimeError("outbox unavailable"))
+                patch.setattr(authorization, "finish_with_reply", fail_reply)
+                with pytest.raises(RuntimeError, match="outbox unavailable"):
+                    process_revocation(runtime, "T", "I")
+            assert pending_principal(runtime, "T", "I", pending_state, uri) == a
+            assert cipher.read_active(runtime, a)
+        assert process_revocation(runtime, "T", "I") == task
+        assert accept_callback(runtime, binding, BOT_TOPIC, data, authorization_enabled=True) == task
+        assert process_revocation(runtime, "T", "I") is None
+        if tamper_destination:
+            conn.execute("UPDATE reply_outbox SET destination_ref='B' WHERE task_id=%s", (task,))
+        assert deliver_one(runtime, "T", "I", sender)
+        assert not deliver_one(runtime, "T", "I", sender)
+        with pytest.raises(PermissionError):
+            pending_principal(runtime, "T", "I", pending_state, uri)
+        with pytest.raises(PermissionError):
+            complete_authorization(runtime, a, pending_state, uri, uuid4(), expiry)
+
+    assert conn.execute("SELECT actor_ref, credential_ref FROM personal_grants").fetchall() == [("B", refs["B"])]
+    assert conn.execute("SELECT credential_ref FROM eureka_secrets.delegated_tokens").fetchall() == [(refs["B"],)]
+    for cancelled in (pending_task, queued_task):
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (cancelled,)).fetchone() == ("CANCELLED",)
+        assert conn.execute("SELECT 1 FROM jobs WHERE task_id=%s", (cancelled,)).fetchone() is None
+    delivery_status = conn.execute("SELECT delivery_status FROM reply_outbox WHERE task_id=%s", (task,)).fetchone()
+    if tamper_destination:
+        sender.send_revocation.assert_not_called()
+        assert delivery_status == ("FAILED",)
+    else:
+        sender.send_revocation.assert_called_once_with("A")
+        assert delivery_status == ("ACCEPTED",)

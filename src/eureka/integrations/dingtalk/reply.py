@@ -47,6 +47,9 @@ class RobotReplies:
     def send_authorization(self, employee, url):
         return self._send_text("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}\n由 AI 代发")
 
+    def send_revocation(self, employee):
+        return self._send_text("private", employee, "Eureka 已清除你在本次安装中的个人授权。需要继续时请重新发起授权。由 AI 代发")
+
     def send_profile_result(self, employee, template):
         return self._send_text("private", employee, PROFILE_REPLIES[template])
 

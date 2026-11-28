@@ -105,6 +105,10 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         if kind != "private":
             return None
         command = "authorize"
+    elif authorization_enabled and command in {"/revoke", "撤销授权"}:
+        if kind != "private":
+            return None
+        command = "revoke"
     elif authorization_enabled and profile_enabled and command == "/whoami":
         if kind != "private":
             return None

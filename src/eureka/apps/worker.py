@@ -10,7 +10,7 @@ from eureka.agent.planner import ChatPlanner
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
-from eureka.identity.authorization import issue_next_authorization
+from eureka.identity.authorization import issue_next_authorization, process_revocation
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.oauth import send_invitation
@@ -55,6 +55,7 @@ def main():
                         discard_expired_document_payloads(conn, tenant, installation)
                         discard_expired_write_plans(conn, tenant, installation)
                         next_cleanup = time.monotonic() + 60
+                    revoked = oauth and process_revocation(conn, tenant, installation)
                     task = process_help(conn, tenant, installation)
                     issued = oauth and issue_next_authorization(
                         conn, tenant, installation, oauth.redirect_uri, oauth.cipher.seal_state,
@@ -74,7 +75,7 @@ def main():
                                        todo_pilot_actor=todo_pilot.actor if todo_pilot else None,
                                        document_pilot=document_pilot)
                     checked = verify_one(conn, tenant, installation, sender)
-                    if task is None and not any((issued, checked_profile, model_task, calendar_task, todo_task,
+                    if task is None and not any((revoked, issued, checked_profile, model_task, calendar_task, todo_task,
                                                  document_task, sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:

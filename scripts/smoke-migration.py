@@ -39,7 +39,7 @@ from eureka.apps.write_pilot import WritePilot
 from eureka.apps.grant_runtime import main as grant_runtime
 from eureka.apps.oauth_callback import CALLBACK_PATH, OAuthSettings, oauth_router
 from eureka.apps.register_installation import main as register_installation
-from eureka.identity.authorization import Principal, issue_next_authorization, revoke
+from eureka.identity.authorization import Principal, issue_next_authorization, process_revocation
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
@@ -410,7 +410,14 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert recipient == actor.actor and "Synthetic document" in preview
     assert conn.execute("SELECT count(*) FROM eureka_secrets.document_payloads").fetchone() == (0,)
     print("Private document query used the delegated gateway and one encrypted outbox reply")
-    revoke(conn, actor)
+    revoke_event = dict(event, msgId="test-revoke", text={"content": "/revoke"})
+    revoke_task = doc_handler.persist(BOT_TOPIC, revoke_event)
+    assert revoke_task is not None and doc_handler.persist(BOT_TOPIC, revoke_event) == revoke_task
+    assert process_revocation(conn, *actor.scope[:2]) == revoke_task
+    assert process_revocation(conn, *actor.scope[:2]) is None
+    with patch.object(sender, "send_revocation", return_value=("ACCEPTED", "fixture-revoke-receipt")) as send:
+        assert deliver_one(conn, *actor.scope[:2], sender)
+        send.assert_called_once_with(actor.actor)
     try:
         cipher.read_active(conn, actor)
     except PermissionError:
