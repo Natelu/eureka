@@ -1478,3 +1478,66 @@ def test_calendar_confirmation_outbox_refuses_invalid_destination_or_authorizati
     assert conn.execute("SELECT delivery_status FROM reply_outbox").fetchone() == ("FAILED",)
     if invalidate != "recipient":
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_confirmation_messages").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("scenario", ["other_actor", "group", "wrong_offset", "revoked", "expired", "valid"])
+def test_pilot_proposal_only_creates_private_confirmation_with_current_grant(conn, scenario):
+    from base64 import b64encode
+    from unittest.mock import Mock
+
+    from eureka.identity.authorization import revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.tasks.calendar_jobs import process_calendar_write
+
+    actor, _, _ = _stage_write(conn)
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    credential_ref, _ = cipher.active_credential(conn, actor)
+    binding = StreamBinding("T", "I", "bot")
+    command = "/propose-calendar 2026-11-28T09:00:00+08:00 2026-11-28T10:00:00+08:00 Asia/Shanghai fixture"
+    if scenario == "wrong_offset":
+        command = command.replace("+08:00", "+07:00")
+    event = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                 senderId="sender", chatbotUserId="bot-user", senderStaffId="A", msgId="proposal",
+                 conversationId="private", msgtype="text", text={"content": command})
+    if scenario == "other_actor":
+        event["senderStaffId"] = "B"
+    if scenario == "group":
+        event.update(conversationType="2", isInAtList=True)
+    options = dict(calendar_confirmation_cipher=cipher, calendar_pilot_actor=actor.actor)
+    if scenario == "wrong_offset":
+        with pytest.raises(ValueError, match="invalid calendar request"):
+            accept_callback(conn, binding, BOT_TOPIC, event, **options)
+    else:
+        task = accept_callback(conn, binding, BOT_TOPIC, event, **options)
+        if scenario in ("other_actor", "group"):
+            assert task is None
+        else:
+            assert accept_callback(conn, binding, BOT_TOPIC, event, **options) == task
+            sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.calendar_requests").fetchone()
+            assert b"fixture" not in sealed
+            if scenario == "revoked":
+                revoke(conn, actor)
+            if scenario == "expired":
+                conn.execute("UPDATE eureka_secrets.calendar_requests SET expires_at=clock_timestamp()")
+            source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "fixture-token",
+                                       lambda: True, credential_ref)
+            resolve = Mock(return_value=source)
+            assert process_calendar_write(conn, "T", "I", cipher, resolve) == task
+            if scenario == "valid":
+                resolve.assert_called_once_with(actor, None)
+                assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (
+                    "calendar_confirmation_v1",
+                )
+                assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == (
+                    "WAITING_CONFIRMATION",
+                )
+                assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+                return
+            resolve.assert_not_called()
+            assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == (
+                "EXPIRED" if scenario == "expired" else "FAILED",
+            )
+    assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (1,)

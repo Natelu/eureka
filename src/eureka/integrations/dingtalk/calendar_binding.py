@@ -57,4 +57,4 @@ def resolve_own_calendar(conn, principal, cipher, client_id, client_secret, *, a
     calendar_id = _primary_calendar(reply)
     if calendar_id is None or not current():
         return None
-    return OwnCalendarSource(principal, union_id, calendar_id, token, current)
+    return OwnCalendarSource(principal, union_id, calendar_id, token, current, credential_ref=ref)

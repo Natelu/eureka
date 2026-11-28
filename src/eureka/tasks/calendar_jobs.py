@@ -2,11 +2,12 @@
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.calendar_write import submit_calendar_write, verify_calendar_write
+from eureka.integrations.dingtalk.calendar_write import calendar_write_plan, submit_calendar_write, verify_calendar_write
+from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
+from eureka.tasks.calendar_request import COMMAND, parse_calendar_request
 from eureka.tasks.leases import _require_owner, claim
 from eureka.tasks.write_operations import load_write_plan
 
-COMMAND = "calendar_write"
 MAX_READBACK_ATTEMPTS = 3
 
 
@@ -23,8 +24,40 @@ def _park(conn, lease, status):
         conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
 
 
+def discard_expired_calendar_requests(conn, tenant, installation):
+    with conn.transaction():
+        conn.execute("""
+            DELETE FROM eureka_secrets.calendar_requests
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
+
+
+def _propose(conn, lease, principal, arguments, cipher, resolve_source):
+    source = resolve_source(principal, None)
+    with conn.transaction():
+        _require_owner(conn, lease)
+        pending = conn.execute("""
+            DELETE FROM eureka_secrets.calendar_requests
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+            RETURNING expires_at>clock_timestamp()
+        """, lease.key).fetchone()
+        if pending is None:
+            _park(conn, lease, "FAILED")
+        elif not pending[0]:
+            _park(conn, lease, "EXPIRED")
+        elif source is None or source.credential_ref is None:
+            _park(conn, lease, "FAILED")
+        else:
+            try:
+                with conn.transaction():
+                    plan = calendar_write_plan(source, **arguments)
+                    prepare_calendar_confirmation(conn, lease, source, plan, source.credential_ref, cipher)
+            except (PermissionError, ValueError):
+                _park(conn, lease, "FAILED")
+
+
 def process_calendar_write(conn, tenant, installation, cipher, resolve_source):
-    """Resume a confirmed job. The trusted resolver supplies a verified calendar binding and grant."""
+    """Prepare a private proposal or resume a confirmed job with a verified calendar binding."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("calendar worker requires its own transactions")
     with conn.transaction():
@@ -36,12 +69,31 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source):
             SELECT status FROM write_operations WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
         """, lease.key).fetchone()
         status = row[0] if row else None
-        if recovered is None:
+        principal = Principal(tenant, installation, lease.actor)
+        arguments = None
+        if status is None:
+            draft = conn.execute("""
+                SELECT CASE WHEN expires_at>clock_timestamp() THEN ciphertext END
+                FROM eureka_secrets.calendar_requests WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+            """, lease.key).fetchone()
+            if draft is not None:
+                if draft[0] is None:
+                    _park(conn, lease, "EXPIRED")
+                    return lease.task_id
+                try:
+                    arguments = parse_calendar_request(cipher.open_calendar_request(principal, lease.task_id, draft[0]))
+                except (PermissionError, ValueError):
+                    _park(conn, lease, "FAILED")
+                    return lease.task_id
+        if recovered is None and arguments is None:
             _park(conn, lease, "UNKNOWN" if status in ("DISPATCHED", "VERIFYING", "UNKNOWN") else "FAILED")
             return lease.task_id
 
+    if arguments is not None:
+        _propose(conn, lease, principal, arguments, cipher, resolve_source)
+        return lease.task_id
     operation_id, plan = recovered
-    source = resolve_source(Principal(tenant, installation, lease.actor), plan)
+    source = resolve_source(principal, plan)
     if source is None:
         with conn.transaction():
             _park(conn, lease, "UNKNOWN" if status == "VERIFYING" else "FAILED")

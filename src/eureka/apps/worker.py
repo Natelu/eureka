@@ -13,6 +13,7 @@ from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.oauth import send_invitation
 from eureka.integrations.dingtalk.reply import RobotReplies
+from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.help_reply import process_help
 from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
@@ -41,6 +42,7 @@ def main():
                 while True:
                     if time.monotonic() >= next_cleanup:
                         discard_expired_questions(conn, tenant, installation)
+                        discard_expired_calendar_requests(conn, tenant, installation)
                         discard_expired_write_plans(conn, tenant, installation)
                         next_cleanup = time.monotonic() + 60
                     task = process_help(conn, tenant, installation)

@@ -6,6 +6,7 @@ from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,8 @@ class InboundEvent:
     command: str | None = None
 
 
-def receive(connection: Connection, event: InboundEvent, *, question=None, cipher=None) -> UUID:
+def receive(connection: Connection, event: InboundEvent, *, question=None, calendar_request=None,
+            cipher=None) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
@@ -30,6 +32,10 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, ciphe
         or not isinstance(question, str) or not 1 <= len(question.encode()) <= 2048
     ):
         raise ValueError("invalid private model question")
+    if calendar_request is not None:
+        if event.command != CALENDAR_COMMAND or event.conversation_kind != "private" or cipher is None:
+            raise ValueError("unexpected calendar request")
+        parse_calendar_request(calendar_request)
     fields = (event.tenant_id, event.installation_id, event.event_key,
               event.actor_ref, event.conversation_ref)
     if not all(isinstance(value, str) and value.strip() for value in fields):
@@ -70,6 +76,12 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, ciphe
             sealed = cipher.seal_question(Principal(*installation, event.actor_ref), task_id, question)
             connection.execute("""
                 INSERT INTO eureka_secrets.model_questions (tenant_id, installation_id, task_id, ciphertext)
+                VALUES (%s,%s,%s,%s)
+            """, (*installation, task_id, sealed))
+        if calendar_request is not None:
+            sealed = cipher.seal_calendar_request(Principal(*installation, event.actor_ref), task_id, calendar_request)
+            connection.execute("""
+                INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)
             """, (*installation, task_id, sealed))
     return task_id

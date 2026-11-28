@@ -8,7 +8,7 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_write import PROVIDER, TOOL, _request_body
-from eureka.tasks.calendar_jobs import COMMAND
+from eureka.tasks.calendar_request import COMMAND
 from eureka.tasks.leases import _require_owner
 from eureka.tasks.write_operations import WriteConfirmation, WritePlan, confirm_write, offer_write
 

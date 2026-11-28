@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal
+from uuid import UUID
 from urllib.parse import quote
 
 import requests
@@ -37,6 +38,7 @@ class OwnCalendarSource:
     primary_calendar_id: str = field(repr=False)
     access_token: str = field(repr=False)
     grant_is_current: Callable[[], bool] = field(repr=False)
+    credential_ref: UUID | None = field(default=None, repr=False)
 
     def list_events(self, actor: Principal, dates: DateRange, *, page_budget=3) -> CalendarResult:
         if actor != self.principal:

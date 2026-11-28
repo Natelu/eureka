@@ -6,6 +6,7 @@ from psycopg import Connection
 
 from eureka.identity.authorization import Principal
 from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_confirmation
+from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, PROPOSE_COMMAND
 from eureka.tasks.inbox import InboundEvent, receive
 
 BOT_TOPIC = "/v1.0/im/bot/messages/get"
@@ -20,7 +21,7 @@ class StreamBinding:
 
 def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
-                    calendar_confirmation_cipher=None) -> UUID | None:
+                    calendar_confirmation_cipher=None, calendar_pilot_actor=None) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -51,6 +52,13 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         raise ValueError("unhandled command")
     command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
     question = None
+    if calendar_confirmation_cipher is not None and command.startswith(PROPOSE_COMMAND + " "):
+        if kind != "private" or not calendar_pilot_actor or data.get("senderStaffId") != calendar_pilot_actor:
+            return None
+        return receive(connection, InboundEvent(
+            binding.tenant_id, binding.installation_id, data.get("msgId"),
+            data.get("senderStaffId"), data.get("conversationId"), kind, CALENDAR_COMMAND,
+        ), calendar_request=command.removeprefix(PROPOSE_COMMAND + " "), cipher=calendar_confirmation_cipher)
     if calendar_confirmation_cipher is not None and command.startswith(CONFIRM_COMMAND + " "):
         if kind != "private":
             return None

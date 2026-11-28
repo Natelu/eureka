@@ -179,8 +179,16 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         "OK",
     )
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
-    write_task = receive(conn, InboundEvent(*actor.scope[:2], "test-write-confirmation", actor.actor,
-                                           "test-conversation", "private", COMMAND))
+    proposal = dict(event, msgId="test-write-confirmation", text={"content":
+        "/propose-calendar 2026-11-28T09:00:00+08:00 2026-11-28T10:00:00+08:00 Asia/Shanghai Synthetic event"})
+    write_task = accept_callback(conn, binding, BOT_TOPIC, proposal, calendar_confirmation_cipher=cipher,
+                                 calendar_pilot_actor=actor.actor)
+    assert write_task is not None
+    assert accept_callback(conn, binding, BOT_TOPIC, proposal, calendar_confirmation_cipher=cipher,
+                           calendar_pilot_actor=actor.actor) == write_task
+    def resolve_proposal(subject, recovered):
+        assert subject == actor and recovered is None
+        return resolve_own_calendar(conn, subject, cipher, "fixture-app", "fixture-secret", admitted=True)
     start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
     with patch("requests.post", side_effect=(
         Mock(status_code=200, json=lambda: {"accessToken": "fixture-app-token"}),
@@ -189,16 +197,14 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         Mock(status_code=200, json=lambda: {"unionId": "fixture-user"}),
         Mock(status_code=200, json=lambda: {"response": {"calendars": [{"id": "fixture-calendar", "type": "primary"}]}}),
     )):
-        source = resolve_own_calendar(conn, actor, cipher, "fixture-app", "fixture-secret", admitted=True)
+        assert process_calendar_write(conn, *actor.scope[:2], cipher, resolve_proposal) == write_task
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+    source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "synthetic-token", lambda: True)
     assert source.calendar_user_id == "fixture-user" and source.primary_calendar_id == "fixture-calendar"
-    print("Delegated staff identity resolved one main calendar with simulated HTTP")
+    print("Private proposal replay created one task and resolved the delegated main calendar with simulated HTTP")
     plan = calendar_write_plan(source, summary="Synthetic event", start=start, end=start + timedelta(hours=1),
                                time_zone="Asia/Shanghai")
-    with conn.transaction():
-        credential_ref, _ = cipher.active_credential(conn, actor)
-        lease = claim(conn, *actor.scope[:2], command=COMMAND)
-        assert lease.task_id == write_task
-        prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher)
+    credential_ref, _ = cipher.active_credential(conn, actor)
     sender = RobotReplies("fixture-app", "fixture-secret", "fixture-bot")
     with patch("requests.post", side_effect=(
         Mock(status_code=200, json=lambda: {"accessToken": "fixture-app-token"}),
