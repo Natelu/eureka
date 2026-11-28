@@ -350,3 +350,9 @@ Mock 与真实验证区分：
 - 批准后复用当前测试机器人，安装注册 Job `eureka-v2-register-9pxmm` 完成。Helm revision 12 启用 V2 Bot 和 Worker，API 与两者 rollout 以及 API 探针通过。构建提交仍为 `c21c441`，可回滚 Helm 至 API-only revision 11。
 - 本机钉钉 App 在 Eureka 单聊发送 `/help` 并实际看到 V2 回复。服务端单次 accepted，专用库中 1 条收件、1 个成功任务、1 个钉钉受理回执。C01 真实私聊收发已验证，E-003 保持 IN_PROGRESS（C02 群 @ 待验）。[客户端与服务端脱敏记录](evidence/E-003/client-2026-11-28.md)
 - OAuth 和写入试点未启用。现有 Secret 中没有 V2 OAuth 配置，仓库环境说明未列出 V2 回调路径，命名空间也未发现 Ingress。下一步验证专用 HTTPS 回调路由和钉钉登记，再在 Eureka 单聊测试授权与本人资料。
+
+### E-004 公网 OAuth 回调路径核查
+
+- 对现有 Eureka 公网入口进行无参数 HTTPS 请求，8443 端口 TLS 校验通过，V2 回调请求返回 502。现有 Eureka 边缘代理为 default 命名空间的 eureka-edge-nginx，只有一个就绪副本。代理容器直连 eureka-dev 的 V2 API，健康端点返回 live。
+- 边缘 ConfigMap 未配置 V2 精确回调路由。宿主机 Nginx 配置另有语法错误，而实际占用 HTTPS 端口的是边缘 Pod。本次只读检查，未改动两处配置。
+- 对启用 OAuth 和个人资料的 V2 Helm 清单完成 eureka-dev 服务端预检。当前部署保持 revision 12，Bot、Worker 与 API 各一个就绪副本。授权链路待在现有 Eureka 网关添加精确 HTTPS 路由并在对应钉钉应用登记。回调路由不记录查询串，公开请求的无凭证拒绝响应先验收，再于 Eureka 单聊完成实际个人授权。C04 维持 UNVERIFIED。
