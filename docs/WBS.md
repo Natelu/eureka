@@ -269,3 +269,4 @@ Mock 与真实验证区分：
 - 按官方查询日历接口，使用经员工映射复验的 unionId，解析响应中唯一的 primary 日历，并在返回前复查原委托凭证。应用凭证只用于组织内员工身份映射。无准入、跨员工、多个主日历、接口拒绝或撤权时无法得到绑定。
 - 现有 Eureka 应用目录实测 `Calendar.Calendar.Read` 和 `Calendar.Event.Write` 均已开通，此前目录确认的 `Calendar.Event.Read` 仍是候选权限证据。V2 实际委托、主日历归属及读写调用仍待验，C11/C13 保持 UNVERIFIED。
 - 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 通过 208 项，新增 6 项绑定用例。当前不改默认 Worker 路由或数据库结构。[钉钉查询日历](https://dingtalk.apifox.cn/api-9093550)
+- 镜像提交 d96fe74 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-6b649eac165e。运行账号通过模拟 HTTP 的员工身份复验和主日历绑定，随后一路完成模拟创建、限次读回及私聊 Outbox。API 探针通过，现有发布和数据库未变更。
