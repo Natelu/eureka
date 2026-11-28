@@ -2136,3 +2136,22 @@ def test_private_stream_revokes_only_requester_and_binds_reply(conn, database, m
     else:
         sender.send_revocation.assert_called_once_with("A")
         assert delivery_status == ("ACCEPTED",)
+
+
+def test_concurrent_queue_load_with_runtime_role(conn, database):
+    from psycopg.conninfo import make_conninfo
+
+    from scripts.e014_queue import EVENTS, REPLAYS, run_queue_load
+
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+
+    role = "fixture_load_runtime"
+    conn.execute("CREATE ROLE fixture_load_runtime LOGIN")
+    grant_runtime(conn, role)
+    metrics = run_queue_load(make_conninfo(database, user=role), StreamBinding("T", "I", "fixture-bot"))
+    assert metrics["ingress"]["calls"] == EVENTS * REPLAYS
+    assert metrics["jobs"]["calls"] == metrics["outbox"]["calls"] == EVENTS
+    assert metrics["duplicate_sends"] == metrics["wrong_recipients"] == 0
+    assert metrics["unknown"] == EVENTS // 8
+    print(metrics)

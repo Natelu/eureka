@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+from pathlib import Path
 
 POSTGRES_START = """
 set -eu
@@ -607,13 +608,22 @@ print("Isolated PostgreSQL archive restored ledger and outbox; inactive installa
 """
 
 
-def render(image, node, postgres_image, *, backup_restore=False):
+def render(image, node, postgres_image, *, backup_restore=False, queue_load=False):
     prefix = "eureka-v2-restore" if backup_restore else "eureka-v2-db-smoke"
     postgres = POSTGRES_START
     smoke = SMOKE
     if backup_restore:
         postgres = postgres.replace("while [ ! -e /test/done ]; do sleep 1; done", BACKUP_POSTGRES)
         smoke += BACKUP_CHECK
+    if queue_load:
+        prefix = "eureka-v2-queue-load"
+        smoke += "\n" + Path(__file__).with_name("e014_queue.py").read_text() + """
+load_binding = StreamBinding("fixture-load-org", "fixture-load-install", "fixture-load-bot")
+with psycopg.connect(dsn) as conn:
+    conn.execute("INSERT INTO installations (tenant_id, installation_id, active) VALUES (%s,%s,true)",
+                 (load_binding.tenant_id, load_binding.installation_id))
+print("Queue load:", json.dumps(run_queue_load(runtime_dsn, load_binding), sort_keys=True))
+"""
     return {
         "apiVersion": "batch/v1", "kind": "Job",
         "metadata": {"name": f"{prefix}-{image.rsplit(':', 1)[-1][:12]}"},
@@ -651,11 +661,14 @@ def main():
     parser.add_argument("--node", required=True)
     parser.add_argument("--postgres-image", default="docker.io/library/postgres:16-alpine",
                         help="Preloaded Alpine PostgreSQL image, with postgres UID 70")
-    parser.add_argument("--backup-restore", action="store_true", help="Restore the synthetic database in isolation")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--backup-restore", action="store_true", help="Restore the synthetic database in isolation")
+    scenarios.add_argument("--queue-load", action="store_true", help="Measure synthetic inbox and reply concurrency")
     args = parser.parse_args()
     if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", args.image):
         parser.error("--image must be pinned by SHA-256 digest")
-    print(json.dumps(render(args.image, args.node, args.postgres_image, backup_restore=args.backup_restore)))
+    print(json.dumps(render(args.image, args.node, args.postgres_image,
+                            backup_restore=args.backup_restore, queue_load=args.queue_load)))
 
 
 if __name__ == "__main__":
