@@ -83,6 +83,12 @@ def redeem_code(expected: Principal, client_id: str, client_secret: str, code: s
     if type(lifetime) is not int or not 0 < lifetime <= 86400:
         raise AuthorizationRejected("invalid delegated credential lifetime")
     token = _required_string(grant, "accessToken")
+    resolve_employee_union_id(expected, client_id, client_secret, token)
+    return VerifiedGrant(expected, issued_at + timedelta(seconds=lifetime), token)
+
+
+def resolve_employee_union_id(expected: Principal, client_id: str, client_secret: str, token: str) -> str:
+    """Revalidate the delegated identity against the expected staff ID in this installation."""
     profile = _object_request(requests.get, ORIGIN + "/v1.0/contact/users/me",
                               headers={"x-acs-dingtalk-access-token": token})
     union_id = _required_string(profile, "unionId")
@@ -98,7 +104,7 @@ def redeem_code(expected: Principal, client_id: str, client_secret: str, code: s
         raise AuthorizationRejected("mapped identity is not an internal employee")
     if _required_string(employee, "userid") != expected.actor:
         raise AuthorizationRejected("authorized employee differs from the task requester")
-    return VerifiedGrant(expected, issued_at + timedelta(seconds=lifetime), token)
+    return union_id
 
 
 def redeem_callback(conn, binding, redirect_uri: str, state: str, code: str,

@@ -38,6 +38,7 @@ from eureka.identity.authorization import Principal, issue_next_authorization, r
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
@@ -177,7 +178,16 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     write_task = receive(conn, InboundEvent(*actor.scope[:2], "test-write-confirmation", actor.actor,
                                            "test-conversation", "private", COMMAND))
     start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
-    source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "fixture-token", lambda: True)
+    with patch("requests.post", side_effect=(
+        Mock(status_code=200, json=lambda: {"accessToken": "fixture-app-token"}),
+        Mock(status_code=200, json=lambda: {"errcode": 0, "result": {"userid": actor.actor, "contact_type": 0}}),
+    )), patch("requests.get", side_effect=(
+        Mock(status_code=200, json=lambda: {"unionId": "fixture-user"}),
+        Mock(status_code=200, json=lambda: {"response": {"calendars": [{"id": "fixture-calendar", "type": "primary"}]}}),
+    )):
+        source = resolve_own_calendar(conn, actor, cipher, "fixture-app", "fixture-secret", admitted=True)
+    assert source.calendar_user_id == "fixture-user" and source.primary_calendar_id == "fixture-calendar"
+    print("Delegated staff identity resolved one main calendar with simulated HTTP")
     plan = calendar_write_plan(source, summary="Synthetic event", start=start, end=start + timedelta(hours=1),
                                time_zone="Asia/Shanghai")
     with conn.transaction():

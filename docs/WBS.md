@@ -263,3 +263,9 @@ Mock 与真实验证区分：
 - 迁移 0017 新增独立私聊日程任务类别与持久化只读回查预算。Worker 接手时从密文恢复原确认计划，只有 CONFIRMED 能提交写入。有回执时只读回查，失败后延迟 10 秒，最多 3 次。没有回执或预算耗尽时任务进入 UNKNOWN，保留账本和已有回执，释放 Job。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 通过 202 项，覆盖成功、回查暂态错误及用尽、创建超时和接手已派发任务。可信日历绑定解析是执行前提，默认 Worker 和机器人入口尚未启用此执行器，C13 保持 UNVERIFIED。
 - 镜像提交 c1759a0 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-4df08b3edd1c。模拟详情接口先返回 503，接手后第二次读回通过，创建请求共一次，最终只入队一条私聊结果。现有 API 探针正常，未迁移专用库或更改运行发布。
+
+### E-010/E-011 从个人授权解析本人主日历
+
+- 按官方查询日历接口，使用经员工映射复验的 unionId，解析响应中唯一的 primary 日历，并在返回前复查原委托凭证。应用凭证只用于组织内员工身份映射。无准入、跨员工、多个主日历、接口拒绝或撤权时无法得到绑定。
+- 现有 Eureka 应用目录实测 `Calendar.Calendar.Read` 和 `Calendar.Event.Write` 均已开通，此前目录确认的 `Calendar.Event.Read` 仍是候选权限证据。V2 实际委托、主日历归属及读写调用仍待验，C11/C13 保持 UNVERIFIED。
+- 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 通过 208 项，新增 6 项绑定用例。当前不改默认 Worker 路由或数据库结构。[钉钉查询日历](https://dingtalk.apifox.cn/api-9093550)

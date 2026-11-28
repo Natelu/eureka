@@ -1264,3 +1264,60 @@ def test_calendar_job_resumes_without_duplicate_writes(conn, monkeypatch, scenar
     )
     assert post.call_count == (0 if scenario == "crash" else 1)
     assert get.call_count == dict(success=1, readback_retry=2, readback_exhausted=3, submit_timeout=0, crash=0)[scenario]
+
+
+@pytest.mark.parametrize("scenario", ["verified", "unadmitted", "staff_mismatch", "ambiguous", "revoked", "forbidden"])
+def test_personal_calendar_binding_uses_the_current_delegated_identity(conn, monkeypatch, scenario):
+    from base64 import b64encode
+    from unittest.mock import Mock
+
+    import requests
+
+    from eureka.identity.authorization import revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
+
+    actor, _, _ = _stage_write(conn)
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+
+    def ok(body):
+        return Mock(status_code=200, json=lambda: body)
+
+    calendars = [{"type": "subscribed", "id": "fixture-subscription"},
+                 {"type": "primary", "id": "fixture-primary"}]
+    if scenario == "ambiguous":
+        calendars.append({"type": "primary", "id": "another-primary"})
+
+    def read(url, **kwargs):
+        if url.endswith("/contact/users/me"):
+            return ok({"unionId": "fixture-union"})
+        assert url == "https://api.dingtalk.com/v1.0/calendar/users/fixture-union/calendars"
+        assert kwargs["headers"] == {"x-acs-dingtalk-access-token": "fixture-write-token"}
+        assert kwargs["allow_redirects"] is False
+        if scenario == "revoked":
+            revoke(conn, actor)
+        if scenario == "forbidden":
+            return Mock(status_code=403)
+        return ok({"response": {"calendars": calendars}})
+
+    get = Mock(side_effect=read)
+    post = Mock(side_effect=[
+        ok({"accessToken": "fixture-application-token"}),
+        ok({"errcode": 0, "result": {"userid": "B" if scenario == "staff_mismatch" else actor.actor,
+                                     "contact_type": 0}}),
+    ])
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    source = resolve_own_calendar(conn, actor, cipher, "fixture-app", "fixture-secret",
+                                  admitted=scenario != "unadmitted")
+    if scenario == "verified":
+        assert source.principal == actor
+        assert source.calendar_user_id == "fixture-union"
+        assert source.primary_calendar_id == "fixture-primary"
+        assert source.grant_is_current() is True
+        revoke(conn, actor)
+        assert source.grant_is_current() is False
+    else:
+        assert source is None
+    assert get.call_count == {"unadmitted": 0, "staff_mismatch": 1}.get(scenario, 2)
+    assert post.call_count == (0 if scenario == "unadmitted" else 2)
