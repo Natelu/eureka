@@ -231,3 +231,8 @@ Mock 与真实验证区分：
 - 迁移 0013 持久化原员工、安装、会话、凭证引用、工具/目标/参数摘要及一次性确认摘要。单任务单操作。确认与重新排队同事务；派发前重新核验租约、凭证及有效期。派发标记先提交，Worker 换租约后将已有派发标记转 UNKNOWN 并拒绝第二次派发。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 183 项通过。验证并发确认、参数更换、账号及会话绑定、权限撤销、过期与租约恢复。钉钉确认卡片、真实日程写入与结果回查仍待实现，C13 保持 UNVERIFIED。
 - 镜像提交 84ec0d2 在 eureka-dev 的独立 Job eureka-v2-db-smoke-f2b46a68bf4a-retry 通过。首轮回归的故障注入误使两个测试任务同时过期，提交 78f94b6 限定至当前任务，同镜像复测通过。临时 PostgreSQL 完成迁移升降级，运行账号验证确认及单次派发。API 探针通过，本轮未迁移专用库或启用写入入口。
+
+### E-011 持久化回执与读回证据
+
+- 迁移 0014 把派发回执记为 VERIFYING，无回执的未知结果保留 UNKNOWN。新旧 Worker 都不能再次派发。只有持有有效租约、同一委托凭证，且独立回查得到匹配资源 ID 与确认参数的 Worker 才能将账本标记 VERIFIED。
+- `uv run --locked --group runtime-poc --group integration pytest -q` 实测 186 项通过，新增覆盖接手回查、错误资源和参数、撤权与超时。真实写入适配器、证据归一化和任务终态回复仍待实现，C13 保持 UNVERIFIED。

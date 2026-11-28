@@ -42,7 +42,10 @@ from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
-from eureka.tasks.write_operations import WritePlan, confirm_write, offer_write, reserve_write
+from eureka.tasks.write_operations import (
+    WritePlan, WriteReadback, confirm_write, offer_write, record_write_readback, record_write_receipt,
+    reserve_write, write_receipt_for_readback,
+)
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -187,6 +190,13 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     assert reserve_write(conn, lease, plan) == offer.operation_id
     assert reserve_write(conn, lease, plan) is None
     print("Bound write confirmation and single dispatch reservation passed without provider writes")
+    with conn.transaction():
+        assert record_write_receipt(conn, lease, offer.operation_id, "fixture-created-event")
+        assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFYING",)
+        assert write_receipt_for_readback(conn, lease, plan, offer.operation_id) == "fixture-created-event"
+        assert not record_write_readback(conn, lease, plan, offer.operation_id, WriteReadback("other", plan))
+        assert record_write_readback(conn, lease, plan, offer.operation_id, WriteReadback("fixture-created-event", plan))
+    print("Submission receipt required matching readback before marking the ledger verified")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)

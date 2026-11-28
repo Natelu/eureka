@@ -110,3 +110,57 @@ def reserve_write(conn, lease, plan):
             WHERE operation_id=%s AND expires_at>clock_timestamp() RETURNING operation_id
         """, (lease.token, operation_id)).fetchone()
         return reserved[0] if reserved else None
+
+
+def record_write_receipt(conn, lease, operation_id, receipt):
+    """Record provider acceptance or an indeterminate response under the dispatch lease."""
+    if receipt is not None and (
+        not isinstance(receipt, str) or not receipt.strip() or len(receipt) > 512
+    ):
+        raise ValueError("invalid provider receipt")
+    actor, conversation, kind, _ = _require_owner(conn, lease)
+    if kind != "private":
+        return False
+    return conn.execute("""
+        UPDATE write_operations SET status=%s, receipt=%s
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND operation_id=%s
+          AND actor_ref=%s AND conversation_ref=%s AND dispatch_lease=%s AND status='DISPATCHED'
+        RETURNING operation_id
+    """, ("UNKNOWN" if receipt is None else "VERIFYING", receipt, *lease.key, operation_id,
+          actor, conversation, lease.token)).fetchone() is not None
+
+
+@dataclass(frozen=True)
+class WriteReadback:
+    """Restricted to the verified adapter's normalized provider response."""
+
+    resource_id: str = field(repr=False)
+    observed_plan: WritePlan = field(repr=False)
+
+
+def write_receipt_for_readback(conn, lease, plan, operation_id):
+    """Return the receipt only to the current authorized readback worker."""
+    actor, conversation, kind, _ = _require_owner(conn, lease)
+    if kind != "private":
+        return None
+    row = conn.execute("""
+        SELECT credential_ref, receipt FROM write_operations
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND operation_id=%s
+          AND actor_ref=%s AND conversation_ref=%s AND plan_hash=%s AND status='VERIFYING'
+        FOR UPDATE
+    """, (*lease.key, operation_id, actor, conversation, plan.digest())).fetchone()
+    if row is None or not _grant_current(conn, Principal(lease.tenant, lease.installation, actor), row[0]):
+        return None
+    return row[1]
+
+
+def record_write_readback(conn, lease, plan, operation_id, evidence: WriteReadback):
+    """A successful HTTP submission alone cannot mark an operation verified."""
+    receipt = write_receipt_for_readback(conn, lease, plan, operation_id)
+    if receipt is None or receipt != evidence.resource_id or plan.digest() != evidence.observed_plan.digest():
+        return False
+    conn.execute("""
+        UPDATE write_operations SET status='VERIFIED', verified_at=clock_timestamp()
+        WHERE operation_id=%s
+    """, (operation_id,))
+    return True

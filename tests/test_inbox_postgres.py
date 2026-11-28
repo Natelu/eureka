@@ -1004,3 +1004,44 @@ def test_write_dispatch_rechecks_confirmed_authorization(conn, invalidate):
         revoke(conn, actor)
     assert reserve_write(conn, lease, plan) is None
     assert conn.execute("SELECT dispatch_lease FROM write_operations").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("scenario", ["matching", "revoked", "timeout"])
+def test_write_receipt_needs_independent_readback(conn, scenario):
+    from eureka.identity.authorization import revoke
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import (
+        WriteReadback, confirm_write, record_write_readback, record_write_receipt,
+        reserve_write, write_receipt_for_readback,
+    )
+
+    actor, plan, offer = _stage_write(conn)
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+        lease = claim(conn, "T", "I", command="help")
+    assert reserve_write(conn, lease, plan) == offer.operation_id
+    receipt = None if scenario == "timeout" else "fixture-event"
+    with conn.transaction():
+        assert record_write_receipt(conn, lease, offer.operation_id, receipt)
+        assert not record_write_receipt(conn, lease, offer.operation_id, "duplicate")
+    expected = "UNKNOWN" if receipt is None else "VERIFYING"
+    assert conn.execute("SELECT status FROM write_operations").fetchone() == (expected,)
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+    with conn.transaction():
+        replacement = claim(conn, "T", "I", command="help")
+    assert reserve_write(conn, replacement, plan) is None
+    if scenario == "revoked":
+        revoke(conn, actor)
+    with conn.transaction():
+        with pytest.raises(PermissionError), conn.transaction():
+            record_write_readback(conn, lease, plan, offer.operation_id, WriteReadback("fixture-event", plan))
+        expected_ref = receipt if scenario == "matching" else None
+        assert write_receipt_for_readback(conn, replacement, plan, offer.operation_id) == expected_ref
+        assert not record_write_readback(conn, replacement, plan, offer.operation_id, WriteReadback("other", plan))
+        changed = replace(plan, arguments={"title": "different"})
+        assert not record_write_readback(conn, replacement, plan, offer.operation_id, WriteReadback("fixture-event", changed))
+        assert record_write_readback(conn, replacement, plan, offer.operation_id,
+                                     WriteReadback("fixture-event", plan)) is (scenario == "matching")
+    status, when = conn.execute("SELECT status, verified_at FROM write_operations").fetchone()
+    assert status == ("VERIFIED" if scenario == "matching" else expected)
+    assert (when is not None) is (scenario == "matching")
