@@ -14,6 +14,10 @@ CALENDAR_OUTCOME_REPLIES = {
     "calendar_failed_v1": "本次日程未提交创建。请检查个人授权和日程参数后重新发起提议。由 AI 代发",
     "calendar_unknown_v1": "本次日程的创建结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。由 AI 代发",
 }
+TODO_OUTCOME_REPLIES = {
+    "todo_failed_v1": "本次个人待办未提交创建。请检查个人授权和待办标题后重新发起。由 AI 代发",
+    "todo_unknown_v1": "本次个人待办的创建结果无法确认。请先查看钉钉待办，再决定是否重新发起。由 AI 代发",
+}
 
 
 class RobotReplies:
@@ -57,6 +61,9 @@ class RobotReplies:
 
     def send_calendar_outcome(self, employee, template):
         return self._send_text("private", employee, CALENDAR_OUTCOME_REPLIES[template])
+
+    def send_todo_outcome(self, employee, template):
+        return self._send_text("private", employee, TODO_OUTCOME_REPLIES[template])
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

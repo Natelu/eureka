@@ -1642,3 +1642,77 @@ def test_personal_todo_reuses_confirmed_write_ledger(conn, monkeypatch, scenario
         assert get.call_count == (0 if scenario == "timeout" else 3)
         assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
     post.assert_called_once()
+
+
+@pytest.mark.parametrize("scenario", ["recovered", "exhausted", "timeout", "no_binding", "lost_worker"])
+def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, monkeypatch, scenario):
+    from base64 import b64encode
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    import requests
+
+    from eureka.identity.authorization import Principal
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.todo import COMMAND, OwnTodoSource, personal_todo_plan
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.leases import claim
+    from eureka.tasks.todo_jobs import process_todo_write
+    from eureka.tasks.write_operations import confirm_write, reserve_write
+
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "fixture-user", "fixture-write-token", lambda: True)
+    plan = personal_todo_plan(source, "synthetic todo")
+    _, _, offer = _stage_write(conn, plan, command=COMMAND)
+    credential_ref, = conn.execute("SELECT credential_ref FROM personal_grants").fetchone()
+    source = replace(source, credential_ref=credential_ref)
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+    if scenario == "lost_worker":
+        with conn.transaction():
+            abandoned = claim(conn, "T", "I", command=COMMAND)
+        assert reserve_write(conn, abandoned, plan) == offer.operation_id
+        conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+    failure = Mock(status_code=503)
+    detail = {"id": "fixture-task", "subject": "synthetic todo", "creatorId": "fixture-user",
+              "executorIds": ["fixture-user"], "participantIds": [], "done": False}
+    ok = Mock(status_code=200, json=lambda: detail)
+    get = Mock(return_value=failure)
+    if scenario == "recovered":
+        get.side_effect = [failure, ok]
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"taskId": "fixture-task"}))
+    if scenario == "timeout":
+        post.side_effect = requests.Timeout
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    resolve = Mock(return_value=None if scenario == "no_binding" else source)
+    assert process_todo_write(conn, "T", "I", cipher, resolve, admitted=False, pilot_actor="A") is None
+    assert process_todo_write(conn, "T", "I", cipher, resolve, admitted=True, pilot_actor="B") is None
+    resolve.assert_not_called()
+    task = process_todo_write(conn, "T", "I", cipher, resolve, admitted=True, pilot_actor="A")
+    assert task is not None
+    if scenario in ("recovered", "exhausted"):
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == ("QUEUED",)
+        assert conn.execute("SELECT available_at>clock_timestamp(),lease_token FROM jobs").fetchone() == (True, None)
+        assert process_todo_write(conn, "T", "I", cipher, resolve, admitted=True, pilot_actor="A") is None
+    for _ in range(3):
+        conn.execute("UPDATE jobs SET available_at=clock_timestamp()")
+        process_todo_write(conn, "T", "I", cipher, resolve, admitted=True, pilot_actor="A")
+    expected = {"recovered": "SUCCEEDED", "no_binding": "FAILED"}.get(scenario, "UNKNOWN")
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == (expected,)
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+    assert post.call_count == int(scenario not in ("lost_worker", "no_binding"))
+    assert get.call_count == {"recovered": 2, "exhausted": 3}.get(scenario, 0)
+    template = "todo_verified_v1" if expected == "SUCCEEDED" else f"todo_{expected.lower()}_v1"
+    assert conn.execute("SELECT template,destination_ref FROM reply_outbox").fetchall() == [(template, "A")]
+    sender = Mock()
+    if expected != "SUCCEEDED":
+        sender.send_todo_outcome.return_value = ("ACCEPTED", "fixture-todo-outcome")
+        if scenario == "lost_worker":
+            conn.execute("UPDATE reply_outbox SET destination_ref='B'")
+            assert deliver_one(conn, "T", "I", sender)
+            assert sender.mock_calls == []
+        else:
+            assert deliver_one(conn, "T", "I", sender)
+            sender.send_todo_outcome.assert_called_once_with("A", template)

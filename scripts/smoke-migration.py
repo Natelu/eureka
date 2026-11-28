@@ -47,7 +47,7 @@ from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.integrations.dingtalk.todo import (
-    COMMAND as TODO_COMMAND, OwnTodoSource, personal_todo_plan, submit_personal_todo, verify_personal_todo,
+    COMMAND as TODO_COMMAND, OwnTodoSource, personal_todo_plan, submit_personal_todo,
 )
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
@@ -55,6 +55,7 @@ from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
+from eureka.tasks.todo_jobs import process_todo_write
 from eureka.tasks.write_operations import confirm_write, discard_expired_write_plans, offer_write
 from eureka.tools.gateway import run_calendar_pilot
 from eureka.workplace.context import assemble_private_context
@@ -328,16 +329,40 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert submit_personal_todo(conn, lease, own_todo, todo_plan, admitted=True) is None
         post.assert_called_once()
     conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (todo_task,))
-    with conn.transaction():
-        lease = claim(conn, *actor.scope[:2], command=TODO_COMMAND)
-        assert lease.task_id == todo_task
-    with patch("requests.get", return_value=Mock(status_code=200, json=lambda: todo_detail)) as get:
-        assert verify_personal_todo(conn, lease, own_todo, todo_plan, operation, admitted=True)
-        get.assert_called_once()
+    with patch("requests.get", side_effect=(Mock(status_code=503),
+                                           Mock(status_code=200, json=lambda: todo_detail))) as get, \
+            patch("requests.post") as post:
+        def resume_todo():
+            return process_todo_write(conn, *actor.scope[:2], calendar_cipher,
+                                      lambda subject: own_todo if subject == actor else None,
+                                      admitted=True, pilot_actor=actor.actor)
+        assert resume_todo() == todo_task
+        assert resume_todo() is None
+        conn.execute("UPDATE jobs SET available_at=clock_timestamp() WHERE task_id=%s", (todo_task,))
+        assert resume_todo() == todo_task
+        assert get.call_count == 2
+        post.assert_not_called()
     with patch.object(sender, "send_todo_verified", return_value=("ACCEPTED", "fixture-todo-reply")) as send:
         assert deliver_one(conn, *actor.scope[:2], sender)
         send.assert_called_once_with(actor.actor)
-    print("Personal todo kept one dispatch, handed off readback and queued one private verified reply")
+    print("Personal todo kept one dispatch, resumed read-only retry and queued one private verified reply")
+    todo_unknown = receive(conn, InboundEvent(*actor.scope[:2], "test-todo-timeout", actor.actor,
+                                             "test-conversation", "private", TODO_COMMAND))
+    with conn.transaction():
+        lease = claim(conn, *actor.scope[:2], command=TODO_COMMAND)
+        assert lease.task_id == todo_unknown
+        offer = offer_write(conn, lease, todo_plan, credential_ref, calendar_cipher)
+        assert confirm_write(conn, actor, "test-conversation", todo_plan, offer)
+    with patch("requests.post", side_effect=requests.Timeout) as post, patch("requests.get") as get:
+        assert resume_todo() == todo_unknown
+        assert resume_todo() is None
+        post.assert_called_once()
+        get.assert_not_called()
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (todo_unknown,)).fetchone() == ("UNKNOWN",)
+    with patch.object(sender, "send_todo_outcome", return_value=("ACCEPTED", "fixture-todo-uncertain")) as send:
+        assert deliver_one(conn, *actor.scope[:2], sender)
+        send.assert_called_once_with(actor.actor, "todo_unknown_v1")
+    print("Personal todo timeout queued one uncertain private outcome")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)

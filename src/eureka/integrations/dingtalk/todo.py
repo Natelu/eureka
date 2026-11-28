@@ -19,6 +19,7 @@ COMMAND = "todo_write"
 TOOL = "todo.create"
 PROVIDER = "dingtalk-open-api"
 CREATE_PATH = "/v1.0/todo/users/me/personalTasks"
+MAX_READBACK_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -137,9 +138,9 @@ def verify_personal_todo(conn, lease, source, plan, operation, *, admitted):
         receipt = write_receipt_for_readback(conn, lease, plan, operation)
         if receipt is None or conn.execute("""
             UPDATE write_operations SET readback_attempts=readback_attempts+1
-            WHERE operation_id=%s AND status='VERIFYING' AND readback_attempts<3
+            WHERE operation_id=%s AND status='VERIFYING' AND readback_attempts<%s
             RETURNING operation_id
-        """, (operation,)).fetchone() is None:
+        """, (operation, MAX_READBACK_ATTEMPTS)).fetchone() is None:
             return False
     observed = source.read_back(source.principal, receipt, plan.arguments["subject"])
     if observed.status != "ok":

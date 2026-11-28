@@ -7,7 +7,7 @@ from eureka.integrations.dingtalk.calendar_write import (
 )
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND, parse_calendar_request
-from eureka.tasks.leases import _require_owner, claim, finish_with_reply
+from eureka.tasks.leases import _require_owner, claim, finish_with_reply, requeue_after
 from eureka.tasks.write_operations import load_write_plan
 
 MAX_READBACK_ATTEMPTS = 3
@@ -17,16 +17,13 @@ def _park(conn, lease, status):
     if status in ("FAILED", "UNKNOWN"):
         finish_with_reply(conn, lease, status=status, template=f"calendar_{status.lower()}_v1")
         return
+    if status == "QUEUED":
+        requeue_after(conn, lease, seconds=10)
+        return
     _require_owner(conn, lease)
     conn.execute("UPDATE tasks SET status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
                  (status, *lease.key))
-    if status == "QUEUED":
-        conn.execute("""
-            UPDATE jobs SET lease_token=NULL, lease_until=NULL, available_at=clock_timestamp()+interval '10 seconds'
-            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
-        """, lease.key)
-    else:
-        conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
 
 
 def discard_expired_calendar_requests(conn, tenant, installation):

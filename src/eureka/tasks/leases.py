@@ -73,6 +73,19 @@ def renew(conn, lease, *, seconds=30):
     """, (seconds, *lease.key))
 
 
+def requeue_after(conn, lease, *, seconds):
+    _check_duration(seconds)
+    _require_owner(conn, lease)
+    conn.execute("""
+        UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, lease.key)
+    conn.execute("""
+        UPDATE jobs SET lease_token=NULL, lease_until=NULL,
+            available_at=clock_timestamp()+%s*interval '1 second'
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, (seconds, *lease.key))
+
+
 def finish_with_reply(conn, lease, *, template, status="SUCCEEDED"):
     """Finish owned work and queue its reply in the caller's transaction."""
     if status not in ("SUCCEEDED", "FAILED", "UNKNOWN"):

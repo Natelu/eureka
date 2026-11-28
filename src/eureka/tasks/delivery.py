@@ -4,6 +4,13 @@ from psycopg.pq import TransactionStatus
 from eureka.identity.authorization import Principal
 from eureka.tasks.calendar_confirmation import TEMPLATE, take_confirmation_message
 
+OUTCOMES = {
+    "calendar_failed_v1": ("calendar_write", "FAILED"),
+    "calendar_unknown_v1": ("calendar_write", "UNKNOWN"),
+    "todo_failed_v1": ("todo_write", "FAILED"),
+    "todo_unknown_v1": ("todo_write", "UNKNOWN"),
+}
+
 
 def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None):
@@ -74,18 +81,20 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             """, (*key[:3], destination)).fetchone()
             if verified is not None:
                 status, receipt = sender.send_todo_verified(destination)
-        elif active and kind == "private" and template in ("calendar_failed_v1", "calendar_unknown_v1"):
+        elif active and kind == "private" and template in OUTCOMES:
+            command, task_status = OUTCOMES[template]
             bound = conn.execute("""
                 SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
                 LEFT JOIN write_operations w USING (tenant_id, installation_id, task_id)
                 WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s AND e.actor_ref=%s
-                  AND e.command='calendar_write' AND e.conversation_kind='private'
-                  AND ((%s='calendar_failed_v1' AND t.status='FAILED' AND w.dispatch_lease IS NULL)
-                    OR (%s='calendar_unknown_v1' AND t.status='UNKNOWN'
+                  AND e.command=%s AND e.conversation_kind='private' AND t.status=%s
+                  AND ((t.status='FAILED' AND w.dispatch_lease IS NULL)
+                    OR (t.status='UNKNOWN'
                         AND w.status IN ('DISPATCHED','VERIFYING','UNKNOWN') AND w.dispatch_lease IS NOT NULL))
-            """, (*key[:3], destination, template, template)).fetchone()
+            """, (*key[:3], destination, command, task_status)).fetchone()
             if bound is not None:
-                status, receipt = sender.send_calendar_outcome(destination, template)
+                send = sender.send_calendar_outcome if command == "calendar_write" else sender.send_todo_outcome
+                status, receipt = send(destination, template)
         elif active and kind == "private" and template == "authorize_v1" and invite is not None:
             try:
                 status, receipt = invite(conn, Principal(tenant, installation, destination), row[0])
