@@ -7,7 +7,7 @@ from functools import partial
 import psycopg
 
 from eureka.agent.planner import ChatPlanner
-from eureka.apps.calendar_pilot import CalendarPilot
+from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import issue_next_authorization
 from eureka.identity.installations import is_active_installation
@@ -18,8 +18,9 @@ from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.help_reply import process_help
 from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
+from eureka.tasks.todo_jobs import discard_expired_todo_requests
 from eureka.tasks.write_operations import discard_expired_write_plans
-from eureka.tools.gateway import run_calendar_pilot
+from eureka.tools.gateway import run_calendar_pilot, run_todo_pilot
 
 
 def main():
@@ -29,7 +30,8 @@ def main():
     sender = RobotReplies(os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
                           os.environ["DINGTALK_ROBOT_CODE"])
     oauth = OAuthSettings.from_env()
-    calendar_pilot = CalendarPilot.from_env()
+    calendar_pilot = WritePilot.from_env("CALENDAR")
+    todo_pilot = WritePilot.from_env("TODO")
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
@@ -46,6 +48,7 @@ def main():
                     if time.monotonic() >= next_cleanup:
                         discard_expired_questions(conn, tenant, installation)
                         discard_expired_calendar_requests(conn, tenant, installation)
+                        discard_expired_todo_requests(conn, tenant, installation)
                         discard_expired_write_plans(conn, tenant, installation)
                         next_cleanup = time.monotonic() + 60
                     task = process_help(conn, tenant, installation)
@@ -57,12 +60,16 @@ def main():
                         conn, tenant, installation, oauth.cipher, planner, question_cipher,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
+                    todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)
                     sent = deliver_one(conn, tenant, installation, sender, invite=invite,
                                        profile_enabled=profile_enabled,
                                        calendar_confirmation_cipher=calendar_pilot.cipher if calendar_pilot else None,
-                                       calendar_pilot_actor=calendar_pilot.actor if calendar_pilot else None)
+                                       calendar_pilot_actor=calendar_pilot.actor if calendar_pilot else None,
+                                       todo_confirmation_cipher=todo_pilot.cipher if todo_pilot else None,
+                                       todo_pilot_actor=todo_pilot.actor if todo_pilot else None)
                     checked = verify_one(conn, tenant, installation, sender)
-                    if task is None and not any((issued, checked_profile, model_task, calendar_task, sent, checked)):
+                    if task is None and not any((issued, checked_profile, model_task, calendar_task, todo_task,
+                                                 sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:
             logging.error("Worker database unavailable")

@@ -7,7 +7,7 @@ import psycopg
 from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
 from dingtalk_stream.handlers import CallbackHandler
 
-from eureka.apps.calendar_pilot import CalendarPilot
+from eureka.apps.write_pilot import WritePilot
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
-                 model_cipher=None, calendar_pilot=None):
+                 model_cipher=None, calendar_pilot=None, todo_pilot=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
@@ -25,6 +25,7 @@ class InboxHandler(CallbackHandler):
         self.profile_enabled = profile_enabled
         self.model_cipher = model_cipher
         self.calendar_pilot = calendar_pilot
+        self.todo_pilot = todo_pilot
 
     def persist(self, topic, data):
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
@@ -32,7 +33,9 @@ class InboxHandler(CallbackHandler):
                                    authorization_enabled=self.authorization_enabled,
                                    profile_enabled=self.profile_enabled, model_cipher=self.model_cipher,
                                    calendar_confirmation_cipher=self.calendar_pilot.cipher if self.calendar_pilot else None,
-                                   calendar_pilot_actor=self.calendar_pilot.actor if self.calendar_pilot else None)
+                                   calendar_pilot_actor=self.calendar_pilot.actor if self.calendar_pilot else None,
+                                   todo_confirmation_cipher=self.todo_pilot.cipher if self.todo_pilot else None,
+                                   todo_pilot_actor=self.todo_pilot.actor if self.todo_pilot else None)
 
     async def process(self, callback):
         try:
@@ -78,7 +81,8 @@ def main():
     handler = InboxHandler(binding, database_url,
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
-                           model_cipher=model_cipher, calendar_pilot=CalendarPilot.from_env())
+                           model_cipher=model_cipher, calendar_pilot=WritePilot.from_env("CALENDAR"),
+                           todo_pilot=WritePilot.from_env("TODO"))
     client.register_callback_handler(BOT_TOPIC, handler)
     client.start_forever()
 

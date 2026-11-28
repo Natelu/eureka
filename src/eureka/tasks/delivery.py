@@ -2,7 +2,9 @@
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
-from eureka.tasks.calendar_confirmation import TEMPLATE, take_confirmation_message
+from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
+from eureka.tasks.private_confirmation import take_confirmation_message
+from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 
 OUTCOMES = {
     "calendar_failed_v1": ("calendar_write", "FAILED"),
@@ -13,7 +15,8 @@ OUTCOMES = {
 
 
 def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False,
-                calendar_confirmation_cipher=None, calendar_pilot_actor=None):
+                calendar_confirmation_cipher=None, calendar_pilot_actor=None,
+                todo_confirmation_cipher=None, todo_pilot_actor=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -28,9 +31,11 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
               AND (o.template<>%s OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
+              AND (o.template<>%s OR (%s AND o.destination_ref=%s))
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
-        """, (*scope, TEMPLATE, calendar_confirmation_cipher is not None,
-              calendar_pilot_actor, calendar_pilot_actor)).fetchone()
+        """, (*scope, CALENDAR_CONFIRMATION, calendar_confirmation_cipher is not None,
+              calendar_pilot_actor, calendar_pilot_actor, TODO_CONFIRMATION, todo_confirmation_cipher is not None,
+              todo_pilot_actor)).fetchone()
         if row is None:
             return False
         key = (*scope, *row)
@@ -55,14 +60,18 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             status, receipt = sender.send_help(kind, destination)
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
-        elif active and kind == "private" and template == TEMPLATE:
+        elif active and kind == "private" and template in (CALENDAR_CONFIRMATION, TODO_CONFIRMATION):
+            calendar = template == CALENDAR_CONFIRMATION
+            cipher = calendar_confirmation_cipher if calendar else todo_confirmation_cipher
             try:
                 message = take_confirmation_message(conn, Principal(tenant, installation, destination),
-                                                    row[0], calendar_confirmation_cipher)
+                                                    row[0], cipher,
+                                                    task_command="calendar_write" if calendar else "todo_write")
             except PermissionError:
                 message = None
             if message is not None:
-                status, receipt = sender.send_calendar_confirmation(destination, message)
+                send = sender.send_calendar_confirmation if calendar else sender.send_todo_confirmation
+                status, receipt = send(destination, message)
         elif active and kind == "private" and template == "calendar_verified_v1":
             verified = conn.execute("""
                 SELECT 1 FROM write_operations w JOIN tasks t USING (tenant_id, installation_id, task_id)

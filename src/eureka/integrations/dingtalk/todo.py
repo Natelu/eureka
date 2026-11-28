@@ -76,10 +76,16 @@ def _identifier(value):
             and value not in (".", "..") and all(character.isprintable() for character in value))
 
 
+def validate_todo_subject(subject):
+    if (not isinstance(subject, str) or not 1 <= len(subject) <= 120
+            or subject.strip() != subject or not subject.isprintable()):
+        raise ValueError("invalid personal todo subject")
+
+
 def personal_todo_plan(source, subject):
-    if (not _identifier(source.union_id) or not isinstance(subject, str)
-            or not 1 <= len(subject) <= 120 or subject.strip() != subject or not subject.isprintable()):
-        raise ValueError("invalid personal todo subject or owner")
+    validate_todo_subject(subject)
+    if not _identifier(source.union_id):
+        raise ValueError("invalid personal todo owner")
     return WritePlan(TOOL, PROVIDER, source.union_id, {
         "subject": subject, "executorIds": [source.union_id], "participantIds": [],
     })

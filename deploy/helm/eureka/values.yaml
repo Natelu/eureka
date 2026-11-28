@@ -35,3 +35,7 @@ calendarPilot:
   enabled: false
   # Dedicated Secret holds the employee ID and an independent 256-bit encryption key.
   secretName: ""
+todoPilot:
+  # Enable only after verifying the personal todo grant and approving test resources.
+  enabled: false
+  secretName: ""

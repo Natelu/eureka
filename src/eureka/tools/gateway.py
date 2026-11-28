@@ -4,9 +4,12 @@ from uuid import UUID
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
+from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, resolve_employee_union_id
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck, check_self_profile
+from eureka.integrations.dingtalk.todo import OwnTodoSource
 from eureka.tasks.calendar_jobs import process_calendar_write
 from eureka.tasks.leases import profile_subject
+from eureka.tasks.todo_jobs import process_todo_write
 
 SELF_PROFILE_TOOL = "workplace.people.self_profile"
 
@@ -42,3 +45,25 @@ def run_calendar_pilot(conn, oauth, pilot):
                                     admitted=principal == Principal(tenant, installation, pilot.actor))
 
     return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
+
+
+def run_todo_pilot(conn, oauth, pilot):
+    """Resolve a verified delegated binding for the sole admitted employee."""
+    tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
+
+    def resolve(principal):
+        if principal != Principal(tenant, installation, pilot.actor):
+            return None
+        try:
+            ref, token = oauth.cipher.active_credential(conn, principal)
+            union_id = resolve_employee_union_id(principal, oauth.client_id, oauth.client_secret, token)
+        except (PermissionError, AuthorizationUnavailable):
+            return None
+
+        def current():
+            with conn.transaction():
+                return oauth.cipher.credential_is_current(conn, principal, ref)
+
+        return OwnTodoSource(principal, union_id, token, current, ref) if current() else None
+
+    return process_todo_write(conn, tenant, installation, pilot.cipher, resolve, admitted=True, pilot_actor=pilot.actor)

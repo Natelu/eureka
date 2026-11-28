@@ -34,7 +34,7 @@ from fastapi import FastAPI
 
 from eureka.agent.planner import ChatPlanner, FUNCTION
 from eureka.apps.bot import InboxHandler
-from eureka.apps.calendar_pilot import CalendarPilot
+from eureka.apps.write_pilot import WritePilot
 from eureka.apps.grant_runtime import main as grant_runtime
 from eureka.apps.oauth_callback import CALLBACK_PATH, OAuthSettings, oauth_router
 from eureka.apps.register_installation import main as register_installation
@@ -57,7 +57,7 @@ from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
 from eureka.tasks.todo_jobs import process_todo_write
 from eureka.tasks.write_operations import confirm_write, discard_expired_write_plans, offer_write
-from eureka.tools.gateway import run_calendar_pilot
+from eureka.tools.gateway import run_calendar_pilot, run_todo_pilot
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -190,7 +190,7 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     proposal = dict(event, msgId="test-write-confirmation", text={"content":
         "/propose-calendar 2026-11-28T09:00:00+08:00 2026-11-28T10:00:00+08:00 Asia/Shanghai Synthetic event"})
     calendar_cipher = CredentialCipher(base64.b64encode(os.urandom(32)).decode())
-    pilot = CalendarPilot(actor.actor, calendar_cipher)
+    pilot = WritePilot(actor.actor, calendar_cipher)
     handler = InboxHandler(binding, runtime_dsn, authorization_enabled=True, calendar_pilot=pilot)
     assert handler.persist(BOT_TOPIC, dict(proposal, senderStaffId="employee-b")) is None
     write_task = handler.persist(BOT_TOPIC, proposal)
@@ -310,22 +310,40 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert deliver_one(conn, *actor.scope[:2], sender)
         send.assert_called_once_with(actor.actor, "calendar_unknown_v1")
     print("Calendar submission timeout queued one private uncertain outcome without resubmitting")
-    todo_task = receive(conn, InboundEvent(*actor.scope[:2], "test-todo-write", actor.actor,
-                                          "test-conversation", "private", TODO_COMMAND))
+    todo_cipher = CredentialCipher(base64.b64encode(os.urandom(32)).decode())
+    todo_pilot = WritePilot(actor.actor, todo_cipher)
+    todo_handler = InboxHandler(binding, runtime_dsn, authorization_enabled=True, todo_pilot=todo_pilot)
+    todo_event = dict(event, msgId="test-todo-write", text={"content": "/propose-todo Synthetic personal todo"})
+    assert todo_handler.persist(BOT_TOPIC, dict(todo_event, senderStaffId="employee-b")) is None
+    todo_task = todo_handler.persist(BOT_TOPIC, todo_event)
+    assert todo_handler.persist(BOT_TOPIC, todo_event) == todo_task
+    with patch("requests.post", side_effect=(
+        Mock(status_code=200, json=lambda: {"accessToken": "synthetic-app-token"}),
+        Mock(status_code=200, json=lambda: {"errcode": 0, "result": {"userid": actor.actor, "contact_type": 0}}),
+    )), patch("requests.get", return_value=Mock(status_code=200, json=lambda: {"unionId": "fixture-union"})):
+        assert run_todo_pilot(conn, oauth, todo_pilot) == todo_task
+    with patch.object(sender, "send_todo_confirmation",
+                      return_value=("ACCEPTED", "fixture-todo-confirmation")) as send:
+        assert deliver_one(conn, *actor.scope[:2], sender, todo_confirmation_cipher=todo_cipher,
+                           todo_pilot_actor=actor.actor)
+        recipient, preview = send.call_args.args
+        assert recipient == actor.actor and "Synthetic personal todo" in preview
+    todo_confirmation, = [line for line in preview.splitlines() if line.startswith("/confirm-todo ")]
+    approval = dict(todo_event, msgId="test-todo-approval", text={"content": todo_confirmation})
+    assert todo_handler.persist(BOT_TOPIC, dict(approval, conversationId="different")) is None
+    assert todo_handler.persist(BOT_TOPIC, approval) == todo_task
+    assert todo_handler.persist(BOT_TOPIC, approval) is None
+    print("Personal todo entered through the private handler, gateway and one-time confirmation")
     own_todo = OwnTodoSource(actor, "fixture-union", "synthetic-token", lambda: True, credential_ref)
     todo_plan = personal_todo_plan(own_todo, "Synthetic personal todo")
     with conn.transaction():
         lease = claim(conn, *actor.scope[:2], command=TODO_COMMAND)
         assert lease.task_id == todo_task
-        todo_offer = offer_write(conn, lease, todo_plan, credential_ref, calendar_cipher)
-        assert confirm_write(conn, actor, "test-conversation", todo_plan, todo_offer)
-        assert not confirm_write(conn, actor, "test-conversation", todo_plan, todo_offer)
-        lease = claim(conn, *actor.scope[:2], command=TODO_COMMAND)
     todo_detail = {"id": "fixture-new-todo", "subject": "Synthetic personal todo", "creatorId": "fixture-union",
                    "executorIds": ["fixture-union"], "participantIds": [], "done": False}
     with patch("requests.post", return_value=Mock(status_code=200, json=lambda: {"taskId": "fixture-new-todo"})) as post:
         operation = submit_personal_todo(conn, lease, own_todo, todo_plan, admitted=True)
-        assert operation == todo_offer.operation_id
+        assert operation is not None
         assert submit_personal_todo(conn, lease, own_todo, todo_plan, admitted=True) is None
         post.assert_called_once()
     conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (todo_task,))
@@ -333,7 +351,7 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
                                            Mock(status_code=200, json=lambda: todo_detail))) as get, \
             patch("requests.post") as post:
         def resume_todo():
-            return process_todo_write(conn, *actor.scope[:2], calendar_cipher,
+            return process_todo_write(conn, *actor.scope[:2], todo_cipher,
                                       lambda subject: own_todo if subject == actor else None,
                                       admitted=True, pilot_actor=actor.actor)
         assert resume_todo() == todo_task
@@ -351,7 +369,7 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     with conn.transaction():
         lease = claim(conn, *actor.scope[:2], command=TODO_COMMAND)
         assert lease.task_id == todo_unknown
-        offer = offer_write(conn, lease, todo_plan, credential_ref, calendar_cipher)
+        offer = offer_write(conn, lease, todo_plan, credential_ref, todo_cipher)
         assert confirm_write(conn, actor, "test-conversation", todo_plan, offer)
     with patch("requests.post", side_effect=requests.Timeout) as post, patch("requests.get") as get:
         assert resume_todo() == todo_unknown

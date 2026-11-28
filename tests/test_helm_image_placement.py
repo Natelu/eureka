@@ -97,26 +97,27 @@ def test_runtime_database_secret_is_independent_of_installation_secret():
     assert rendered.count('name: "fixture-install"') == 15
 
 
-def test_calendar_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot():
+@pytest.mark.parametrize("kind", ["calendar", "todo"])
+def test_write_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot(kind):
     render = [
         "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
         "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
     ]
     default_render = subprocess.run(render, text=True, check=True, capture_output=True, timeout=15)
-    assert "EUREKA_CALENDAR_PILOT" not in default_render.stdout
-    incomplete = subprocess.run(render + ["--set", "calendarPilot.enabled=true"],
+    assert f"EUREKA_{kind.upper()}_PILOT" not in default_render.stdout
+    incomplete = subprocess.run(render + ["--set", f"{kind}Pilot.enabled=true"],
                                 text=True, capture_output=True, timeout=15)
     assert incomplete.returncode and "requires oauth.enabled" in incomplete.stderr
     rendered = subprocess.run(render + [
-        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true,calendarPilot.enabled=true",
+        "--set", f"runtime.bot=true,runtime.worker=true,oauth.enabled=true,{kind}Pilot.enabled=true",
         "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth",
-        "--set-string", "calendarPilot.secretName=fixture-calendar",
+        "--set-string", f"{kind}Pilot.secretName=fixture-pilot",
     ], text=True, check=True, capture_output=True, timeout=15).stdout
     bot = next(doc for doc in rendered.split("\n---\n") if "name: fixture-bot\n" in doc)
     worker = next(doc for doc in rendered.split("\n---\n") if "name: fixture-worker\n" in doc)
     assert "EUREKA_CREDENTIAL_KEY" not in bot
     assert "EUREKA_CREDENTIAL_KEY" in worker
     for workload in (bot, worker):
-        assert 'name: "fixture-calendar"' in workload
-        assert "key: EUREKA_CALENDAR_PILOT_KEY" in workload
-        assert "key: EUREKA_CALENDAR_PILOT_ACTOR" in workload
+        assert 'name: "fixture-pilot"' in workload
+        assert f"key: EUREKA_{kind.upper()}_PILOT_KEY" in workload
+        assert f"key: EUREKA_{kind.upper()}_PILOT_ACTOR" in workload

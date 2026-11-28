@@ -5,9 +5,13 @@ from uuid import UUID
 from psycopg import Connection
 
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, PROPOSE_COMMAND
 from eureka.tasks.inbox import InboundEvent, receive
+from eureka.tasks.todo_confirmation import (
+    CONFIRM_COMMAND as CONFIRM_TODO, PROPOSE_COMMAND as PROPOSE_TODO, accept_todo_confirmation,
+)
 
 BOT_TOPIC = "/v1.0/im/bot/messages/get"
 
@@ -21,7 +25,8 @@ class StreamBinding:
 
 def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
-                    calendar_confirmation_cipher=None, calendar_pilot_actor=None) -> UUID | None:
+                    calendar_confirmation_cipher=None, calendar_pilot_actor=None,
+                    todo_confirmation_cipher=None, todo_pilot_actor=None) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -51,6 +56,20 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if not isinstance(content, str):
         raise ValueError("unhandled command")
     command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
+    if todo_confirmation_cipher is not None and command.startswith((PROPOSE_TODO + " ", CONFIRM_TODO + " ")):
+        actor, conversation = data.get("senderStaffId"), data.get("conversationId")
+        if kind != "private" or not todo_pilot_actor or actor != todo_pilot_actor:
+            return None
+        if not isinstance(conversation, str) or not conversation.strip():
+            raise ValueError("missing todo conversation")
+        if command.startswith(CONFIRM_TODO + " "):
+            return accept_todo_confirmation(
+                connection, Principal(binding.tenant_id, binding.installation_id, actor),
+                conversation, command, todo_confirmation_cipher,
+            )
+        return receive(connection, InboundEvent(
+            binding.tenant_id, binding.installation_id, data.get("msgId"), actor, conversation, kind, TODO_COMMAND,
+        ), todo_request=command.removeprefix(PROPOSE_TODO + " "), cipher=todo_confirmation_cipher)
     question = None
     if calendar_confirmation_cipher is not None and command.startswith(PROPOSE_COMMAND + " "):
         if kind != "private" or not calendar_pilot_actor or data.get("senderStaffId") != calendar_pilot_actor:

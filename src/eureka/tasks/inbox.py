@@ -6,6 +6,7 @@ from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, validate_todo_subject
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
 
 
@@ -20,7 +21,7 @@ class InboundEvent:
     command: str | None = None
 
 
-def receive(connection: Connection, event: InboundEvent, *, question=None, calendar_request=None,
+def receive(connection: Connection, event: InboundEvent, *, question=None, calendar_request=None, todo_request=None,
             cipher=None) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
@@ -36,6 +37,10 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
         if event.command != CALENDAR_COMMAND or event.conversation_kind != "private" or cipher is None:
             raise ValueError("unexpected calendar request")
         parse_calendar_request(calendar_request)
+    if todo_request is not None:
+        if event.command != TODO_COMMAND or event.conversation_kind != "private" or cipher is None:
+            raise ValueError("unexpected todo request")
+        validate_todo_subject(todo_request)
     fields = (event.tenant_id, event.installation_id, event.event_key,
               event.actor_ref, event.conversation_ref)
     if not all(isinstance(value, str) and value.strip() for value in fields):
@@ -82,6 +87,12 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
             sealed = cipher.seal_calendar_request(Principal(*installation, event.actor_ref), task_id, calendar_request)
             connection.execute("""
                 INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
+                VALUES (%s,%s,%s,%s)
+            """, (*installation, task_id, sealed))
+        if todo_request is not None:
+            sealed = cipher.seal_todo_request(Principal(*installation, event.actor_ref), task_id, todo_request)
+            connection.execute("""
+                INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)
             """, (*installation, task_id, sealed))
     return task_id

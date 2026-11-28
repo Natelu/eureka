@@ -3,9 +3,10 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import (
-    COMMAND, MAX_READBACK_ATTEMPTS, submit_personal_todo, verify_personal_todo,
+    COMMAND, MAX_READBACK_ATTEMPTS, submit_personal_todo, validate_todo_subject, verify_personal_todo,
 )
-from eureka.tasks.leases import claim, finish_with_reply, requeue_after
+from eureka.tasks.leases import _require_owner, claim, finish_with_reply, requeue_after
+from eureka.tasks.todo_confirmation import prepare_todo_confirmation
 from eureka.tasks.write_operations import load_write_plan
 
 
@@ -24,6 +25,32 @@ def _finish_unverified(conn, lease, status):
         finish_with_reply(conn, lease, status="FAILED", template="todo_failed_v1")
 
 
+def discard_expired_todo_requests(conn, tenant, installation):
+    with conn.transaction():
+        conn.execute("""
+            DELETE FROM eureka_secrets.todo_requests
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
+
+
+def _prepare(conn, lease, source, subject, cipher):
+    with conn.transaction():
+        _require_owner(conn, lease)
+        row = conn.execute("""
+            DELETE FROM eureka_secrets.todo_requests
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+            RETURNING expires_at>clock_timestamp()
+        """, lease.key).fetchone()
+        if row is None or not row[0] or source is None:
+            _finish_unverified(conn, lease, None)
+            return
+        try:
+            with conn.transaction():
+                prepare_todo_confirmation(conn, lease, source, subject, cipher)
+        except (ValueError, PermissionError):
+            _finish_unverified(conn, lease, None)
+
+
 def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, admitted, pilot_actor):
     if admitted is not True or not pilot_actor:
         return None
@@ -34,17 +61,32 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
         if lease is None:
             return None
         status, attempts = _operation_state(conn, lease)
+        principal = Principal(tenant, installation, lease.actor)
+        subject = None
         try:
-            recovered = load_write_plan(conn, lease, cipher)
-        except PermissionError:
+            if status is None:
+                draft = conn.execute("""
+                    SELECT ciphertext FROM eureka_secrets.todo_requests
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND expires_at>clock_timestamp()
+                """, lease.key).fetchone()
+                if draft is not None:
+                    subject = cipher.open_todo_request(principal, lease.task_id, draft[0])
+                    validate_todo_subject(subject)
+                recovered = None
+            else:
+                recovered = load_write_plan(conn, lease, cipher)
+        except (PermissionError, ValueError):
             _finish_unverified(conn, lease, status)
             return lease.task_id
-        if recovered is None or attempts >= MAX_READBACK_ATTEMPTS:
+        if (recovered is None and subject is None) or attempts >= MAX_READBACK_ATTEMPTS:
             _finish_unverified(conn, lease, status)
             return lease.task_id
 
+    source = resolve_source(principal)
+    if subject is not None:
+        _prepare(conn, lease, source, subject, cipher)
+        return lease.task_id
     operation, plan = recovered
-    source = resolve_source(Principal(tenant, installation, lease.actor))
     if source is None:
         with conn.transaction():
             _finish_unverified(conn, lease, status)

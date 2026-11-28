@@ -36,11 +36,17 @@ class CredentialCipher:
     def open_write_plan(self, principal: Principal, operation_id, ciphertext: bytes) -> str:
         return self._open("write-plan", principal, operation_id, ciphertext)
 
-    def seal_calendar_confirmation(self, principal: Principal, operation_id, message: str) -> bytes:
-        return self._seal("calendar-confirmation", principal, operation_id, message)
+    def seal_confirmation(self, task_command, principal: Principal, operation_id, message: str) -> bytes:
+        return self._seal(f"{task_command.removesuffix('_write')}-confirmation", principal, operation_id, message)
 
-    def open_calendar_confirmation(self, principal: Principal, operation_id, ciphertext: bytes) -> str:
-        return self._open("calendar-confirmation", principal, operation_id, ciphertext)
+    def open_confirmation(self, task_command, principal: Principal, operation_id, ciphertext: bytes) -> str:
+        return self._open(f"{task_command.removesuffix('_write')}-confirmation", principal, operation_id, ciphertext)
+
+    def seal_todo_request(self, principal: Principal, task_id, request: str) -> bytes:
+        return self._seal("todo-request", principal, task_id, request)
+
+    def open_todo_request(self, principal: Principal, task_id, ciphertext: bytes) -> str:
+        return self._open("todo-request", principal, task_id, ciphertext)
 
     def seal_calendar_request(self, principal: Principal, task_id, request: str) -> bytes:
         return self._seal("calendar-request", principal, task_id, request)

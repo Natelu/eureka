@@ -1716,3 +1716,52 @@ def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, m
         else:
             assert deliver_one(conn, "T", "I", sender)
             sender.send_todo_outcome.assert_called_once_with("A", template)
+
+
+def test_todo_private_confirmation_is_scoped_to_employee_conversation_and_command(conn, database):
+    from base64 import b64encode
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    from eureka.apps.bot import InboxHandler
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tools.gateway import run_todo_pilot
+
+    actor, _, _ = _stage_write(conn)
+    oauth_cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    todo_cipher = CredentialCipher(b64encode(b"T" * 32).decode())
+    pilot = WritePilot(actor.actor, todo_cipher)
+    binding = StreamBinding("T", "I", "bot")
+    oauth = SimpleNamespace(binding=binding, cipher=oauth_cipher, client_id="app", client_secret="synthetic")
+    handler = InboxHandler(binding, database, authorization_enabled=True, todo_pilot=pilot, calendar_pilot=pilot)
+    event = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                 senderId="sender", chatbotUserId="bot-user", senderStaffId="A", msgId="todo-proposal",
+                 conversationId="private", msgtype="text", text={"content": "/propose-todo synthetic marker"})
+    assert handler.persist(BOT_TOPIC, dict(event, conversationType="2", isInAtList=True)) is None
+    task = handler.persist(BOT_TOPIC, event)
+    assert handler.persist(BOT_TOPIC, event) == task
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.todo_requests").fetchone()
+    assert b"synthetic marker" not in sealed
+    with patch("eureka.tools.gateway.resolve_employee_union_id", return_value="fixture-user") as resolve:
+        assert run_todo_pilot(conn, oauth, pilot) == task
+        resolve.assert_called_once_with(actor, "app", "synthetic", "fixture-write-token")
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_requests").fetchone() == (0,)
+    sender = Mock()
+    sender.send_todo_confirmation.return_value = ("ACCEPTED", "fixture-receipt")
+    assert not deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_cipher, todo_pilot_actor="B")
+    assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_cipher, todo_pilot_actor="A")
+    recipient, preview = sender.send_todo_confirmation.call_args.args
+    assert recipient == "A" and "synthetic marker" in preview
+    command, = [line for line in preview.splitlines() if line.startswith("/confirm-todo ")]
+    confirmation = dict(event, msgId="todo-approval", text={"content": command})
+    assert handler.persist(BOT_TOPIC, dict(confirmation, senderStaffId="B")) is None
+    assert handler.persist(BOT_TOPIC, dict(confirmation, conversationId="other")) is None
+    assert handler.persist(BOT_TOPIC, dict(confirmation, text={"content": command.replace(
+        "/confirm-todo ", "/confirm-calendar ", 1,
+    )})) is None
+    assert handler.persist(BOT_TOPIC, confirmation) == task
+    assert handler.persist(BOT_TOPIC, confirmation) is None
+    assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (task,)).fetchone() == (1,)

@@ -14,7 +14,7 @@ GRANTS = (
     "SELECT, INSERT, UPDATE, DELETE ON public.jobs, public.oauth_states, public.personal_grants",
     "SELECT, INSERT, DELETE ON eureka_secrets.delegated_tokens, eureka_secrets.oauth_reply_states",
     "SELECT, INSERT, DELETE ON eureka_secrets.write_plans, eureka_secrets.calendar_confirmation_messages",
-    "SELECT, INSERT, DELETE ON eureka_secrets.calendar_requests",
+    "SELECT, INSERT, DELETE ON eureka_secrets.calendar_requests, eureka_secrets.todo_requests",
     "SELECT, INSERT, DELETE, UPDATE (dispatched_at) ON eureka_secrets.model_questions",
 )
 

@@ -211,6 +211,12 @@ def revoke(conn, principal):
               AND q.tenant_id=%s AND q.installation_id=%s AND e.actor_ref=%s
         """, principal.scope)
         conn.execute("""
+            DELETE FROM eureka_secrets.todo_requests q USING tasks t, event_inbox e
+            WHERE (q.tenant_id,q.installation_id,q.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+              AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+              AND q.tenant_id=%s AND q.installation_id=%s AND e.actor_ref=%s
+        """, principal.scope)
+        conn.execute("""
             DELETE FROM eureka_secrets.write_plans p USING write_operations w
             WHERE p.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
         """, principal.scope)
