@@ -331,3 +331,9 @@ Mock 与真实验证区分：
 - 迁移 0024 流程支持 `/propose-todo`、私聊确认提醒和 `/confirm-todo`。标题短期加密入库，Gateway 根据原员工和个人委托复核身份，确认绑定租户、安装、员工、原会话、动作和原计划。实时运行需明确配置试点员工及独立载荷密钥，默认关闭。
 - 248 项本地测试通过。验证了拒绝群聊、错员工、错会话和日程确认词串用，重放只恢复一个任务，Bot 不持有 OAuth 凭证解密密钥。业务授权、真实待办创建与读取仍待验，C14 和 C15 保持 UNVERIFIED。
 - 提交 `c21c441` 通过 `eureka-dev` Helm 服务端预检和隔离 Job `eureka-v2-db-smoke-d62b8fbb10d8`。合成回调从私聊 Handler 经 Gateway 进入待办提议，确认只消费一次，模拟创建和回查复验通过。临时库升降级与现有 API 冒烟通过。真实个人委托和获准待办样本仍缺，试点未启用。
+
+### E-002/E-013 V2 专用测试库与 API 基线更新
+
+- 使用已通过隔离回归的代码 `c21c441` 更新批准的 `eureka-dev` 环境。只读预检 Job `eureka-v2-db-preflight-hjxsk` 确认所有者与运行账号均连接专用库、迁移版本为 0012、安装记录为零。升级 Job `eureka-v2-migrate-d62b8fbb10d8` 与权限 Job `eureka-v2-grant-dfwcz` 均完成。
+- 只读复验 Job `eureka-v2-db-postflight-jvwn8` 确认数据库为 0024，安装记录仍为零。运行账号具备四个日程及待办密文表的 SELECT、INSERT、DELETE，不能 UPDATE、TRUNCATE 这些表或修改安装启用状态、读取迁移表。
+- V2 API 独立 Helm 发布到 revision 11，rollout 和存活、就绪探针均通过，旧版 `office-stream` 仍为 1 个就绪副本。应用可回滚至 revision 10，专用库保留 0024。V2 bot、worker、OAuth 及写入试点仍未启用。C01/C04/C13–C15 仍需要真实联调证据。

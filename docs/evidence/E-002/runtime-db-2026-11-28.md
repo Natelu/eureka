@@ -12,3 +12,9 @@
 镜像来自 `fdc2e16`，CRI digest 为 `sha256:8b5e49e866cbcc1ae0aefabd059da4e6dd4a208fabc38c269b1da3b16e8ed3f2`。运行连接的 `pg_stat_ssl` 返回未启用 TLS。数据库为集群内部测试资源，钉钉安装登记及传输配置需在真实联调前核实。
 
 同镜像发布 V2 API Helm revision 9，rollout 与两个 Service 探针通过，现有 `office-stream` 保持 1 个就绪副本。API-only 模式未连接新库，实际连接由上述独立检查 Job 验证。应用可回滚至 revision 8，测试库的 0012 保持向前兼容。
+
+## 专用库升级到 0024
+
+- 目标 context 和命名空间沿用已批准的测试环境。代码提交 `c21c441`，CRI digest `sha256:d62b8fbb10d88342a6218ffcf44f2261783052f740d1c9431304aa53841656bc`。
+- 由 `scripts/migrate.sh` 及 `scripts/migrate.sh --grant-runtime` 分别执行前向迁移和运行账号授权。只读 Job 在变更前后分别确认 0012 与 0024，核验安装数为零及运行账号权限边界，未查询业务记录。
+- 由 `scripts/deploy.sh` 发布 V2 API revision 11，`scripts/smoke-test.sh` 通过。回滚应用用原 Helm revision 10。专用 V2 库保留已验证的 0024。
