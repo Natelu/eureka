@@ -343,3 +343,4 @@ Mock 与真实验证区分：
 - 11 月 28 日北京时间 19:54，在本机钉钉 Eureka 单聊实际发送了带代发标识的 `/help` 测试，客户端可见已发消息，观察时没有新机器人回复。旧版 `office-stream` 在对应日志窗口没有可关联记录。当前只有 V2 API 在运行，此次无法归因到 V2，C01 维持 UNVERIFIED。
 - 使用当前不可变镜像和现有运行库引用，完成 V2 Bot/Worker 的 Kubernetes 服务端预检，使用占位安装 Secret，未创建实际工作负载。现有 API 两项健康探针通过。
 - 第一验收点无需先启用 OAuth。取得独立安装配置后，先注册安装、启用 Bot/Worker，关闭 OAuth 和写入试点。在获准单聊重新发 `/help`，核对客户端回复、收件记录和投递回执。复用现有 Eureka 应用时，需项目负责人指定并授权旧版 Stream 的短时交接窗口；回滚顺序为先停 V2 消费者，再恢复旧版副本。
+- 用户要求退役旧版后，已删除 eureka-dev 的旧版 Deployment eureka-api、office-stream、office-tools，以及专属 Service eureka-api、office-tools。核对旧版 Pod 已移除，V2 API 冒烟通过，PostgreSQL 仍就绪。保留数据库、凭证和旧版挂载的数据。V2 Stream 实测待接入，C01 仍为 UNVERIFIED。
