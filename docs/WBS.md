@@ -217,3 +217,5 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。回调配置要求路径与实际路由完全一致。钉钉限流、服务端错误、传输失败和无法解码的响应按暂不可用处理，回调返回脱敏 503 并提示重新发起授权。身份不匹配、无效 state 和拒绝维持 400。失败不会写入部分授权。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 170 项通过。覆盖真实临时 PostgreSQL 中授权原子性和故障后的状态，钉钉响应为合成。C04 保持 UNVERIFIED，专用安装及外部 HTTPS 回调待验证，无数据库结构变更。
+- 提交 df2aff6 镜像以 CRI digest sha256:193a9a9c95a45edda492e47e872ef784580a356b939ceee916467dad8fca9c49 通过 eureka-dev 独立 Job eureka-v2-db-smoke-193a9a9c95a4。以容器内环回 HTTP 请求真实 ASGI 路由，并使用独立数据库运行登录。合成钉钉限流返回 503 且未写入授权，随后的合成成功响应写入已绑定员工的凭证。测试集群未列出 IngressClass，公网 HTTPS 仍待通过实际反代环境验证。
+- 同一镜像发布为 V2 API Helm revision 10。rollout、存活及就绪探针通过，office-stream 仍为 1 个就绪副本。API 发布模式仍只启用健康端点，可回滚到 revision 9，无迁移操作。
