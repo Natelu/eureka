@@ -43,6 +43,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             status, receipt = sender.send_help(kind, destination)
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
+        elif active and kind == "private" and template == "calendar_verified_v1":
+            verified = conn.execute("""
+                SELECT 1 FROM write_operations w JOIN tasks t USING (tenant_id, installation_id, task_id)
+                WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                  AND w.actor_ref=%s AND w.status='VERIFIED' AND t.status='SUCCEEDED'
+            """, (*key, destination)).fetchone()
+            if verified is not None:
+                status, receipt = sender.send_calendar_verified(destination)
         elif active and kind == "private" and template == "authorize_v1" and invite is not None:
             try:
                 status, receipt = invite(conn, Principal(tenant, installation, destination), row[0])

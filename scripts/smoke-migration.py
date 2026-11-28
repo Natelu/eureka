@@ -199,6 +199,10 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert verify_calendar_write(conn, lease, source, plan, offer.operation_id)
         get.assert_called_once()
     print("Confirmed calendar write was submitted once and verified by independent simulated HTTP readback")
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (write_task,)).fetchone() == ("SUCCEEDED",)
+    assert conn.execute("SELECT template,destination_ref,conversation_kind FROM reply_outbox WHERE task_id=%s",
+                        (write_task,)).fetchone() == ("calendar_verified_v1", actor.actor, "private")
+    print("Verified calendar result completed its task and queued one private reply")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)

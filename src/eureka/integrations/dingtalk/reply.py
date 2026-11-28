@@ -42,6 +42,9 @@ class RobotReplies:
     def send_profile_result(self, employee, template):
         return self._send_text("private", employee, PROFILE_REPLIES[template])
 
+    def send_calendar_verified(self, employee):
+        return self._send_text("private", employee, "日程已创建，并通过钉钉日历回查确认。由 AI 代发")
+
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:
             raise ValueError("invalid reply destination")

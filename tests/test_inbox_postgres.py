@@ -1047,7 +1047,7 @@ def test_write_receipt_needs_independent_readback(conn, scenario):
     assert (when is not None) is (scenario == "matching")
 
 
-@pytest.mark.parametrize("scenario", ["accepted", "timeout", "wrong_actor", "revoked"])
+@pytest.mark.parametrize("scenario", ["accepted", "outbox_failure", "timeout", "wrong_actor", "revoked"])
 def test_calendar_write_uses_confirmed_resource_and_separate_readback(conn, monkeypatch, scenario):
     from datetime import datetime, timedelta, timezone
     from unittest.mock import Mock
@@ -1057,6 +1057,7 @@ def test_calendar_write_uses_confirmed_resource_and_separate_readback(conn, monk
     from eureka.identity.authorization import Principal, revoke
     from eureka.integrations.dingtalk.calendar import OwnCalendarSource
     from eureka.integrations.dingtalk.calendar_write import calendar_write_plan, submit_calendar_write, verify_calendar_write
+    from eureka.tasks.delivery import deliver_one
     from eureka.tasks.leases import claim
     from eureka.tasks.write_operations import confirm_write
 
@@ -1097,12 +1098,13 @@ def test_calendar_write_uses_confirmed_resource_and_separate_readback(conn, monk
     }
     if scenario == "revoked":
         revoke(conn, actor)
-    if scenario != "accepted":
+    if scenario not in ("accepted", "outbox_failure"):
         assert not verify_calendar_write(conn, lease, source, plan, offer.operation_id)
         get.assert_not_called()
         assert conn.execute("SELECT status FROM write_operations").fetchone() == (
             "UNKNOWN" if scenario == "timeout" else "VERIFYING",
         )
+        assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
         return
 
     details = kwargs["json"] | {"id": "fixture-event", "attendees": []}
@@ -1111,6 +1113,45 @@ def test_calendar_write_uses_confirmed_resource_and_separate_readback(conn, monk
         assert not verify_calendar_write(conn, lease, source, plan, offer.operation_id)
     assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFYING",)
     get.return_value = Mock(status_code=200, json=lambda: details)
+    if scenario == "outbox_failure":
+        conn.execute("ALTER TABLE reply_outbox ADD CONSTRAINT reject_test_reply CHECK (false)")
+        try:
+            with pytest.raises(psycopg.errors.CheckViolation):
+                verify_calendar_write(conn, lease, source, plan, offer.operation_id)
+            assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFYING",)
+            assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (lease.task_id,)).fetchone() == ("RUNNING",)
+            assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
+        finally:
+            conn.execute("ALTER TABLE reply_outbox DROP CONSTRAINT reject_test_reply")
     assert verify_calendar_write(conn, lease, source, plan, offer.operation_id)
     assert get.call_args.args == (expected_url + "/fixture-event",)
     assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFIED",)
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (lease.task_id,)).fetchone() == ("SUCCEEDED",)
+    assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (lease.task_id,)).fetchone() == (0,)
+    assert conn.execute("SELECT template, destination_ref, conversation_kind FROM reply_outbox").fetchall() == [
+        ("calendar_verified_v1", "A", "private"),
+    ]
+    sender = Mock()
+    sender.send_calendar_verified.return_value = ("ACCEPTED", "reply-receipt")
+    assert deliver_one(conn, "T", "I", sender)
+    assert not deliver_one(conn, "T", "I", sender)
+    sender.send_calendar_verified.assert_called_once_with("A")
+
+
+def test_calendar_outbox_requires_private_destination_and_verified_ledger(conn):
+    from unittest.mock import Mock
+
+    from eureka.tasks.delivery import deliver_one
+
+    task = receive(conn, EVENT)
+    insert = """
+        INSERT INTO reply_outbox (tenant_id, installation_id, task_id, destination_ref, conversation_kind, template)
+        VALUES ('T', 'I', %s, 'A', %s, 'calendar_verified_v1')
+    """
+    with pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute(insert, (task, "group"))
+    conn.execute(insert, (task, "private"))
+    sender = Mock()
+    assert deliver_one(conn, "T", "I", sender)
+    sender.send_calendar_verified.assert_not_called()
+    assert conn.execute("SELECT delivery_status FROM reply_outbox").fetchone() == ("FAILED",)

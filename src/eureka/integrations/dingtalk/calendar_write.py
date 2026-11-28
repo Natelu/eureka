@@ -8,7 +8,7 @@ import requests
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import _event
 from eureka.integrations.dingtalk.reply import ORIGIN
-from eureka.tasks.leases import _require_owner
+from eureka.tasks.leases import _require_owner, finish_with_reply
 from eureka.tasks.write_operations import (
     WritePlan, WriteReadback, record_write_readback, record_write_receipt, reserve_write, write_receipt_for_readback,
 )
@@ -123,6 +123,9 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
     except (ValueError, TypeError, KeyError, OverflowError, ZoneInfoNotFoundError):
         return False
     with conn.transaction():
-        return _matches_task(conn, lease, source) and record_write_readback(
+        if not _matches_task(conn, lease, source) or not record_write_readback(
             conn, lease, plan, operation_id, WriteReadback(actual.ref, observed),
-        )
+        ):
+            return False
+        finish_with_reply(conn, lease, template="calendar_verified_v1")
+        return True
