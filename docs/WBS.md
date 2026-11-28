@@ -181,3 +181,4 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。`/ask` 领取任务后，在解密问句和模型派发之前复核该任务原员工的委托凭证。不可用时直接进入权限失败状态，清理问句密文。模型请求期间发生撤权时，后续钉钉调用仍由 Tool Gateway 再次拒绝。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 130 项通过，新增派发前撤销、凭证过期、模型请求期间撤销三项 PostgreSQL 回归。外部调用使用合成 HTTP 结果。此轮没有数据库变更，模型数据治理与真实撤销传播仍待验证。提交使用 `git log -1 -- src/eureka/tasks/profile_check.py` 定位。
+- 从 2cbdc40 构建的 linux/amd64 镜像通过 eureka-dev 的独立 Job eureka-v2-db-smoke-cf763650bab8。CRI digest sha256:cf763650bab8fcccf76898fbd3d60e96bf9c670dfb3f625dbb45c9c108b867bd。检查容器确认撤销后模型与钉钉调用次数均为零、问句密文清理，前序 smoke 全部通过。现有 V2 API 两个 Service 探针通过。本次无需回滚应用。
