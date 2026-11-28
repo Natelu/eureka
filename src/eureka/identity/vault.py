@@ -30,6 +30,12 @@ class CredentialCipher:
     def seal_question(self, principal: Principal, task_id, question: str) -> bytes:
         return self._seal("model-question", principal, task_id, question)
 
+    def seal_write_plan(self, principal: Principal, operation_id, plan: str) -> bytes:
+        return self._seal("write-plan", principal, operation_id, plan)
+
+    def open_write_plan(self, principal: Principal, operation_id, ciphertext: bytes) -> str:
+        return self._open("write-plan", principal, operation_id, ciphertext)
+
     def take_question(self, conn, principal: Principal, task_id):
         """Reserve the only model dispatch before leaving database transaction scope."""
         row = conn.execute("""

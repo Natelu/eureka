@@ -945,7 +945,7 @@ def _stage_write(conn, plan=None):
     with conn.transaction():
         lease = claim(conn, "T", "I", command="help")
         assert lease.task_id == task
-        offer = offer_write(conn, lease, plan, ref)
+        offer = offer_write(conn, lease, plan, ref, cipher)
     return actor, plan, offer
 
 
@@ -1155,3 +1155,54 @@ def test_calendar_outbox_requires_private_destination_and_verified_ledger(conn):
     assert deliver_one(conn, "T", "I", sender)
     sender.send_calendar_verified.assert_not_called()
     assert conn.execute("SELECT delivery_status FROM reply_outbox").fetchone() == ("FAILED",)
+
+
+@pytest.mark.parametrize("scenario", ["reclaim", "accepted", "dispatched", "revoked", "expired"])
+def test_replacement_worker_reads_only_recoverable_encrypted_write_plans(conn, database, scenario):
+    from base64 import b64encode
+
+    from eureka.identity.authorization import revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import (
+        confirm_write, discard_expired_write_plans, load_write_plan, record_write_receipt, reserve_write,
+    )
+
+    actor, plan, offer = _stage_write(conn)
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.write_plans").fetchone()
+    assert b"synthetic" not in sealed
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+        original = claim(conn, "T", "I", command="help")
+    if scenario in ("accepted", "dispatched"):
+        assert reserve_write(conn, original, plan) == offer.operation_id
+    if scenario == "accepted":
+        with conn.transaction():
+            assert record_write_receipt(conn, original, offer.operation_id, "fixture-event")
+        conn.execute("UPDATE write_operations SET expires_at=clock_timestamp()")
+    if scenario == "revoked":
+        revoke(conn, actor)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)
+    if scenario == "expired":
+        conn.execute("UPDATE eureka_secrets.write_plans SET expires_at=clock_timestamp()")
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+    with psycopg.connect(database, autocommit=True) as session:
+        with session.transaction():
+            lease = claim(session, "T", "I", command="help")
+            with pytest.raises(PermissionError), session.transaction():
+                load_write_plan(session, original, cipher)
+            if scenario in ("reclaim", "accepted"):
+                wrong_key = CredentialCipher(b64encode(b"X" * 32).decode())
+                with pytest.raises(PermissionError), session.transaction():
+                    load_write_plan(session, lease, wrong_key)
+                assert load_write_plan(session, lease, cipher) == (offer.operation_id, plan)
+            else:
+                assert load_write_plan(session, lease, cipher) is None
+        if scenario == "accepted":
+            assert reserve_write(session, lease, plan) is None
+    if scenario == "dispatched":
+        assert conn.execute("SELECT status FROM write_operations").fetchone() == ("UNKNOWN",)
+    if scenario == "expired":
+        discard_expired_write_plans(conn, "T", "I")
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)

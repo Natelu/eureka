@@ -204,3 +204,7 @@ def revoke(conn, principal):
         """, principal.scope)
         conn.execute("DELETE FROM personal_grants WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s",
                      principal.scope)
+        conn.execute("""
+            DELETE FROM eureka_secrets.write_plans p USING write_operations w
+            WHERE p.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
+        """, principal.scope)

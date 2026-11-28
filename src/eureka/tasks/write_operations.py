@@ -18,12 +18,14 @@ class WritePlan:
     resource: str
     arguments: dict = field(repr=False)
 
-    def digest(self):
-        encoded = json.dumps(
+    def canonical(self):
+        return json.dumps(
             [self.tool, self.provider, self.resource, self.arguments],
             sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-        ).encode()
-        return hashlib.sha256(encoded).digest()
+        )
+
+    def digest(self):
+        return hashlib.sha256(self.canonical().encode()).digest()
 
 
 @dataclass(frozen=True)
@@ -40,24 +42,67 @@ def _grant_current(conn, principal, credential_ref):
     """, (*principal.scope, credential_ref)).fetchone() is not None
 
 
-def offer_write(conn, lease, plan, credential_ref):
+def offer_write(conn, lease, plan, credential_ref, cipher):
     """Within the owned task transaction, bind the proposal to the original private conversation."""
     actor, conversation, kind, _ = _require_owner(conn, lease)
     principal = Principal(lease.tenant, lease.installation, actor)
     if kind != "private" or not _grant_current(conn, principal, credential_ref):
         raise PermissionError("write requires the original private task and current grant")
     offer = WriteConfirmation(uuid4(), secrets.token_urlsafe(32))
+    canonical = plan.canonical()
     conn.execute("""
         INSERT INTO write_operations (tenant_id, installation_id, task_id, operation_id, actor_ref,
             conversation_ref, credential_ref, plan_hash, confirmation_hash, expires_at, status)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+interval '5 minutes','WAITING')
     """, (*lease.key, offer.operation_id, actor, conversation, credential_ref,
-          plan.digest(), hashlib.sha256(offer.nonce.encode()).digest()))
+          hashlib.sha256(canonical.encode()).digest(), hashlib.sha256(offer.nonce.encode()).digest()))
+    conn.execute("INSERT INTO eureka_secrets.write_plans (operation_id, ciphertext) VALUES (%s,%s)",
+                 (offer.operation_id, cipher.seal_write_plan(principal, offer.operation_id, canonical)))
     conn.execute("""
         UPDATE tasks SET status='WAITING_CONFIRMATION' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
     """, lease.key)
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
     return offer
+
+
+def load_write_plan(conn, lease, cipher):
+    """Recover the approved plan with an active, matching worker lease and credential."""
+    actor, conversation, kind, _ = _require_owner(conn, lease)
+    if kind != "private":
+        return None
+    row = conn.execute("""
+        SELECT operation_id, credential_ref, plan_hash, status, dispatch_lease
+        FROM write_operations WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+          AND actor_ref=%s AND conversation_ref=%s FOR UPDATE
+    """, (*lease.key, actor, conversation)).fetchone()
+    if row is None:
+        return None
+    operation_id, credential_ref, digest, status, dispatch_lease = row
+    if status == "DISPATCHED" and dispatch_lease != lease.token:
+        conn.execute("UPDATE write_operations SET status='UNKNOWN' WHERE operation_id=%s", (operation_id,))
+    principal = Principal(lease.tenant, lease.installation, actor)
+    if status not in ("CONFIRMED", "VERIFYING") or not _grant_current(conn, principal, credential_ref):
+        return None
+    stored = conn.execute("""
+        SELECT p.ciphertext FROM eureka_secrets.write_plans p JOIN write_operations w USING (operation_id)
+        WHERE operation_id=%s AND p.expires_at>clock_timestamp()
+          AND (w.status='VERIFYING' OR w.expires_at>clock_timestamp())
+    """, (operation_id,)).fetchone()
+    if stored is None:
+        return None
+    plaintext = cipher.open_write_plan(principal, operation_id, stored[0])
+    if hashlib.sha256(plaintext.encode()).digest() != digest:
+        raise PermissionError("write plan does not match confirmation")
+    return operation_id, WritePlan(*json.loads(plaintext))
+
+
+def discard_expired_write_plans(conn, tenant, installation):
+    with conn.transaction():
+        conn.execute("""
+            DELETE FROM eureka_secrets.write_plans p USING write_operations w
+            WHERE p.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s
+              AND p.expires_at<=clock_timestamp()
+        """, (tenant, installation))
 
 
 def confirm_write(conn, principal, conversation, plan, offer):
@@ -163,4 +208,5 @@ def record_write_readback(conn, lease, plan, operation_id, evidence: WriteReadba
         UPDATE write_operations SET status='VERIFIED', verified_at=clock_timestamp()
         WHERE operation_id=%s
     """, (operation_id,))
+    conn.execute("DELETE FROM eureka_secrets.write_plans WHERE operation_id=%s", (operation_id,))
     return True

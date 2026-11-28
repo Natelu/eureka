@@ -43,7 +43,7 @@ from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
-from eureka.tasks.write_operations import confirm_write, offer_write
+from eureka.tasks.write_operations import confirm_write, load_write_plan, offer_write
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -183,11 +183,19 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         credential_ref, _ = cipher.active_credential(conn, actor)
         lease = claim(conn, *actor.scope[:2], command="help")
         assert lease.task_id == write_task
-        offer = offer_write(conn, lease, plan, credential_ref)
+        offer = offer_write(conn, lease, plan, credential_ref, cipher)
     with conn.transaction():
         assert confirm_write(conn, actor, "test-conversation", plan, offer)
         assert not confirm_write(conn, actor, "test-conversation", plan, offer)
+        original = claim(conn, *actor.scope[:2], command="help")
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (write_task,))
+    with conn.transaction():
         lease = claim(conn, *actor.scope[:2], command="help")
+        assert lease.task_id == original.task_id and lease.token != original.token
+        recovered_id, recovered_plan = load_write_plan(conn, lease, cipher)
+        assert (recovered_id, recovered_plan) == (offer.operation_id, plan)
+    plan = recovered_plan
+    print("Replacement lease recovered the confirmed plan from encrypted storage")
     fixture_id = "fixture-created-event"
     with patch("requests.post", return_value=Mock(status_code=200, json=lambda: {"id": fixture_id})) as post:
         assert submit_calendar_write(conn, lease, source, plan) == offer.operation_id
@@ -200,6 +208,7 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         get.assert_called_once()
     print("Confirmed calendar write was submitted once and verified by independent simulated HTTP readback")
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (write_task,)).fetchone() == ("SUCCEEDED",)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)
     assert conn.execute("SELECT template,destination_ref,conversation_kind FROM reply_outbox WHERE task_id=%s",
                         (write_task,)).fetchone() == ("calendar_verified_v1", actor.actor, "private")
     print("Verified calendar result completed its task and queued one private reply")

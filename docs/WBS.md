@@ -250,3 +250,8 @@ Mock 与真实验证区分：
 - 迁移 0015 增加固定私聊结果模板。匹配读回、账本 VERIFIED、任务 SUCCEEDED、释放 Job 和写入私聊 Outbox 在同一事务提交。投递前复核已完成任务、已核验操作与原请求人。回复不携带日程标题、时间或参与人详情。
 - 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 共 192 项通过，覆盖 Outbox 写入失败回滚、重试读回、重复投递、群聊及未核验账本拦截。C13 的真实钉钉创建与结果收件待验。Goal 的 RESUME_REQUIRED 保持。
 - 镜像提交 894b53a 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-05f77b6efe87。独立运行账号在临时库用模拟 HTTP 读回后原子完成任务并写入一条私聊 Outbox。现有 API 探针通过，业务库未迁移，实际钉钉消息未发送。
+
+### E-011 加密计划与租约接手恢复
+
+- 迁移 0016 为确认计划保存短期密文，绑定租户、安装、原员工和操作 ID。替换租约凭原授权可恢复已确认计划，或继续有回执的只读回查。已派发且无回执的操作转 UNKNOWN。错密钥、过期或撤权均不能恢复，验证完成和撤权时清除密文，后台清理过期记录。
+- 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 共 197 项通过。独立 PostgreSQL 会话模拟 Worker 接手，覆盖失效租约、提交回执、未知结果和密文生命周期。无现存密文的旧记录不补造计划。真实机器人入口与 C13 仍待验，原 Goal 保持 RESUME_REQUIRED。

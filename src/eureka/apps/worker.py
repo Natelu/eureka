@@ -16,6 +16,7 @@ from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.help_reply import process_help
 from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
+from eureka.tasks.write_operations import discard_expired_write_plans
 
 
 def main():
@@ -40,6 +41,7 @@ def main():
                 while True:
                     if time.monotonic() >= next_cleanup:
                         discard_expired_questions(conn, tenant, installation)
+                        discard_expired_write_plans(conn, tenant, installation)
                         next_cleanup = time.monotonic() + 60
                     task = process_help(conn, tenant, installation)
                     issued = oauth and issue_next_authorization(
