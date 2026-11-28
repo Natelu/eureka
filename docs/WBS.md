@@ -243,3 +243,4 @@ Mock 与真实验证区分：
 - 运行记录为 RESUME_REQUIRED。原 Goal 经查询仍为 usageLimited，本次在现有授权的研发会话继续，平台 Goal 状态未变更。
 - 适配器将已确认的个人日历、标题、起止及 IANA 时区映射至钉钉创建接口。账本先提交派发资格，再发出一次 POST。返回日程 ID 后单独读取详情并核对资源和确认参数。超时保留 UNKNOWN，输入不符、身份不符或撤权时阻止相应的派发或回查。
 - 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 共 190 项通过。新增 4 项 PostgreSQL 与合成 HTTP 用例。当前候选覆盖本人非循环、无其他参与人的定时日程，会议邀请、多参与人校验、机器人确认卡片、结果回复和真实 C13 仍待完成。[创建日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093540) · [查询日程详情](https://s.apifox.cn/apidoc/docs-site/467052/api-9093543)
+- 镜像提交 fd245d3 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-6af0053a439c。独立运行账号验证确认后一次模拟 POST 与独立模拟 GET，并校验账本 VERIFIED。现有 API 探针正常；无真实日程写入、数据库迁移或现有发布变更。
