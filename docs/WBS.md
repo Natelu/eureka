@@ -164,3 +164,4 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。`src/eureka/workplace/retrieval.py` 的每次检索限定在服务端已解析的单会话或单知识库。消息按 UTC 半开窗口筛选。适配器须复核授权和逐条可见性，结果保留资源定位 ID。分页提前停止时保留已核权条目并标明部分覆盖，跨范围响应或途中撤权会丢弃本次结果。无匹配、拒绝、不可用和通道不支持各有独立状态。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 113 项通过，其中新增 22 项合成用例。无数据库变更，未对业务入口启用检索。`git log -1 -- src/eureka/workplace/retrieval.py` 定位代码提交。C07–C09 维持 UNVERIFIED。真实凭证、权限、跨账号资源隔离与消息历史覆盖仍待验证。[核验记录](evidence/E-008/retrieval.md)
+- 从 77f0bda 构建的 linux/amd64 镜像在批准的 eureka-dev 命名空间运行。独立 Job eureka-v2-db-smoke-b5b2b4a142c9 完成，CRI digest 为 sha256:b5b2b4a142c904ce2920907c40412d25bfdfc37a4df9dc90a5096378d9f70126。检查容器确认分页中断只返回合成已核权条目，撤权时丢弃结果，迁移和既有回归通过。现有 V2 API 与 office-stream 各 1 个就绪副本，V2 API 两个 Service 探针通过。本次无需回滚应用，Job 使用临时数据库，无业务数据库变更。

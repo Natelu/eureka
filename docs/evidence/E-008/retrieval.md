@@ -10,3 +10,5 @@
 官方来源包括 [DWS 消息能力](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/skills/mono/references/products/chat.md)、[文档方法](https://github.com/alibabacloud-sdk-php/dingtalk/blob/d21da5f47d4ab50db50361e147c003cdfb3ffd66/src/doc_1_0/Dingtalk.php)、[文档请求模型](https://github.com/alibabacloud-sdk-php/dingtalk/blob/d21da5f47d4ab50db50361e147c003cdfb3ffd66/src/doc_1_0/Models/SearchWorkspaceDocsRequest.php)、[文档响应模型](https://github.com/alibabacloud-sdk-php/dingtalk/blob/d21da5f47d4ab50db50361e147c003cdfb3ffd66/src/doc_1_0/Models/SearchWorkspaceDocsResponseBody.php)及[知识库搜索](https://dingtalk.apifox.cn/api-141840537)。
 
 结果只返回已验证可见的条目。授权被撤销或存在跨空间响应时，本次已收集的条目也全部丢弃。分页预算耗尽、游标重复、时间缺失及未知 ACL 均不能支持完整的无匹配结论。当前仅保留受信来源定位 ID，客户端可点击链接按通道实测后实现。真实联调继续使用 [E-001 A/B 用例](../E-001/README.md)。
+
+提交 `77f0bda` 在批准的测试集群 `eureka-dev` 通过独立 Job `eureka-v2-db-smoke-b5b2b4a142c9`。`kubectl wait --for=condition=complete` 成功，`check` 日志确认合成分页中断和撤权复查通过。此 Job 使用临时 PostgreSQL 和合成 Adapter，未连接真实钉钉接口。
