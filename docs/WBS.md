@@ -337,3 +337,9 @@ Mock 与真实验证区分：
 - 使用已通过隔离回归的代码 `c21c441` 更新批准的 `eureka-dev` 环境。只读预检 Job `eureka-v2-db-preflight-hjxsk` 确认所有者与运行账号均连接专用库、迁移版本为 0012、安装记录为零。升级 Job `eureka-v2-migrate-d62b8fbb10d8` 与权限 Job `eureka-v2-grant-dfwcz` 均完成。
 - 只读复验 Job `eureka-v2-db-postflight-jvwn8` 确认数据库为 0024，安装记录仍为零。运行账号具备四个日程及待办密文表的 SELECT、INSERT、DELETE，不能 UPDATE、TRUNCATE 这些表或修改安装启用状态、读取迁移表。
 - V2 API 独立 Helm 发布到 revision 11，rollout 和存活、就绪探针均通过，旧版 `office-stream` 仍为 1 个就绪副本。应用可回滚至 revision 10，专用库保留 0024。V2 bot、worker、OAuth 及写入试点仍未启用。C01/C04/C13–C15 仍需要真实联调证据。
+
+### E-003 恢复真实客户端联调
+
+- 11 月 28 日北京时间 19:54，在本机钉钉 Eureka 单聊实际发送了带代发标识的 `/help` 测试，客户端可见已发消息，观察时没有新机器人回复。旧版 `office-stream` 在对应日志窗口没有可关联记录。当前只有 V2 API 在运行，此次无法归因到 V2，C01 维持 UNVERIFIED。
+- 使用当前不可变镜像和现有运行库引用，完成 V2 Bot/Worker 的 Kubernetes 服务端预检，使用占位安装 Secret，未创建实际工作负载。现有 API 两项健康探针通过。
+- 第一验收点无需先启用 OAuth。取得独立安装配置后，先注册安装、启用 Bot/Worker，关闭 OAuth 和写入试点。在获准单聊重新发 `/help`，核对客户端回复、收件记录和投递回执。复用现有 Eureka 应用时，需项目负责人指定并授权旧版 Stream 的短时交接窗口；回滚顺序为先停 V2 消费者，再恢复旧版副本。
