@@ -1565,3 +1565,80 @@ def test_pilot_proposal_only_creates_private_confirmation_with_current_grant(con
                 return
     assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("scenario", ["verified", "timeout", "readback_mismatch", "revoked", "not_admitted"])
+def test_personal_todo_reuses_confirmed_write_ledger(conn, monkeypatch, scenario):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    import requests
+
+    from eureka.identity.authorization import Principal, revoke
+    from eureka.integrations.dingtalk.todo import (
+        COMMAND, OwnTodoSource, personal_todo_plan, submit_personal_todo, verify_personal_todo,
+    )
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import confirm_write
+
+    principal = Principal("T", "I", "A")
+    source = OwnTodoSource(principal, "fixture-user", "fixture-write-token", lambda: True)
+    plan = personal_todo_plan(source, "synthetic todo")
+    actor, _, offer = _stage_write(conn, plan, command=COMMAND)
+    credential_ref, = conn.execute("SELECT credential_ref FROM personal_grants").fetchone()
+    source = replace(source, credential_ref=credential_ref)
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"taskId": "fixture-task"}))
+    if scenario == "timeout":
+        post.side_effect = requests.Timeout
+    detail = {"id": "fixture-task", "subject": "synthetic todo", "creatorId": "fixture-user",
+              "executorIds": ["fixture-user"], "participantIds": [], "done": False}
+    if scenario == "readback_mismatch":
+        detail["subject"] = "different todo"
+    get = Mock(return_value=Mock(status_code=200, json=lambda: detail))
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+        assert not confirm_write(conn, actor, "private", plan, offer)
+        lease = claim(conn, "T", "I", command=COMMAND)
+    assert submit_personal_todo(conn, lease, replace(source, principal=Principal("T", "I", "B")),
+                                plan, admitted=True) is None
+    assert submit_personal_todo(conn, lease, source, replace(plan, arguments={"subject": "incomplete"}),
+                                admitted=True) is None
+    if scenario == "revoked":
+        revoke(conn, actor)
+    operation = submit_personal_todo(conn, lease, source, plan, admitted=scenario != "not_admitted")
+    if scenario in ("revoked", "not_admitted"):
+        assert operation is None
+        post.assert_not_called()
+        get.assert_not_called()
+        return
+    assert operation == offer.operation_id
+    assert submit_personal_todo(conn, lease, source, plan, admitted=True) is None
+    post.assert_called_once_with(
+        "https://api.dingtalk.com/v1.0/todo/users/me/personalTasks",
+        json={"subject": "synthetic todo", "executorIds": ["fixture-user"], "participantIds": []},
+        headers={"x-acs-dingtalk-access-token": "fixture-write-token"}, timeout=(3, 8), allow_redirects=False,
+    )
+    if scenario == "verified":
+        conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (lease.task_id,))
+        with conn.transaction():
+            lease = claim(conn, "T", "I", command=COMMAND)
+        assert verify_personal_todo(conn, lease, source, plan, operation, admitted=True)
+        assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFIED",)
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (lease.task_id,)).fetchone() == ("SUCCEEDED",)
+        sender = Mock()
+        sender.send_todo_verified.return_value = ("ACCEPTED", "fixture-receipt")
+        assert deliver_one(conn, "T", "I", sender)
+        sender.send_todo_verified.assert_called_once_with("A")
+        get.assert_called_once()
+    else:
+        for _ in range(4):
+            assert not verify_personal_todo(conn, lease, source, plan, operation, admitted=True)
+        assert conn.execute("SELECT status,readback_attempts FROM write_operations").fetchone() == (
+            ("UNKNOWN", 0) if scenario == "timeout" else ("VERIFYING", 3)
+        )
+        assert get.call_count == (0 if scenario == "timeout" else 3)
+        assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
+    post.assert_called_once()

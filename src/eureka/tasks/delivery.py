@@ -64,6 +64,16 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             """, (*key[:3], destination)).fetchone()
             if verified is not None:
                 status, receipt = sender.send_calendar_verified(destination)
+        elif active and kind == "private" and template == "todo_verified_v1":
+            verified = conn.execute("""
+                SELECT 1 FROM write_operations w JOIN tasks t USING (tenant_id, installation_id, task_id)
+                JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+                WHERE w.tenant_id=%s AND w.installation_id=%s AND w.task_id=%s
+                  AND w.actor_ref=%s AND e.actor_ref=w.actor_ref AND e.command='todo_write'
+                  AND e.conversation_kind='private' AND w.status='VERIFIED' AND t.status='SUCCEEDED'
+            """, (*key[:3], destination)).fetchone()
+            if verified is not None:
+                status, receipt = sender.send_todo_verified(destination)
         elif active and kind == "private" and template in ("calendar_failed_v1", "calendar_unknown_v1"):
             bound = conn.execute("""
                 SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)

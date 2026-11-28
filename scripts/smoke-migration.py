@@ -46,7 +46,9 @@ from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.integrations.dingtalk.reply import RobotReplies
-from eureka.integrations.dingtalk.todo import OwnTodoSource
+from eureka.integrations.dingtalk.todo import (
+    COMMAND as TODO_COMMAND, OwnTodoSource, personal_todo_plan, submit_personal_todo, verify_personal_todo,
+)
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
 from eureka.tasks.delivery import deliver_one, verify_one
@@ -307,6 +309,35 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert deliver_one(conn, *actor.scope[:2], sender)
         send.assert_called_once_with(actor.actor, "calendar_unknown_v1")
     print("Calendar submission timeout queued one private uncertain outcome without resubmitting")
+    todo_task = receive(conn, InboundEvent(*actor.scope[:2], "test-todo-write", actor.actor,
+                                          "test-conversation", "private", TODO_COMMAND))
+    own_todo = OwnTodoSource(actor, "fixture-union", "synthetic-token", lambda: True, credential_ref)
+    todo_plan = personal_todo_plan(own_todo, "Synthetic personal todo")
+    with conn.transaction():
+        lease = claim(conn, *actor.scope[:2], command=TODO_COMMAND)
+        assert lease.task_id == todo_task
+        todo_offer = offer_write(conn, lease, todo_plan, credential_ref, calendar_cipher)
+        assert confirm_write(conn, actor, "test-conversation", todo_plan, todo_offer)
+        assert not confirm_write(conn, actor, "test-conversation", todo_plan, todo_offer)
+        lease = claim(conn, *actor.scope[:2], command=TODO_COMMAND)
+    todo_detail = {"id": "fixture-new-todo", "subject": "Synthetic personal todo", "creatorId": "fixture-union",
+                   "executorIds": ["fixture-union"], "participantIds": [], "done": False}
+    with patch("requests.post", return_value=Mock(status_code=200, json=lambda: {"taskId": "fixture-new-todo"})) as post:
+        operation = submit_personal_todo(conn, lease, own_todo, todo_plan, admitted=True)
+        assert operation == todo_offer.operation_id
+        assert submit_personal_todo(conn, lease, own_todo, todo_plan, admitted=True) is None
+        post.assert_called_once()
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (todo_task,))
+    with conn.transaction():
+        lease = claim(conn, *actor.scope[:2], command=TODO_COMMAND)
+        assert lease.task_id == todo_task
+    with patch("requests.get", return_value=Mock(status_code=200, json=lambda: todo_detail)) as get:
+        assert verify_personal_todo(conn, lease, own_todo, todo_plan, operation, admitted=True)
+        get.assert_called_once()
+    with patch.object(sender, "send_todo_verified", return_value=("ACCEPTED", "fixture-todo-reply")) as send:
+        assert deliver_one(conn, *actor.scope[:2], sender)
+        send.assert_called_once_with(actor.actor)
+    print("Personal todo kept one dispatch, handed off readback and queued one private verified reply")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)

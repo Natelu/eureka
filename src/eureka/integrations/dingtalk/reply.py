@@ -49,6 +49,9 @@ class RobotReplies:
     def send_calendar_verified(self, employee):
         return self._send_text("private", employee, "日程已创建，并通过钉钉日历回查确认。由 AI 代发")
 
+    def send_todo_verified(self, employee):
+        return self._send_text("private", employee, "个人待办已创建，并通过钉钉待办详情回查确认。由 AI 代发")
+
     def send_calendar_confirmation(self, employee, message):
         return self._send_text("private", employee, message)
 
