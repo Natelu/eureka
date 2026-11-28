@@ -344,3 +344,9 @@ Mock 与真实验证区分：
 - 使用当前不可变镜像和现有运行库引用，完成 V2 Bot/Worker 的 Kubernetes 服务端预检，使用占位安装 Secret，未创建实际工作负载。现有 API 两项健康探针通过。
 - 第一验收点无需先启用 OAuth。取得独立安装配置后，先注册安装、启用 Bot/Worker，关闭 OAuth 和写入试点。在获准单聊重新发 `/help`，核对客户端回复、收件记录和投递回执。复用现有 Eureka 应用时，需项目负责人指定并授权旧版 Stream 的短时交接窗口；回滚顺序为先停 V2 消费者，再恢复旧版副本。
 - 用户要求退役旧版后，已删除 eureka-dev 的旧版 Deployment eureka-api、office-stream、office-tools，以及专属 Service eureka-api、office-tools。核对旧版 Pod 已移除，V2 API 冒烟通过，PostgreSQL 仍就绪。保留数据库、凭证和旧版挂载的数据。V2 Stream 实测待接入，C01 仍为 UNVERIFIED。
+
+### E-003 V2 在钉钉 App 的真实私聊收发
+
+- 批准后复用当前测试机器人，安装注册 Job `eureka-v2-register-9pxmm` 完成。Helm revision 12 启用 V2 Bot 和 Worker，API 与两者 rollout 以及 API 探针通过。构建提交仍为 `c21c441`，可回滚 Helm 至 API-only revision 11。
+- 本机钉钉 App 在 Eureka 单聊发送 `/help` 并实际看到 V2 回复。服务端单次 accepted，专用库中 1 条收件、1 个成功任务、1 个钉钉受理回执。C01 真实私聊收发已验证，E-003 保持 IN_PROGRESS（C02 群 @ 待验）。[客户端与服务端脱敏记录](evidence/E-003/client-2026-11-28.md)
+- OAuth 和写入试点未启用。现有 Secret 中没有 V2 OAuth 配置，仓库环境说明未列出 V2 回调路径，命名空间也未发现 Ingress。下一步验证专用 HTTPS 回调路由和钉钉登记，再在 Eureka 单聊测试授权与本人资料。
