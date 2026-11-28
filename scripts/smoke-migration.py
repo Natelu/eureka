@@ -30,6 +30,8 @@ from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
+from eureka.workplace.entities import Candidate, Page, resolve_entities
+from eureka.workplace.query import parse_query
 
 dsn = "postgresql://postgres@127.0.0.1/postgres"
 os.environ["DATABASE_URL"] = dsn
@@ -132,6 +134,25 @@ with psycopg.connect(dsn, autocommit=True) as conn:
         finish_with_reply(conn, current, template="help_v1")
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (help_task,)).fetchone() == (1,)
 print("Expired lease recovery and stale-worker fencing passed")
+
+query = parse_query({
+    "kind": "group", "name": "synthetic team", "timezone": "America/New_York",
+    "from_date": "2026-03-08", "until_date": "2026-03-09",
+})
+assert query.dates.end_utc - query.dates.start_utc == timedelta(hours=23)
+
+class Groups:
+    def search(self, actor, query, cursor):
+        candidate = Candidate(actor.tenant, actor.installation, query.kind, "visible", query.name)
+        hidden = Candidate(actor.tenant, actor.installation, query.kind, "hidden", query.name)
+        return Page((candidate, hidden), complete=True)
+
+    def visible(self, actor, candidate):
+        return candidate.ref == "visible"
+
+resolution = resolve_entities(Groups(), actor, query)
+assert resolution.status == "resolved" and [item.ref for item in resolution.candidates] == ["visible"]
+print("Calendar timezone and authorized entity resolution passed")
 """
 
 SECURITY = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,

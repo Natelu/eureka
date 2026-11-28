@@ -65,3 +65,5 @@ E-005 合成对照完成后，V2-007 仍为 Pending。轻量循环和 LangGraph 
 E-006 首项只读工具选择委托本人通讯录查询，固定 /me 路径的授权范围小，且便于用 A/B 复核。安装显式开启后，浏览器授权链接请求已申请的 Contact.User.Read，工具仍以当前委托凭证和 OpenAPI 实际结果为准。固定命令先验证权限和可靠回复，后续再接入模型。工具结果、权限失败和平台复核状态可审计，原始资料不持久化。[钉钉本人资料 API](https://dingtalk.apifox.cn/api-9093503) · [钉钉委托权限说明](https://open-dingtalk.github.io/developerpedia/docs/develop/permission/token/browser/get_user_app_token_browser/)
 
 E-006 按 OpenAI Docs 的 Chat Completions 函数调用契约提供可选协议适配，具体模型和服务地址由获准部署配置提供。该阶段模型仅负责单次工具选择，权限检查、执行、结果解释和回复由服务端执行。相比将工具响应重新发送给模型，此路径减少模型调用并避免向模型传递通讯录数据。临时问句使用独立密钥，模型凭证仅限 worker。生产提供方及数据治理决策仍待验证。[OpenAI Docs 函数调用](https://developers.openai.com/api/docs/guides/function-calling)
+
+E-007 先实现 QuerySpec 和通用消歧规则。服务端把可信身份绑定到每次查询和可见性复核。唯一精确候选需有完整覆盖；模糊命中、同名和部分覆盖不自动选中。企业目录应用权限和群接口中的 userId 参数均不足以确认员工的个人可见范围，待 A/B 实测才接入真实业务。[候选核验](../evidence/E-007/provider-candidates.md)
