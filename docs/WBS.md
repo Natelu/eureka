@@ -236,3 +236,4 @@ Mock 与真实验证区分：
 
 - 迁移 0014 把派发回执记为 VERIFYING，无回执的未知结果保留 UNKNOWN。新旧 Worker 都不能再次派发。只有持有有效租约、同一委托凭证，且独立回查得到匹配资源 ID 与确认参数的 Worker 才能将账本标记 VERIFIED。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 186 项通过，新增覆盖接手回查、错误资源和参数、撤权与超时。真实写入适配器、证据归一化和任务终态回复仍待实现，C13 保持 UNVERIFIED。
+- 镜像提交 cd9d9b4 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-a808eb8a0ca0。临时库验证迁移升降级以及独立运行账号的回执和匹配读回，API 探针通过。实际钉钉日程写入未执行，专用库和现有发布未变更。
