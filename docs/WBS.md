@@ -237,3 +237,9 @@ Mock 与真实验证区分：
 - 迁移 0014 把派发回执记为 VERIFYING，无回执的未知结果保留 UNKNOWN。新旧 Worker 都不能再次派发。只有持有有效租约、同一委托凭证，且独立回查得到匹配资源 ID 与确认参数的 Worker 才能将账本标记 VERIFIED。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 186 项通过，新增覆盖接手回查、错误资源和参数、撤权与超时。真实写入适配器、证据归一化和任务终态回复仍待实现，C13 保持 UNVERIFIED。
 - 镜像提交 cd9d9b4 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-a808eb8a0ca0。临时库验证迁移升降级以及独立运行账号的回执和匹配读回，API 探针通过。实际钉钉日程写入未执行，专用库和现有发布未变更。
+
+### E-011 钉钉本人日程创建与详情回查候选
+
+- 运行记录为 RESUME_REQUIRED。原 Goal 经查询仍为 usageLimited，本次在现有授权的研发会话继续，平台 Goal 状态未变更。
+- 适配器将已确认的个人日历、标题、起止及 IANA 时区映射至钉钉创建接口。账本先提交派发资格，再发出一次 POST。返回日程 ID 后单独读取详情并核对资源和确认参数。超时保留 UNKNOWN，输入不符、身份不符或撤权时阻止相应的派发或回查。
+- 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 共 190 项通过。新增 4 项 PostgreSQL 与合成 HTTP 用例。当前候选覆盖本人非循环、无其他参与人的定时日程，会议邀请、多参与人校验、机器人确认卡片、结果回复和真实 C13 仍待完成。[创建日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093540) · [查询日程详情](https://s.apifox.cn/apidoc/docs-site/467052/api-9093543)

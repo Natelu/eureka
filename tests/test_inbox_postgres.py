@@ -921,7 +921,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
 
 
-def _stage_write(conn):
+def _stage_write(conn, plan=None):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
     from uuid import uuid4
@@ -941,7 +941,7 @@ def _stage_write(conn):
                            datetime.now(timezone.utc) + timedelta(minutes=5),
                            sealed_token=cipher.seal(actor, ref, "fixture-write-token"))
     task = receive(conn, replace(EVENT, event_key="write-task", conversation_kind="private", command="help"))
-    plan = WritePlan("calendar.create", "fixture", "calendar-a", {"title": "synthetic"})
+    plan = plan or WritePlan("calendar.create", "fixture", "calendar-a", {"title": "synthetic"})
     with conn.transaction():
         lease = claim(conn, "T", "I", command="help")
         assert lease.task_id == task
@@ -1045,3 +1045,72 @@ def test_write_receipt_needs_independent_readback(conn, scenario):
     status, when = conn.execute("SELECT status, verified_at FROM write_operations").fetchone()
     assert status == ("VERIFIED" if scenario == "matching" else expected)
     assert (when is not None) is (scenario == "matching")
+
+
+@pytest.mark.parametrize("scenario", ["accepted", "timeout", "wrong_actor", "revoked"])
+def test_calendar_write_uses_confirmed_resource_and_separate_readback(conn, monkeypatch, scenario):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
+    import requests
+
+    from eureka.identity.authorization import Principal, revoke
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.calendar_write import calendar_write_plan, submit_calendar_write, verify_calendar_write
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import confirm_write
+
+    subject = Principal("T", "I", "A")
+    source = OwnCalendarSource(subject, "fixture-user", "fixture-calendar", "fixture-token", lambda: True)
+    start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
+    plan = calendar_write_plan(source, summary="synthetic event", start=start, end=start + timedelta(hours=1),
+                               time_zone="Asia/Shanghai")
+    actor, _, offer = _stage_write(conn, plan)
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+        lease = claim(conn, "T", "I", command="help")
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"id": "fixture-event"}))
+    if scenario == "timeout":
+        post.side_effect = requests.Timeout
+    monkeypatch.setattr(requests, "post", post)
+    get = Mock()
+    monkeypatch.setattr(requests, "get", get)
+    if scenario == "wrong_actor":
+        source = replace(source, principal=replace(subject, actor="B"))
+        assert submit_calendar_write(conn, lease, source, plan) is None
+        post.assert_not_called()
+        get.assert_not_called()
+        return
+
+    assert submit_calendar_write(conn, lease, source, plan) == offer.operation_id
+    assert submit_calendar_write(conn, lease, source, plan) is None
+    post.assert_called_once()
+    expected_url = "https://api.dingtalk.com/v1.0/calendar/users/fixture-user/calendars/fixture-calendar/events"
+    assert post.call_args.args == (expected_url,)
+    kwargs = post.call_args.kwargs
+    assert kwargs["allow_redirects"] is False
+    assert kwargs["headers"] == {"x-acs-dingtalk-access-token": "fixture-token"}
+    assert kwargs["json"] == {
+        "summary": "synthetic event", "isAllDay": False,
+        "start": {"dateTime": "2026-11-28T09:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "end": {"dateTime": "2026-11-28T10:00:00+08:00", "timeZone": "Asia/Shanghai"},
+    }
+    if scenario == "revoked":
+        revoke(conn, actor)
+    if scenario != "accepted":
+        assert not verify_calendar_write(conn, lease, source, plan, offer.operation_id)
+        get.assert_not_called()
+        assert conn.execute("SELECT status FROM write_operations").fetchone() == (
+            "UNKNOWN" if scenario == "timeout" else "VERIFYING",
+        )
+        return
+
+    details = kwargs["json"] | {"id": "fixture-event", "attendees": []}
+    for changes in ({"summary": "changed"}, {"attendees": [{"self": False}]}, {"id": "other"}):
+        get.return_value = Mock(status_code=200, json=lambda: details | changes)
+        assert not verify_calendar_write(conn, lease, source, plan, offer.operation_id)
+    assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFYING",)
+    get.return_value = Mock(status_code=200, json=lambda: details)
+    assert verify_calendar_write(conn, lease, source, plan, offer.operation_id)
+    assert get.call_args.args == (expected_url + "/fixture-event",)
+    assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFIED",)

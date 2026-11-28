@@ -17,7 +17,7 @@ import base64
 import os
 import socket
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Thread
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -38,14 +38,12 @@ from eureka.identity.authorization import Principal, issue_next_authorization, r
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+from eureka.integrations.dingtalk.calendar_write import calendar_write_plan, submit_calendar_write, verify_calendar_write
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
-from eureka.tasks.write_operations import (
-    WritePlan, WriteReadback, confirm_write, offer_write, record_write_readback, record_write_receipt,
-    reserve_write, write_receipt_for_readback,
-)
+from eureka.tasks.write_operations import confirm_write, offer_write
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -177,7 +175,10 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     event["msgId"] = "test-write-confirmation"
     event["text"] = {"content": "/help"}
     write_task = accept_callback(conn, binding, BOT_TOPIC, event)
-    plan = WritePlan("calendar.create", "fixture", "synthetic-calendar", {"title": "Synthetic event"})
+    start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
+    source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "fixture-token", lambda: True)
+    plan = calendar_write_plan(source, summary="Synthetic event", start=start, end=start + timedelta(hours=1),
+                               time_zone="Asia/Shanghai")
     with conn.transaction():
         credential_ref, _ = cipher.active_credential(conn, actor)
         lease = claim(conn, *actor.scope[:2], command="help")
@@ -187,16 +188,17 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert confirm_write(conn, actor, "test-conversation", plan, offer)
         assert not confirm_write(conn, actor, "test-conversation", plan, offer)
         lease = claim(conn, *actor.scope[:2], command="help")
-    assert reserve_write(conn, lease, plan) == offer.operation_id
-    assert reserve_write(conn, lease, plan) is None
-    print("Bound write confirmation and single dispatch reservation passed without provider writes")
-    with conn.transaction():
-        assert record_write_receipt(conn, lease, offer.operation_id, "fixture-created-event")
+    fixture_id = "fixture-created-event"
+    with patch("requests.post", return_value=Mock(status_code=200, json=lambda: {"id": fixture_id})) as post:
+        assert submit_calendar_write(conn, lease, source, plan) == offer.operation_id
+        assert submit_calendar_write(conn, lease, source, plan) is None
+        post.assert_called_once()
         assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFYING",)
-        assert write_receipt_for_readback(conn, lease, plan, offer.operation_id) == "fixture-created-event"
-        assert not record_write_readback(conn, lease, plan, offer.operation_id, WriteReadback("other", plan))
-        assert record_write_readback(conn, lease, plan, offer.operation_id, WriteReadback("fixture-created-event", plan))
-    print("Submission receipt required matching readback before marking the ledger verified")
+        details = post.call_args.kwargs["json"] | {"id": fixture_id, "attendees": []}
+    with patch("requests.get", return_value=Mock(status_code=200, json=lambda: details)) as get:
+        assert verify_calendar_write(conn, lease, source, plan, offer.operation_id)
+        get.assert_called_once()
+    print("Confirmed calendar write was submitted once and verified by independent simulated HTTP readback")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)
