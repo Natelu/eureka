@@ -12,6 +12,8 @@ installationSecretName: ""
 runtime:
   bot: false
   worker: false
+  # Optional separate Secret with the runtime login's DATABASE_URL.
+  databaseSecretName: ""
 oauth:
   enabled: false
   # Enable only after approving Contact.User.Read on the dedicated installation.
@@ -21,6 +23,7 @@ oauth:
 migration:
   enabled: false
   registerInstallation: false
+  runtimeRole: ""
   # Existing database-owner Secret with DATABASE_URL for the dedicated V2 database.
   secretName: ""
 model:

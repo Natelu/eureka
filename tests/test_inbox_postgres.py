@@ -86,6 +86,55 @@ def test_installation_registration_rejects_invalid_binding(conn, tenant, install
     assert conn.execute("SELECT count(*) FROM installations").fetchone() == (2,)
 
 
+def test_runtime_role_can_send_and_read_back_help_but_cannot_change_installation(conn, database):
+    from unittest.mock import Mock
+
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.tasks.delivery import deliver_one, verify_one
+    from eureka.tasks.help_reply import process_help
+
+    conn.execute("CREATE ROLE fixture_app_runtime LOGIN")
+    grant_runtime(conn, "fixture_app_runtime")
+    grant_runtime(conn, "fixture_app_runtime")
+    with psycopg.connect(database, user="fixture_app_runtime", autocommit=True) as runtime:
+        task = receive(runtime, replace(EVENT, conversation_kind="private", command="help"))
+        assert process_help(runtime, "T", "I") == task
+        sender = Mock()
+        sender.send_help.return_value = ("ACCEPTED", "fixture-receipt")
+        sender.read_confirmed.return_value = True
+        assert deliver_one(runtime, "T", "I", sender)
+        assert verify_one(runtime, "T", "I", sender)
+        sender.send_help.assert_called_once_with("private", "A")
+        sender.read_confirmed.assert_called_once_with("private", "A", "fixture-receipt")
+        assert runtime.execute("SELECT delivery_status FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (
+            "DELIVERED",
+        )
+        denied = (
+            "UPDATE installations SET active=false",
+            "UPDATE installations SET installation_id='changed'",
+            "INSERT INTO installations (tenant_id,installation_id) VALUES ('T','extra')",
+            "DELETE FROM installations",
+            "CREATE TABLE public.fixture_unauthorized (id int)",
+            "SELECT version_num FROM alembic_version",
+        )
+        for statement in denied:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                runtime.execute(statement)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            runtime.execute("UPDATE installations SET lock_marker=true")
+
+
+@pytest.mark.parametrize("role", ["postgres", "fixture_runtime_with_active_write", "fixture_missing_runtime"])
+def test_grant_runtime_refuses_incompatible_roles(conn, role):
+    from eureka.apps.grant_runtime import grant_runtime
+
+    if role == "fixture_runtime_with_active_write":
+        conn.execute("CREATE ROLE fixture_runtime_with_active_write LOGIN")
+        conn.execute("GRANT UPDATE (active) ON installations TO fixture_runtime_with_active_write")
+    with pytest.raises(PermissionError):
+        grant_runtime(conn, role)
+
+
 def test_registration_entry_point_and_oauth_readiness_share_the_same_binding(conn, database, monkeypatch, capsys):
     from types import SimpleNamespace
 

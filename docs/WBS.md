@@ -199,3 +199,8 @@ Mock 与真实验证区分：
 - IN_PROGRESS。新库迁移后由显式 Job 注册批准的租户和安装。Job 只读取独立数据库管理员连接和安装身份，重复运行不会创建重复记录，已停用行不能被重启或注册覆盖。Stream 和 worker 启动检查当前安装。OAuth 启用时 Service readiness 也检查该安装及凭证表。API-only 模式保持健康端点。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 141 项通过，新增 8 项覆盖注册并发、重复注册、禁用拒绝、绑定错误和运行时检查。注册 Job 通过测试集群 server-side dry-run。既有业务库无需迁移或注册。提交通过 `git log -1 -- src/eureka/apps/register_installation.py` 定位。C01、C02、C04 的真实验证仍待独立安装与授权。
 - 使用提交 f36c77b 构建的 amd64 镜像，CRI digest 为 sha256:4804a01a609b2554932ae76e6b5df00011010b81f8fcc896c4d071d968d77280。已批准的 eureka-dev 上独立 Job eureka-v2-db-smoke-4804a01a609b 运行成功。临时库先迁移，再由注册程序重复注册合成安装，随后通过模拟 Stream 接收、去重、授权和私聊回复回归。V2 测试 API 升级到 Helm revision 8，rollout 和两个 Service 探针通过，现有 office-stream 仍为 1 个就绪副本。回滚至 revision 7 无须数据库迁移。此次发布仅启用 API。
+
+### E-002/E-013 专用数据库运行权限
+
+- IN_PROGRESS。新增迁移 0012、`scripts/migrate.sh --grant-runtime` 及独立运行时数据库 Secret 配置。运行角色能锁行和执行已实现的任务，但不能注册、停用或删除安装，不能维护 schema 或读取迁移版本表。承载安装行锁的列被约束为固定值。
+- `uv run --locked --group runtime-poc --group integration pytest -q` 实测 147 项通过。真实本地 PostgreSQL 以独立运行账号贯通合成 Inbox、租约、Outbox 投递和回查；覆盖禁用越权、改列、DDL 和不合格角色。远端钉钉真实授权未启用。代码用 `git log -1 -- src/eureka/apps/grant_runtime.py` 定位。

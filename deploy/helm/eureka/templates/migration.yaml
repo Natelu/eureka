@@ -1,10 +1,15 @@
 {{- if .Values.migration.enabled }}
 {{- $secret := required "migration.secretName is required for migrations" .Values.migration.secretName }}
+{{- if and .Values.migration.registerInstallation .Values.migration.runtimeRole }}
+{{- fail "installation registration and grants require separate jobs" }}
+{{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:
   {{- if .Values.migration.registerInstallation }}
   generateName: {{ .Release.Name }}-register-
+  {{- else if .Values.migration.runtimeRole }}
+  generateName: {{ .Release.Name }}-grant-
   {{- else }}
   name: {{ .Release.Name }}-migrate-{{ .Values.image.digest | trimPrefix "sha256:" | trunc 12 }}
   {{- end }}
@@ -31,6 +36,8 @@ spec:
           {{- end }}
           {{- if .Values.migration.registerInstallation }}
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.register_installation"]
+          {{- else if .Values.migration.runtimeRole }}
+          command: ["/app/.venv/bin/python", "-m", "eureka.apps.grant_runtime"]
           {{- else }}
           command: ["/app/.venv/bin/alembic", "upgrade", "head"]
           {{- end }}
@@ -40,6 +47,10 @@ spec:
                 secretKeyRef:
                   name: {{ $secret | quote }}
                   key: DATABASE_URL
+            {{- if .Values.migration.runtimeRole }}
+            - name: EUREKA_DATABASE_RUNTIME_ROLE
+              value: {{ .Values.migration.runtimeRole | quote }}
+            {{- end }}
             {{- if .Values.migration.registerInstallation }}
             {{- $binding := required "installationSecretName is required for registration" .Values.installationSecretName }}
             {{- range $key := list "DINGTALK_TENANT_ID" "DINGTALK_INSTALLATION_ID" }}

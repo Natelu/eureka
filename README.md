@@ -27,11 +27,13 @@ uv run --locked --group integration pytest -q
 
 回滚前用 `helm --kube-context "$KUBE_CONTEXT" -n "$NAMESPACE" history eureka-v2` 确认健康 revision 和对应镜像仍可用。执行 `helm --kube-context "$KUBE_CONTEXT" -n "$NAMESPACE" rollback eureka-v2 <revision> --wait --timeout 3m`，再用 `kubectl rollout status` 和 `scripts/smoke-test.sh` 核对就绪及 Service 探针。
 
-为独立 V2 安装启用 bot、worker 或 OAuth 时，用 DEPLOY_VALUES 传入仅含 Secret 名称及开关的 values 文件。installationSecretName 绑定应用与运行时数据库。oauth.secretName 单独提供 DINGTALK_OAUTH_REDIRECT_URI 和 EUREKA_CREDENTIAL_KEY。live 探针验证进程。启用 OAuth 后，ready 探针还验证迁移后的凭证表可访问。
+为独立 V2 安装启用 bot、worker 或 OAuth 时，用 DEPLOY_VALUES 传入仅含 Secret 名称及开关的 values 文件。installationSecretName 绑定钉钉应用。用 `runtime.databaseSecretName` 指定运行账号的 DATABASE_URL Secret。未配置时从安装 Secret 取 DATABASE_URL，兼容已有部署。oauth.secretName 单独提供 DINGTALK_OAUTH_REDIRECT_URI 和 EUREKA_CREDENTIAL_KEY。live 探针验证进程。启用 OAuth 后，ready 探针还验证迁移后的凭证表可访问。
 
 运行时启用前，设置 MIGRATION_SECRET_NAME 为拥有专用 V2 数据库迁移权限的 Secret，并沿用部署的 context、namespace、镜像和预载节点变量。scripts/migrate.sh 默认渲染 Job，APPLY=1 时创建 Job 并等待成功。Job 每个镜像 digest 执行一次，由专用迁移权限运行，正常发布保持 migration.enabled=false。数据库迁移按向前兼容方式执行。回滚 Helm 应用不等同于降级数据库。
 
-迁移成功后，设置 INSTALLATION_SECRET_NAME 为运行时 `installationSecretName` 使用的同一 Secret。运行 `scripts/migrate.sh --register-installation` 检查 Job，再用 `APPLY=1` 注册安装。注册 Job 从迁移 Secret 取数据库连接，只从安装 Secret 取租户与安装 ID。重复执行时已启用记录可复用，已停用记录保持停用并返回错误。注册成功后再启动 bot、worker 或 OAuth 回调。运行时数据库连接须指向同一专用 V2 数据库。
+迁移成功后，设置 RUNTIME_DATABASE_ROLE 为该数据库现有的独立运行登录角色。DBA 创建角色时需允许连接专用库，角色不应继承其他角色、拥有对象或拥有建表和安装变更权限。用 `scripts/migrate.sh --grant-runtime` 检查清单，再用 `APPLY=1` 给角色授予应用所需的表访问。升级后执行授权步骤，纳入该版本新增对象。
+
+设置 INSTALLATION_SECRET_NAME 为运行时 `installationSecretName` 使用的同一 Secret。运行 `scripts/migrate.sh --register-installation` 检查 Job，再用 `APPLY=1` 注册安装。注册 Job 从迁移 Secret 取数据库连接，只从安装 Secret 取租户与安装 ID。重复执行时已启用记录可复用，已停用记录保持停用并返回错误。授权和注册成功后再启动 bot、worker 或 OAuth 回调。运行时数据库连接须指向同一专用 V2 数据库。
 
 在预载节点上可运行独立迁移 smoke。使用 `python3 scripts/smoke-migration.py --image <V2 镜像及 digest> --node <已预载节点>` 渲染 Job，检查后通过批准的 context 和 namespace 创建。Job 在 Pod 内启动仅监听环回的 PostgreSQL，使用临时卷和合成数据。查看 Job 的 Complete 状态与 check 容器日志。这项测试无需业务数据库、钉钉凭证或外部回调。
 

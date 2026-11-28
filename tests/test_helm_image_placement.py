@@ -63,3 +63,35 @@ def test_registration_job_uses_only_the_approved_binding_and_database_refs(monke
     assert "DINGTALK_CLIENT_SECRET" not in rendered
     assert "EUREKA_CREDENTIAL_KEY" not in rendered
     assert 'name: "fixture-read-only-registry"' in rendered
+
+
+def test_grant_job_uses_the_owner_connection_and_existing_runtime_role(monkeypatch):
+    env = {
+        "KUBE_CONTEXT": "fixture-context", "NAMESPACE": "fixture-namespace",
+        "IMAGE_REPOSITORY": "registry.invalid/eureka", "IMAGE_DIGEST": "sha256:" + "a" * 64,
+        "MIGRATION_SECRET_NAME": "fixture-db-owner", "RUNTIME_DATABASE_ROLE": "fixture-login", "APPLY": "0",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    rendered = subprocess.run([ROOT / "scripts" / "migrate.sh", "--grant-runtime"], text=True, check=True,
+                              capture_output=True, timeout=15).stdout
+    assert "generateName: eureka-v2-grant-" in rendered
+    assert '"-m", "eureka.apps.grant_runtime"' in rendered
+    assert 'name: "fixture-db-owner"' in rendered
+    assert 'name: EUREKA_DATABASE_RUNTIME_ROLE' in rendered
+    assert 'value: "fixture-login"' in rendered
+    assert 'key: DATABASE_URL' in rendered
+    assert 'key: DINGTALK_TENANT_ID' not in rendered
+
+
+def test_runtime_database_secret_is_independent_of_installation_secret():
+    rendered = subprocess.run([
+        "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
+        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true",
+        "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth",
+        "--set-string", "runtime.databaseSecretName=fixture-runtime-database",
+        "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
+    ], text=True, check=True, capture_output=True, timeout=15).stdout
+    assert rendered.count('name: "fixture-runtime-database"') == 3
+    assert rendered.count('key: DATABASE_URL') == 3
+    assert rendered.count('name: "fixture-install"') == 15

@@ -25,6 +25,7 @@ from alembic import command
 from alembic.config import Config
 
 from eureka.agent.planner import ChatPlanner, FUNCTION
+from eureka.apps.grant_runtime import main as grant_runtime
 from eureka.apps.register_installation import main as register_installation
 from eureka.identity.authorization import Principal, complete_authorization, issue_next_authorization, revoke
 from eureka.identity.installations import is_active_installation
@@ -63,6 +64,19 @@ with psycopg.connect(dsn, autocommit=True) as conn:
     register_installation()
     assert is_active_installation(conn, *actor.scope[:2])
     print("Explicit installation registration and rerun passed on the isolated database")
+    conn.execute("CREATE ROLE eureka_smoke_runtime LOGIN")
+os.environ["EUREKA_DATABASE_RUNTIME_ROLE"] = "eureka_smoke_runtime"
+grant_runtime()
+grant_runtime()
+
+with psycopg.connect(dsn, user="eureka_smoke_runtime", autocommit=True) as conn:
+    try:
+        conn.execute("UPDATE installations SET active=false")
+    except psycopg.errors.InsufficientPrivilege:
+        pass
+    else:
+        raise AssertionError("Runtime role was able to deactivate the installation")
+    print("Independent runtime login could not modify installation state")
     event = {
         "senderCorpId": binding.tenant_id, "chatbotCorpId": binding.tenant_id,
         "robotCode": binding.robot_code, "conversationType": "1", "senderId": "test-sender",
@@ -134,7 +148,7 @@ print("Self-profile gateway and private outbox passed with simulated DingTalk HT
 print("Model tool selection passed with separate simulated model and DingTalk responses")
 print("Revoked grant blocked model and DingTalk calls before dispatch")
 
-with psycopg.connect(dsn, autocommit=True) as conn:
+with psycopg.connect(dsn, user="eureka_smoke_runtime", autocommit=True) as conn:
     event["msgId"] = "test-help"
     event["text"] = {"content": "/help"}
     help_task = accept_callback(conn, binding, BOT_TOPIC, event)

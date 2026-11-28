@@ -10,7 +10,11 @@ case "$#:${1:-}" in
     : "${INSTALLATION_SECRET_NAME:?set the same installation Secret used by the runtime}"
     operation=register
     ;;
-  *) echo "Usage: $0 [--register-installation]" >&2; exit 2 ;;
+  1:--grant-runtime)
+    : "${RUNTIME_DATABASE_ROLE:?set the existing dedicated database runtime login role}"
+    operation=grant
+    ;;
+  *) echo "Usage: $0 [--register-installation | --grant-runtime]" >&2; exit 2 ;;
 esac
 
 set -- eureka-v2 deploy/helm/eureka --namespace "$NAMESPACE" --show-only templates/migration.yaml \
@@ -24,6 +28,9 @@ if [ -n "${IMAGE_PULL_SECRET_NAME:-}" ]; then
 fi
 if [ "$operation" = register ]; then
   set -- "$@" --set migration.registerInstallation=true --set-string "installationSecretName=$INSTALLATION_SECRET_NAME"
+fi
+if [ "$operation" = grant ]; then
+  set -- "$@" --set-string "migration.runtimeRole=$RUNTIME_DATABASE_ROLE"
 fi
 manifest=$(helm template "$@")
 printf 'Context=%s namespace=%s %s image=%s@%s\n' "$KUBE_CONTEXT" "$NAMESPACE" "$operation" "$IMAGE_REPOSITORY" "$IMAGE_DIGEST"
