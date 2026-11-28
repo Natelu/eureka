@@ -22,3 +22,5 @@ DWS 本机单账号已复现测试群历史、群关键词检索和个人知识�
 现有 Eureka 应用的 `Document.WorkspaceDocument.Read` 精确权限查询返回已开通，权限回执未提供可识别的关联 API 预览。开发文档按 SDK 方法名检索没有确认同一个接口，文档搜索中出现的「搜索文件」公开路径为 `/v2.0/storage/dentries/search`，属于另一候选。SDK 文档方法的适用应用、有效凭证、`operatorId` 标识种类和正式 scope 对应关系仍待验证。[搜索文件](https://dingtalk.apifox.cn/api-141839631)
 
 本地 19 项新增合成用例覆盖准确出站请求、分页空页、异常 200、跨库和跨员工、授权撤销、局部失败、限流及访问判断缺失。总计 166 项通过。候选代码未启用真实业务路由，C09 保持 UNVERIFIED。
+
+提交 `839244b` 构建的镜像以 CRI digest `sha256:9f96a83e6f29545ad8519541321720f66cecdf1a6b66f83bec1653afaf708764` 在 `kubernetes-admin@kubernetes / eureka-dev` 运行。`eureka-v2-db-smoke-9f96a83e6f29` 为 Complete，日志确认模拟 HTTP 下正确归属的文档通过检索，跨库响应被拒绝。V2 API 的 Service 探针通过，候选仅部署为隔离 Job。
