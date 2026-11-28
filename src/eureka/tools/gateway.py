@@ -79,6 +79,27 @@ def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_ac
     return retrieve(source, principal, SearchRequest(scope, keyword=keyword.strip()), page_budget=1, visibility_budget=4)
 
 
+
+def recheck_document_reply(conn, oauth, principal, scope, expected_ref, items):
+    """Verify node visibility again using the original employee's current grant."""
+    if oauth is None or expected_ref is None or not 1 <= len(items) <= 4:
+        return ()
+    try:
+        ref, token = oauth.cipher.active_credential(conn, principal)
+        if ref != expected_ref:
+            return ()
+        operator = resolve_employee_union_id(principal, oauth.client_id, oauth.client_secret, token)
+    except (PermissionError, AuthorizationUnavailable):
+        return ()
+
+    def current():
+        return oauth.cipher.credential_is_current(conn, principal, ref)
+
+    source = WorkspaceDocumentSource(principal, scope, operator, token, current)
+    visible = tuple(item for item in items if source.visible(principal, item) is True)
+    return visible if current() else ()
+
+
 def run_todo_pilot(conn, oauth, pilot):
     """Resolve a verified delegated binding for the sole admitted employee."""
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id

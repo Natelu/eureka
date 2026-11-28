@@ -17,7 +17,7 @@ OUTCOMES = {
 
 def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
-                todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None):
+                todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None, oauth=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -74,7 +74,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             if destination == document_pilot.actor:
                 try:
                     message = take_document_reply(conn, Principal(tenant, installation, destination),
-                                                  row[0], document_pilot)
+                                                  row[0], document_pilot, oauth)
                 except PermissionError:
                     message = None
                 if message is not None:

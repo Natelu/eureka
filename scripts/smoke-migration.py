@@ -404,9 +404,13 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         }}),
     )):
         assert process_document_search(conn, oauth, doc_pilot) == doc_task
-    with patch.object(sender, "send_document_reply",
+    with patch("eureka.tools.gateway.resolve_employee_union_id", return_value="fixture-union"), patch(
+        "requests.get", return_value=Mock(status_code=200, json=lambda: {"node": {
+            "nodeId": "fixture-doc-node", "workspaceId": doc_pilot.workspace, "permissionRole": "READER",
+        }}),
+    ), patch.object(sender, "send_document_reply",
                       return_value=("ACCEPTED", "fixture-doc-receipt")) as send:
-        assert deliver_one(conn, *actor.scope[:2], sender, document_pilot=doc_pilot)
+        assert deliver_one(conn, *actor.scope[:2], sender, document_pilot=doc_pilot, oauth=oauth)
         recipient, preview = send.call_args.args
         assert recipient == actor.actor and "Synthetic document" in preview
     assert conn.execute("SELECT count(*) FROM eureka_secrets.document_payloads").fetchone() == (0,)

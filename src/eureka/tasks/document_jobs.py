@@ -1,10 +1,12 @@
 """Execute and stage a private reply for an admitted knowledge base query."""
+import json
+
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply
-from eureka.tools.gateway import search_document_pilot
-from eureka.workplace.retrieval import SearchResult
+from eureka.tools.gateway import recheck_document_reply, search_document_pilot
+from eureka.workplace.retrieval import Evidence, SearchResult, SearchScope
 
 COMMAND = "document_search"
 VERB = "/find-doc"
@@ -73,7 +75,8 @@ def process_document_search(conn, oauth, pilot):
                 result = SearchResult("denied")
             else:
                 credential_ref = grant[0]
-        sealed = pilot.cipher.seal_document_payload(principal, lease.task_id, _format_result(result),
+        payload = json.dumps([result.status, [[item.resource_ref, item.title] for item in result.items]])
+        sealed = pilot.cipher.seal_document_payload(principal, lease.task_id, payload,
                                                   workspace=pilot.workspace)
         conn.execute("""
             INSERT INTO eureka_secrets.document_payloads
@@ -84,7 +87,7 @@ def process_document_search(conn, oauth, pilot):
     return lease.task_id
 
 
-def take_document_reply(conn, principal, task_id, pilot):
+def take_document_reply(conn, principal, task_id, pilot, oauth):
     row = conn.execute("""
         DELETE FROM eureka_secrets.document_payloads p USING tasks t, event_inbox e
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
@@ -97,7 +100,19 @@ def take_document_reply(conn, principal, task_id, pilot):
     """, (*principal.scope, task_id, COMMAND)).fetchone()
     if row is None or (row[0] is not None and not pilot.cipher.credential_is_current(conn, principal, row[0])):
         return None
-    return pilot.cipher.open_document_payload(principal, task_id, row[1], workspace=pilot.workspace)
+    payload = pilot.cipher.open_document_payload(principal, task_id, row[1], workspace=pilot.workspace)
+    try:
+        status, nodes = json.loads(payload)
+    except ValueError:
+        return None  # Legacy queued text has no structured evidence to recheck.
+    if not nodes:
+        return _format_result(SearchResult(status))
+    scope = SearchScope(*principal.scope[:2], "document", pilot.workspace)
+    items = tuple(Evidence(scope, ref, title=title) for ref, title in nodes)
+    checked = recheck_document_reply(conn, oauth, principal, scope, row[0], items)
+    if not checked:
+        return _format_result(SearchResult("unavailable"))
+    return _format_result(SearchResult(status if len(checked) == len(items) else "partial", checked))
 
 
 def discard_expired_document_payloads(conn, tenant, installation):

@@ -1984,7 +1984,7 @@ def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(con
         assert get.call_count == 5
 
 
-@pytest.mark.parametrize("scenario", ["ok", "revoked", "different_workspace", "wrong_destination", "no_grant"])
+@pytest.mark.parametrize("scenario", ["ok", "acl_changed", "revoked", "different_workspace", "wrong_destination", "no_grant"])
 def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, database, monkeypatch, scenario):
     from base64 import b64encode
     from dataclasses import replace
@@ -2004,7 +2004,7 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
     oauth_cipher = CredentialCipher(b64encode(bytes(32)).decode())
     pilot = DocumentPilot("A", "fixture-workspace", CredentialCipher(b64encode(b"P" * 32).decode()))
     binding = StreamBinding("T", "I", "bot")
-    oauth = SimpleNamespace(binding=binding, cipher=oauth_cipher)
+    oauth = SimpleNamespace(binding=binding, cipher=oauth_cipher, client_id="fixture", client_secret="fixture")
     handler = InboxHandler(binding, database, authorization_enabled=True, document_pilot=pilot)
     callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
                     senderId="sender", chatbotUserId="bot-user", senderStaffId="A", msgId="doc-query",
@@ -2035,17 +2035,23 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
     if scenario == "wrong_destination":
         conn.execute("UPDATE reply_outbox SET destination_ref='B'")
         pilot = replace(pilot, actor="B")  # Persisted actor still must match the task.
+    node = {"nodeId": "node-a", "workspaceId": pilot.workspace,
+            "permissionRole": "NONE" if scenario == "acl_changed" else "READER"}
+    monkeypatch.setattr("eureka.tools.gateway.resolve_employee_union_id", Mock(return_value="fixture-union"))
+    http = Mock(return_value=Mock(status_code=200, json=lambda: {"node": node}))
+    monkeypatch.setattr("requests.get", http)
     sender = Mock()
     sender.send_document_reply.return_value = ("ACCEPTED", "fixture-receipt")
     assert not deliver_one(conn, "T", "I", sender)
-    assert deliver_one(conn, "T", "I", sender, document_pilot=pilot)
+    assert deliver_one(conn, "T", "I", sender, document_pilot=pilot, oauth=oauth)
     assert not deliver_one(conn, "T", "I", sender, document_pilot=pilot)
-    if scenario in ("ok", "no_grant"):
+    if scenario in ("ok", "acl_changed", "no_grant"):
         sender.send_document_reply.assert_called_once()
         recipient, message = sender.send_document_reply.call_args.args
         assert recipient == "A"
         assert ("Synthetic document" in message) == (scenario == "ok")
         assert ("部分结果" in message) == (scenario == "ok")
+        assert ("暂时无法完成" in message) == (scenario == "acl_changed")
         assert ("缺少有效的个人授权" in message) == (scenario == "no_grant")
     else:
         sender.send_document_reply.assert_not_called()

@@ -73,7 +73,7 @@ def main():
                                        calendar_pilot_actor=calendar_pilot.actor if calendar_pilot else None,
                                        todo_confirmation_cipher=todo_pilot.cipher if todo_pilot else None,
                                        todo_pilot_actor=todo_pilot.actor if todo_pilot else None,
-                                       document_pilot=document_pilot)
+                                       document_pilot=document_pilot, oauth=oauth)
                     checked = verify_one(conn, tenant, installation, sender)
                     if task is None and not any((revoked, issued, checked_profile, model_task, calendar_task, todo_task,
                                                  document_task, sent, checked)):
