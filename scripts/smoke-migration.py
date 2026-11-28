@@ -42,6 +42,7 @@ from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
+from eureka.tasks.write_operations import WritePlan, confirm_write, offer_write, reserve_write
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -170,6 +171,22 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         "OK",
     )
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
+    event["msgId"] = "test-write-confirmation"
+    event["text"] = {"content": "/help"}
+    write_task = accept_callback(conn, binding, BOT_TOPIC, event)
+    plan = WritePlan("calendar.create", "fixture", "synthetic-calendar", {"title": "Synthetic event"})
+    with conn.transaction():
+        credential_ref, _ = cipher.active_credential(conn, actor)
+        lease = claim(conn, *actor.scope[:2], command="help")
+        assert lease.task_id == write_task
+        offer = offer_write(conn, lease, plan, credential_ref)
+    with conn.transaction():
+        assert confirm_write(conn, actor, "test-conversation", plan, offer)
+        assert not confirm_write(conn, actor, "test-conversation", plan, offer)
+        lease = claim(conn, *actor.scope[:2], command="help")
+    assert reserve_write(conn, lease, plan) == offer.operation_id
+    assert reserve_write(conn, lease, plan) is None
+    print("Bound write confirmation and single dispatch reservation passed without provider writes")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)
@@ -178,6 +195,7 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     else:
         raise AssertionError("Revoked credential remained readable")
     event["msgId"] = "test-revoked-model-profile"
+    event["text"] = {"content": "/ask synthetic directory question"}
     denied_task = accept_callback(conn, binding, BOT_TOPIC, event, authorization_enabled=True,
                                   profile_enabled=True, model_cipher=prompt_cipher)
     with patch("requests.post") as model_request, patch("requests.get") as directory_request:

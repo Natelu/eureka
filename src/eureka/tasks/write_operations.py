@@ -1,0 +1,112 @@
+"""Persist and fence a single external write without performing the provider call."""
+import hashlib
+import json
+import secrets
+from dataclasses import dataclass, field
+from uuid import UUID, uuid4
+
+from psycopg.pq import TransactionStatus
+
+from eureka.identity.authorization import Principal
+from eureka.tasks.leases import _lock_active_installation, _require_owner
+
+
+@dataclass(frozen=True)
+class WritePlan:
+    tool: str
+    provider: str
+    resource: str
+    arguments: dict = field(repr=False)
+
+    def digest(self):
+        encoded = json.dumps(
+            [self.tool, self.provider, self.resource, self.arguments],
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+        ).encode()
+        return hashlib.sha256(encoded).digest()
+
+
+@dataclass(frozen=True)
+class WriteConfirmation:
+    operation_id: UUID
+    nonce: str = field(repr=False)
+
+
+def _grant_current(conn, principal, credential_ref):
+    return conn.execute("""
+        SELECT 1 FROM personal_grants JOIN eureka_secrets.delegated_tokens USING (credential_ref)
+        WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND credential_ref=%s
+          AND expires_at>clock_timestamp()
+    """, (*principal.scope, credential_ref)).fetchone() is not None
+
+
+def offer_write(conn, lease, plan, credential_ref):
+    """Within the owned task transaction, bind the proposal to the original private conversation."""
+    actor, conversation, kind, _ = _require_owner(conn, lease)
+    principal = Principal(lease.tenant, lease.installation, actor)
+    if kind != "private" or not _grant_current(conn, principal, credential_ref):
+        raise PermissionError("write requires the original private task and current grant")
+    offer = WriteConfirmation(uuid4(), secrets.token_urlsafe(32))
+    conn.execute("""
+        INSERT INTO write_operations (tenant_id, installation_id, task_id, operation_id, actor_ref,
+            conversation_ref, credential_ref, plan_hash, confirmation_hash, expires_at, status)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+interval '5 minutes','WAITING')
+    """, (*lease.key, offer.operation_id, actor, conversation, credential_ref,
+          plan.digest(), hashlib.sha256(offer.nonce.encode()).digest()))
+    conn.execute("""
+        UPDATE tasks SET status='WAITING_CONFIRMATION' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, lease.key)
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    return offer
+
+
+def confirm_write(conn, principal, conversation, plan, offer):
+    """Consume a matching confirmation and queue the original task in one transaction."""
+    if not isinstance(offer.nonce, str) or len(offer.nonce) != 43:
+        return False
+    if not _lock_active_installation(conn, *principal.scope[:2]):
+        return False
+    row = conn.execute("""
+        SELECT w.task_id, w.credential_ref FROM write_operations w
+        JOIN tasks t USING (tenant_id, installation_id, task_id)
+        WHERE w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
+          AND w.operation_id=%s AND w.conversation_ref=%s AND w.plan_hash=%s
+          AND w.confirmation_hash=%s AND w.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+          AND w.expires_at>clock_timestamp() FOR UPDATE OF w, t
+    """, (*principal.scope, offer.operation_id, conversation, plan.digest(),
+          hashlib.sha256(offer.nonce.encode()).digest())).fetchone()
+    if row is None or not _grant_current(conn, principal, row[1]):
+        return False
+    key = (*principal.scope[:2], row[0])
+    conn.execute("UPDATE write_operations SET status='CONFIRMED' WHERE operation_id=%s", (offer.operation_id,))
+    conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
+    conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+    return True
+
+
+def reserve_write(conn, lease, plan):
+    """Return a dispatch reservation only after it commits in its own transaction."""
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("dispatch reservation requires a standalone transaction")
+    with conn.transaction():
+        actor, conversation, kind, _ = _require_owner(conn, lease)
+        if kind != "private":
+            return None
+        row = conn.execute("""
+            SELECT operation_id, credential_ref, status, dispatch_lease FROM write_operations
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND actor_ref=%s
+              AND conversation_ref=%s AND plan_hash=%s FOR UPDATE
+        """, (*lease.key, actor, conversation, plan.digest())).fetchone()
+        if row is None:
+            return None
+        operation_id, credential_ref, status, dispatch_lease = row
+        if status == "DISPATCHED" and dispatch_lease != lease.token:
+            conn.execute("UPDATE write_operations SET status='UNKNOWN' WHERE operation_id=%s", (operation_id,))
+        if status != "CONFIRMED" or not _grant_current(conn, Principal(lease.tenant, lease.installation, actor),
+                                                        credential_ref):
+            return None
+        reserved = conn.execute("""
+            UPDATE write_operations SET status='DISPATCHED', dispatch_lease=%s
+            WHERE operation_id=%s AND expires_at>clock_timestamp() RETURNING operation_id
+        """, (lease.token, operation_id)).fetchone()
+        return reserved[0] if reserved else None

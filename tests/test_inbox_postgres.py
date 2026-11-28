@@ -919,3 +919,88 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     assert conn.execute("SELECT result_code FROM self_profile_checks WHERE task_id=%s", (task,)).fetchone() == (code,)
     assert conn.execute("SELECT destination_ref FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == ("A",)
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
+
+
+def _stage_write(conn):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+    from eureka.identity.vault import CredentialCipher
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import WritePlan, offer_write
+
+    actor = Principal("T", "I", "A")
+    auth_task = receive(conn, replace(EVENT, event_key="write-auth", conversation_kind="private", command="authorize"))
+    redirect = "https://test.invalid/callback"
+    state = begin_authorization(conn, actor, auth_task, redirect)
+    ref = uuid4()
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    complete_authorization(conn, actor, state, redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=5),
+                           sealed_token=cipher.seal(actor, ref, "fixture-write-token"))
+    task = receive(conn, replace(EVENT, event_key="write-task", conversation_kind="private", command="help"))
+    plan = WritePlan("calendar.create", "fixture", "calendar-a", {"title": "synthetic"})
+    with conn.transaction():
+        lease = claim(conn, "T", "I", command="help")
+        assert lease.task_id == task
+        offer = offer_write(conn, lease, plan, ref)
+    return actor, plan, offer
+
+
+def test_write_confirmation_is_bound_and_dispatch_is_not_repeated(conn, database):
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import confirm_write, reserve_write
+
+    actor, plan, offer = _stage_write(conn)
+    with conn.transaction():
+        for subject, conversation, attempted, challenge in (
+            (replace(actor, actor="B"), "private", plan, offer),
+            (actor, "other", plan, offer),
+            (actor, "private", replace(plan, resource="other"), offer),
+            (actor, "private", replace(plan, arguments={"title": "changed"}), offer),
+            (actor, "private", plan, replace(offer, nonce="x" * 43)),
+        ):
+            assert not confirm_write(conn, subject, conversation, attempted, challenge)
+
+    barrier = Barrier(2)
+
+    def confirm():
+        with psycopg.connect(database, autocommit=True) as worker:
+            barrier.wait(timeout=5)
+            with worker.transaction():
+                return confirm_write(worker, actor, "private", plan, offer)
+
+    with ThreadPoolExecutor(2) as pool:
+        retries = [pool.submit(confirm) for _ in range(2)]
+        assert sorted(job.result(timeout=10) for job in retries) == [False, True]
+    with conn.transaction():
+        original = claim(conn, "T", "I", command="help")
+    assert reserve_write(conn, original, plan) == offer.operation_id
+    assert reserve_write(conn, original, plan) is None
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+    with conn.transaction():
+        replacement = claim(conn, "T", "I", command="help")
+    with pytest.raises(PermissionError):
+        reserve_write(conn, original, plan)
+    assert reserve_write(conn, replacement, plan) is None
+    assert conn.execute("SELECT status FROM write_operations").fetchone() == ("UNKNOWN",)
+
+
+@pytest.mark.parametrize("invalidate", ["expiry", "revocation"])
+def test_write_dispatch_rechecks_confirmed_authorization(conn, invalidate):
+    from eureka.identity.authorization import revoke
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import confirm_write, reserve_write
+
+    actor, plan, offer = _stage_write(conn)
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+        lease = claim(conn, "T", "I", command="help")
+    if invalidate == "expiry":
+        conn.execute("UPDATE write_operations SET expires_at=clock_timestamp()")
+    else:
+        revoke(conn, actor)
+    assert reserve_write(conn, lease, plan) is None
+    assert conn.execute("SELECT dispatch_lease FROM write_operations").fetchone() == (None,)
