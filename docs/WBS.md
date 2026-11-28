@@ -206,3 +206,8 @@ Mock 与真实验证区分：
 - `uv run --locked --group runtime-poc --group integration pytest -q` 实测 147 项通过。真实本地 PostgreSQL 以独立运行账号贯通合成 Inbox、租约、Outbox 投递和回查；覆盖禁用越权、改列、DDL 和不合格角色。远端钉钉真实授权未启用。代码用 `git log -1 -- src/eureka/apps/grant_runtime.py` 定位。
 - 在 eureka-dev 现有 PostgreSQL 服务新增独立 V2 数据库 `eureka_v2_dev` 和两套登录。临时库 Job `eureka-v2-db-smoke-8b5e49e866cb` 成功，专用库迁移与授权通过。实际运行登录通过连接、行锁和范围检查，拒绝安装状态更新与管理员操作。安装表为空，现有数据库连接未启用 TLS。[数据库验证记录](evidence/E-002/runtime-db-2026-11-28.md)
 - V2 API Helm revision 9 发布及两项健康探针通过。仍为 API-only 发布，现有 office-stream 有 1 个就绪副本。可回滚应用至 revision 8，专用 V2 库无需降级。E-002、E-013 保持 IN_PROGRESS，真实 Stream、个人授权和模型路径尚待联调。
+
+### E-008 知识库文档 OpenAPI 候选实现
+
+- IN_PROGRESS。按官方 SDK 实现单库文档请求、逐页游标和 `nodeBO`、`workspaceBO` 字段提取。调用绑定员工、安装、操作人和知识库。授权失效或范围不符不发布结果，文档可见性单独判断。适配器待经过 Gateway 准入后启用。
+- `uv run --locked --group runtime-poc --group integration pytest -q` 实测 166 项通过，新增 19 项合成契约用例。C09 保持 UNVERIFIED。现有应用权限目录显示已开通文档读权限，但未确认该 SDK 方法的 scope 对应关系、真实凭证类型及操作人标识。无数据库修改。代码提交通过 `git log -1 -- src/eureka/integrations/dingtalk/documents.py` 定位。[验证记录](evidence/E-008/retrieval.md)

@@ -30,6 +30,7 @@ from eureka.apps.register_installation import main as register_installation
 from eureka.identity.authorization import Principal, complete_authorization, issue_next_authorization, revoke
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
+from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
@@ -218,6 +219,23 @@ except ValueError:
 else:
     raise AssertionError("Context accepted an unknown citation")
 print("Private context and citation bounds passed with synthetic data")
+
+document = {
+    "nodeBO": {"nodeId": "synthetic-node", "originName": "Synthetic result"},
+    "workspaceBO": {"workspaceId": scope.container_ref},
+}
+doc_source = WorkspaceDocumentSource(actor, scope, "fixture-operator", "fixture-doc-token",
+                                    lambda: True, lambda candidate: candidate.resource_ref == "synthetic-node")
+response = Mock(status_code=200, json=lambda: {"docs": [document], "hasMore": False})
+with patch("requests.get", return_value=response) as http:
+    result = retrieve(doc_source, actor, request)
+    assert result.status == "ok" and [item.resource_ref for item in result.items] == ["synthetic-node"]
+    assert http.call_args.args[0] == "https://api.dingtalk.com/v1.0/doc/docs"
+    assert http.call_args.kwargs["params"]["workspaceId"] == scope.container_ref
+    document["workspaceBO"]["workspaceId"] = "another-workspace"
+    result = retrieve(doc_source, actor, request)
+    assert result.status == "unavailable" and not result.items
+print("Document OpenAPI response scope and delegated lookup passed with simulated HTTP")
 """
 
 SECURITY = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,

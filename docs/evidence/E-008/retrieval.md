@@ -14,3 +14,11 @@
 提交 `77f0bda` 在批准的测试集群 `eureka-dev` 通过独立 Job `eureka-v2-db-smoke-b5b2b4a142c9`。`kubectl wait --for=condition=complete` 成功，`check` 日志确认合成分页中断和撤权复查通过。此 Job 使用临时 PostgreSQL 和合成 Adapter，未连接真实钉钉接口。
 
 DWS 本机单账号已复现测试群历史、群关键词检索和个人知识库文档检索见 [脱敏记录](../E-001/dws-single-user-2026-11-28.md)。V2 适配器开启仍取决于 V2 安装的凭证和资源授权实测。
+
+## 文档 OpenAPI 候选适配器
+
+钉钉 SDK 将节点 ID 和原始标题放在 `docs[].nodeBO.nodeId`、`docs[].nodeBO.originName`，知识库 ID 放在 `docs[].workspaceBO.workspaceId`。适配器从响应中的实际归属生成证据，归属不符由检索层拒绝本次结果。`operatorId` 由可信调用方提供。每页发出前和返回结果时复查同一员工授权，逐条可见性由单独的授权判断提供。现阶段范围为单个已解析知识库，返回定位 ID 和标题。SDK 的 `lastEditTime` 只给出了字段类型，时间语义待验证，带日期的请求明确返回不支持。[SDK 节点模型](https://github.com/alibabacloud-sdk-php/dingtalk/blob/d21da5f47d4ab50db50361e147c003cdfb3ffd66/src/doc_1_0/Models/SearchWorkspaceDocsResponseBody/docs/nodeBO.php) · [SDK 知识库模型](https://github.com/alibabacloud-sdk-php/dingtalk/blob/d21da5f47d4ab50db50361e147c003cdfb3ffd66/src/doc_1_0/Models/SearchWorkspaceDocsResponseBody/docs/workspaceBO.php)
+
+现有 Eureka 应用的 `Document.WorkspaceDocument.Read` 精确权限查询返回已开通，权限回执未提供可识别的关联 API 预览。开发文档按 SDK 方法名检索没有确认同一个接口，文档搜索中出现的「搜索文件」公开路径为 `/v2.0/storage/dentries/search`，属于另一候选。SDK 文档方法的适用应用、有效凭证、`operatorId` 标识种类和正式 scope 对应关系仍待验证。[搜索文件](https://dingtalk.apifox.cn/api-141839631)
+
+本地 19 项新增合成用例覆盖准确出站请求、分页空页、异常 200、跨库和跨员工、授权撤销、局部失败、限流及访问判断缺失。总计 166 项通过。候选代码未启用真实业务路由，C09 保持 UNVERIFIED。

@@ -1,0 +1,101 @@
+"""Candidate OpenAPI adapter for delegated search within a single knowledge base."""
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+
+import requests
+
+from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.reply import ORIGIN
+from eureka.workplace.retrieval import Evidence, Page, SearchRequest, SearchScope
+
+SEARCH_WORKSPACE_DOCS = "/v1.0/doc/docs"
+PAGE_SIZE = 20
+
+
+@dataclass(frozen=True)
+class WorkspaceDocumentSource:
+    """Bind server-resolved operator, workspace and grant before making any request."""
+
+    principal: Principal
+    scope: SearchScope
+    operator_id: str = field(repr=False)
+    access_token: str = field(repr=False)
+    grant_is_current: Callable[[], bool | None] = field(repr=False)
+    can_read_document: Callable[[Evidence], bool | None] = field(repr=False)
+
+    def __post_init__(self):
+        if (self.scope.kind != "document"
+                or (self.scope.tenant, self.scope.installation) != self.principal.scope[:2]
+                or not all(_nonempty(value) for value in (
+                    *self.principal.scope, self.scope.container_ref, self.operator_id, self.access_token,
+                ))):
+            raise ValueError("invalid workspace document authorization")
+
+    def authorized(self, actor: Principal, scope: SearchScope) -> bool | None:
+        if (actor, scope) != (self.principal, self.scope):
+            return False
+        return self.grant_is_current()
+
+    def visible(self, actor: Principal, item: Evidence) -> bool | None:
+        allowed = self.authorized(actor, item.scope)
+        return self.can_read_document(item) if allowed is True else allowed
+
+    def search(self, actor: Principal, request: SearchRequest, cursor: str | None) -> Page:
+        allowed = self.authorized(actor, request.scope)
+        if allowed is not True:
+            return Page(status="denied" if allowed is False else "unavailable")
+        if request.dates is not None:
+            return Page(status="unsupported")
+        if not _nonempty(request.keyword) or (cursor is not None and not _nonempty(cursor)):
+            return Page(status="unavailable")
+        params = {"keyword": request.keyword, "maxResults": PAGE_SIZE,
+                  "operatorId": self.operator_id, "workspaceId": self.scope.container_ref}
+        if cursor is not None:
+            params["nextToken"] = cursor
+        try:
+            response = requests.get(
+                ORIGIN + SEARCH_WORKSPACE_DOCS, params=params,
+                headers={"x-acs-dingtalk-access-token": self.access_token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code in (401, 403):
+                return Page(status="denied")
+            if response.status_code == 200:
+                return _document_page(response.json(), request.scope)
+        except (requests.RequestException, ValueError):
+            pass
+        return Page(status="unavailable")
+
+
+def _document_page(body, scope: SearchScope) -> Page:
+    if not isinstance(body, dict):
+        return Page(status="unavailable")
+    documents, has_more, token = body.get("docs"), body.get("hasMore"), body.get("nextToken")
+    if not isinstance(documents, list) or type(has_more) is not bool or len(documents) > PAGE_SIZE:
+        return Page(status="unavailable")
+    if (has_more and not _nonempty(token)) or (not has_more and token not in (None, "")):
+        return Page(status="unavailable")
+
+    items = []
+    for document in documents:
+        item = _document_evidence(document, scope)
+        if item is None:
+            return Page(status="unavailable")
+        items.append(item)
+    return Page(tuple(items), cursor=token if has_more else None, complete=not has_more)
+
+
+def _document_evidence(document, scope: SearchScope) -> Evidence | None:
+    if not isinstance(document, dict):
+        return None
+    node, workspace = document.get("nodeBO"), document.get("workspaceBO")
+    if not isinstance(node, dict) or not isinstance(workspace, dict):
+        return None
+    node_id, title, workspace_id = node.get("nodeId"), node.get("originName"), workspace.get("workspaceId")
+    if not all(_nonempty(value) for value in (node_id, title, workspace_id)):
+        return None
+    return Evidence(replace(scope, container_ref=workspace_id), node_id, title=title)
+
+
+def _nonempty(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
