@@ -128,3 +128,42 @@ def test_date_filter_is_unsupported_until_timestamp_semantics_are_verified(monke
     dated = replace(QUERY, dates=DateRange(start, start + timedelta(days=1), "UTC"))
     assert retrieve(source(), ACTOR, dated).status == "unsupported"
     http.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "body", "expected"), [
+    (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "READER"}}, "ok"),
+    (200, {"node": {"nodeId": "different", "workspaceId": "workspace-a", "permissionRole": "READER"}}, "partial"),
+    (200, {"node": {"nodeId": "doc/a", "workspaceId": "other", "permissionRole": "READER"}}, "partial"),
+    (200, {"node": {"nodeId": "doc/a", "workspaceId": "workspace-a", "permissionRole": "undocumented"}}, "partial"),
+    (403, {"code": "permissionDenied"}, "no_match"),
+    (403, {"code": "Forbidden.AccessDenied.AccessTokenPermissionDenied"}, "partial"),
+    (429, {}, "partial"),
+])
+def test_document_search_releases_only_delegated_node_read_evidence(monkeypatch, status, body, expected):
+    search = response({"docs": [document("doc/a")], "hasMore": False})
+    http = Mock(side_effect=[search, response(body, status)])
+    monkeypatch.setattr(requests, "get", http)
+    result = retrieve(source(can_read_document=None), ACTOR, QUERY)
+    assert result.status == expected
+    assert len(result.items) == int(expected == "ok")
+    assert http.call_args_list[1] == call(
+        "https://api.dingtalk.com/v2.0/wiki/nodes/doc%2Fa",
+        params={"operatorId": "fixture-operator", "withPermissionRole": "true"},
+        headers={"x-acs-dingtalk-access-token": "fixture-user-token"}, allow_redirects=False, timeout=(3, 8),
+    )
+
+
+def test_revocation_during_node_permission_check_discards_verified_title(monkeypatch):
+    active = True
+    def revoke_during_read():
+        nonlocal active
+        active = False
+        return response({"node": {"nodeId": "doc-a", "workspaceId": "workspace-a", "permissionRole": "READER"}})
+    search = response({"docs": [document()], "hasMore": False})
+    def respond(*args, **kwargs):
+        return revoke_during_read() if args[0].endswith("/doc-a") else search
+    http = Mock(side_effect=respond)
+    monkeypatch.setattr(requests, "get", http)
+    result = retrieve(source(can_read_document=None, grant_is_current=lambda: active), ACTOR, QUERY)
+    assert result.status == "denied" and result.items == ()
+    assert http.call_count == 2

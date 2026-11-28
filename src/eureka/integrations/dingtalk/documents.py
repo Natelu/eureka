@@ -1,6 +1,7 @@
 """Candidate OpenAPI adapter for delegated search within a single knowledge base."""
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from urllib.parse import quote
 
 import requests
 
@@ -21,7 +22,7 @@ class WorkspaceDocumentSource:
     operator_id: str = field(repr=False)
     access_token: str = field(repr=False)
     grant_is_current: Callable[[], bool | None] = field(repr=False)
-    can_read_document: Callable[[Evidence], bool | None] = field(repr=False)
+    can_read_document: Callable[[Evidence], bool | None] | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if (self.scope.kind != "document"
@@ -38,7 +39,41 @@ class WorkspaceDocumentSource:
 
     def visible(self, actor: Principal, item: Evidence) -> bool | None:
         allowed = self.authorized(actor, item.scope)
-        return self.can_read_document(item) if allowed is True else allowed
+        if allowed is not True:
+            return allowed
+        if self.can_read_document is not None:
+            return self.can_read_document(item)
+        return self._read_node_permission(item)
+
+    def _read_node_permission(self, item: Evidence) -> bool | None:
+        node_id = item.resource_ref
+        if (not _nonempty(node_id) or node_id != node_id.strip() or node_id in (".", "..")
+                or len(node_id) > 512 or not node_id.isprintable()):
+            return None
+        try:
+            response = requests.get(
+                ORIGIN + "/v2.0/wiki/nodes/" + quote(node_id, safe=""),
+                params={"operatorId": self.operator_id, "withPermissionRole": "true"},
+                headers={"x-acs-dingtalk-access-token": self.access_token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code not in (200, 403):
+                return None
+            body = response.json()
+        except (requests.RequestException, ValueError):
+            return None
+        current = self.grant_is_current()
+        if current is not True:
+            return current
+        if not isinstance(body, dict):
+            return None
+        if response.status_code == 403:
+            return False if body.get("code") == "permissionDenied" else None
+        node = body.get("node")
+        if (not isinstance(node, dict) or node.get("nodeId") != node_id
+                or node.get("workspaceId") != self.scope.container_ref):
+            return None
+        return True if node.get("permissionRole") == "READER" else None
 
     def search(self, actor: Principal, request: SearchRequest, cursor: str | None) -> Page:
         allowed = self.authorized(actor, request.scope)

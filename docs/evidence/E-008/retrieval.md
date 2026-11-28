@@ -24,3 +24,9 @@ DWS 本机单账号已复现测试群历史、群关键词检索和个人知识�
 本地 19 项新增合成用例覆盖准确出站请求、分页空页、异常 200、跨库和跨员工、授权撤销、局部失败、限流及访问判断缺失。总计 166 项通过。候选代码未启用真实业务路由，C09 保持 UNVERIFIED。
 
 提交 `839244b` 构建的镜像以 CRI digest `sha256:9f96a83e6f29545ad8519541321720f66cecdf1a6b66f83bec1653afaf708764` 在 `kubernetes-admin@kubernetes / eureka-dev` 运行。`eureka-v2-db-smoke-9f96a83e6f29` 为 Complete，日志确认模拟 HTTP 下正确归属的文档通过检索，跨库响应被拒绝。V2 API 的 Service 探针通过，候选仅部署为隔离 Job。
+
+## 合成验证节点权限
+
+搜索结果进入候选集合后，调用官方 `GET /v2.0/wiki/nodes/{nodeId}`，使用同一受信操作人、委托凭证和 `withPermissionRole=true`。候选实现只放行 SDK 明确举例的 READER，且详情中的节点与知识库 ID 必须匹配。接口明确返回节点 permissionDenied 时过滤该条。其他权限失败、限流、未知角色及错归属产生部分覆盖或拒绝，撤权则丢弃本次结果。
+
+该接口的真实委托兼容性、个人知识库实际角色、A/B 测试和结果覆盖仍需实测。请求阶段只读节点元数据，不读取文档正文。[官方节点 API](https://dingtalk.apifox.cn/api-141797343) · [钉钉 Go SDK 节点模型](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk@v1.7.46/wiki_2_0#GetNodeResponseBodyNode)
