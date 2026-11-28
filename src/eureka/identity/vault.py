@@ -36,6 +36,12 @@ class CredentialCipher:
     def open_write_plan(self, principal: Principal, operation_id, ciphertext: bytes) -> str:
         return self._open("write-plan", principal, operation_id, ciphertext)
 
+    def seal_calendar_confirmation(self, principal: Principal, operation_id, message: str) -> bytes:
+        return self._seal("calendar-confirmation", principal, operation_id, message)
+
+    def open_calendar_confirmation(self, principal: Principal, operation_id, ciphertext: bytes) -> str:
+        return self._open("calendar-confirmation", principal, operation_id, ciphertext)
+
     def take_question(self, conn, principal: Principal, task_id):
         """Reserve the only model dispatch before leaving database transaction scope."""
         row = conn.execute("""

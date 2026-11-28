@@ -99,6 +99,11 @@ def load_write_plan(conn, lease, cipher):
 def discard_expired_write_plans(conn, tenant, installation):
     with conn.transaction():
         conn.execute("""
+            DELETE FROM eureka_secrets.calendar_confirmation_messages m USING write_operations w
+            WHERE m.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s
+              AND w.expires_at<=clock_timestamp()
+        """, (tenant, installation))
+        conn.execute("""
             DELETE FROM eureka_secrets.write_plans p USING write_operations w
             WHERE p.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s
               AND p.expires_at<=clock_timestamp()

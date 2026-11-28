@@ -14,6 +14,7 @@ while [ ! -e /test/done ]; do sleep 1; done
 
 SMOKE = """
 import base64
+import json
 import os
 import socket
 import time
@@ -42,8 +43,10 @@ from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
+from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
@@ -194,12 +197,26 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         credential_ref, _ = cipher.active_credential(conn, actor)
         lease = claim(conn, *actor.scope[:2], command=COMMAND)
         assert lease.task_id == write_task
-        preview = prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher)
+        prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher)
+    sender = RobotReplies("fixture-app", "fixture-secret", "fixture-bot")
+    with patch("requests.post", side_effect=(
+        Mock(status_code=200, json=lambda: {"accessToken": "fixture-app-token"}),
+        Mock(status_code=200, json=lambda: {"processQueryKey": "fixture-preview-receipt"}),
+    )) as post:
+        while deliver_one(conn, *actor.scope[:2], sender, calendar_confirmation_cipher=cipher):
+            pass
+    assert post.call_count == 2
+    assert post.call_args.args[0].endswith("/v1.0/robot/oToMessages/batchSend")
+    sent = post.call_args.kwargs["json"]
+    assert sent["userIds"] == [actor.actor]
+    preview = json.loads(sent["msgParam"])["content"]
+    assert "Synthetic event" in preview and "2026-11-28T09:00:00+08:00" in preview
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_confirmation_messages").fetchone() == (0,)
     confirmation, = [line for line in preview.splitlines() if line.startswith("/confirm-calendar ")]
     approval = dict(event, msgId="fixture-approval", text={"content": confirmation})
     assert accept_callback(conn, binding, BOT_TOPIC, approval, calendar_confirmation_cipher=cipher) == write_task
     assert accept_callback(conn, binding, BOT_TOPIC, approval, calendar_confirmation_cipher=cipher) is None
-    print("Private calendar confirmation displayed the plan and consumed the matching input once")
+    print("Private calendar confirmation used the outbox and consumed the matching input once")
     with conn.transaction():
         original = claim(conn, *actor.scope[:2], command=COMMAND)
         assert original.task_id == write_task
@@ -221,9 +238,27 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
     print("Calendar worker recovered the plan and retried readback without submitting a second write")
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (write_task,)).fetchone() == ("SUCCEEDED",)
     assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)
-    assert conn.execute("SELECT template,destination_ref,conversation_kind FROM reply_outbox WHERE task_id=%s",
-                        (write_task,)).fetchone() == ("calendar_verified_v1", actor.actor, "private")
-    print("Verified calendar result completed its task and queued one private reply")
+    assert conn.execute('''
+        SELECT template,destination_ref,conversation_kind,delivery_status FROM reply_outbox
+        WHERE task_id=%s ORDER BY template
+    ''', (write_task,)).fetchall() == [
+        ("calendar_confirmation_v1", actor.actor, "private", "ACCEPTED"),
+        ("calendar_verified_v1", actor.actor, "private", "PENDING"),
+    ]
+    with patch.object(sender, "send_calendar_verified", return_value=("ACCEPTED", "fixture-result-receipt")) as send:
+        assert deliver_one(conn, *actor.scope[:2], sender)
+        send.assert_called_once_with(actor.actor)
+    with patch.object(sender, "read_confirmed", side_effect=lambda kind, user, receipt:
+                      (kind, user, receipt) == ("private", actor.actor, "fixture-result-receipt")):
+        assert verify_one(conn, *actor.scope[:2], sender)
+        assert verify_one(conn, *actor.scope[:2], sender)
+    assert conn.execute('''
+        SELECT template, delivery_status FROM reply_outbox WHERE task_id=%s ORDER BY template
+    ''', (write_task,)).fetchall() == [
+        ("calendar_confirmation_v1", "ACCEPTED"),
+        ("calendar_verified_v1", "DELIVERED"),
+    ]
+    print("Verified calendar result and confirmation kept separate private delivery receipts")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)

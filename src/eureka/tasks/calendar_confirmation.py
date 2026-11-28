@@ -13,11 +13,12 @@ from eureka.tasks.leases import _require_owner
 from eureka.tasks.write_operations import WriteConfirmation, WritePlan, confirm_write, offer_write
 
 CONFIRM_COMMAND = "/confirm-calendar"
+TEMPLATE = "calendar_confirmation_v1"
 NONCE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher):
-    """Return the exact confirmation message for the original private request."""
+    """Persist the private confirmation and its outbox intent in the task transaction."""
     actor, _, kind, command = _require_owner(conn, lease)
     if (kind != "private" or command != COMMAND
             or source.principal != Principal(lease.tenant, lease.installation, actor)
@@ -28,7 +29,7 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
     if any(not character.isprintable() for character in title):
         raise ValueError("calendar title must be one printable line")
     offer = offer_write(conn, lease, plan, credential_ref, cipher)
-    return (
+    message = (
         f"请确认创建日程「{title}」\n"
         f"日历：本人主日历\n"
         f"开始：{body['start']['dateTime']}\n"
@@ -38,6 +39,32 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}\n"
         "由 AI 代发"
     )
+    conn.execute("""
+        INSERT INTO eureka_secrets.calendar_confirmation_messages (operation_id, ciphertext) VALUES (%s,%s)
+    """, (offer.operation_id, cipher.seal_calendar_confirmation(source.principal, offer.operation_id, message)))
+    conn.execute("""
+        INSERT INTO reply_outbox (tenant_id, installation_id, task_id, destination_ref, conversation_kind, template)
+        VALUES (%s,%s,%s,%s,'private',%s)
+    """, (*lease.key, actor, TEMPLATE))
+
+
+def take_confirmation_message(conn, principal, task_id, cipher):
+    """Take a pending message only while its original private operation remains confirmable."""
+    row = conn.execute("""
+        DELETE FROM eureka_secrets.calendar_confirmation_messages m
+        USING write_operations w, tasks t, event_inbox e
+        WHERE m.operation_id=w.operation_id
+          AND (w.tenant_id,w.installation_id,w.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+          AND w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s AND w.task_id=%s
+          AND w.actor_ref=e.actor_ref AND w.conversation_ref=e.conversation_ref
+          AND e.conversation_kind='private' AND e.command=%s
+          AND t.status='WAITING_CONFIRMATION' AND w.status='WAITING' AND w.expires_at>clock_timestamp()
+        RETURNING m.operation_id, m.ciphertext, w.credential_ref
+    """, (*principal.scope, task_id, COMMAND)).fetchone()
+    if row is None or not cipher.credential_is_current(conn, principal, row[2]):
+        return None
+    return cipher.open_calendar_confirmation(principal, row[0], row[1])
 
 
 def accept_calendar_confirmation(conn, principal, conversation, command, cipher):
@@ -72,5 +99,7 @@ def accept_calendar_confirmation(conn, principal, conversation, command, cipher)
         if (plan.tool, plan.provider) != (TOOL, PROVIDER):
             return None
         if confirm_write(conn, principal, conversation, plan, WriteConfirmation(operation, nonce)):
+            conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s",
+                         (operation,))
             return task_id
         return None

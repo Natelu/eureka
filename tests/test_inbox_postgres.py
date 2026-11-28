@@ -1328,6 +1328,7 @@ def test_calendar_confirmation_displays_exact_plan_and_only_consumes_matching_pr
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
     from functools import partial
+    from unittest.mock import Mock
 
     from eureka.identity.authorization import Principal
     from eureka.identity.vault import CredentialCipher
@@ -1336,6 +1337,7 @@ def test_calendar_confirmation_displays_exact_plan_and_only_consumes_matching_pr
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
     from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
     from eureka.tasks.calendar_jobs import COMMAND
+    from eureka.tasks.delivery import deliver_one, verify_one
 
     actor = Principal("T", "I", "A")
     start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
@@ -1344,18 +1346,31 @@ def test_calendar_confirmation_displays_exact_plan_and_only_consumes_matching_pr
                                start=start, end=start + timedelta(hours=1))
     def prepare(session, lease, plan, ref, cipher):
         return prepare_calendar_confirmation(session, lease, source, plan, ref, cipher)
-    _, _, preview = _stage_write(conn, plan, command=COMMAND, prepare=prepare)
+    _stage_write(conn, plan, command=COMMAND, prepare=prepare)
+    sealed = conn.execute("SELECT ciphertext FROM eureka_secrets.calendar_confirmation_messages").fetchone()[0]
+    sender = Mock()
+    sender.send_calendar_confirmation.return_value = ("ACCEPTED", "preview-fixture")
+    sender.read_confirmed.return_value = True
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    assert not deliver_one(conn, "T", "I", sender)
+    assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cipher)
+    assert not deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cipher)
+    sender.send_calendar_confirmation.assert_called_once()
+    recipient, preview = sender.send_calendar_confirmation.call_args.args
+    assert recipient == "A"
+    assert verify_one(conn, "T", "I", sender)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_confirmation_messages").fetchone() == (0,)
     assert "本人主日历" in preview and "synthetic" in preview and "Asia/Shanghai" in preview
     assert "2026-11-28T09:00:00+08:00" in preview and "2026-11-28T10:00:00+08:00" in preview
     command, = [line for line in preview.splitlines() if line.startswith("/confirm-calendar ")]
     nonce = command.split()[-1]
+    assert nonce.encode() not in sealed
     assert nonce.encode() not in conn.execute("SELECT ciphertext FROM eureka_secrets.write_plans").fetchone()[0]
 
     binding = StreamBinding("T", "I", "bot")
     event = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
                  senderId="sender", chatbotUserId="bot-user", senderStaffId="A", msgId="confirmation-event",
                  conversationId="private", msgtype="text", text={"content": command})
-    cipher = CredentialCipher(b64encode(bytes(32)).decode())
     with pytest.raises(ValueError, match="unhandled command"):
         accept_callback(conn, binding, BOT_TOPIC, event)
     accept = partial(accept_callback, conn, binding, BOT_TOPIC, calendar_confirmation_cipher=cipher)
@@ -1370,3 +1385,42 @@ def test_calendar_confirmation_displays_exact_plan_and_only_consumes_matching_pr
     assert accept(event) is None
     assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (int(not expired),)
     assert conn.execute("SELECT count(*) FROM event_inbox WHERE event_key='confirmation-event'").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("invalidate", ["expired", "revoked", "recipient"])
+def test_calendar_confirmation_outbox_refuses_invalid_destination_or_authorization(conn, invalidate):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
+    from eureka.identity.authorization import Principal, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
+    from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
+    from eureka.tasks.calendar_jobs import COMMAND
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.write_operations import discard_expired_write_plans
+
+    actor = Principal("T", "I", "A")
+    start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
+    source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "fixture-grant", lambda: True)
+    plan = calendar_write_plan(source, summary="synthetic", time_zone="UTC",
+                               start=start, end=start + timedelta(hours=1))
+    def prepare(session, lease, plan, ref, cipher):
+        prepare_calendar_confirmation(session, lease, source, plan, ref, cipher)
+    _stage_write(conn, plan, command=COMMAND, prepare=prepare)
+    if invalidate == "expired":
+        conn.execute("UPDATE write_operations SET expires_at=clock_timestamp()")
+        discard_expired_write_plans(conn, "T", "I")
+    elif invalidate == "revoked":
+        revoke(conn, actor)
+    else:
+        conn.execute("UPDATE reply_outbox SET destination_ref='B'")
+    sender = Mock()
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cipher)
+    assert sender.mock_calls == []
+    assert conn.execute("SELECT delivery_status FROM reply_outbox").fetchone() == ("FAILED",)
+    if invalidate != "recipient":
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_confirmation_messages").fetchone() == (0,)

@@ -2,9 +2,11 @@
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.tasks.calendar_confirmation import TEMPLATE, take_confirmation_message
 
 
-def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False):
+def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False,
+                calendar_confirmation_cipher=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -15,24 +17,26 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
               AND (started_at IS NULL OR started_at < now() - interval '2 minutes')
         """, scope)
         row = conn.execute("""
-            SELECT o.task_id FROM reply_outbox o
+            SELECT o.task_id, o.template FROM reply_outbox o
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
-            ORDER BY o.created_at, o.task_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
-        """, scope).fetchone()
+              AND (%s OR o.template<>%s)
+            ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
+        """, (*scope, calendar_confirmation_cipher is not None, TEMPLATE)).fetchone()
         if row is None:
             return False
-        key = (*scope, row[0])
+        key = (*scope, *row)
         conn.execute("""
             UPDATE reply_outbox SET delivery_status='SENDING', started_at=clock_timestamp()
-            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
         """, key)
     # The committed SENDING marker survives a crash in the following transaction.
     with conn.transaction():
         target = conn.execute("""
             SELECT o.conversation_kind, o.destination_ref, i.active, o.template FROM reply_outbox o
             JOIN installations i USING (tenant_id, installation_id)
-            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND delivery_status='SENDING'
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
+              AND delivery_status='SENDING'
             FOR UPDATE OF o FOR SHARE OF i
         """, key).fetchone()
         if target is None:
@@ -43,12 +47,20 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             status, receipt = sender.send_help(kind, destination)
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
+        elif active and kind == "private" and template == TEMPLATE:
+            try:
+                message = take_confirmation_message(conn, Principal(tenant, installation, destination),
+                                                    row[0], calendar_confirmation_cipher)
+            except PermissionError:
+                message = None
+            if message is not None:
+                status, receipt = sender.send_calendar_confirmation(destination, message)
         elif active and kind == "private" and template == "calendar_verified_v1":
             verified = conn.execute("""
                 SELECT 1 FROM write_operations w JOIN tasks t USING (tenant_id, installation_id, task_id)
                 WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                   AND w.actor_ref=%s AND w.status='VERIFIED' AND t.status='SUCCEEDED'
-            """, (*key, destination)).fetchone()
+            """, (*key[:3], destination)).fetchone()
             if verified is not None:
                 status, receipt = sender.send_calendar_verified(destination)
         elif active and kind == "private" and template == "authorize_v1" and invite is not None:
@@ -59,7 +71,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
                 pass
         conn.execute("""
             UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s
-            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
         """, (status, receipt, *key))
     return True
 
@@ -70,7 +82,7 @@ def verify_one(conn, tenant, installation, sender):
         raise ValueError("verification requires its own transaction")
     with conn.transaction():
         row = conn.execute("""
-            SELECT o.task_id, o.conversation_kind, o.destination_ref, o.process_query_key
+            SELECT o.task_id, o.template, o.conversation_kind, o.destination_ref, o.process_query_key
             FROM reply_outbox o JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active
               AND o.delivery_status='ACCEPTED' AND o.process_query_key IS NOT NULL
@@ -80,10 +92,10 @@ def verify_one(conn, tenant, installation, sender):
         """, (tenant, installation)).fetchone()
         if row is None:
             return False
-        confirmed = sender.read_confirmed(*row[1:])
+        confirmed = sender.read_confirmed(*row[2:])
         conn.execute("""
             UPDATE reply_outbox SET verification_count=verification_count+1,
                 next_verification_at=clock_timestamp() + (verification_count+1) * interval '5 minutes',
-                delivery_status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
-        """, ("DELIVERED" if confirmed else "ACCEPTED", tenant, installation, row[0]))
+                delivery_status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
+        """, ("DELIVERED" if confirmed else "ACCEPTED", tenant, installation, *row[:2]))
         return True

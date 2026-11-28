@@ -45,6 +45,9 @@ class RobotReplies:
     def send_calendar_verified(self, employee):
         return self._send_text("private", employee, "日程已创建，并通过钉钉日历回查确认。由 AI 代发")
 
+    def send_calendar_confirmation(self, employee, message):
+        return self._send_text("private", employee, message)
+
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:
             raise ValueError("invalid reply destination")
