@@ -256,3 +256,9 @@ Mock 与真实验证区分：
 - 迁移 0016 为确认计划保存短期密文，绑定租户、安装、原员工和操作 ID。替换租约凭原授权可恢复已确认计划，或继续有回执的只读回查。已派发且无回执的操作转 UNKNOWN。错密钥、过期或撤权均不能恢复，验证完成和撤权时清除密文，后台清理过期记录。
 - 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 共 197 项通过。独立 PostgreSQL 会话模拟 Worker 接手，覆盖失效租约、提交回执、未知结果和密文生命周期。无现存密文的旧记录不补造计划。真实机器人入口与 C13 仍待验，原 Goal 保持 RESUME_REQUIRED。
 - 镜像提交 a143b41 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-c7e4a374474d。临时库按运行账号新租约恢复确认计划，经合成创建、独立读回完成后清除密文并入队一条私聊回复。API 探针通过，未对专用业务库迁移或打开写入入口。
+
+### E-011 私聊日程任务的 Worker 接手与回查
+
+- 平台确认原 Goal 回到 active，先前记录的 RESUME_REQUIRED 已解除。
+- 迁移 0017 新增独立私聊日程任务类别与持久化只读回查预算。Worker 接手时从密文恢复原确认计划，只有 CONFIRMED 能提交写入。有回执时只读回查，失败后延迟 10 秒，最多 3 次。没有回执或预算耗尽时任务进入 UNKNOWN，保留账本和已有回执，释放 Job。
+- `uv run --locked --group runtime-poc --group integration pytest -q` 通过 202 项，覆盖成功、回查暂态错误及用尽、创建超时和接手已派发任务。可信日历绑定解析是执行前提，默认 Worker 和机器人入口尚未启用此执行器，C13 保持 UNVERIFIED。

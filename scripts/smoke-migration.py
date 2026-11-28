@@ -38,12 +38,14 @@ from eureka.identity.authorization import Principal, issue_next_authorization, r
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
-from eureka.integrations.dingtalk.calendar_write import calendar_write_plan, submit_calendar_write, verify_calendar_write
+from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
+from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
-from eureka.tasks.write_operations import confirm_write, load_write_plan, offer_write
+from eureka.tasks.write_operations import confirm_write, offer_write
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -172,41 +174,38 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         "OK",
     )
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
-    event["msgId"] = "test-write-confirmation"
-    event["text"] = {"content": "/help"}
-    write_task = accept_callback(conn, binding, BOT_TOPIC, event)
+    write_task = receive(conn, InboundEvent(*actor.scope[:2], "test-write-confirmation", actor.actor,
+                                           "test-conversation", "private", COMMAND))
     start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
     source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "fixture-token", lambda: True)
     plan = calendar_write_plan(source, summary="Synthetic event", start=start, end=start + timedelta(hours=1),
                                time_zone="Asia/Shanghai")
     with conn.transaction():
         credential_ref, _ = cipher.active_credential(conn, actor)
-        lease = claim(conn, *actor.scope[:2], command="help")
+        lease = claim(conn, *actor.scope[:2], command=COMMAND)
         assert lease.task_id == write_task
         offer = offer_write(conn, lease, plan, credential_ref, cipher)
     with conn.transaction():
         assert confirm_write(conn, actor, "test-conversation", plan, offer)
         assert not confirm_write(conn, actor, "test-conversation", plan, offer)
-        original = claim(conn, *actor.scope[:2], command="help")
+        original = claim(conn, *actor.scope[:2], command=COMMAND)
+        assert original.task_id == write_task
     conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (write_task,))
-    with conn.transaction():
-        lease = claim(conn, *actor.scope[:2], command="help")
-        assert lease.task_id == original.task_id and lease.token != original.token
-        recovered_id, recovered_plan = load_write_plan(conn, lease, cipher)
-        assert (recovered_id, recovered_plan) == (offer.operation_id, plan)
-    plan = recovered_plan
-    print("Replacement lease recovered the confirmed plan from encrypted storage")
     fixture_id = "fixture-created-event"
-    with patch("requests.post", return_value=Mock(status_code=200, json=lambda: {"id": fixture_id})) as post:
-        assert submit_calendar_write(conn, lease, source, plan) == offer.operation_id
-        assert submit_calendar_write(conn, lease, source, plan) is None
+    details = {"id": fixture_id, "summary": "Synthetic event", "isAllDay": False, "attendees": [],
+               "start": {"dateTime": "2026-11-28T09:00:00+08:00", "timeZone": "Asia/Shanghai"},
+               "end": {"dateTime": "2026-11-28T10:00:00+08:00", "timeZone": "Asia/Shanghai"}}
+    def resolve(subject, recovered):
+        assert subject == actor and recovered == plan
+        return source
+    with patch("requests.post", return_value=Mock(status_code=200, json=lambda: {"id": fixture_id})) as post, \
+            patch("requests.get", side_effect=(Mock(status_code=503), Mock(status_code=200, json=lambda: details))) as get:
+        assert process_calendar_write(conn, *actor.scope[:2], cipher, resolve) == write_task
+        conn.execute("UPDATE jobs SET available_at=clock_timestamp() WHERE task_id=%s", (write_task,))
+        assert process_calendar_write(conn, *actor.scope[:2], cipher, resolve) == write_task
         post.assert_called_once()
-        assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFYING",)
-        details = post.call_args.kwargs["json"] | {"id": fixture_id, "attendees": []}
-    with patch("requests.get", return_value=Mock(status_code=200, json=lambda: details)) as get:
-        assert verify_calendar_write(conn, lease, source, plan, offer.operation_id)
-        get.assert_called_once()
-    print("Confirmed calendar write was submitted once and verified by independent simulated HTTP readback")
+        assert get.call_count == 2
+    print("Calendar worker recovered the plan and retried readback without submitting a second write")
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (write_task,)).fetchone() == ("SUCCEEDED",)
     assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)
     assert conn.execute("SELECT template,destination_ref,conversation_kind FROM reply_outbox WHERE task_id=%s",

@@ -921,7 +921,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
 
 
-def _stage_write(conn, plan=None):
+def _stage_write(conn, plan=None, *, command="help"):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
     from uuid import uuid4
@@ -940,10 +940,10 @@ def _stage_write(conn, plan=None):
     complete_authorization(conn, actor, state, redirect, ref,
                            datetime.now(timezone.utc) + timedelta(minutes=5),
                            sealed_token=cipher.seal(actor, ref, "fixture-write-token"))
-    task = receive(conn, replace(EVENT, event_key="write-task", conversation_kind="private", command="help"))
+    task = receive(conn, replace(EVENT, event_key="write-task", conversation_kind="private", command=command))
     plan = plan or WritePlan("calendar.create", "fixture", "calendar-a", {"title": "synthetic"})
     with conn.transaction():
-        lease = claim(conn, "T", "I", command="help")
+        lease = claim(conn, "T", "I", command=command)
         assert lease.task_id == task
         offer = offer_write(conn, lease, plan, ref, cipher)
     return actor, plan, offer
@@ -1206,3 +1206,61 @@ def test_replacement_worker_reads_only_recoverable_encrypted_write_plans(conn, d
     if scenario == "expired":
         discard_expired_write_plans(conn, "T", "I")
         assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("scenario", ["success", "readback_retry", "readback_exhausted", "submit_timeout", "crash"])
+def test_calendar_job_resumes_without_duplicate_writes(conn, monkeypatch, scenario):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+
+    import requests
+
+    from eureka.identity.authorization import Principal
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
+    from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
+    from eureka.tasks.leases import claim
+    from eureka.tasks.write_operations import confirm_write, reserve_write
+
+    subject = Principal("T", "I", "A")
+    source = OwnCalendarSource(subject, "fixture-user", "fixture-calendar", "fixture-token", lambda: True)
+    start = datetime(2026, 11, 28, tzinfo=timezone.utc)
+    plan = calendar_write_plan(source, summary="synthetic", start=start, end=start + timedelta(hours=1), time_zone="UTC")
+    actor, _, offer = _stage_write(conn, plan, command=COMMAND)
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+    if scenario == "crash":
+        with conn.transaction():
+            original = claim(conn, "T", "I", command=COMMAND)
+        assert reserve_write(conn, original, plan) == offer.operation_id
+        conn.execute("UPDATE jobs SET lease_until=clock_timestamp()")
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"id": "fixture-event"}))
+    if scenario == "submit_timeout":
+        post.side_effect = requests.Timeout
+    details = {"id": "fixture-event", "summary": "synthetic", "isAllDay": False, "attendees": [],
+               "start": {"dateTime": plan.arguments["start"], "timeZone": "UTC"},
+               "end": {"dateTime": plan.arguments["end"], "timeZone": "UTC"}}
+    valid = Mock(status_code=200, json=lambda: details)
+    unavailable = Mock(status_code=503)
+    get = Mock(return_value=unavailable if scenario == "readback_exhausted" else valid)
+    if scenario == "readback_retry":
+        get.side_effect = [unavailable, valid]
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    resolver = Mock(return_value=source)
+    task_id = process_calendar_write(conn, "T", "I", cipher, resolver)
+    assert task_id is not None
+    for _ in range(3):
+        conn.execute("UPDATE jobs SET available_at=clock_timestamp() WHERE task_id=%s", (task_id,))
+        process_calendar_write(conn, "T", "I", cipher, resolver)
+    expected = "SUCCEEDED" if scenario in ("success", "readback_retry") else "UNKNOWN"
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task_id,)).fetchone() == (expected,)
+    assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (task_id,)).fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (task_id,)).fetchone() == (
+        int(expected == "SUCCEEDED"),
+    )
+    assert post.call_count == (0 if scenario == "crash" else 1)
+    assert get.call_count == dict(success=1, readback_retry=2, readback_exhausted=3, submit_timeout=0, crash=0)[scenario]

@@ -1,0 +1,72 @@
+"""Run one confirmed private calendar job with a server-side binding resolver."""
+from psycopg.pq import TransactionStatus
+
+from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.calendar_write import submit_calendar_write, verify_calendar_write
+from eureka.tasks.leases import _require_owner, claim
+from eureka.tasks.write_operations import load_write_plan
+
+COMMAND = "calendar_write"
+MAX_READBACK_ATTEMPTS = 3
+
+
+def _park(conn, lease, status):
+    _require_owner(conn, lease)
+    conn.execute("UPDATE tasks SET status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                 (status, *lease.key))
+    if status == "QUEUED":
+        conn.execute("""
+            UPDATE jobs SET lease_token=NULL, lease_until=NULL, available_at=clock_timestamp()+interval '10 seconds'
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+        """, lease.key)
+    else:
+        conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+
+
+def process_calendar_write(conn, tenant, installation, cipher, resolve_source):
+    """Resume a confirmed job. The trusted resolver supplies a verified calendar binding and grant."""
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("calendar worker requires its own transactions")
+    with conn.transaction():
+        lease = claim(conn, tenant, installation, command=COMMAND, seconds=60)
+        if lease is None:
+            return None
+        recovered = load_write_plan(conn, lease, cipher)
+        row = conn.execute("""
+            SELECT status FROM write_operations WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+        """, lease.key).fetchone()
+        status = row[0] if row else None
+        if recovered is None:
+            _park(conn, lease, "UNKNOWN" if status in ("DISPATCHED", "VERIFYING", "UNKNOWN") else "FAILED")
+            return lease.task_id
+
+    operation_id, plan = recovered
+    source = resolve_source(Principal(tenant, installation, lease.actor), plan)
+    if source is None:
+        with conn.transaction():
+            _park(conn, lease, "UNKNOWN" if status == "VERIFYING" else "FAILED")
+        return lease.task_id
+
+    if status == "CONFIRMED" and submit_calendar_write(conn, lease, source, plan) is None:
+        with conn.transaction():
+            state, = conn.execute("SELECT status FROM write_operations WHERE operation_id=%s",
+                                  (operation_id,)).fetchone()
+            _park(conn, lease, "FAILED" if state == "CONFIRMED" else "UNKNOWN")
+        return lease.task_id
+
+    with conn.transaction():
+        _require_owner(conn, lease)
+        attempt = conn.execute("""
+            UPDATE write_operations SET readback_attempts=readback_attempts+1
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND operation_id=%s
+              AND status='VERIFYING' AND readback_attempts<%s
+            RETURNING readback_attempts
+        """, (*lease.key, operation_id, MAX_READBACK_ATTEMPTS)).fetchone()
+        if attempt is None:
+            _park(conn, lease, "UNKNOWN")
+            return lease.task_id
+
+    if not verify_calendar_write(conn, lease, source, plan, operation_id):
+        with conn.transaction():
+            _park(conn, lease, "QUEUED" if attempt[0] < MAX_READBACK_ATTEMPTS else "UNKNOWN")
+    return lease.task_id
