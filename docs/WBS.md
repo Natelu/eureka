@@ -312,3 +312,4 @@ Mock 与真实验证区分：
 
 - 企业集成待办列表排除客户端手建个人待办。本机 DWS 窄 Schema 提供个人列表的候选入口，实际覆盖和个人授权隔离待验。先实现已知回执的个人待办详情回查候选，绑定原员工和有效委托，验证回执、标题和参与人范围。
 - `uv run --locked --group runtime-poc --group integration pytest -q` 共 236 项通过。C14/C15 保持 UNVERIFIED，真实读取和写入均未执行。[证据与准入条件](evidence/E-012/todo-candidates.md)
+- 提交 `cf2b70d` 通过 `eureka-dev` 隔离 Job `eureka-v2-db-smoke-fda5ce260729`。检查容器使用合成 HTTP 验证已知回执详情、错员工零请求及额外参与人拒绝。现有 API 冒烟通过。适配器尚未接入运行入口，测试库为临时库。
