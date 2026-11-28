@@ -42,11 +42,11 @@ from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
-from eureka.tasks.write_operations import confirm_write, offer_write
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
@@ -194,10 +194,13 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         credential_ref, _ = cipher.active_credential(conn, actor)
         lease = claim(conn, *actor.scope[:2], command=COMMAND)
         assert lease.task_id == write_task
-        offer = offer_write(conn, lease, plan, credential_ref, cipher)
+        preview = prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher)
+    confirmation, = [line for line in preview.splitlines() if line.startswith("/confirm-calendar ")]
+    approval = dict(event, msgId="fixture-approval", text={"content": confirmation})
+    assert accept_callback(conn, binding, BOT_TOPIC, approval, calendar_confirmation_cipher=cipher) == write_task
+    assert accept_callback(conn, binding, BOT_TOPIC, approval, calendar_confirmation_cipher=cipher) is None
+    print("Private calendar confirmation displayed the plan and consumed the matching input once")
     with conn.transaction():
-        assert confirm_write(conn, actor, "test-conversation", plan, offer)
-        assert not confirm_write(conn, actor, "test-conversation", plan, offer)
         original = claim(conn, *actor.scope[:2], command=COMMAND)
         assert original.task_id == write_task
     conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (write_task,))

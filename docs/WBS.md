@@ -270,3 +270,8 @@ Mock 与真实验证区分：
 - 现有 Eureka 应用目录实测 `Calendar.Calendar.Read` 和 `Calendar.Event.Write` 均已开通，此前目录确认的 `Calendar.Event.Read` 仍是候选权限证据。V2 实际委托、主日历归属及读写调用仍待验，C11/C13 保持 UNVERIFIED。
 - 本地 `uv run --locked --group runtime-poc --group integration pytest -q` 通过 208 项，新增 6 项绑定用例。当前不改默认 Worker 路由或数据库结构。[钉钉查询日历](https://dingtalk.apifox.cn/api-9093550)
 - 镜像提交 d96fe74 通过 eureka-dev 隔离 Job eureka-v2-db-smoke-6b649eac165e。运行账号通过模拟 HTTP 的员工身份复验和主日历绑定，随后一路完成模拟创建、限次读回及私聊 Outbox。API 探针通过，现有发布和数据库未变更。
+
+### E-011 私聊确认文案与一次性确认入口
+
+- 按确认计划生成含标题、起止、时区和本人主日历的私聊文案。候选 `/confirm-calendar` 命令从可信 Stream 上下文取得员工和会话，再从短期密文读取原计划并原子消费凭证。原确认口令仅出现在待交付文案中，数据库保存摘要。
+- `uv run --locked --group runtime-poc --group integration pytest -q` 共 210 项通过。默认入口未启用，跨员工、不同会话、群聊、篡改、过期和重放均不创建第二次派发资格。真实文案送达、交互卡片及真实创建 C13 仍待完成，无数据库结构修改。

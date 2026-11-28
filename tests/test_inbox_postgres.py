@@ -921,7 +921,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
 
 
-def _stage_write(conn, plan=None, *, command="help"):
+def _stage_write(conn, plan=None, *, command="help", prepare=None):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
     from uuid import uuid4
@@ -945,7 +945,7 @@ def _stage_write(conn, plan=None, *, command="help"):
     with conn.transaction():
         lease = claim(conn, "T", "I", command=command)
         assert lease.task_id == task
-        offer = offer_write(conn, lease, plan, ref, cipher)
+        offer = (prepare or offer_write)(conn, lease, plan, ref, cipher)
     return actor, plan, offer
 
 
@@ -1321,3 +1321,52 @@ def test_personal_calendar_binding_uses_the_current_delegated_identity(conn, mon
         assert source is None
     assert get.call_count == {"unadmitted": 0, "staff_mismatch": 1}.get(scenario, 2)
     assert post.call_count == (0 if scenario == "unadmitted" else 2)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_calendar_confirmation_displays_exact_plan_and_only_consumes_matching_private_reply(conn, expired):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from functools import partial
+
+    from eureka.identity.authorization import Principal
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
+    from eureka.tasks.calendar_jobs import COMMAND
+
+    actor = Principal("T", "I", "A")
+    start = datetime(2026, 11, 28, 1, tzinfo=timezone.utc)
+    source = OwnCalendarSource(actor, "fixture-user", "fixture-calendar", "fixture-grant", lambda: True)
+    plan = calendar_write_plan(source, summary="synthetic", time_zone="Asia/Shanghai",
+                               start=start, end=start + timedelta(hours=1))
+    def prepare(session, lease, plan, ref, cipher):
+        return prepare_calendar_confirmation(session, lease, source, plan, ref, cipher)
+    _, _, preview = _stage_write(conn, plan, command=COMMAND, prepare=prepare)
+    assert "本人主日历" in preview and "synthetic" in preview and "Asia/Shanghai" in preview
+    assert "2026-11-28T09:00:00+08:00" in preview and "2026-11-28T10:00:00+08:00" in preview
+    command, = [line for line in preview.splitlines() if line.startswith("/confirm-calendar ")]
+    nonce = command.split()[-1]
+    assert nonce.encode() not in conn.execute("SELECT ciphertext FROM eureka_secrets.write_plans").fetchone()[0]
+
+    binding = StreamBinding("T", "I", "bot")
+    event = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                 senderId="sender", chatbotUserId="bot-user", senderStaffId="A", msgId="confirmation-event",
+                 conversationId="private", msgtype="text", text={"content": command})
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    with pytest.raises(ValueError, match="unhandled command"):
+        accept_callback(conn, binding, BOT_TOPIC, event)
+    accept = partial(accept_callback, conn, binding, BOT_TOPIC, calendar_confirmation_cipher=cipher)
+    assert accept(dict(event, senderStaffId="B")) is None
+    assert accept(dict(event, conversationId="other")) is None
+    assert accept(dict(event, conversationType="2", isInAtList=True)) is None
+    assert accept(dict(event, text={"content": command[:-43] + "x" * 43})) is None
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+    if expired:
+        conn.execute("UPDATE write_operations SET expires_at=clock_timestamp()")
+    assert (accept(event) is not None) is not expired
+    assert accept(event) is None
+    assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (int(not expired),)
+    assert conn.execute("SELECT count(*) FROM event_inbox WHERE event_key='confirmation-event'").fetchone() == (0,)
