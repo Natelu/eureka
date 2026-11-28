@@ -371,3 +371,8 @@ Mock 与真实验证区分：
 
 - 现有 Eureka 边缘 Pod 通过集群 DNS 连通 V2 API Service，健康探针返回 live。候选补丁仅新增精确回调 location，保留其他现有路由，禁用该路径访问及错误日志，并禁用上游自动重试。
 - Nginx 在独立临时配置中通过语法与上游解析检查。按现有资源版本生成 ConfigMap 补丁，Kubernetes 服务端 dry-run 通过。回读确认实际 ConfigMap 尚未应用补丁。下一步仍需获准变更 default 下的 Eureka 网关，以及在钉钉现有回调列表保留原条目的前提下登记 V2 路径。
+
+### E-015 PostgreSQL 隔离恢复预演
+
+- 本地及 eureka-dev 的合成数据恢复演练均通过。备份恢复保留写入账本、待领取任务和回复 Outbox。恢复侧先停用安装，再授予运行角色权限，运行账号无法领取旧任务或自行启用安装。全量 251 项通过。
+- Kubernetes 隔离 Job `eureka-v2-restore-d62b8fbb10d8` 与现有 API 冒烟通过。使用已发布镜像，不另建镜像或更改运行发布。真实数据库和真实备份介质未参与演练，企业试点与真实恢复验收待完成。[复现和恢复顺序](evidence/E-015/restore-rehearsal.md)

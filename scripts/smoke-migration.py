@@ -520,11 +520,67 @@ print("Document OpenAPI response scope and delegated lookup passed with simulate
 SECURITY = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
             "capabilities": {"drop": ["ALL"]}}
 
+BACKUP_POSTGRES = """
+while [ ! -e /test/done ]; do
+    if [ -e /test/restore-request ] && [ ! -e /test/restore-done ]; then
+        pg_dump -U postgres -h 127.0.0.1 -Fc -f /database/fixture.dump postgres
+        createdb -U postgres -h 127.0.0.1 eureka_restore_fixture
+        pg_restore -U postgres -h 127.0.0.1 --exit-on-error --no-owner --no-privileges \
+            -d eureka_restore_fixture /database/fixture.dump
+        psql -U postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -d eureka_restore_fixture \
+            -c 'UPDATE installations SET active=false'
+        touch /test/restore-done
+    fi
+    sleep 1
+done
+"""
 
-def render(image, node, postgres_image):
+BACKUP_CHECK = """
+from pathlib import Path
+from eureka.apps.grant_runtime import grant_runtime as grant_restored_runtime
+
+with psycopg.connect(runtime_dsn, autocommit=True) as source:
+    pending = receive(source, InboundEvent(*actor.scope[:2], "restore-pending-help", actor.actor,
+                                          "test-conversation", "private", "help"))
+Path("/test/restore-request").touch()
+for _ in range(30):
+    if Path("/test/restore-done").exists():
+        break
+    time.sleep(1)
+else:
+    raise AssertionError("Isolated restore did not complete")
+
+restored_owner = "postgresql://postgres@127.0.0.1/eureka_restore_fixture"
+restored_runtime = "postgresql://eureka_smoke_runtime@127.0.0.1/eureka_restore_fixture"
+with psycopg.connect(dsn) as source, psycopg.connect(restored_owner) as restored:
+    assert source.execute("SELECT version_num FROM alembic_version").fetchone() == restored.execute(
+        "SELECT version_num FROM alembic_version").fetchone()
+    assert restored.execute("SELECT count(*) FROM write_operations WHERE status='UNKNOWN'").fetchone()[0] >= 1
+    assert restored.execute("SELECT count(*) FROM write_operations WHERE status='VERIFIED'").fetchone()[0] >= 1
+    assert restored.execute("SELECT count(*) FROM reply_outbox WHERE template='todo_unknown_v1'").fetchone() == (1,)
+    assert is_active_installation(source, *actor.scope[:2])
+    grant_restored_runtime(restored, "eureka_smoke_runtime")
+with psycopg.connect(restored_runtime) as restored:
+    assert not is_active_installation(restored, *actor.scope[:2])
+    assert restored.execute("SELECT status FROM tasks WHERE task_id=%s", (pending,)).fetchone() == ("QUEUED",)
+    assert claim(restored, *actor.scope[:2], command="help") is None
+    assert restored.execute(
+        "SELECT has_column_privilege(current_user,'installations','active','UPDATE')"
+    ).fetchone() == (False,)
+print("Isolated PostgreSQL archive restored ledger and outbox; inactive installation fenced pending work")
+"""
+
+
+def render(image, node, postgres_image, *, backup_restore=False):
+    prefix = "eureka-v2-restore" if backup_restore else "eureka-v2-db-smoke"
+    postgres = POSTGRES_START
+    smoke = SMOKE
+    if backup_restore:
+        postgres = postgres.replace("while [ ! -e /test/done ]; do sleep 1; done", BACKUP_POSTGRES)
+        smoke += BACKUP_CHECK
     return {
         "apiVersion": "batch/v1", "kind": "Job",
-        "metadata": {"name": f"eureka-v2-db-smoke-{image.rsplit(':', 1)[-1][:12]}"},
+        "metadata": {"name": f"{prefix}-{image.rsplit(':', 1)[-1][:12]}"},
         "spec": {
             "backoffLimit": 0, "activeDeadlineSeconds": 150,
             "template": {"spec": {
@@ -534,7 +590,7 @@ def render(image, node, postgres_image):
                 "containers": [
                     {
                         "name": "postgres", "image": postgres_image, "imagePullPolicy": "Never",
-                        "command": ["/bin/sh", "-ec", POSTGRES_START],
+                        "command": ["/bin/sh", "-ec", postgres],
                         "securityContext": SECURITY | {"runAsUser": 70},
                         "volumeMounts": [{"name": "postgres-data", "mountPath": "/database"},
                                          {"name": "control", "mountPath": "/test"}],
@@ -542,7 +598,7 @@ def render(image, node, postgres_image):
                     {
                         "name": "check", "image": image, "imagePullPolicy": "Never",
                         "command": ["/bin/sh", "-ec",
-                                    "trap 'touch /test/done' EXIT\n/app/.venv/bin/python - <<'PY'\n" + SMOKE + "\nPY"],
+                                    "trap 'touch /test/done' EXIT\n/app/.venv/bin/python - <<'PY'\n" + smoke + "\nPY"],
                         "securityContext": SECURITY | {"runAsUser": 65532},
                         "volumeMounts": [{"name": "control", "mountPath": "/test"}],
                     },
@@ -559,10 +615,11 @@ def main():
     parser.add_argument("--node", required=True)
     parser.add_argument("--postgres-image", default="docker.io/library/postgres:16-alpine",
                         help="Preloaded Alpine PostgreSQL image, with postgres UID 70")
+    parser.add_argument("--backup-restore", action="store_true", help="Restore the synthetic database in isolation")
     args = parser.parse_args()
     if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", args.image):
         parser.error("--image must be pinned by SHA-256 digest")
-    print(json.dumps(render(args.image, args.node, args.postgres_image)))
+    print(json.dumps(render(args.image, args.node, args.postgres_image, backup_restore=args.backup_restore)))
 
 
 if __name__ == "__main__":

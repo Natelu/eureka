@@ -1858,3 +1858,71 @@ def test_killed_todo_worker_never_dispatches_a_second_create(conn, database, che
         SELECT t.status,o.template FROM tasks t JOIN reply_outbox o USING (tenant_id,installation_id,task_id)
         WHERE t.task_id=%s
     """, (task,)).fetchall() == [outcome]
+
+
+def test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work(conn, database, tmp_path):
+    import subprocess
+    from base64 import b64encode
+    from pathlib import Path
+
+    import pgserver
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.identity.installations import is_active_installation
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.todo import COMMAND
+    from eureka.tasks.leases import claim, finish_with_reply
+    from eureka.tasks.write_operations import confirm_write, offer_write, record_write_receipt, reserve_write
+
+    actor, plan, offer = _stage_write(conn, command=COMMAND)
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    credential_ref, = conn.execute("SELECT credential_ref FROM personal_grants").fetchone()
+    with conn.transaction():
+        assert confirm_write(conn, actor, "private", plan, offer)
+        lease = claim(conn, "T", "I", command=COMMAND)
+    assert reserve_write(conn, lease, plan) == offer.operation_id
+    with conn.transaction():
+        assert record_write_receipt(conn, lease, offer.operation_id, None)
+        finish_with_reply(conn, lease, status="UNKNOWN", template="todo_unknown_v1")
+    pending = receive(conn, replace(EVENT, event_key="restored-confirmed", conversation_kind="private", command=COMMAND))
+    with conn.transaction():
+        queued = claim(conn, "T", "I", command=COMMAND)
+        proposal = offer_write(conn, queued, plan, credential_ref, cipher)
+        assert confirm_write(conn, actor, "private", plan, proposal)
+
+    bin_dir = next(Path(pgserver.__file__).parent.rglob("pg_dump")).parent
+    archive = tmp_path / "synthetic-eureka.dump"
+    subprocess.run([bin_dir / "pg_dump", "--dbname", database, "--format=custom", "--file", archive],
+                   check=True, capture_output=True, timeout=20)
+    clone = "eureka_restore_fixture"
+    role = "eureka_restore_fixture_runtime"
+    clone_dsn = make_conninfo(database, dbname=clone)
+    conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
+    conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(clone)))
+    try:
+        subprocess.run([bin_dir / "pg_restore", "--dbname", clone_dsn, "--no-owner", "--no-privileges",
+                        "--exit-on-error", archive], check=True, capture_output=True, timeout=20)
+        with psycopg.connect(clone_dsn, autocommit=True) as restored:
+            assert restored.execute("SELECT version_num FROM alembic_version").fetchone() == conn.execute(
+                "SELECT version_num FROM alembic_version"
+            ).fetchone()
+            assert restored.execute("SELECT status FROM write_operations WHERE operation_id=%s",
+                                    (offer.operation_id,)).fetchone() == ("UNKNOWN",)
+            assert restored.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (lease.task_id,)).fetchone() == (
+                "todo_unknown_v1",
+            )
+            assert restored.execute("SELECT status FROM tasks WHERE task_id=%s", (pending,)).fetchone() == ("QUEUED",)
+            # A snapshot can predate real provider effects. Keep restored workers fenced until reconciliation.
+            restored.execute("UPDATE installations SET active=false")
+            grant_runtime(restored, role)
+        with psycopg.connect(make_conninfo(clone_dsn, user=role)) as runtime:
+            assert not is_active_installation(runtime, "T", "I")
+            assert claim(runtime, "T", "I", command=COMMAND) is None
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), runtime.transaction():
+                runtime.execute("UPDATE installations SET active=true")
+        assert is_active_installation(conn, "T", "I")
+    finally:
+        conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(clone)))
+        conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
