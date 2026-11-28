@@ -7,13 +7,16 @@ from eureka.integrations.dingtalk.calendar_write import (
 )
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND, parse_calendar_request
-from eureka.tasks.leases import _require_owner, claim
+from eureka.tasks.leases import _require_owner, claim, finish_with_reply
 from eureka.tasks.write_operations import load_write_plan
 
 MAX_READBACK_ATTEMPTS = 3
 
 
 def _park(conn, lease, status):
+    if status in ("FAILED", "UNKNOWN"):
+        finish_with_reply(conn, lease, status=status, template=f"calendar_{status.lower()}_v1")
+        return
     _require_owner(conn, lease)
     conn.execute("UPDATE tasks SET status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
                  (status, *lease.key))
@@ -66,11 +69,18 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
         lease = claim(conn, tenant, installation, command=COMMAND, seconds=60, actor=pilot_actor)
         if lease is None:
             return None
-        recovered = load_write_plan(conn, lease, cipher)
         row = conn.execute("""
             SELECT status FROM write_operations WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
         """, lease.key).fetchone()
         status = row[0] if row else None
+        recovered = None
+        if status is not None:
+            try:
+                recovered = load_write_plan(conn, lease, cipher)
+            except PermissionError:
+                # The task still owns the lease, but cannot recover the encrypted plan.
+                _park(conn, lease, "UNKNOWN" if status in ("DISPATCHED", "VERIFYING", "UNKNOWN") else "FAILED")
+                return lease.task_id
         principal = Principal(tenant, installation, lease.actor)
         arguments = None
         if status is None:

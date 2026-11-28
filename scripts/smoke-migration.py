@@ -26,6 +26,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 import psycopg
+import requests
 import uvicorn
 from alembic import command
 from alembic.config import Config
@@ -51,7 +52,7 @@ from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
-from eureka.tasks.write_operations import discard_expired_write_plans
+from eureka.tasks.write_operations import confirm_write, discard_expired_write_plans, offer_write
 from eureka.tools.gateway import run_calendar_pilot
 from eureka.workplace.context import assemble_private_context
 from eureka.workplace.entities import Candidate, Page, resolve_entities
@@ -287,6 +288,24 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert deliver_one(conn, *actor.scope[:2], sender, calendar_confirmation_cipher=calendar_cipher)
         send.assert_not_called()
     print("Expired calendar proposal closed and its private payload was purged before delivery")
+    timeout_task = receive(conn, InboundEvent(*actor.scope[:2], "test-write-timeout", actor.actor,
+                                             "test-conversation", "private", COMMAND))
+    with conn.transaction():
+        lease = claim(conn, *actor.scope[:2], command=COMMAND)
+        assert lease.task_id == timeout_task
+        offer = offer_write(conn, lease, plan, credential_ref, calendar_cipher)
+        assert confirm_write(conn, actor, "test-conversation", plan, offer)
+    with patch("requests.post", side_effect=requests.Timeout) as post, patch("requests.get") as get:
+        assert process_calendar_write(conn, *actor.scope[:2], calendar_cipher, resolve) == timeout_task
+        assert process_calendar_write(conn, *actor.scope[:2], calendar_cipher, resolve) is None
+        post.assert_called_once()
+        get.assert_not_called()
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (timeout_task,)).fetchone() == ("UNKNOWN",)
+    with patch.object(sender, "send_calendar_outcome",
+                      return_value=("ACCEPTED", "fixture-unknown-receipt")) as send:
+        assert deliver_one(conn, *actor.scope[:2], sender)
+        send.assert_called_once_with(actor.actor, "calendar_unknown_v1")
+    print("Calendar submission timeout queued one private uncertain outcome without resubmitting")
     revoke(conn, actor)
     try:
         cipher.read_active(conn, actor)

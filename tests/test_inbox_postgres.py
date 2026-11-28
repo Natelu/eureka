@@ -1262,7 +1262,9 @@ def test_replacement_worker_reads_only_recoverable_encrypted_write_plans(conn, d
         assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("scenario", ["success", "readback_retry", "readback_exhausted", "submit_timeout", "crash"])
+@pytest.mark.parametrize("scenario", [
+    "success", "readback_retry", "readback_exhausted", "submit_timeout", "crash", "denied", "wrong_key",
+])
 def test_calendar_job_resumes_without_duplicate_writes(conn, monkeypatch, scenario):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
@@ -1275,6 +1277,7 @@ def test_calendar_job_resumes_without_duplicate_writes(conn, monkeypatch, scenar
     from eureka.integrations.dingtalk.calendar import OwnCalendarSource
     from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
     from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
+    from eureka.tasks.delivery import deliver_one
     from eureka.tasks.leases import claim
     from eureka.tasks.write_operations import confirm_write, reserve_write
 
@@ -1283,7 +1286,7 @@ def test_calendar_job_resumes_without_duplicate_writes(conn, monkeypatch, scenar
     start = datetime(2026, 11, 28, tzinfo=timezone.utc)
     plan = calendar_write_plan(source, summary="synthetic", start=start, end=start + timedelta(hours=1), time_zone="UTC")
     actor, _, offer = _stage_write(conn, plan, command=COMMAND)
-    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    cipher = CredentialCipher(b64encode(b"X" * 32 if scenario == "wrong_key" else bytes(32)).decode())
     with conn.transaction():
         assert confirm_write(conn, actor, "private", plan, offer)
     if scenario == "crash":
@@ -1304,20 +1307,35 @@ def test_calendar_job_resumes_without_duplicate_writes(conn, monkeypatch, scenar
         get.side_effect = [unavailable, valid]
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests, "get", get)
-    resolver = Mock(return_value=source)
+    resolver = Mock(return_value=None if scenario == "denied" else source)
     task_id = process_calendar_write(conn, "T", "I", cipher, resolver)
     assert task_id is not None
     for _ in range(3):
         conn.execute("UPDATE jobs SET available_at=clock_timestamp() WHERE task_id=%s", (task_id,))
         process_calendar_write(conn, "T", "I", cipher, resolver)
-    expected = "SUCCEEDED" if scenario in ("success", "readback_retry") else "UNKNOWN"
+    if scenario in ("success", "readback_retry"):
+        expected = "SUCCEEDED"
+    elif scenario in ("denied", "wrong_key"):
+        expected = "FAILED"
+    else:
+        expected = "UNKNOWN"
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task_id,)).fetchone() == (expected,)
     assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (task_id,)).fetchone() == (0,)
-    assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (task_id,)).fetchone() == (
-        int(expected == "SUCCEEDED"),
-    )
-    assert post.call_count == (0 if scenario == "crash" else 1)
-    assert get.call_count == dict(success=1, readback_retry=2, readback_exhausted=3, submit_timeout=0, crash=0)[scenario]
+    template = "calendar_verified_v1" if expected == "SUCCEEDED" else f"calendar_{expected.lower()}_v1"
+    assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task_id,)).fetchone() == (template,)
+    assert post.call_count == int(scenario not in ("crash", "denied", "wrong_key"))
+    assert get.call_count == {"success": 1, "readback_retry": 2, "readback_exhausted": 3}.get(scenario, 0)
+    if expected != "SUCCEEDED":
+        sender = Mock()
+        sender.send_calendar_outcome.return_value = ("ACCEPTED", "fixture-outcome")
+        if scenario == "crash":
+            conn.execute("UPDATE reply_outbox SET destination_ref='B'")
+            assert deliver_one(conn, "T", "I", sender)
+            assert sender.mock_calls == []
+        else:
+            assert deliver_one(conn, "T", "I", sender)
+            sender.send_calendar_outcome.assert_called_once_with("A", template)
+        assert not deliver_one(conn, "T", "I", sender)
 
 
 @pytest.mark.parametrize("scenario", ["verified", "unadmitted", "staff_mismatch", "ambiguous", "revoked", "forbidden"])
@@ -1541,5 +1559,9 @@ def test_pilot_proposal_only_creates_private_confirmation_with_current_grant(con
             assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == (
                 "EXPIRED" if scenario == "expired" else "FAILED",
             )
+            if scenario == "revoked":
+                assert conn.execute("SELECT template FROM reply_outbox").fetchall() == [("calendar_failed_v1",)]
+                assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (1,)
+                return
     assert conn.execute("SELECT count(*) FROM reply_outbox").fetchone() == (0,)
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (1,)

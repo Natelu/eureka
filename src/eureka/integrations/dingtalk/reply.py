@@ -10,6 +10,10 @@ PROFILE_REPLIES = {
     "profile_denied_v1": "本次读取缺少有效的个人授权。请先检查权限或发送 /authorize。由 AI 代发",
     "profile_unavailable_v1": "本次未能验证本人资料读取能力。请稍后重试。由 AI 代发",
 }
+CALENDAR_OUTCOME_REPLIES = {
+    "calendar_failed_v1": "本次日程未提交创建。请检查个人授权和日程参数后重新发起提议。由 AI 代发",
+    "calendar_unknown_v1": "本次日程的创建结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。由 AI 代发",
+}
 
 
 class RobotReplies:
@@ -47,6 +51,9 @@ class RobotReplies:
 
     def send_calendar_confirmation(self, employee, message):
         return self._send_text("private", employee, message)
+
+    def send_calendar_outcome(self, employee, template):
+        return self._send_text("private", employee, CALENDAR_OUTCOME_REPLIES[template])
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

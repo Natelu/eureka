@@ -75,7 +75,7 @@ def renew(conn, lease, *, seconds=30):
 
 def finish_with_reply(conn, lease, *, template, status="SUCCEEDED"):
     """Finish owned work and queue its reply in the caller's transaction."""
-    if status not in ("SUCCEEDED", "FAILED"):
+    if status not in ("SUCCEEDED", "FAILED", "UNKNOWN"):
         raise ValueError("invalid terminal status")
     actor, conversation, kind, _ = _require_owner(conn, lease)
     destination = actor if kind == "private" else conversation
