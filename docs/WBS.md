@@ -11,7 +11,7 @@
 | E-005 | D3–5 | E-002、已准入工具 | Runtime 对照 PoC、Task/Job 最小实现、ADR | 同场景比较原生 Loop/LangGraph，确认、重启、写入未知测试；有证据决定选型 | IN_PROGRESS |
 | E-006 | D3–5 | E-003–005 | 静态 Tool Gateway、一个真实只读工具、K8s E2E | 从机器人到模型与真实工具再回复，权限、来源正确 | IN_PROGRESS |
 | E-007 | D6–7 | M1、E-001 | 人员/群检索、实体消歧、QuerySpec | 重名、时间和可见范围明确；未授权拒绝 | IN_PROGRESS |
-| E-008 | D6–9 | M1、E-001 | 消息与文档检索 Adapter，分页和覆盖 | 真实个人可见范围准确；无匹配与无权限区别；真实来源 | TODO |
+| E-008 | D6–9 | M1、E-001 | 消息与文档检索 Adapter，分页和覆盖 | 真实个人可见范围准确；无匹配与无权限区别；真实来源 | IN_PROGRESS |
 | E-009 | D8–10 | E-007、008 | 排序、群聊/文档总结、上下文引用、多轮追问 | 标注样本测试、引用校验、群隐私；M2 通过 | TODO |
 | E-010 | D11–12 | M2 | 日程查询及人员/时区解析，忙闲按准入 | 真实日程查询、无忙闲权限不作假 | TODO |
 | E-011 | D11–14 | E-005、010 | 任务持久状态、确认、幂等账本、回查、故障恢复；日程创建 | 确认绑定、重复点击、响应丢失、Pod 重启测试；UNKNOWN 不盲重试 | TODO |
@@ -159,3 +159,8 @@ Mock 与真实验证区分：
 - IN_PROGRESS。QuerySpec 严格解析人员/群名和半开日历区间，过滤模型侧身份字段，按时区归一到 UTC。候选查询显式绑定租户、安装、员工。完成分页后复核每条候选可见性，精确同名需用户选择，单个模糊匹配也需确认。分页被截断、游标循环或可见性不明返回 partial。真实空结果、拒绝和不可用分开。
 - uv run --locked --group runtime-poc --group integration pytest -q 实测 91 项通过。新增 17 项用例，覆盖 A/B 隔离、跨安装、模糊和同名、分页覆盖、夏令时及不存在的日期边界。没有数据库迁移。候选适配器与实际资源的 ACL 和调用权限仍待验，C05/C06 保持 UNVERIFIED。[官方接口核验](evidence/E-007/provider-candidates.md)
 - 从 93af081 构建的 linux/amd64 镜像在 eureka-dev 独立 Job eureka-v2-db-smoke-1751c5d31b0e 完成。CRI digest 为 sha256:1751c5d31b0e377b288214fc3573a8ca317f2014bd33c915214825cbb9f48ae4。日志确认容器时区数据可用、跨夏令时区间正确、合成权限筛选只返回可见候选，迁移和前序回归一并通过。未接入实际群和通讯录来源，也未变更现有 API 或机器人发布。
+
+### E-008 消息和文档检索的分页与权限边界
+
+- IN_PROGRESS。`src/eureka/workplace/retrieval.py` 的每次检索限定在服务端已解析的单会话或单知识库。消息按 UTC 半开窗口筛选。适配器须复核授权和逐条可见性，结果保留资源定位 ID。分页提前停止时保留已核权条目并标明部分覆盖，跨范围响应或途中撤权会丢弃本次结果。无匹配、拒绝、不可用和通道不支持各有独立状态。
+- `uv run --locked --group runtime-poc --group integration pytest -q` 实测 113 项通过，其中新增 22 项合成用例。无数据库变更，未对业务入口启用检索。`git log -1 -- src/eureka/workplace/retrieval.py` 定位代码提交。C07–C09 维持 UNVERIFIED。真实凭证、权限、跨账号资源隔离与消息历史覆盖仍待验证。[核验记录](evidence/E-008/retrieval.md)

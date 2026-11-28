@@ -32,6 +32,7 @@ from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tasks.profile_check import process_model_query, process_profile_check
 from eureka.workplace.entities import Candidate, Page, resolve_entities
 from eureka.workplace.query import parse_query
+from eureka.workplace.retrieval import Evidence, Page as RetrievalPage, SearchRequest, SearchScope, retrieve
 
 dsn = "postgresql://postgres@127.0.0.1/postgres"
 os.environ["DATABASE_URL"] = dsn
@@ -153,6 +154,21 @@ class Groups:
 resolution = resolve_entities(Groups(), actor, query)
 assert resolution.status == "resolved" and [item.ref for item in resolution.candidates] == ["visible"]
 print("Calendar timezone and authorized entity resolution passed")
+
+scope = SearchScope(actor.tenant, actor.installation, "document", "synthetic-workspace")
+request = SearchRequest(scope, keyword="synthetic")
+item = Evidence(scope, "visible-doc")
+source = Mock()
+source.authorized.return_value = True
+source.visible.side_effect = lambda principal, item: item.resource_ref == "visible-doc"
+source.search.side_effect = (RetrievalPage((item,), "next"), RetrievalPage(status="unavailable"))
+result = retrieve(source, actor, request)
+assert result.status == "partial" and result.items == (item,)
+source.authorized.side_effect = (True, False)
+source.search.side_effect = (RetrievalPage((item,), complete=True),)
+result = retrieve(source, actor, request)
+assert result.status == "denied" and not result.items
+print("Scoped retrieval coverage and grant recheck passed with synthetic data")
 """
 
 SECURITY = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
