@@ -94,7 +94,8 @@ def test_runtime_database_secret_is_independent_of_installation_secret():
     ], text=True, check=True, capture_output=True, timeout=15).stdout
     assert rendered.count('name: "fixture-runtime-database"') == 3
     assert rendered.count('key: DATABASE_URL') == 3
-    assert rendered.count('name: "fixture-install"') == 15
+    assert rendered.count('name: "fixture-install"') == 16
+    assert rendered.count('key: EUREKA_PRIVATE_MEMBERS') == 1
 
 
 @pytest.mark.parametrize("kind", ["calendar", "todo", "document"])

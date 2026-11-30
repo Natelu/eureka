@@ -1,0 +1,115 @@
+# Copy to eureka-dev.settings.local.yaml. Fill every placeholder before use.
+# Keep Secret names aligned with the current Helm release.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: eureka-v2-installation
+  namespace: eureka-dev
+type: Opaque
+stringData:
+  # 企业 CorpId，沿用旧 BOT_CONFIG.tenant。
+  DINGTALK_TENANT_ID: ""
+  # Eureka 已登记的安装 ID，更新已有部署时沿用原值。
+  DINGTALK_INSTALLATION_ID: "<existing-installation-id>"
+  # 钉钉应用机器人配置中的 robotCode。
+  DINGTALK_ROBOT_CODE: "<ding-robot-code>"
+  # 同一钉钉应用的 AppKey，沿用旧 BOT_CONFIG.clientId。
+  DINGTALK_CLIENT_ID: "<ding-client-id>"
+  # 同一钉钉应用的 Client Secret，对应旧 APP_SECRET。
+  DINGTALK_CLIENT_SECRET: "<ding-client-secret>"
+  # 旧 BOT_CONFIG.members，使用 JSON 数组。[] 禁止所有私聊请求。
+  EUREKA_PRIVATE_MEMBERS: '["", ""]'
+# 旧 personalScopes 对应已获批的 OAuth 功能开关，见 Helm values。
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: eureka-v2-model-provider
+  namespace: eureka-dev
+type: Opaque
+stringData:
+  MODEL_CHAT_COMPLETIONS_URL: "https://api.deepseek.com/v1/chat/completions"
+  MODEL_NAME: "deepseek-flash"
+  MODEL_API_KEY: ""
+
+# 可选配置：需要一并更新时，将相应段落取消注释并填值。
+# 更新已有部署时保留现有密钥，避免使已加密记录无法读取。
+#
+# ---
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: eureka-v2-oauth
+#   namespace: eureka-dev
+# type: Opaque
+# stringData:
+#   DINGTALK_OAUTH_REDIRECT_URI: "<registered-https-callback>"
+#   EUREKA_CREDENTIAL_KEY: "<existing-base64-key>"
+#
+# ---
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: eureka-v2-db-runtime
+#   namespace: eureka-dev
+# type: Opaque
+# stringData:
+#   DATABASE_URL: "<runtime-database-dsn>"
+#
+# ---
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: eureka-v2-model-question
+#   namespace: eureka-dev
+# type: Opaque
+# stringData:
+#   EUREKA_MODEL_QUESTION_KEY: "<base64-key>"
+#
+# ---
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: eureka-v2-calendar-read
+#   namespace: eureka-dev
+# type: Opaque
+# stringData:
+#   EUREKA_CALENDAR_READ_ACTOR: "<calendar-pilot-staff-id>"
+#
+# 其他试点 Secret 参照 Helm values 绑定。日程写入 CALENDAR 与待办 TODO
+# 使用 EUREKA_<功能>_PILOT_ACTOR 和 EUREKA_<功能>_PILOT_KEY。
+# 文档 DOCUMENT 另外需要 EUREKA_DOCUMENT_PILOT_WORKSPACE。
+#
+# ---
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: eureka-v2-calendar-pilot
+#   namespace: eureka-dev
+# type: Opaque
+# stringData:
+#   EUREKA_CALENDAR_PILOT_ACTOR: "<pilot-staff-id>"
+#   EUREKA_CALENDAR_PILOT_KEY: "<existing-base64-key>"
+#
+# ---
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: eureka-v2-todo-pilot
+#   namespace: eureka-dev
+# type: Opaque
+# stringData:
+#   EUREKA_TODO_PILOT_ACTOR: "<pilot-staff-id>"
+#   EUREKA_TODO_PILOT_KEY: "<existing-base64-key>"
+#
+# ---
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: eureka-v2-document-pilot
+#   namespace: eureka-dev
+# type: Opaque
+# stringData:
+#   EUREKA_DOCUMENT_PILOT_ACTOR: "<pilot-staff-id>"
+#   EUREKA_DOCUMENT_PILOT_KEY: "<existing-base64-key>"
+#   EUREKA_DOCUMENT_PILOT_WORKSPACE: "<approved-workspace-id>"

@@ -1,5 +1,6 @@
 """Stream process entry point for one explicitly configured installation."""
 import asyncio
+import json
 import logging
 import os
 
@@ -18,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
-                 model_cipher=None, calendar_pilot=None, todo_pilot=None, document_pilot=None):
+                 model_cipher=None, calendar_pilot=None, todo_pilot=None, document_pilot=None, private_members=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
@@ -28,6 +29,7 @@ class InboxHandler(CallbackHandler):
         self.calendar_pilot = calendar_pilot
         self.todo_pilot = todo_pilot
         self.document_pilot = document_pilot
+        self.private_members = private_members
 
     def persist(self, topic, data):
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
@@ -38,7 +40,7 @@ class InboxHandler(CallbackHandler):
                                    calendar_pilot_actor=self.calendar_pilot.actor if self.calendar_pilot else None,
                                    todo_confirmation_cipher=self.todo_pilot.cipher if self.todo_pilot else None,
                                    todo_pilot_actor=self.todo_pilot.actor if self.todo_pilot else None,
-                                   document_pilot=self.document_pilot)
+                                   document_pilot=self.document_pilot, private_members=self.private_members)
 
     async def process(self, callback):
         try:
@@ -57,6 +59,22 @@ class StreamLogFormatter(logging.Formatter):
     def format(self, record):
         # SDK messages can include connection tickets and entire callback payloads.
         return f"Stream transport: {record.levelname}"
+
+
+
+def parse_private_members(value):
+    if value is None:
+        return None
+    try:
+        members = json.loads(value)
+    except ValueError:
+        raise ValueError("EUREKA_PRIVATE_MEMBERS must be a JSON list of staff IDs") from None
+    if not isinstance(members, list) or not all(
+        isinstance(member, str) and member and not any(c.isspace() for c in member)
+        for member in members
+    ):
+        raise ValueError("EUREKA_PRIVATE_MEMBERS must be a JSON list of staff IDs")
+    return frozenset(members)
 
 
 def main():
@@ -85,7 +103,8 @@ def main():
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
                            model_cipher=model_cipher, calendar_pilot=WritePilot.from_env("CALENDAR"),
-                           todo_pilot=WritePilot.from_env("TODO"), document_pilot=DocumentPilot.from_env())
+                           todo_pilot=WritePilot.from_env("TODO"), document_pilot=DocumentPilot.from_env(),
+                           private_members=parse_private_members(os.getenv("EUREKA_PRIVATE_MEMBERS")))
     client.register_callback_handler(BOT_TOPIC, handler)
     client.start_forever()
 

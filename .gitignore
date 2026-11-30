@@ -7,3 +7,6 @@
 __pycache__/
 .pytest_cache/
 .venv/
+/ environment.md
+/environment.md
+/deploy/eureka-dev.settings.local.yaml

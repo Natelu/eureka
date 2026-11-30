@@ -46,6 +46,14 @@ spec:
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.{{ $component }}"]
           env:
             {{- include "eureka.installationEnv" $ | nindent 12 }}
+            {{- if eq $component "bot" }}
+            - name: EUREKA_PRIVATE_MEMBERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.installationSecretName | quote }}
+                  key: EUREKA_PRIVATE_MEMBERS
+                  optional: true
+            {{- end }}
             {{- if $.Values.oauth.enabled }}
             - name: EUREKA_OAUTH_ENABLED
               value: "1"

@@ -27,7 +27,8 @@ class StreamBinding:
 def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
                     calendar_confirmation_cipher=None, calendar_pilot_actor=None,
-                    todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None) -> UUID | None:
+                    todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None,
+                    private_members=None) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -49,6 +50,10 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if conversation_type not in ("1", "2"):
         raise ValueError("unsupported conversation type")
     kind = "private" if conversation_type == "1" else "group"
+    if kind == "private" and private_members is not None:
+        actor = data.get("senderStaffId")
+        if not isinstance(actor, str) or actor not in private_members:
+            return None
     if kind == "group" and data.get("isInAtList") is not True:
         return None
     if data.get("msgtype") != "text" or not isinstance(data.get("text"), dict):

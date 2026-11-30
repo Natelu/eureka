@@ -2165,3 +2165,23 @@ def test_concurrent_queue_load_with_runtime_role(conn, database):
     assert metrics["duplicate_sends"] == metrics["wrong_recipients"] == 0
     assert metrics["unknown"] == EVENTS // 8
     print(metrics)
+
+
+def test_private_members_gate_keeps_group_rules(conn):
+    from eureka.apps.bot import parse_private_members
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+
+    callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                    senderId="user", chatbotUserId="bot-user", senderStaffId="A", msgId="allowlist-private",
+                    conversationId="private", msgtype="text", text={"content": "/help"})
+    binding = StreamBinding("T", "I", "bot")
+    members = parse_private_members('["A"]')
+    with pytest.raises(ValueError):
+        parse_private_members('[""]')
+    for actor in ("B", None, []):
+        assert accept_callback(conn, binding, BOT_TOPIC, dict(callback, senderStaffId=actor),
+                               private_members=members) is None
+    assert accept_callback(conn, binding, BOT_TOPIC, callback, private_members=frozenset()) is None
+    assert accept_callback(conn, binding, BOT_TOPIC, callback, private_members=members) is not None
+    group = dict(callback, conversationType="2", isInAtList=True, msgId="allowlist-group", senderStaffId="B")
+    assert accept_callback(conn, binding, BOT_TOPIC, group, private_members=members) is not None
