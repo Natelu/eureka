@@ -633,6 +633,7 @@ print("Queue load:", json.dumps(run_queue_load(runtime_dsn, load_binding), sort_
         "metadata": {"name": f"{prefix}-{image.rsplit(':', 1)[-1][:12]}"},
         "spec": {
             "backoffLimit": 0, "activeDeadlineSeconds": 150,
+            "ttlSecondsAfterFinished": 3600,
             "template": {"spec": {
                 "nodeSelector": {"kubernetes.io/hostname": node},
                 "restartPolicy": "Never", "automountServiceAccountToken": False,
