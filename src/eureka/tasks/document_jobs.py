@@ -31,7 +31,6 @@ def _format_result(result):
     for item in result.items:
         title = "".join(character if character.isprintable() else " " for character in item.title)[:120].strip()
         lines.append(f"• {title or '未命名文档'}（节点 {item.resource_ref}）")
-    lines.append("由 AI 代发")
     return "\n".join(lines)
 
 

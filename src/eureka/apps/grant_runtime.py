@@ -16,6 +16,7 @@ GRANTS = (
     "SELECT, INSERT, DELETE ON eureka_secrets.write_plans, eureka_secrets.calendar_confirmation_messages",
     "SELECT, INSERT, DELETE ON eureka_secrets.calendar_requests, eureka_secrets.todo_requests",
     "SELECT, INSERT, DELETE ON eureka_secrets.document_payloads",
+    "SELECT, INSERT, DELETE ON eureka_secrets.calendar_read_replies",
     "SELECT, INSERT, DELETE, UPDATE (dispatched_at) ON eureka_secrets.model_questions",
 )
 

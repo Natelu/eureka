@@ -2,28 +2,40 @@
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
+from eureka.integrations.dingtalk.calendar import CalendarResult
+from eureka.tasks.calendar_read_reply import stage_calendar_reply
 from eureka.tasks.leases import claim, finish_with_reply, profile_subject
-from eureka.tools.gateway import SELF_PROFILE_TOOL, ReadResult, invoke
+from eureka.tools.gateway import CALENDAR_TODAY_TOOL, SELF_PROFILE_TOOL, ReadResult, invoke, read_today_calendar
 
 
 def process_profile_check(conn, tenant, installation, cipher):
     return _process(conn, tenant, installation, cipher, command="self_profile")
 
 
-def process_model_query(conn, tenant, installation, cipher, planner, question_cipher):
+def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *, oauth=None, calendar_actor=None):
     return _process(conn, tenant, installation, cipher, command="model_query",
-                    planner=planner, question_cipher=question_cipher)
+                    planner=planner, question_cipher=question_cipher, oauth=oauth, calendar_actor=calendar_actor)
 
 
-def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None):
+def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None,
+             oauth=None, calendar_actor=None):
     with conn.transaction():
-        lease = claim(conn, tenant, installation, command=command)
+        lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
         return None
     try:
-        result = _read(conn, lease, cipher, planner, question_cipher)
+        result = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor)
         with conn.transaction():
             actor = profile_subject(conn, lease)
+            if isinstance(result, tuple):
+                calendar, credential_ref = result
+                stage_calendar_reply(conn, lease, Principal(tenant, installation, actor),
+                                     calendar, credential_ref, cipher)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             status = result.check.status
             if status == "OK" and not cipher.credential_is_current(
                 conn, Principal(tenant, installation, actor), result.credential_ref,
@@ -50,14 +62,14 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     return lease.task_id
 
 
-def _read(conn, lease, cipher, planner, question_cipher):
+def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(lease.tenant, lease.installation, actor)
             try:
-                cipher.active_credential(conn, principal)
+                credential_ref, _ = cipher.active_credential(conn, principal)
             except PermissionError:
                 return ReadResult(ProfileCheck("CredentialRevoked"))
             try:
@@ -67,7 +79,12 @@ def _read(conn, lease, cipher, planner, question_cipher):
         if question is None:
             return ReadResult(ProfileCheck("InvalidArgument"))
         try:
-            tool = planner.select_tool(question)
+            calendar_enabled = oauth is not None and actor == calendar_actor
+            tool = planner.select_tool(question, calendar_enabled=True) if calendar_enabled else planner.select_tool(question)
+            if tool == CALENDAR_TODAY_TOOL:
+                if not calendar_enabled:
+                    return CalendarResult("denied"), credential_ref
+                return read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor), credential_ref
         except PlanningFailed:
             return ReadResult(ProfileCheck("Transient"))
     return invoke(conn, lease, tool, {}, version=1,
@@ -78,5 +95,9 @@ def discard_expired_questions(conn, tenant, installation):
     with conn.transaction():
         conn.execute("""
             DELETE FROM eureka_secrets.model_questions
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
+        conn.execute("""
+            DELETE FROM eureka_secrets.calendar_read_replies
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
         """, (tenant, installation))

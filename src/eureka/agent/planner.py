@@ -5,9 +5,10 @@ from urllib.parse import urlsplit
 
 import requests
 
-from eureka.tools.gateway import SELF_PROFILE_TOOL
+from eureka.tools.gateway import CALENDAR_TODAY_TOOL, SELF_PROFILE_TOOL
 
 FUNCTION = "check_my_directory_permission"
+CALENDAR_FUNCTION = "list_my_calendar_today"
 
 
 class PlanningFailed(Exception):
@@ -32,7 +33,11 @@ class ChatPlanner:
         return cls(os.environ["MODEL_CHAT_COMPLETIONS_URL"], os.environ["MODEL_NAME"],
                    os.environ["MODEL_API_KEY"])
 
-    def select_tool(self, question):
+    def select_tool(self, question, *, calendar_enabled=False):
+        tools = {FUNCTION: ("Verify access to the current employee's own directory data", SELF_PROFILE_TOOL)}
+        if calendar_enabled:
+            tools[CALENDAR_FUNCTION] = ("List today's events in the current employee's main calendar",
+                                        CALENDAR_TODAY_TOOL)
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
@@ -40,28 +45,30 @@ class ChatPlanner:
                     "model": self._model,
                     "messages": [
                         {"role": "system", "content":
-                         "Only select the tool for checking the requester's own DingTalk directory permission. "
+                         "Select an available read-only tool for the requester's own DingTalk data. "
                          "For requests about another person, other resources, or actions, do not call any tool. "
                          "Do not answer with personal information."},
                         {"role": "user", "content": question},
                     ],
                     "tools": [{"type": "function", "function": {
-                        "name": FUNCTION, "description": "Verify access to the current employee's own directory data",
+                        "name": name, "description": description,
                         "strict": True, "parameters": {"type": "object", "properties": {},
                                                         "required": [], "additionalProperties": False},
-                    }}],
+                    }} for name, (description, _) in tools.items()],
                     "tool_choice": "auto", "parallel_tool_calls": False,
                     "max_completion_tokens": 256, "store": False,
                 },
             )
             if response.status_code == 200:
-                return parse_tool_choice(response.json())
+                return parse_tool_choice(response.json(), {name: tool for name, (_, tool) in tools.items()})
         except (requests.RequestException, ValueError):
             pass
         raise PlanningFailed("model tool selection unavailable")
 
 
-def parse_tool_choice(body):
+def parse_tool_choice(body, allowed_tools=None):
+    if allowed_tools is None:
+        allowed_tools = {FUNCTION: SELF_PROFILE_TOOL}
     try:
         choice, = body["choices"]
         message = choice["message"]
@@ -72,8 +79,8 @@ def parse_tool_choice(body):
         if choice["finish_reason"] != "tool_calls" or call["type"] != "function":
             raise ValueError
         function = call["function"]
-        if function["name"] != FUNCTION or json.loads(function["arguments"]) != {}:
+        if function["name"] not in allowed_tools or json.loads(function["arguments"]) != {}:
             raise ValueError
-        return SELF_PROFILE_TOOL
+        return allowed_tools[function["name"]]
     except (AttributeError, KeyError, TypeError, ValueError):
         raise PlanningFailed("invalid model tool proposal") from None

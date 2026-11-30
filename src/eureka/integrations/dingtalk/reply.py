@@ -4,27 +4,31 @@ import json
 import requests
 
 ORIGIN = "https://api.dingtalk.com"
-HELP = "Eureka 在线。当前测试版本支持发送 /help 查看帮助。由 AI 代发"
+AI_SIGNATURE = "由 AI 代发"
 PROFILE_REPLIES = {
-    "profile_ok_v1": "已验证可以用你的委托授权读取本人资料。来源为钉钉通讯录。由 AI 代发",
-    "profile_denied_v1": "本次读取缺少有效的个人授权。请先检查权限或发送 /authorize。由 AI 代发",
-    "profile_unavailable_v1": "本次未能验证本人资料读取能力。请稍后重试。由 AI 代发",
+    "profile_ok_v1": "已验证可以用你的委托授权读取本人资料。来源为钉钉通讯录。",
+    "profile_denied_v1": "本次读取缺少有效的个人授权。请先检查权限或发送 /authorize。",
+    "profile_unavailable_v1": "本次未能验证本人资料读取能力。请稍后重试。",
 }
 CALENDAR_OUTCOME_REPLIES = {
-    "calendar_failed_v1": "本次日程未提交创建。请检查个人授权和日程参数后重新发起提议。由 AI 代发",
-    "calendar_unknown_v1": "本次日程的创建结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。由 AI 代发",
+    "calendar_failed_v1": "本次日程未提交创建。请检查个人授权和日程参数后重新发起提议。",
+    "calendar_unknown_v1": "本次日程的创建结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
 }
 TODO_OUTCOME_REPLIES = {
-    "todo_failed_v1": "本次个人待办未提交创建。请检查个人授权和待办标题后重新发起。由 AI 代发",
-    "todo_unknown_v1": "本次个人待办的创建结果无法确认。请先查看钉钉待办，再决定是否重新发起。由 AI 代发",
+    "todo_failed_v1": "本次个人待办未提交创建。请检查个人授权和待办标题后重新发起。",
+    "todo_unknown_v1": "本次个人待办的创建结果无法确认。请先查看钉钉待办，再决定是否重新发起。",
 }
 
 
 class RobotReplies:
-    def __init__(self, client_id, client_secret, robot_code):
+    def __init__(self, client_id, client_secret, robot_code, *, authorization_enabled=False,
+                 profile_enabled=False, model_enabled=False):
         self.client_id = client_id
         self.client_secret = client_secret
         self.robot_code = robot_code
+        self.authorization_enabled = authorization_enabled
+        self.profile_enabled = profile_enabled
+        self.model_enabled = model_enabled
 
     def _token(self):
         try:
@@ -42,24 +46,39 @@ class RobotReplies:
             return None
 
     def send_help(self, kind, destination):
-        return self._send_text(kind, destination, HELP)
+        lines = ["Eureka 当前可用功能", "/help  查看帮助"]
+        if kind == "private" and self.authorization_enabled:
+            lines.extend(("/authorize  开启个人授权", "/revoke  撤销个人授权"))
+            if self.profile_enabled:
+                lines.append("/whoami  验证本人钉钉身份")
+            if self.model_enabled:
+                lines.append("/ask <问题>  使用办公问答")
+        if kind == "private":
+            if self.authorization_enabled and self.profile_enabled and self.model_enabled:
+                lines.extend(("", "也可以直接输入办公问题。"))
+            else:
+                lines.extend(("", "请使用上方命令操作。"))
+        return self._send_text(kind, destination, "\n".join(lines))
 
     def send_authorization(self, employee, url):
-        return self._send_text("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}\n由 AI 代发")
+        return self._send_text("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}")
 
     def send_revocation(self, employee):
-        return self._send_text("private", employee, "Eureka 已清除你在本次安装中的个人授权。需要继续时请重新发起授权。由 AI 代发")
+        return self._send_text("private", employee, "Eureka 已清除你在本次安装中的个人授权。需要继续时请重新发起授权。")
 
     def send_profile_result(self, employee, template):
         return self._send_text("private", employee, PROFILE_REPLIES[template])
 
     def send_calendar_verified(self, employee):
-        return self._send_text("private", employee, "日程已创建，并通过钉钉日历回查确认。由 AI 代发")
+        return self._send_text("private", employee, "日程已创建，并通过钉钉日历回查确认。")
 
     def send_todo_verified(self, employee):
-        return self._send_text("private", employee, "个人待办已创建，并通过钉钉待办详情回查确认。由 AI 代发")
+        return self._send_text("private", employee, "个人待办已创建，并通过钉钉待办详情回查确认。")
 
     def send_todo_confirmation(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_calendar_read_result(self, employee, message):
         return self._send_text("private", employee, message)
 
     def send_document_reply(self, employee, message):
@@ -81,6 +100,9 @@ class RobotReplies:
         if token is None:
             return "FAILED", None
 
+        # Older queued replies can still contain the attribution on its own line.
+        text = text.rstrip().removesuffix("\n" + AI_SIGNATURE).rstrip()
+        text = f"{text}\n\n{AI_SIGNATURE}"
         body = {"robotCode": self.robot_code, "msgKey": "sampleText",
                 "msgParam": json.dumps({"content": text}, ensure_ascii=False)}
         if kind == "private":

@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock, patch
 
 import pytest
@@ -47,3 +48,16 @@ def test_group_verification(data, expected):
         assert RobotReplies("app", "fake", "bot").read_confirmed("group", "group-a", "key") is expected
         assert post.call_args.kwargs["json"]["openConversationId"] == "group-a"
         assert post.call_args.args[0].endswith("/groupMessages/query")
+
+
+def test_help_lists_enabled_private_commands_and_uses_footer():
+    sender = RobotReplies("app", "fake", "bot", authorization_enabled=True, profile_enabled=True)
+    with patch("requests.post", side_effect=[
+        response(200, {"accessToken": "fake"}), response(200, {"processQueryKey": "receipt"})
+    ]) as post:
+        assert sender.send_help("private", "test") == ("ACCEPTED", "receipt")
+    content = json.loads(post.call_args.kwargs["json"]["msgParam"])["content"]
+    assert all(command in content for command in ("/help", "/authorize", "/whoami", "/revoke"))
+    assert "/ask" not in content
+    assert content.endswith("\n\n由 AI 代发")
+    assert content.count("由 AI 代发") == 1

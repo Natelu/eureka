@@ -29,8 +29,7 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         f"结束：{body['end']['dateTime']}\n"
         f"时区：{body['start']['timeZone']}\n"
         "不会邀请其他人。口令自生成起 5 分钟内有效。请在本私聊回复：\n"
-        f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}\n"
-        "由 AI 代发"
+        f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}"
     )
     store_confirmation_message(conn, lease, source.principal, offer, message, cipher,
                                task_command=COMMAND, template=TEMPLATE)

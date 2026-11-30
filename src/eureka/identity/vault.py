@@ -21,6 +21,12 @@ class CredentialCipher:
             raise ValueError("expected a 256-bit credential encryption key")
         self._cipher = AESGCM(key)
 
+    def seal_calendar_reply(self, principal, task_id, message):
+        return self._seal("calendar-read-reply", principal, task_id, message)
+
+    def open_calendar_reply(self, principal, task_id, ciphertext):
+        return self._open("calendar-read-reply", principal, task_id, ciphertext)
+
     def seal_document_payload(self, principal, task_id, text, *, workspace=None):
         purpose = f"document-reply:{workspace}" if workspace is not None else "document-query"
         return self._seal(purpose, principal, task_id, text)

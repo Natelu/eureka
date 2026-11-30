@@ -16,8 +16,7 @@ def prepare_todo_confirmation(conn, lease, source, subject, cipher):
     message = (
         f"请确认创建个人待办「{subject}」\n"
         "执行人：本人。无其他参与人。口令自生成起 5 分钟内有效。请在本私聊回复：\n"
-        f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}\n"
-        "由 AI 代发"
+        f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}"
     )
     store_confirmation_message(conn, lease, source.principal, offer, message, cipher,
                                task_command=COMMAND, template=TEMPLATE)

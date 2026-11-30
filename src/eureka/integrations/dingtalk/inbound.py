@@ -123,6 +123,12 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
             return None
         question = command.removeprefix("/ask ").strip()
         command = "model_query"
+    elif kind == "private" and command and not command.startswith("/"):
+        if authorization_enabled and profile_enabled and model_cipher is not None and len(command.encode()) <= 2048:
+            question = command
+            command = "model_query"
+        else:
+            command = "help"
     else:
         raise ValueError("unhandled command")
     return receive(connection, InboundEvent(

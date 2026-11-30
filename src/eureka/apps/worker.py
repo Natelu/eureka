@@ -29,8 +29,6 @@ def main():
     tenant = os.environ["DINGTALK_TENANT_ID"]
     installation = os.environ["DINGTALK_INSTALLATION_ID"]
     database = os.environ["DATABASE_URL"]
-    sender = RobotReplies(os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
-                          os.environ["DINGTALK_ROBOT_CODE"])
     oauth = OAuthSettings.from_env()
     calendar_pilot = WritePilot.from_env("CALENDAR")
     todo_pilot = WritePilot.from_env("TODO")
@@ -38,9 +36,15 @@ def main():
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
+    sender = RobotReplies(
+        os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
+        os.environ["DINGTALK_ROBOT_CODE"], authorization_enabled=oauth is not None,
+        profile_enabled=profile_enabled, model_enabled=planner is not None,
+    )
+    calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
     invite = partial(send_invitation, settings=oauth, sender=sender,
                      profile_enabled=profile_enabled,
-                     calendar_read_actor=os.getenv("EUREKA_CALENDAR_READ_ACTOR")) if oauth else None
+                     calendar_read_actor=calendar_read_actor) if oauth else None
     while True:
         try:
             with psycopg.connect(database, connect_timeout=5) as conn:
@@ -63,7 +67,7 @@ def main():
                     )
                     checked_profile = profile_enabled and process_profile_check(conn, tenant, installation, oauth.cipher)
                     model_task = planner and process_model_query(
-                        conn, tenant, installation, oauth.cipher, planner, question_cipher,
+                        conn, tenant, installation, oauth.cipher, planner, question_cipher, oauth=oauth, calendar_actor=calendar_read_actor,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)
@@ -74,7 +78,7 @@ def main():
                                        calendar_pilot_actor=calendar_pilot.actor if calendar_pilot else None,
                                        todo_confirmation_cipher=todo_pilot.cipher if todo_pilot else None,
                                        todo_pilot_actor=todo_pilot.actor if todo_pilot else None,
-                                       document_pilot=document_pilot, oauth=oauth)
+                                       document_pilot=document_pilot, oauth=oauth, calendar_read_actor=calendar_read_actor)
                     checked = verify_one(conn, tenant, installation, sender)
                     if task is None and not any((revoked, issued, checked_profile, model_task, calendar_task, todo_task,
                                                  document_task, sent, checked)):

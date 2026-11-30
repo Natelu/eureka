@@ -2,6 +2,7 @@
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
 from eureka.tasks.private_confirmation import take_confirmation_message
@@ -17,7 +18,8 @@ OUTCOMES = {
 
 def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
-                todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None, oauth=None):
+                todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None, oauth=None,
+                calendar_read_actor=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -70,6 +72,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
                 status, receipt = sender.send_revocation(destination)
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
+        elif (active and kind == "private" and template == CALENDAR_READ_REPLY
+              and oauth is not None and destination == calendar_read_actor):
+            try:
+                message = take_calendar_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
+            except PermissionError:
+                message = None
+            if message is not None:
+                status, receipt = sender.send_calendar_read_result(destination, message)
         elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:
             if destination == document_pilot.actor:
                 try:

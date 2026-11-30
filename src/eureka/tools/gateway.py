@@ -1,5 +1,7 @@
 """Static delegated tool dispatch with trusted task routing."""
 from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 from uuid import UUID
 
 from psycopg.pq import TransactionStatus
@@ -14,8 +16,10 @@ from eureka.integrations.dingtalk.todo import OwnTodoSource
 from eureka.tasks.calendar_jobs import process_calendar_write
 from eureka.tasks.leases import profile_subject
 from eureka.tasks.todo_jobs import process_todo_write
+from eureka.workplace.query import DateRange
 from eureka.workplace.retrieval import SearchRequest, SearchResult, SearchScope, retrieve
 
+CALENDAR_TODAY_TOOL = "workplace.calendar.today"
 SELF_PROFILE_TOOL = "workplace.people.self_profile"
 
 
@@ -39,6 +43,18 @@ def invoke(conn, lease, tool_id, arguments, *, version, admitted_scopes, cipher)
         except PermissionError:
             return ReadResult(ProfileCheck("CredentialRevoked"))
     return ReadResult(check_self_profile(token), credential_ref)
+
+
+def read_today_calendar(conn, oauth, lease, *, pilot_actor):
+    """Use the private task's actor and a server-defined day for the calendar tool."""
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+    zone = ZoneInfo("Asia/Shanghai")
+    day = datetime.now(zone).date()
+    start = datetime.combine(day, time.min, zone)
+    end = datetime.combine(day + timedelta(days=1), time.min, zone)
+    dates = DateRange(start.astimezone(timezone.utc), end.astimezone(timezone.utc), zone.key)
+    return read_calendar_pilot(conn, oauth, principal, dates, pilot_actor=pilot_actor)
 
 
 def read_calendar_pilot(conn, oauth, principal, dates, *, pilot_actor):
