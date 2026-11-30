@@ -405,3 +405,33 @@ Mock 与真实验证区分：
 
 - IN_PROGRESS。每批 64 个独立合成事件、192 次实际收件调用。本地及 eureka-dev 两轮使用真实临时 PostgreSQL 和运行账号。每批 64 个任务成功，128 次重放未新增任务，64 次出站均绑定正确员工，8 次模拟不明状态均未重发。出站 p95 首轮 164.47 ms，复跑 12.90 ms，暂无法归因。
 - 本地全量 273 项通过。两个隔离 Job 均完成，运行发布的 API 探针通过。沿用已验证的 `73d353e` 镜像，未修改运行发布及专用库。真实钉钉网络和业务写入并发仍待验收。[复现命令与分母](evidence/E-014/queue-load.md)
+
+### E-004 公网回调与真实单聊授权邀请
+
+负责人确认钉钉侧已登记回调。default 的 Eureka 网关已添加精确路由。因旧 office-tools Service 已退役，原代理目标改为按请求解析后通过 nginx -t 并热加载。真实公网无参数请求得到 400 及预期拒绝文案。eureka-dev revision 13 已启用 OAuth 和本人资料试点，三个部署各 1 个就绪副本，沿用既有镜像与数据库。本机 Eureka 单聊发送 /authorize，收到含钉钉登录链接的授权邀请。个人同意、换码及本人资料读取待验，C04 保持 UNVERIFIED。本轮按单员工验证。文档试点尚未启用。应用可回退至 revision 12。
+
+E-004 / E-006 / E-008 单员工真实探测。revision 13 当前安装有一条有效个人授权。以同一委托从测试 API Pod 调用钉钉，组织内员工映射匹配，本人资料返回 OK。对负责人指定单个样本文档调用节点权限接口，两次 HTTP 403，错误码 Forbidden.AccessDenied.AccessTokenPermissionDenied。该响应不足以区分应用审批、委托 scope 和接口支持的凭证种类，不能作为文档 ACL 拒绝证据。真实私聊 /whoami 回显、撤权和检索闭环仍待验证。
+
+E-004 / E-006 真实本人资料闭环。revision 13 本机钉钉向 Eureka 单聊发送 /whoami，看到新增的本人委托验证成功回复，来源为钉钉通讯录。专用库最新同类任务为 SUCCEEDED / OK，Outbox 为 ACCEPTED 且存在钉钉回执。此证据覆盖固定命令的真实只读闭环。撤权及自然语言模型链路待验。
+
+E-006 / E-013 真实模型启用预检。使用 revision 13 现有参数，打开 /ask 并引用两个占位 Secret，Helm 服务端 dry-run 通过。eureka-dev 未发现模型端点、模型名、API 密钥或问句密钥的专用 Secret 键。真实模型调用仍待确认用于测试的模型端点及数据范围，并通过 Secret 注入模型配置。问句密钥可在测试集群独立生成。未启用 /ask 或调用模型。
+
+E-004 真实撤权闭环。eureka-dev 迁移 Job eureka-v2-migrate-ca4e30964583 和运行权限 Job eureka-v2-grant-9jcvc 均完成。使用已通过隔离验证的提交 73d353e 镜像发布 revision 14，API 探针通过。测试前有 1 条有效个人授权。从钉钉 Eureka 单聊发送 /revoke 后收到明确回执，授权记录变为 0。紧接着发送 /whoami，客户端显示缺少有效授权，服务端记录 FAILED / CredentialRevoked，撤权任务为 SUCCEEDED，两条回执均 ACCEPTED。覆盖 Eureka 当前测试安装内的单员工撤权。应用可以回滚至 revision 13，保留 0026 和审计记录。重开个人查询需本人重新授权。
+
+E-008 修复架构审查 P0-3。文档回复加密保存结构化节点和标题，发送前用原个人委托复验员工、知识库及每个节点的可见性，最多复核四项。全部无法核验时仅返回暂不可用，旧文本载荷失效。本地 274 项通过，新增授权仍有效但节点权限变化的回归。尚待远端隔离验证及钉钉节点 OpenAPI 准入，文档试点保持关闭。
+
+E-008 P0-3 远端隔离验证。提交 8dc1295 构建 linux/amd64 镜像并预载到 ecs-qrz-test。eureka-dev 服务端预检和 Job eureka-v2-db-smoke-10b0b9159330 通过，覆盖临时库、运行账号、模拟钉钉的发送前节点复核及私聊加密 Outbox。现有 V2 API 两项探针通过。真实文档委托的 403 和模型 Secret 缺失仍待解决，未启用文档试点。
+
+E-008 对照钉钉获取节点契约。企业内部应用须有「知识库节点读权限」，此前记录的文档搜索权限不足以证明节点权限已获批。适配器按官方枚举识别 OWNER、MANAGER、EDITOR、DOWNLOADER、READER 为可读，NONE 为明确拒绝，未知值和跨库仍不发布。279 项本地测试通过。个人凭证是否能使用该权限仍需核对应用配置及真实响应，先前 403 不变。[钉钉获取节点](https://dingtalk.apifox.cn/api-141797343)
+
+E-008 已用开放平台只读权限目录复查 Eureka 应用。Wiki.Node.Read 已开通，scopeType=ORG；已实测可用的 Contact.User.Read 已开通，scopeType=SNS。结合个人凭证调用节点接口得到的 403，当前证据指向组织权限与委托凭证的类型差异。尚未发现该节点接口的个人委托权限证据，C09 保持 UNVERIFIED。
+
+E-008 / E-010 / E-012 权限目录按稳定 scope 精确只读复核。Document.WorkspaceDocument.Read 已开通且为 ORG，与此前 Wiki.Node.Read 同类。Calendar.Calendar.Read、Calendar.Event.Read、Calendar.Event.Write 均已开通且为 SNS。现有个人授权邀请仅请求 Contact.User.Read，日历只读联调可在指定员工重新授权时明确请求前两项已获批 SNS 权限，再验证本人主日历及日程视图。当前无需请求日程写权限。Custom.Todo.Read 和 Custom.Todo.Write 的精确查询均无匹配，仍须按接口契约核对正确权限，不能推断个人待办不可用。未修改应用权限或执行业务读写。
+
+E-010 增加默认关闭的 oauth.calendarRead 配置。打开后授权邀请只增加已核实的 Calendar.Calendar.Read 和 Calendar.Event.Read。282 项本地测试及 eureka-dev Helm 服务端 dry-run 通过。开关尚未启用，后续需把范围绑定到试点员工，并在该员工重新授权后验证主日历和日程视图。C11 仍待真实调用。
+
+E-010 日历只读授权已限定到单员工。提交 16af287 将试点员工从 Secret 注入 Worker。测试覆盖无配置、指定员工及其他员工，285 项通过。使用已确认集群与试点单聊唯一撤权主体绑定配置，Helm revision 15 发布及 API 存活、就绪探针通过。客户端复验遇到 Mac 锁屏，新增权限邀请、真实同意、换码及日历读取待验。回滚可恢复 revision 14。
+
+E-010 新增单员工只读 Gateway 与脱敏探测脚本。脚本仅查询指定员工当天主日历并输出结果状态，不输出日程条目。286 项本地测试通过，覆盖非试点员工不调用钉钉。revision 15 运行时复查试点员工有效委托为 0，真实 OpenAPI 读取仍需重新授权，新 Gateway 尚未发布。
+
+E-010 日历只读 Gateway 随提交 e5740f1 发布至 eureka-dev revision 16，API 存活与就绪探针通过。使用实际 Worker 运行探测脚本，因试点员工当前没有有效委托而退出，未发起钉钉查询。客户端复检时 Mac 仍锁屏。重新授权后可复跑相同探测。
