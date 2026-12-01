@@ -1,15 +1,68 @@
-"""Validate the pilot's explicit timed-event request."""
+"""Validate the pilot's explicit calendar create request (legacy text or structured JSON)."""
+from datetime import date, datetime, timedelta
+import json
 import re
-from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 COMMAND = "calendar_write"
 PROPOSE_COMMAND = "/propose-calendar"
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})")
+DATE_ONLY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+MAX_REMINDER_MINUTES = 40320
+MAX_ALL_DAY_SPAN = 14
+ALLOWED_JSON_KEYS = frozenset({
+    "summary", "is_all_day", "start", "end", "time_zone",
+    "start_date", "end_date", "description", "location", "reminder_minutes", "online_meeting",
+})
+
+
+def _single_line(value, *, max_len):
+    if (not isinstance(value, str) or not 1 <= len(value) <= max_len
+            or value.strip() != value or not all(ch.isprintable() for ch in value)):
+        raise ValueError("invalid single-line calendar field")
+    return value
+
+
+def _multiline(value, *, max_len):
+    if (not isinstance(value, str) or not 1 <= len(value) <= max_len
+            or not value.strip()
+            or not all(ch.isprintable() or ch == "\n" for ch in value)):
+        raise ValueError("invalid calendar description")
+    return value.strip()
+
+
+def _parse_optional_fields(payload):
+    extra = {}
+    if "description" in payload and payload["description"] is not None:
+        extra["description"] = _multiline(payload["description"], max_len=1000)
+    if "location" in payload and payload["location"] is not None:
+        extra["location"] = _single_line(payload["location"], max_len=120)
+    if "reminder_minutes" in payload and payload["reminder_minutes"] is not None:
+        minutes = payload["reminder_minutes"]
+        if type(minutes) is not int or not 0 <= minutes <= MAX_REMINDER_MINUTES:
+            raise ValueError("invalid calendar reminder minutes")
+        extra["reminder_minutes"] = minutes
+    if "online_meeting" in payload and payload["online_meeting"] is not None:
+        if type(payload["online_meeting"]) is not bool:
+            raise ValueError("invalid calendar online meeting flag")
+        if payload["online_meeting"]:
+            extra["online_meeting"] = True
+    return extra
+
+
+def serialize_calendar_request(payload: dict) -> str:
+    """Validate and serialize a structured calendar request to canonical JSON."""
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    parse_calendar_request(text)
+    return text
 
 
 def parse_calendar_request(request):
-    if not isinstance(request, str) or not 1 <= len(request.encode()) <= 1024:
+    if not isinstance(request, str) or not 1 <= len(request.encode()) <= 4096:
+        raise ValueError("invalid calendar request")
+    if request.startswith("{"):
+        return _parse_json_request(request)
+    if len(request.encode()) > 1024:
         raise ValueError("invalid calendar request")
     parts = request.split(maxsplit=3)
     if len(parts) != 4:
@@ -27,3 +80,48 @@ def parse_calendar_request(request):
     if not valid_offset or start >= end:
         raise ValueError("invalid calendar request")
     return dict(summary=summary, start=start, end=end, time_zone=zone.key)
+
+
+def _parse_json_request(request):
+    try:
+        payload = json.loads(request)
+    except ValueError:
+        raise ValueError("invalid calendar request") from None
+    if not isinstance(payload, dict) or not set(payload.keys()).issubset(ALLOWED_JSON_KEYS):
+        raise ValueError("invalid calendar request")
+    summary = _single_line(payload.get("summary"), max_len=120)
+    is_all_day = payload.get("is_all_day", False)
+    if type(is_all_day) is not bool:
+        raise ValueError("invalid calendar request")
+    extra = _parse_optional_fields(payload)
+    if is_all_day:
+        if any(payload.get(k) is not None for k in ("start", "end", "time_zone")):
+            raise ValueError("invalid calendar request")
+        start_raw, end_raw = payload.get("start_date"), payload.get("end_date")
+        if (not isinstance(start_raw, str) or not isinstance(end_raw, str)
+                or not DATE_ONLY.fullmatch(start_raw) or not DATE_ONLY.fullmatch(end_raw)):
+            raise ValueError("invalid calendar request")
+        try:
+            start_day, end_day = date.fromisoformat(start_raw), date.fromisoformat(end_raw)
+        except ValueError:
+            raise ValueError("invalid calendar request") from None
+        # Stored end_date is exclusive (T+1), matching DingTalk's all-day contract.
+        if (not 2000 <= start_day.year <= 2100 or not 2000 <= end_day.year <= 2100
+                or start_day >= end_day or (end_day - start_day) > timedelta(days=MAX_ALL_DAY_SPAN)):
+            raise ValueError("invalid calendar request")
+        return dict(summary=summary, is_all_day=True, start=start_day, end=end_day, **extra)
+    if any(payload.get(k) is not None for k in ("start_date", "end_date")):
+        raise ValueError("invalid calendar request")
+    start_text, end_text, zone_name = payload.get("start"), payload.get("end"), payload.get("time_zone")
+    if (not isinstance(start_text, str) or not isinstance(end_text, str) or not isinstance(zone_name, str)
+            or not TIMESTAMP.fullmatch(start_text) or not TIMESTAMP.fullmatch(end_text)):
+        raise ValueError("invalid calendar request")
+    try:
+        start, end = datetime.fromisoformat(start_text), datetime.fromisoformat(end_text)
+        zone = ZoneInfo(zone_name)
+        valid_offset = all(value.astimezone(zone).utcoffset() == value.utcoffset() for value in (start, end))
+    except (ValueError, ZoneInfoNotFoundError, OverflowError):
+        raise ValueError("invalid calendar request") from None
+    if not valid_offset or start >= end:
+        raise ValueError("invalid calendar request")
+    return dict(summary=summary, is_all_day=False, start=start, end=end, time_zone=zone.key, **extra)

@@ -184,3 +184,194 @@ def test_read_calendar_range_converts_beijing_days_to_utc_and_rejects_invalid_bo
     ):
         with pytest.raises(ValueError):
             read_calendar_range(conn, object(), lease, bad_start, bad_end, pilot_actor=ACTOR.actor)
+
+
+def test_planner_validates_calendar_and_todo_write_proposals_strictly(monkeypatch):
+    import json
+
+    from eureka.agent.planner import (
+        CALENDAR_PROPOSE_FUNCTION,
+        CALENDAR_PROPOSE_TOOL,
+        TODO_PROPOSE_FUNCTION,
+        TODO_PROPOSE_TOOL,
+        ChatPlanner,
+        PlanningFailed,
+        ToolProposal,
+    )
+
+    def mock_reply(name, arguments):
+        return Mock(status_code=200, json=lambda: {
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {"tool_calls": [{
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }]},
+            }],
+        })
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+
+    # Calendar write proposal: valid when admitted, rejected when disabled or invalid/injected.
+    valid_cal = {
+        "start_at": "2026-12-02T10:00:00+08:00",
+        "end_at": "2026-12-02T10:30:00+08:00",
+        "summary": "评审会",
+    }
+    monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(CALENDAR_PROPOSE_FUNCTION, valid_cal)))
+    assert planner.plan_tool(
+        "明天上午10点到10点半建个评审会", calendar_write_enabled=True, today=date(2026, 12, 1),
+    ) == ToolProposal(
+        CALENDAR_PROPOSE_TOOL,
+        calendar_request="2026-12-02T10:00:00+08:00 2026-12-02T10:30:00+08:00 Asia/Shanghai 评审会",
+    )
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("明天上午10点建会", calendar_write_enabled=False, today=date(2026, 12, 1))
+
+    for bad_cal in (
+        valid_cal | {"attendees": ["B"]},
+        valid_cal | {"start_at": "2026-12-02T10:00:00Z"},
+        valid_cal | {"end_at": "2026-12-02T09:30:00+08:00"},
+        valid_cal | {"summary": "  "},
+        valid_cal | {"summary": "bad\nline"},
+    ):
+        monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(CALENDAR_PROPOSE_FUNCTION, bad_cal)))
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("bad cal", calendar_write_enabled=True, today=date(2026, 12, 1))
+
+    # Todo write proposal: valid when admitted, rejected when disabled or invalid/injected.
+    monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(TODO_PROPOSE_FUNCTION, {"subject": "提交周报"})))
+    assert planner.plan_tool(
+        "帮我建一个待办提交周报", todo_write_enabled=True, today=date(2026, 12, 1),
+    ) == ToolProposal(TODO_PROPOSE_TOOL, todo_subject="提交周报")
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("帮我建个待办", todo_write_enabled=False, today=date(2026, 12, 1))
+
+    for bad_todo in (
+        {"subject": "提交周报", "assignee": "B"},
+        {"subject": "   "},
+        {"subject": "x" * 121},
+        {"subject": "line1\nline2"},
+    ):
+        monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(TODO_PROPOSE_FUNCTION, bad_todo)))
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("bad todo", todo_write_enabled=True, today=date(2026, 12, 1))
+
+
+def test_planner_and_request_support_tier2_calendar_options_without_guessing(monkeypatch):
+    import json
+
+    from eureka.agent.planner import CALENDAR_PROPOSE_FUNCTION, CALENDAR_PROPOSE_TOOL, ChatPlanner, PlanningFailed
+    from eureka.integrations.dingtalk.calendar_write import _request_body, calendar_write_plan
+    from eureka.tasks.calendar_request import parse_calendar_request
+
+    def mock_reply(arguments):
+        return Mock(status_code=200, json=lambda: {
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {"tool_calls": [{
+                    "type": "function",
+                    "function": {"name": CALENDAR_PROPOSE_FUNCTION, "arguments": json.dumps(arguments)},
+                }]},
+            }],
+        })
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+
+    # 1. Plain timed event: MUST NOT add any optional fields.
+    plain_args = {
+        "summary": "评审会",
+        "is_all_day": False,
+        "start_at": "2026-12-02T10:00:00+08:00",
+        "end_at": "2026-12-02T10:30:00+08:00",
+    }
+    monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(plain_args)))
+    plain = planner.plan_tool("明天上午10点到10点半建个评审会", calendar_write_enabled=True, today=date(2026, 12, 1))
+    assert plain.tool_id == CALENDAR_PROPOSE_TOOL
+    parsed_plain = parse_calendar_request(plain.calendar_request)
+    assert set(parsed_plain.keys()) == {"summary", "start", "end", "time_zone"}
+    plain_plan = calendar_write_plan(SOURCE, **parsed_plain)
+    plain_body = _request_body(SOURCE, plain_plan)
+    assert plain_body["isAllDay"] is False
+    for absent_key in ("description", "location", "reminders", "onlineMeetingInfo"):
+        assert absent_key not in plain_body
+
+    # 2. Timed event with all Tier 2 optional fields explicitly provided.
+    rich_args = {
+        "summary": "架构评审",
+        "is_all_day": False,
+        "start_at": "2026-12-02T15:00:00+08:00",
+        "end_at": "2026-12-02T16:00:00+08:00",
+        "location": "A座3楼会议室",
+        "description": "讨论V2接口方案\n确认排期",
+        "reminder_minutes": 30,
+        "online_meeting": True,
+    }
+    monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(rich_args)))
+    rich = planner.plan_tool("rich", calendar_write_enabled=True, today=date(2026, 12, 1))
+    parsed_rich = parse_calendar_request(rich.calendar_request)
+    assert parsed_rich["location"] == "A座3楼会议室"
+    assert parsed_rich["description"] == "讨论V2接口方案\n确认排期"
+    assert parsed_rich["reminder_minutes"] == 30
+    assert parsed_rich["online_meeting"] is True
+    rich_plan = calendar_write_plan(SOURCE, **parsed_rich)
+    rich_body = _request_body(SOURCE, rich_plan)
+    assert rich_body["location"] == {"displayName": "A座3楼会议室"}
+    assert rich_body["description"] == "讨论V2接口方案\n确认排期"
+    assert rich_body["reminders"] == [{"method": "dingtalk", "minutes": 30}]
+    assert rich_body["onlineMeetingInfo"] == {"type": "dingtalk"}
+
+    # reminder_minutes=0 (at event start) is distinct from omitted.
+    zero_rem = dict(plain_args, reminder_minutes=0)
+    monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(zero_rem)))
+    parsed_zero = parse_calendar_request(
+        planner.plan_tool("zero rem", calendar_write_enabled=True, today=date(2026, 12, 1)).calendar_request,
+    )
+    assert parsed_zero["reminder_minutes"] == 0
+    assert _request_body(SOURCE, calendar_write_plan(SOURCE, **parsed_zero))["reminders"] == [
+        {"method": "dingtalk", "minutes": 0},
+    ]
+
+    # 3. All-day single-day and multi-day events convert inclusive end_date to DingTalk's exclusive T+1.
+    for start_d, end_d, expected_excl in (
+        ("2026-12-03", "2026-12-03", date(2026, 12, 4)),
+        ("2026-12-03", "2026-12-05", date(2026, 12, 6)),
+    ):
+        all_day_args = {"summary": "出差北京", "is_all_day": True, "start_date": start_d, "end_date": end_d}
+        monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(all_day_args)))
+        prop = planner.plan_tool("all day", calendar_write_enabled=True, today=date(2026, 12, 1))
+        parsed = parse_calendar_request(prop.calendar_request)
+        assert parsed == {
+            "summary": "出差北京",
+            "is_all_day": True,
+            "start": date.fromisoformat(start_d),
+            "end": expected_excl,
+        }
+        plan = calendar_write_plan(SOURCE, **parsed)
+        body = _request_body(SOURCE, plan)
+        assert body == {
+            "summary": "出差北京",
+            "isAllDay": True,
+            "start": {"date": start_d},
+            "end": {"date": expected_excl.isoformat()},
+        }
+
+    # 4. Negative cases: mismatched timed/all-day, out-of-range reminders, bad types, span > 14d, injected keys.
+    for bad in (
+        {"summary": "x", "is_all_day": True, "start_date": "2026-12-03", "end_date": "2026-12-03",
+         "start_at": "2026-12-03T10:00:00+08:00"},
+        {"summary": "x", "is_all_day": False, "start_at": "2026-12-03T10:00:00+08:00",
+         "end_at": "2026-12-03T11:00:00+08:00", "start_date": "2026-12-03"},
+        {"summary": "x", "is_all_day": True, "start_date": "2026-12-01", "end_date": "2026-12-15"},
+        {"summary": "x", "is_all_day": True, "start_date": "2026-12-05", "end_date": "2026-12-04"},
+        plain_args | {"reminder_minutes": -1},
+        plain_args | {"reminder_minutes": 40321},
+        plain_args | {"reminder_minutes": True},
+        plain_args | {"online_meeting": "yes"},
+        plain_args | {"location": "line1\nline2"},
+        plain_args | {"attendees": ["other"]},
+        plain_args | {"actor": "other"},
+    ):
+        monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(bad)))
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("bad tier2", calendar_write_enabled=True, today=date(2026, 12, 1))

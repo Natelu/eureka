@@ -68,7 +68,9 @@ def main():
                     )
                     checked_profile = profile_enabled and process_profile_check(conn, tenant, installation, oauth.cipher)
                     model_task = planner and process_model_query(
-                        conn, tenant, installation, oauth.cipher, planner, question_cipher, oauth=oauth, calendar_actor=calendar_read_actor,
+                        conn, tenant, installation, oauth.cipher, planner, question_cipher,
+                        oauth=oauth, calendar_actor=calendar_read_actor,
+                        calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)

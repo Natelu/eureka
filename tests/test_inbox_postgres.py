@@ -982,6 +982,221 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("scenario", [
+    "calendar_confirmed",
+    "calendar_all_day_extras",
+    "calendar_extras_readback_mismatch",
+    "todo_preview",
+    "revoked_during_model",
+])
+def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledgers(conn, monkeypatch, scenario):
+    import json
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from eureka.agent.planner import CALENDAR_PROPOSE_FUNCTION, TODO_PROPOSE_FUNCTION, ChatPlanner
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.integrations.dingtalk.todo import OwnTodoSource
+    from eureka.tasks.calendar_jobs import process_calendar_write
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.profile_check import process_model_query
+    from eureka.tasks.todo_jobs import process_todo_write
+
+    vault = CredentialCipher(b64encode(bytes(32)).decode())
+    prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
+    cal_vault = CredentialCipher(b64encode(b"c" * 32).decode())
+    todo_vault = CredentialCipher(b64encode(b"t" * 32).decode())
+    principal = Principal("T", "I", "A")
+    auth_task = receive(conn, replace(EVENT, event_key="grant-nl-write"))
+    redirect = "https://test.invalid/callbacks/dingtalk/oauth"
+    nonce = begin_authorization(conn, principal, auth_task, redirect)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=5),
+                           sealed_token=vault.seal(principal, ref, "fixture-dingtalk-token"))
+
+    binding = StreamBinding("T", "I", "bot")
+    if scenario == "todo_preview":
+        text = "帮我建个待办：提交周报"
+        fn, args = TODO_PROPOSE_FUNCTION, {"subject": "提交周报"}
+    elif scenario in ("calendar_all_day_extras", "calendar_extras_readback_mismatch"):
+        text = "后天全天建个日程出差北京，地点首都机场，提前30分钟提醒，拉视频会议，备注带电脑"
+        fn, args = CALENDAR_PROPOSE_FUNCTION, {
+            "summary": "出差北京",
+            "is_all_day": True,
+            "start_date": "2026-12-03",
+            "end_date": "2026-12-03",
+            "location": "首都机场",
+            "description": "带电脑",
+            "reminder_minutes": 30,
+            "online_meeting": True,
+        }
+    else:
+        text = "明天上午10点到10点半建个评审会"
+        fn, args = CALENDAR_PROPOSE_FUNCTION, {
+            "start_at": "2026-12-02T10:00:00+08:00",
+            "end_at": "2026-12-02T10:30:00+08:00",
+            "summary": "评审会",
+        }
+    msg = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+               senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId=f"nl-{scenario}",
+               conversationId="private", msgtype="text", text={"content": text})
+    parent_task = accept_callback(
+        conn, binding, BOT_TOPIC, msg,
+        authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+    )
+
+    reply_json = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+        {"type": "function", "function": {"name": fn, "arguments": json.dumps(args)}},
+    ]}}]}
+
+    def fake_model(*_a, **_kw):
+        if scenario == "revoked_during_model":
+            revoke(conn, principal)
+        return Mock(status_code=200, json=lambda: reply_json)
+
+    monkeypatch.setattr("requests.post", Mock(side_effect=fake_model))
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    oauth = SimpleNamespace(cipher=vault)
+    cal_pilot = WritePilot("A", cal_vault)
+    todo_pilot = WritePilot("A", todo_vault)
+
+    assert process_model_query(
+        conn, "T", "I", vault, planner, prompt_vault,
+        oauth=oauth, calendar_actor="A", calendar_pilot=cal_pilot, todo_pilot=todo_pilot,
+    ) == parent_task
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
+
+    if scenario == "revoked_during_model":
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (parent_task,)).fetchone() == ("profile_denied_v1",)
+        return
+
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (parent_task,)).fetchone() == ("SUCCEEDED",)
+
+    sender = Mock()
+    sender.send_calendar_confirmation.return_value = ("ACCEPTED", "cal-confirm-receipt")
+    sender.send_todo_confirmation.return_value = ("ACCEPTED", "todo-confirm-receipt")
+    sender.send_calendar_verified.return_value = ("ACCEPTED", "cal-verified-receipt")
+
+    if scenario == "todo_preview":
+        todo_source = OwnTodoSource(principal, "union-a", "fixture-dingtalk-token", lambda: True, ref)
+        child_task = process_todo_write(
+            conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A",
+        )
+        assert child_task is not None and child_task != parent_task
+        assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_vault, todo_pilot_actor="A")
+        recipient, preview = sender.send_todo_confirmation.call_args.args
+        assert recipient == "A" and "提交周报" in preview and "/confirm-todo " in preview
+        return
+
+    cal_source = OwnCalendarSource(principal, "union-a", "primary-cal", "fixture-dingtalk-token", lambda: True, ref)
+    child_task = process_calendar_write(conn, "T", "I", cal_vault, lambda _p, _pl: cal_source, pilot_actor="A")
+    assert child_task is not None and child_task != parent_task
+    assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A")
+    recipient, preview = sender.send_calendar_confirmation.call_args.args
+    assert recipient == "A"
+    if scenario == "calendar_confirmed":
+        assert "评审会" in preview
+        for absent_label in ("地点：", "描述：", "提醒：", "视频会议："):
+            assert absent_label not in preview
+    else:
+        for expected in (
+            "出差北京",
+            "时间：全天（2026-12-03）",
+            "地点：首都机场",
+            "描述：带电脑",
+            "提醒：提前 30 分钟（钉钉提醒）",
+            "视频会议：钉钉视频会议",
+        ):
+            assert expected in preview
+    confirm_line = [line for line in preview.splitlines() if line.startswith("/confirm-calendar ")][0]
+
+    # Confirm via normal private Stream ingress -> submit once -> readback verify -> deliver final reply.
+    confirm_msg = dict(msg, msgId=f"nl-confirm-{scenario}", text={"content": confirm_line})
+    assert accept_callback(
+        conn, binding, BOT_TOPIC, confirm_msg,
+        authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+        calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A",
+    ) == child_task
+
+    if scenario == "calendar_confirmed":
+        # DingTalk attaches a default 15m reminder when omitted; readback MUST still pass when unrequested.
+        created_payload = {
+            "id": "evt-nl-1",
+            "summary": "评审会",
+            "isAllDay": False,
+            "start": {"dateTime": "2026-12-02T10:00:00+08:00", "timeZone": "Asia/Shanghai"},
+            "end": {"dateTime": "2026-12-02T10:30:00+08:00", "timeZone": "Asia/Shanghai"},
+            "reminders": [{"method": "dingtalk", "minutes": 15}],
+            "attendees": [],
+        }
+    elif scenario == "calendar_all_day_extras":
+        created_payload = {
+            "id": "evt-nl-2",
+            "summary": "出差北京",
+            "isAllDay": True,
+            "start": {"date": "2026-12-03"},
+            "end": {"date": "2026-12-04"},
+            "location": {"displayName": "首都机场"},
+            "description": "带电脑",
+            "reminders": [{"method": "dingtalk", "minutes": 30}],
+            "onlineMeetingInfo": {"type": "dingtalk", "conferenceId": "conf-1"},
+            "attendees": [],
+        }
+    else:
+        # Provider silently dropped requested location and reminder; readback MUST NOT claim verified.
+        created_payload = {
+            "id": "evt-nl-3",
+            "summary": "出差北京",
+            "isAllDay": True,
+            "start": {"date": "2026-12-03"},
+            "end": {"date": "2026-12-04"},
+            "description": "带电脑",
+            "reminders": [{"method": "dingtalk", "minutes": 15}],
+            "onlineMeetingInfo": {"type": "dingtalk"},
+            "attendees": [],
+        }
+    event_id = created_payload["id"]
+    post_http = Mock(return_value=Mock(status_code=200, json=lambda: {"id": event_id}))
+    get_http = Mock(return_value=Mock(status_code=200, json=lambda: created_payload))
+    monkeypatch.setattr("requests.post", post_http)
+    monkeypatch.setattr("requests.get", get_http)
+
+    assert process_calendar_write(conn, "T", "I", cal_vault, lambda _p, _pl: cal_source, pilot_actor="A") == child_task
+    post_http.assert_called_once()
+    sent_body = post_http.call_args.kwargs["json"]
+    if scenario == "calendar_confirmed":
+        for absent_key in ("description", "location", "reminders", "onlineMeetingInfo"):
+            assert absent_key not in sent_body
+    else:
+        assert sent_body == {
+            "summary": "出差北京",
+            "isAllDay": True,
+            "start": {"date": "2026-12-03"},
+            "end": {"date": "2026-12-04"},
+            "location": {"displayName": "首都机场"},
+            "description": "带电脑",
+            "reminders": [{"method": "dingtalk", "minutes": 30}],
+            "onlineMeetingInfo": {"type": "dingtalk"},
+        }
+    get_http.assert_called_once()
+    if scenario == "calendar_extras_readback_mismatch":
+        assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (child_task,)).fetchone() == ("VERIFYING",)
+        sender.send_calendar_verified.assert_not_called()
+        return
+    assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A")
+    sender.send_calendar_verified.assert_called_once_with("A")
+
+
 def _stage_write(conn, plan=None, *, command="help", prepare=None):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
