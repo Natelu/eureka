@@ -93,3 +93,29 @@ def test_invitation_scopes_bind_calendar_write_to_pilot_actor(read_actor, write_
     recipient, url = sender.send_authorization.call_args.args
     assert recipient == "employee"
     assert parse_qs(urlsplit(url).query)["scope"] == [expected_scope]
+
+
+def test_oauth_settings_allow_explicit_prefixed_callback_path():
+    from base64 import b64encode
+
+    from eureka.apps.oauth_callback import OAuthSettings, oauth_router
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+
+    binding = StreamBinding("T", "I", "bot")
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    settings = OAuthSettings(
+        binding, "https://test.invalid/alpha/callbacks/dingtalk/oauth",
+        "app", "fixture", "postgresql://example.invalid/db", cipher,
+        callback_path="/alpha/callbacks/dingtalk/oauth",
+    )
+    routes = {route.path for route in oauth_router(settings).routes}
+    assert routes == {"/alpha/callbacks/dingtalk/oauth"}
+
+    with pytest.raises(ValueError):
+        OAuthSettings(binding, "https://test.invalid/alpha/callbacks/dingtalk/oauth",
+                      "app", "fixture", "postgresql://example.invalid/db", cipher)
+    for bad_path in ("/alpha/beta/callbacks/dingtalk/oauth", "/../callbacks/dingtalk/oauth", "/ALPHA/callbacks/dingtalk/oauth", "/other"):
+        with pytest.raises(ValueError):
+            OAuthSettings(binding, f"https://test.invalid{bad_path}",
+                          "app", "fixture", "postgresql://example.invalid/db", cipher, callback_path=bad_path)

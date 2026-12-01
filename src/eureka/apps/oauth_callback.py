@@ -1,5 +1,6 @@
 """Browser return path for the task-bound DingTalk authorization flow."""
 import os
+import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -14,6 +15,7 @@ from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, redeem_callback
 
 CALLBACK_PATH = "/callbacks/dingtalk/oauth"
+CALLBACK_PATH_PATTERN = re.compile(r"^(?:/[a-z0-9][a-z0-9-]{0,31})?/callbacks/dingtalk/oauth$")
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,7 @@ class OAuthSettings:
     client_secret: str = field(repr=False)
     dsn: str = field(repr=False)
     cipher: CredentialCipher = field(repr=False)
+    callback_path: str = CALLBACK_PATH
 
     @classmethod
     def from_env(cls):
@@ -35,20 +38,23 @@ class OAuthSettings:
             os.environ["DINGTALK_OAUTH_REDIRECT_URI"], os.environ["DINGTALK_CLIENT_ID"],
             os.environ["DINGTALK_CLIENT_SECRET"], os.environ["DATABASE_URL"],
             CredentialCipher(os.environ["EUREKA_CREDENTIAL_KEY"]),
+            os.getenv("EUREKA_OAUTH_CALLBACK_PATH") or CALLBACK_PATH,
         )
 
     def __post_init__(self):
+        if not isinstance(self.callback_path, str) or not CALLBACK_PATH_PATTERN.fullmatch(self.callback_path):
+            raise ValueError("invalid OAuth callback configuration")
         uri = urlsplit(self.redirect_uri)
         if (uri.scheme != "https" or not uri.hostname or uri.username is not None
                 or uri.password is not None or uri.query or uri.fragment
-                or uri.path != CALLBACK_PATH or any(char.isspace() for char in self.redirect_uri)):
+                or uri.path != self.callback_path or any(char.isspace() for char in self.redirect_uri)):
             raise ValueError("invalid OAuth callback configuration")
 
 
 def oauth_router(settings: OAuthSettings):
     router = APIRouter()
 
-    @router.get(CALLBACK_PATH, include_in_schema=False)
+    @router.get(settings.callback_path, include_in_schema=False)
     def oauth_callback(request: Request):
         params = request.query_params
         states = params.getlist("state")
