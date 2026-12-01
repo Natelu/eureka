@@ -33,6 +33,8 @@ spec:
           image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
           {{- if .Values.image.preloadedNode }}
           imagePullPolicy: Never
+          {{- else }}
+          imagePullPolicy: IfNotPresent
           {{- end }}
           {{- if .Values.migration.registerInstallation }}
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.register_installation"]

@@ -1,0 +1,3 @@
+# Registry deployments must clear any node inherited from a preloaded release.
+image:
+  preloadedNode: ""

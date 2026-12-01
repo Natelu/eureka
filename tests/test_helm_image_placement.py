@@ -28,7 +28,7 @@ def test_image_placement_applies_to_each_process_and_migration(tmp_path, mode):
     }
     expected = {"deploy": ("api", "bot", "worker"), "migrate": ("migrate",)}
     for script, names in expected.items():
-        rendered = subprocess.run([ROOT / "scripts" / f"{script}.sh"], env=env, text=True, check=True,
+        rendered = subprocess.run([ROOT / "scripts" / f"{script}.sh"], env={**env, "APPLY": "template" if script == "deploy" else "0"}, text=True, check=True,
                                   capture_output=True, timeout=15).stdout
         for name in names:
             assert f"- name: {name}\n" in rendered
@@ -37,6 +37,7 @@ def test_image_placement_applies_to_each_process_and_migration(tmp_path, mode):
         assert rendered.count('kubernetes.io/hostname: "fixture-local-node"') == (
             len(names) if mode == "preloaded" else 0
         )
+        assert rendered.count("imagePullPolicy: IfNotPresent") == (0 if mode == "preloaded" else len(names))
         assert rendered.count("imagePullPolicy: Never") == (len(names) if mode == "preloaded" else 0)
         assert rendered.count(f'image: "{env["IMAGE_REPOSITORY"]}@{env["IMAGE_DIGEST"]}"') == len(names)
 
@@ -124,3 +125,20 @@ def test_office_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot(kind):
         assert f"key: EUREKA_{kind.upper()}_PILOT_ACTOR" in workload
         if kind == "document":
             assert "key: EUREKA_DOCUMENT_PILOT_WORKSPACE" in workload
+
+
+def test_failed_release_preview_prevents_upgrade(tmp_path):
+    helm = tmp_path / "helm"
+    calls = tmp_path / "calls"
+    helm.write_text('#!/bin/sh\necho "$@" >> "$CALLS"\nexit 1\n')
+    helm.chmod(0o755)
+    result = subprocess.run([ROOT / "scripts/deploy.sh"], env={
+        **os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "CALLS": str(calls),
+        "KUBE_CONTEXT": "fixture", "NAMESPACE": "fixture", "RELEASE_NAME": "custom",
+        "IMAGE_REPOSITORY": "registry.invalid/test", "IMAGE_DIGEST": "sha256:" + "a" * 64,
+        "APPLY": "1",
+    }, capture_output=True)
+    assert result.returncode
+    [preview] = calls.read_text().splitlines()
+    assert "upgrade --install custom " in preview
+    assert "--dry-run=server" in preview and "--reset-then-reuse-values" in preview

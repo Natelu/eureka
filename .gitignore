@@ -10,3 +10,4 @@ __pycache__/
 / environment.md
 /environment.md
 /deploy/eureka-dev.settings.local.yaml
+make.local.mk

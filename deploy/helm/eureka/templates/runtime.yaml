@@ -42,6 +42,8 @@ spec:
           image: {{ printf "%s@%s" $.Values.image.repository $.Values.image.digest | quote }}
           {{- if $.Values.image.preloadedNode }}
           imagePullPolicy: Never
+          {{- else }}
+          imagePullPolicy: IfNotPresent
           {{- end }}
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.{{ $component }}"]
           env:

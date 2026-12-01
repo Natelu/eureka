@@ -259,7 +259,7 @@ eureka/
   deploy/helm/eureka/
 ```
 
-开发/部署命令由 E-002 实现或复用现有脚本。约定入口：`uv sync --locked`（锁文件存在后）、`uv run pytest`、`scripts/build.sh`、`scripts/deploy.sh`、`scripts/smoke-test.sh`。部署脚本必须要求显式 KUBE_CONTEXT、NAMESPACE、IMAGE_TAG，先显示目标与变更，需用户授权才执行集群修改；真实密钥不得出现在命令行输出。以下只为模板：`helm upgrade --install eureka deploy/helm/eureka --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --set image.tag="$IMAGE_TAG" --wait`；以实际 Chart 字段为准。验证 `kubectl --context ... -n ... rollout status deployment/eureka-worker` 等三个 Deployment，结合日志、真实机器人消息与 DB 状态验证。回滚使用已知安全的前一镜像/Helm revision，迁移兼容性先检查。
+开发/部署命令由 E-002 实现或复用现有脚本。约定入口：`uv sync --locked`（锁文件存在后）、`uv run pytest`、`scripts/build.sh`、`scripts/deploy.sh`、`scripts/smoke-test.sh`。部署脚本必须要求显式 KUBE_CONTEXT、NAMESPACE、IMAGE_DIGEST，先显示目标与变更，需用户授权才执行集群修改；真实密钥不得出现在命令行输出。以下只为模板：`helm upgrade --install eureka deploy/helm/eureka --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --set-string image.repository="$IMAGE_REPOSITORY" --set-string image.digest="$IMAGE_DIGEST" --wait`；以实际 Chart 字段为准。验证 `kubectl --context ... -n ... rollout status deployment/eureka-worker` 等三个 Deployment，结合日志、真实机器人消息与 DB 状态验证。回滚使用已知安全的前一镜像/Helm revision，迁移兼容性先检查。
 
 ## 11. 测试与验收标准
 

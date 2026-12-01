@@ -55,7 +55,7 @@ Mock 与真实验证区分：
 
 - E-002 IN_PROGRESS。新增 pyproject.toml、uv.lock、src/eureka/apps/api.py、tests/test_health.py、Dockerfile、.dockerignore、deploy/helm/eureka 和 scripts/{build,deploy,smoke-test}.sh。独立发布名 eureka-v2，仅提供集群内 API 进程探针。启用持久任务后须将其必要依赖纳入 readiness。
 - uv sync --locked 完成；uv run --locked pytest -q 实测 11 项通过，含独立进程 HTTP 探针和未公开路由 404。helm lint 通过，scripts/deploy.sh 离线渲染成功，缺 digest 时 Helm 拒绝渲染。本机 PATH 无 Docker 等构建工具；镜像、远端 rollout 和集群 smoke 尚未验证。
-- 复现和发布顺序：使用完整 Git SHA 作为 IMAGE_TAG，设置 TARGET_PLATFORM、IMAGE_REPOSITORY 后运行 scripts/build.sh。在获准仓库发布后取得 IMAGE_DIGEST，按明确授权设置 KUBE_CONTEXT、NAMESPACE，先运行 scripts/deploy.sh 查看资源，再以 APPLY=1 执行；运行 scripts/smoke-test.sh 验证服务。升级失败由 Helm atomic 恢复，手动回滚前检查兼容性，使用明确的上一 revision、context、namespace；首次发布无历史 revision。
+- 复现和发布顺序：使用 IMAGE_TAG 指定镜像版本，设置 TARGET_PLATFORM、IMAGE_REPOSITORY 后运行 scripts/build.sh。源码归档和 OCI revision 标签使用当前完整提交 SHA。在获准仓库发布后取得 IMAGE_DIGEST，按明确授权设置 KUBE_CONTEXT、NAMESPACE，先运行 scripts/deploy.sh 查看资源，再以 APPLY=1 执行；运行 scripts/smoke-test.sh 验证服务。升级失败由 Helm atomic 恢复，手动回滚前检查兼容性，使用明确的上一 revision、context、namespace；首次发布无历史 revision。
 - E-001 BLOCKED。11 月 27 日在获准的 Eureka 私聊发送合成连通性标记，观察到机器人回复命令帮助，没有回显指定标记。历史会话显示最近会话查询曾返回 HTTP 403，机器人提示 AntDing.Read.Send；未复测该请求。邻近目录 eureka-bk 有旧版工程，该回复对应的服务端版本无法从客户端确定。此次验证仅覆盖现有会话的发送和回复。C01 仍待 V2 安装、请求主体、去重与服务端证据；个人资源及 A/B 权限未实测。
 - 恢复入口：git log -1 -- src/eureka/apps/api.py 定位工程检查点。优先核实镜像构建与目标，独立推进事务收件与测试数据库。远端已有机器人须保留，启用第二个 Stream 消费者前核实安装隔离。
 
@@ -457,9 +457,17 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - Gateway 已接入当日日历工具入口，从私聊任务租约取得员工身份，按 Asia/Shanghai 计算当天范围，再走现有个人主日历委托校验。全量 288 项本地测试通过，Worker 和出站回复仍待串联。
 - 已启用模型问答的安装可从普通私聊文本进入既有加密问句队列，沿用白名单和入站去重。全量 288 项本地测试通过，覆盖无斜杠问句进入 Worker 及密文清理。测试集群已有模型供应方与日历只读 Secret，仍需独立问句密钥。日历工具派发和结果投递待完成后统一启用。
 - Worker 已串联模型选工具、本人今日历 Gateway 和私聊出站。迁移 0027 支持加密暂存日历结果，发送前复核原员工的凭证，撤权及过期清理均覆盖密文。全量 289 项本地测试通过，新增自然语言选工具、空日历回复和密文消费的集成用例。尚待测试集群迁移、发布及真人复验。
+- 提交 6b770fb 的 amd64 镜像已推送到批准的仓库，并按节点本地 OCI digest 预载。迁移 Job eureka-v2-migrate-31a9c2f6a73b 和授权 Job eureka-v2-grant-j5256 完成。Helm revision 17 已启用模型问答，API 冒烟通过。可回滚应用至 revision 16 并保留兼容迁移 0027。
+- 在 revision 17 Worker 中使用部署模型配置，真实模型为「我今天有什么日程？」选中日历工具。日期探测在个人授权检查处被拒，当前缺少有效员工委托。本机钉钉客户端连接两次超时。待负责人在 Eureka 私聊完成 /authorize 后重测完整链路，本轮未取得真人验收证据。
+- 续跑复查 revision 17，日历探测仍在有效员工委托检查处退出。新增暂存日历回复后撤权及重复领取回归，定向 13 项测试通过。真人验收等待本人授权恢复。
+- 连续第三轮确认真人日历验收受员工授权阻塞。本轮在 revision 17 Worker 用运行账号仅查询授权状态，试点员工没有个人委托记录（absent），没有读取凭证或日程内容。等待员工通过 Eureka 单聊重新同意授权，再验收自然语言消息及同一任务的 OpenAPI 和出站结果。
 
 ### E-002/E-004 迁移 Eureka 边缘 Nginx
 
 - 将 eureka-edge-nginx Deployment 及其同名 ConfigMap 从 default 迁到 eureka-dev。保留节点、hostNetwork、443 端口、TLS 挂载和路由配置。源停止监听后启动目标，目标 1/1 Ready、nginx -t 和 Eureka API 冒烟均通过，随后清理源 Deployment 和 ConfigMap。
 - 节点上以原域名进行 TLS 探测，迁移前后 OAuth 回调的无参数请求均为 400，首页均为既有 502。本机公网基线请求未连通，本轮无外网实测证据。需回滚时先停止 eureka-dev 监听，再按现有配置在 default 重建同名资源。
 - 将边缘 Nginx Deployment 纳入 Eureka Helm chart，通过 edgeNginx.enabled 启用。模板保留现网 hostNetwork、Recreate、节点约束和原 TLS 挂载，并引用命名空间内现有 ConfigMap。README 已记录首次接管与回滚。Helm lint 和 eureka-dev Kubernetes 服务端 dry-run 通过，集群实际 Helm 接管待按发布流程执行。
+
+2026-12-01 E-002 部署预演（IN_PROGRESS）：Makefile、scripts/deploy.sh、README.md、tests/test_helm_image_placement.py 已调整。复用 release values，预演和执行共用 Helm 参数，预演失败时停止。make lint 通过，uv run --locked --group integration pytest -q 实测 291 项通过。make deploy IMAGE_TAG=20261201-b214 在 eureka-dev 服务端预演显示 API、Bot、Worker 均使用推送摘要，三者策略均为 Never。节点镜像可用性和实际 rollout 未验证；本次未执行升级或回滚，变更未提交。
+
+2026-12-01 E-002 补充：push 日志确认 20261201-b214 对应部署摘要 80d16183b3a8。scripts/deploy.sh 使用 deploy/helm/registry-pull.yaml 清除旧 release 的预加载节点，显式环境 values 或 PRELOADED_IMAGE_NODE 仍可覆盖。API、runtime、migration 模板显式指定仓库模式 IfNotPresent。make deploy IMAGE_TAG=20261201-b214 服务端预演确认三个 Deployment 的摘要和策略，make lint 通过，集成依赖组全量测试 291 项通过。未执行 rollout，节点拉取及就绪待验；未提交。

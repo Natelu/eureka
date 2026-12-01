@@ -32,6 +32,8 @@ spec:
           image: {{ printf "%s@%s" $repo .Values.image.digest | quote }}
           {{- if .Values.image.preloadedNode }}
           imagePullPolicy: Never
+          {{- else }}
+          imagePullPolicy: IfNotPresent
           {{- end }}
           {{- if .Values.oauth.enabled }}
           env:
