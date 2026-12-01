@@ -44,7 +44,8 @@ def main():
     calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
     invite = partial(send_invitation, settings=oauth, sender=sender,
                      profile_enabled=profile_enabled,
-                     calendar_read_actor=calendar_read_actor) if oauth else None
+                     calendar_read_actor=calendar_read_actor,
+                     calendar_write_actor=calendar_pilot.actor if calendar_pilot else None) if oauth else None
     while True:
         try:
             with psycopg.connect(database, connect_timeout=5) as conn:

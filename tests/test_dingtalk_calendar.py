@@ -53,6 +53,8 @@ def test_other_actor_does_not_call_provider(monkeypatch, actor):
 
 @pytest.mark.parametrize("page, status", [
     (response([]), "no_match"),
+    (Mock(status_code=200, json=lambda: {"requestId": "req-empty"}), "no_match"),
+    (Mock(status_code=200, json=lambda: {}), "unavailable"),
     (response(None), "unavailable"),
     (response([], code=429), "unavailable"),
     (response([], code=403), "denied"),
