@@ -1,0 +1,50 @@
+{{- if .Values.edgeNginx.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eureka-edge-nginx
+spec:
+  replicas: 1
+  # The edge node can only have one listener on TCP 443.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: eureka-edge-nginx
+  template:
+    metadata:
+      labels:
+        app: eureka-edge-nginx
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector:
+        {{- required "edgeNginx.nodeSelector is required" .Values.edgeNginx.nodeSelector | toYaml | nindent 8 }}
+      containers:
+        - name: nginx
+          image: {{ required "edgeNginx.image is required" .Values.edgeNginx.image | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: https
+              containerPort: 443
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: https
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            - name: tls
+              mountPath: /etc/nginx/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ required "edgeNginx.configMapName is required" .Values.edgeNginx.configMapName | quote }}
+        - name: tls
+          hostPath:
+            path: {{ required "edgeNginx.tlsHostPath is required" .Values.edgeNginx.tlsHostPath | quote }}
+            type: Directory
+{{- end }}

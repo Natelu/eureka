@@ -103,6 +103,22 @@ chmod 600 deploy/eureka-dev.settings.local.yaml
 
 设置 KUBE_CONTEXT、NAMESPACE、IMAGE_REPOSITORY 和 IMAGE_DIGEST。scripts/deploy.sh 默认渲染清单，APPLY=1 时执行 Helm 发布与 rollout。随后运行 scripts/smoke-test.sh，通过 Kubernetes Service 验证存活和就绪端点。
 
+### Eureka 边缘 Nginx
+
+通过发布 values 设置 `edgeNginx.enabled: true`，让 Eureka Helm release 管理 Nginx Deployment。发布命名空间内需已有 `eureka-edge-nginx` ConfigMap，包含 `eureka.conf`。新环境可从受控配置文件创建该 ConfigMap。TLS 文件由边缘节点原有目录提供。
+
+现有 `eureka-dev` Deployment 首次纳入 Helm 时，先为该 Deployment 补齐归属信息，再用当前 release 的镜像和开关执行升级。以下命令只标记 Deployment，ConfigMap 由运维单独维护。
+
+```sh
+kubectl --context kubernetes-admin@kubernetes -n eureka-dev label deployment eureka-edge-nginx app.kubernetes.io/managed-by=Helm
+kubectl --context kubernetes-admin@kubernetes -n eureka-dev annotate deployment eureka-edge-nginx \
+  meta.helm.sh/release-name=eureka-v2 meta.helm.sh/release-namespace=eureka-dev
+helm --kube-context kubernetes-admin@kubernetes -n eureka-dev upgrade eureka-v2 deploy/helm/eureka \
+  --reuse-values --set edgeNginx.enabled=true --wait --timeout 3m
+```
+
+接管后验证 Nginx rollout、`nginx -t` 和 HTTPS 回调。回滚前确认目标 revision 的清单包含 Nginx Deployment。若需回退到接管前的 revision，先备份边缘 Deployment 清单，回滚后按备份恢复 HTTPS 入口。
+
 ### 回滚应用
 
 回滚前用 `helm --kube-context "$KUBE_CONTEXT" -n "$NAMESPACE" history eureka-v2` 确认健康 revision 和对应镜像仍可用。执行 `helm --kube-context "$KUBE_CONTEXT" -n "$NAMESPACE" rollback eureka-v2 <revision> --wait --timeout 3m`，再用 `kubectl rollout status` 和 `scripts/smoke-test.sh` 核对就绪及 Service 探针。

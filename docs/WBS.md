@@ -457,3 +457,9 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - Gateway 已接入当日日历工具入口，从私聊任务租约取得员工身份，按 Asia/Shanghai 计算当天范围，再走现有个人主日历委托校验。全量 288 项本地测试通过，Worker 和出站回复仍待串联。
 - 已启用模型问答的安装可从普通私聊文本进入既有加密问句队列，沿用白名单和入站去重。全量 288 项本地测试通过，覆盖无斜杠问句进入 Worker 及密文清理。测试集群已有模型供应方与日历只读 Secret，仍需独立问句密钥。日历工具派发和结果投递待完成后统一启用。
 - Worker 已串联模型选工具、本人今日历 Gateway 和私聊出站。迁移 0027 支持加密暂存日历结果，发送前复核原员工的凭证，撤权及过期清理均覆盖密文。全量 289 项本地测试通过，新增自然语言选工具、空日历回复和密文消费的集成用例。尚待测试集群迁移、发布及真人复验。
+
+### E-002/E-004 迁移 Eureka 边缘 Nginx
+
+- 将 eureka-edge-nginx Deployment 及其同名 ConfigMap 从 default 迁到 eureka-dev。保留节点、hostNetwork、443 端口、TLS 挂载和路由配置。源停止监听后启动目标，目标 1/1 Ready、nginx -t 和 Eureka API 冒烟均通过，随后清理源 Deployment 和 ConfigMap。
+- 节点上以原域名进行 TLS 探测，迁移前后 OAuth 回调的无参数请求均为 400，首页均为既有 502。本机公网基线请求未连通，本轮无外网实测证据。需回滚时先停止 eureka-dev 监听，再按现有配置在 default 重建同名资源。
+- 将边缘 Nginx Deployment 纳入 Eureka Helm chart，通过 edgeNginx.enabled 启用。模板保留现网 hostNetwork、Recreate、节点约束和原 TLS 挂载，并引用命名空间内现有 ConfigMap。README 已记录首次接管与回滚。Helm lint 和 eureka-dev Kubernetes 服务端 dry-run 通过，集群实际 Helm 接管待按发布流程执行。

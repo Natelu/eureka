@@ -45,3 +45,12 @@ documentPilot:
   # Enable only after verifying delegated access to the configured test knowledge base.
   enabled: false
   secretName: ""
+
+edgeNginx:
+  enabled: false
+  image: m.daocloud.io/docker.io/library/nginx:stable-alpine
+  # Existing ConfigMap with eureka.conf in the release namespace.
+  configMapName: eureka-edge-nginx
+  nodeSelector:
+    eureka-edge: "true"
+  tlsHostPath: /opt/eureka/nginx/tls
