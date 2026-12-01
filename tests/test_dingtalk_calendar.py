@@ -100,3 +100,87 @@ def test_calendar_read_gateway_admits_only_configured_employee(monkeypatch):
     assert read_calendar_pilot(None, oauth, ACTOR, DATES, pilot_actor=ACTOR.actor).status == "no_match"
     resolve.assert_called_once_with(None, ACTOR, oauth.cipher, "fixture-app", "fixture-secret", admitted=True)
     http.assert_called_once()
+
+
+def test_planner_supports_bounded_calendar_date_range_and_rejects_injection(monkeypatch):
+    import json
+
+    from eureka.agent.planner import CALENDAR_RANGE_FUNCTION, ChatPlanner, PlanningFailed, ToolProposal
+    from eureka.tools.gateway import CALENDAR_RANGE_TOOL
+
+    def mock_reply(arguments, *, name=CALENDAR_RANGE_FUNCTION):
+        return Mock(status_code=200, json=lambda: {
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {"tool_calls": [{
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }]},
+            }],
+        })
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    post = Mock(return_value=mock_reply({"start_date": "2026-12-02", "end_date": "2026-12-08"}))
+    monkeypatch.setattr("requests.post", post)
+
+    proposal = planner.plan_tool("我下周有什么日程？", calendar_enabled=True, today=date(2026, 12, 1))
+    assert proposal == ToolProposal(CALENDAR_RANGE_TOOL, date(2026, 12, 2), date(2026, 12, 8))
+    body = post.call_args.kwargs["json"]
+    assert "2026-12-01 (Tuesday)" in body["messages"][0]["content"]
+    tool_names = [item["function"]["name"] for item in body["tools"]]
+    assert CALENDAR_RANGE_FUNCTION in tool_names
+
+    # Calendar tool must not be advertised or accepted when disabled for the actor.
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("明天日程", calendar_enabled=False, today=date(2026, 12, 1))
+
+    # 14 inclusive days (Dec 1 .. Dec 14) is allowed; 15 days and invalid/injected payloads are rejected.
+    monkeypatch.setattr("requests.post", Mock(return_value=mock_reply({"start_date": "2026-12-01", "end_date": "2026-12-14"})))
+    assert planner.plan_tool("两周日程", calendar_enabled=True, today=date(2026, 12, 1)) == ToolProposal(
+        CALENDAR_RANGE_TOOL, date(2026, 12, 1), date(2026, 12, 14),
+    )
+
+    for bad_args in (
+        {"start_date": "2026-12-01", "end_date": "2026-12-15"},
+        {"start_date": "2026-12-05", "end_date": "2026-12-04"},
+        {"start_date": "2026-02-30", "end_date": "2026-03-01"},
+        {"start_date": "2026-12-02", "end_date": "2026-12-02", "actor": "B"},
+        {"start_date": "2026-12-02"},
+        {},
+    ):
+        monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(bad_args)))
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("bad range", calendar_enabled=True, today=date(2026, 12, 1))
+
+
+def test_read_calendar_range_converts_beijing_days_to_utc_and_rejects_invalid_bounds(monkeypatch):
+    from types import SimpleNamespace
+
+    from eureka.tools.gateway import read_calendar_range
+
+    lease = SimpleNamespace(tenant=ACTOR.tenant, installation=ACTOR.installation)
+    conn = Mock()
+    conn.transaction.return_value = Mock(__enter__=Mock(), __exit__=Mock(return_value=False))
+    monkeypatch.setattr("eureka.tools.gateway.profile_subject", Mock(return_value=ACTOR.actor))
+    captured = {}
+
+    def fake_pilot(_conn, _oauth, principal, dates, *, pilot_actor):
+        captured["principal"] = principal
+        captured["dates"] = dates
+        captured["pilot_actor"] = pilot_actor
+        return Mock(status="no_match")
+
+    monkeypatch.setattr("eureka.tools.gateway.read_calendar_pilot", fake_pilot)
+    res = read_calendar_range(conn, object(), lease, date(2026, 12, 2), date(2026, 12, 4), pilot_actor=ACTOR.actor)
+    assert res.status == "no_match"
+    assert captured["principal"] == ACTOR
+    assert captured["dates"].start_utc == datetime(2026, 12, 1, 16, 0, tzinfo=timezone.utc)
+    assert captured["dates"].end_utc == datetime(2026, 12, 4, 16, 0, tzinfo=timezone.utc)
+
+    for bad_start, bad_end in (
+        (date(2026, 12, 5), date(2026, 12, 4)),
+        (date(2026, 12, 1), date(2026, 12, 15)),
+        (datetime(2026, 12, 1), date(2026, 12, 1)),
+    ):
+        with pytest.raises(ValueError):
+            read_calendar_range(conn, object(), lease, bad_start, bad_end, pilot_actor=ACTOR.actor)

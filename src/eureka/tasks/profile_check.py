@@ -5,7 +5,15 @@ from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileChec
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.tasks.calendar_read_reply import stage_calendar_reply
 from eureka.tasks.leases import claim, finish_with_reply, profile_subject
-from eureka.tools.gateway import CALENDAR_TODAY_TOOL, SELF_PROFILE_TOOL, ReadResult, invoke, read_today_calendar
+from eureka.tools.gateway import (
+    CALENDAR_RANGE_TOOL,
+    CALENDAR_TODAY_TOOL,
+    SELF_PROFILE_TOOL,
+    ReadResult,
+    invoke,
+    read_calendar_range,
+    read_today_calendar,
+)
 
 
 def process_profile_check(conn, tenant, installation, cipher):
@@ -28,9 +36,9 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         with conn.transaction():
             actor = profile_subject(conn, lease)
             if isinstance(result, tuple):
-                calendar, credential_ref = result
+                calendar, credential_ref, date_range = result
                 stage_calendar_reply(conn, lease, Principal(tenant, installation, actor),
-                                     calendar, credential_ref, cipher)
+                                     calendar, credential_ref, cipher, date_range=date_range)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -54,6 +62,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 finish_with_reply(conn, lease, template="profile_ok_v1")
             elif status in {"PermissionDenied", "CredentialRevoked"}:
                 finish_with_reply(conn, lease, template="profile_denied_v1", status="FAILED")
+            elif command == "model_query" and status == "Unsupported":
+                finish_with_reply(conn, lease, template="help_v1", status="FAILED")
             else:
                 finish_with_reply(conn, lease, template="profile_unavailable_v1", status="FAILED")
     except PermissionError:
@@ -80,11 +90,24 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor):
             return ReadResult(ProfileCheck("InvalidArgument"))
         try:
             calendar_enabled = oauth is not None and actor == calendar_actor
-            tool = planner.select_tool(question, calendar_enabled=True) if calendar_enabled else planner.select_tool(question)
-            if tool == CALENDAR_TODAY_TOOL:
+            proposal = (planner.plan_tool(question, calendar_enabled=True)
+                        if calendar_enabled else planner.plan_tool(question))
+            if proposal is None:
+                return ReadResult(ProfileCheck("Unsupported"))
+            if proposal.tool_id == CALENDAR_TODAY_TOOL:
                 if not calendar_enabled:
-                    return CalendarResult("denied"), credential_ref
-                return read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor), credential_ref
+                    return CalendarResult("denied"), credential_ref, None
+                return read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor), credential_ref, None
+            if proposal.tool_id == CALENDAR_RANGE_TOOL:
+                date_range = (proposal.start_date, proposal.end_date)
+                if not calendar_enabled:
+                    return CalendarResult("denied"), credential_ref, date_range
+                return (
+                    read_calendar_range(conn, oauth, lease, proposal.start_date, proposal.end_date,
+                                        pilot_actor=calendar_actor),
+                    credential_ref, date_range,
+                )
+            tool = proposal.tool_id
         except PlanningFailed:
             return ReadResult(ProfileCheck("Transient"))
     return invoke(conn, lease, tool, {}, version=1,

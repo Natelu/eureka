@@ -838,6 +838,7 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("revoked_before_dispatch", 0, "CredentialRevoked"),
     ("revoked_during_dispatch", 0, "CredentialRevoked"),
     ("calendar", 0, None),
+    ("calendar_range", 0, None),
     ("calendar_revoked_before_delivery", 0, None),
     ("timeout", 0, "Transient"),
 ])
@@ -875,7 +876,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     flags = dict(authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault)
     assert accept_callback(conn, binding, BOT_TOPIC,
                            dict(message, conversationType="2", isInAtList=True), **flags) is None
-    if outcome in {"no_tool", "calendar", "calendar_revoked_before_delivery"}:
+    if outcome in {"no_tool", "calendar", "calendar_range", "calendar_revoked_before_delivery"}:
         message["text"] = {"content": question}
     task = accept_callback(conn, binding, BOT_TOPIC, message, **flags)
     assert accept_callback(conn, binding, BOT_TOPIC, message, **flags) == task
@@ -894,7 +895,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         revoke(conn, principal)
 
     call = {"type": "function", "function": {"name": FUNCTION, "arguments": "{}"}}
-    if outcome.startswith("calendar"):
+    if outcome == "calendar_range":
+        call["function"]["name"] = "list_my_calendar_events"
+        call["function"]["arguments"] = '{"start_date":"2026-12-02","end_date":"2026-12-04"}'
+    elif outcome.startswith("calendar"):
         call["function"]["name"] = "list_my_calendar_today"
     if outcome == "identity_injection":
         call["function"]["arguments"] = '{"actor":"B","url":"https://fixture.invalid/"}'
@@ -918,16 +922,29 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     monkeypatch.setattr("requests.get", office_http)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-model-token")
     if outcome.startswith("calendar"):
+        from datetime import date as cal_date
         from types import SimpleNamespace
-        from eureka.integrations.dingtalk.calendar import CalendarResult
+        from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
         from eureka.tasks.delivery import deliver_one
 
-        read = Mock(return_value=CalendarResult("no_match"))
-        monkeypatch.setattr("eureka.tasks.profile_check.read_today_calendar", read)
+        if outcome == "calendar_range":
+            event = CalendarEvent(
+                "evt-1",
+                datetime(2026, 12, 2, 2, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 2, 2, 30, tzinfo=timezone.utc),
+                "项目周会",
+            )
+            read = Mock(return_value=CalendarResult("ok", (event,)))
+            monkeypatch.setattr("eureka.tasks.profile_check.read_calendar_range", read)
+        else:
+            read = Mock(return_value=CalendarResult("no_match"))
+            monkeypatch.setattr("eureka.tasks.profile_check.read_today_calendar", read)
         oauth = SimpleNamespace(cipher=vault)
         assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
                                    oauth=oauth, calendar_actor="A") == task
         read.assert_called_once()
+        if outcome == "calendar_range":
+            assert read.call_args.args[3:5] == (cal_date(2026, 12, 2), cal_date(2026, 12, 4))
         sender = Mock()
         sender.send_calendar_read_result.return_value = ("ACCEPTED", "fixture-receipt")
         if outcome == "calendar_revoked_before_delivery":
@@ -935,6 +952,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
         if outcome == "calendar_revoked_before_delivery":
             sender.send_calendar_read_result.assert_not_called()
+        elif outcome == "calendar_range":
+            sender.send_calendar_read_result.assert_called_once_with(
+                "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间）。\n• 12-02 10:00 项目周会",
+            )
         else:
             sender.send_calendar_read_result.assert_called_once_with("A", "今天主日历没有日程（北京时间）。")
         assert not deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
@@ -956,6 +977,8 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         assert office_http.call_args.kwargs["headers"] == {"x-acs-dingtalk-access-token": "fixture-dingtalk-token"}
     assert conn.execute("SELECT result_code FROM self_profile_checks WHERE task_id=%s", (task,)).fetchone() == (code,)
     assert conn.execute("SELECT destination_ref FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == ("A",)
+    if outcome == "no_tool":
+        assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == ("help_v1",)
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
 
 

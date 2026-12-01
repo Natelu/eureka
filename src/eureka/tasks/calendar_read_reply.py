@@ -1,32 +1,58 @@
 """Stage and consume a short-lived calendar result for the original private task."""
-from datetime import datetime
+from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
 from eureka.tasks.leases import finish_with_reply
 
 TEMPLATE = "calendar_read_v1"
+ZONE = ZoneInfo("Asia/Shanghai")
 
 
-def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher):
+def _range_label(date_range: tuple[date, date] | None, today: date | None) -> tuple[str, bool]:
+    if date_range is None:
+        return "今天", False
+    start_day, end_day = date_range
+    reference = today if type(today) is date else datetime.now(ZONE).date()
+    if start_day == end_day == reference:
+        return "今天", False
+    if start_day == end_day:
+        return start_day.isoformat(), False
+    return f"{start_day.isoformat()} 至 {end_day.isoformat()}", True
+
+
+def _event_sort_key(event):
+    if isinstance(event.start, datetime):
+        return event.start.astimezone(ZONE), 1
+    return datetime.combine(event.start, time.min, ZONE), 0
+
+
+def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher, *,
+                         date_range: tuple[date, date] | None = None, today: date | None = None):
     authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
         conn, principal, credential_ref,
     )
+    label, multi_day = _range_label(date_range, today)
+    subject = f"{label}" if label == "今天" else f"{label} "
     if authorized:
         if result.status == "no_match":
-            lines = ["今天主日历没有日程（北京时间）。"]
+            lines = [f"{subject}主日历没有日程（北京时间）。"]
         else:
-            lines = ["今天主日历的日程（北京时间）。"]
-            zone = ZoneInfo("Asia/Shanghai")
-            for event in result.events[:10]:
-                start = event.start.astimezone(zone).strftime("%H:%M") if isinstance(event.start, datetime) else "全天"
+            lines = [f"{subject}主日历的日程（北京时间）。"]
+            ordered = sorted(result.events, key=_event_sort_key) if multi_day else result.events
+            for event in ordered[:10]:
+                if isinstance(event.start, datetime):
+                    local = event.start.astimezone(ZONE)
+                    when = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
+                else:
+                    when = f"{event.start.strftime('%m-%d')} 全天" if multi_day else "全天"
                 title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
-                lines.append(f"• {start} {title or '未命名日程'}")
+                lines.append(f"• {when} {title or '未命名日程'}")
             if result.status == "partial" or len(result.events) > 10:
                 lines.append("这里只显示部分结果，完整日程请查看钉钉日历。")
     elif result.status == "denied":
-        lines = ["今天的日程读取缺少有效授权，请检查权限或发送 /authorize。"]
+        lines = [f"{label}的日程读取缺少有效授权，请检查权限或发送 /authorize。"]
     else:
-        lines = ["暂时无法读取今天的日程，请稍后重试。"]
+        lines = [f"暂时无法读取{label}的日程，请稍后重试。"]
     sealed = cipher.seal_calendar_reply(principal, lease.task_id, "\n".join(lines))
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_read_replies

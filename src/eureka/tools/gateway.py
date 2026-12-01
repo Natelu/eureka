@@ -1,6 +1,6 @@
 """Static delegated tool dispatch with trusted task routing."""
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from uuid import UUID
 
@@ -20,7 +20,9 @@ from eureka.workplace.query import DateRange
 from eureka.workplace.retrieval import SearchRequest, SearchResult, SearchScope, retrieve
 
 CALENDAR_TODAY_TOOL = "workplace.calendar.today"
+CALENDAR_RANGE_TOOL = "workplace.calendar.list_events"
 SELF_PROFILE_TOOL = "workplace.people.self_profile"
+MAX_CALENDAR_DAYS = 14
 
 
 @dataclass(frozen=True)
@@ -47,12 +49,20 @@ def invoke(conn, lease, tool_id, arguments, *, version, admitted_scopes, cipher)
 
 def read_today_calendar(conn, oauth, lease, *, pilot_actor):
     """Use the private task's actor and a server-defined day for the calendar tool."""
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=pilot_actor)
+
+
+def read_calendar_range(conn, oauth, lease, start_date, end_date, *, pilot_actor):
+    """Use the private task's actor and a bounded Asia/Shanghai inclusive date range."""
+    if (type(start_date) is not date or type(end_date) is not date
+            or start_date > end_date or (end_date - start_date).days >= MAX_CALENDAR_DAYS):
+        raise ValueError("expected a bounded calendar date range")
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
     zone = ZoneInfo("Asia/Shanghai")
-    day = datetime.now(zone).date()
-    start = datetime.combine(day, time.min, zone)
-    end = datetime.combine(day + timedelta(days=1), time.min, zone)
+    start = datetime.combine(start_date, time.min, zone)
+    end = datetime.combine(end_date + timedelta(days=1), time.min, zone)
     dates = DateRange(start.astimezone(timezone.utc), end.astimezone(timezone.utc), zone.key)
     return read_calendar_pilot(conn, oauth, principal, dates, pilot_actor=pilot_actor)
 
