@@ -1,45 +1,136 @@
 """Run the admitted self-profile check and enqueue a private evidence reply."""
-from eureka.agent.planner import PlanningFailed
+from dataclasses import dataclass, field
+from uuid import UUID, uuid4
+
+from eureka.agent.planner import CALENDAR_PROPOSE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.calendar import CalendarResult
+from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
+from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
 from eureka.tasks.calendar_read_reply import stage_calendar_reply
-from eureka.tasks.leases import claim, finish_with_reply, profile_subject
-from eureka.tools.gateway import CALENDAR_TODAY_TOOL, SELF_PROFILE_TOOL, ReadResult, invoke, read_today_calendar
+from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
+from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
+from eureka.tasks.todo_read_reply import stage_todo_reply
+from eureka.tools.gateway import (
+    CALENDAR_RANGE_TOOL,
+    CALENDAR_TODAY_TOOL,
+    SELF_PROFILE_TOOL,
+    TODO_LIST_TOOL,
+    ReadResult,
+    invoke,
+    read_calendar_range,
+    read_todo_list,
+    read_today_calendar,
+)
+
+
+@dataclass(frozen=True)
+class _WriteHandoff:
+    kind: str
+    payload: str = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+    pilot: object = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _TodoReadOutcome:
+    result: TodoListResult
+    credential_ref: UUID = field(repr=False)
+    is_done: bool | None = False
 
 
 def process_profile_check(conn, tenant, installation, cipher):
     return _process(conn, tenant, installation, cipher, command="self_profile")
 
 
-def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *, oauth=None, calendar_actor=None):
+def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
+                        oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None):
     return _process(conn, tenant, installation, cipher, command="model_query",
-                    planner=planner, question_cipher=question_cipher, oauth=oauth, calendar_actor=calendar_actor)
+                    planner=planner, question_cipher=question_cipher, oauth=oauth,
+                    calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot)
+
+
+def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
+    actor, conversation, kind, command = _require_owner(conn, lease)
+    if (kind != "private" or command != "model_query"
+            or actor != principal.actor or actor != handoff.pilot.actor):
+        raise PermissionError("write proposal handoff requires the admitted private requester")
+    if not cipher.credential_is_current(conn, principal, handoff.credential_ref):
+        return False
+    target_command = CALENDAR_COMMAND if handoff.kind == "calendar" else TODO_COMMAND
+    event_key = f"model-{handoff.kind}:{lease.task_id}"
+    inserted = conn.execute("""
+        INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
+                                 conversation_kind, command)
+        VALUES (%s,%s,%s,%s,%s,'private',%s)
+        ON CONFLICT DO NOTHING RETURNING event_key
+    """, (lease.tenant, lease.installation, event_key, actor, conversation, target_command)).fetchone()
+    if inserted is not None:
+        child_task_id = uuid4()
+        conn.execute("""
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
+            VALUES (%s,%s,%s,%s,'QUEUED')
+        """, (lease.tenant, lease.installation, event_key, child_task_id))
+        conn.execute("""
+            INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+        """, (lease.tenant, lease.installation, child_task_id))
+        if handoff.kind == "calendar":
+            sealed = handoff.pilot.cipher.seal_calendar_request(principal, child_task_id, handoff.payload)
+            conn.execute("""
+                INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
+                VALUES (%s,%s,%s,%s)
+            """, (lease.tenant, lease.installation, child_task_id, sealed))
+        else:
+            sealed = handoff.pilot.cipher.seal_todo_request(principal, child_task_id, handoff.payload)
+            conn.execute("""
+                INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
+                VALUES (%s,%s,%s,%s)
+            """, (lease.tenant, lease.installation, child_task_id, sealed))
+    conn.execute("UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                 lease.key)
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    conn.execute("""
+        DELETE FROM eureka_secrets.model_questions
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, lease.key)
+    return True
 
 
 def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None,
-             oauth=None, calendar_actor=None):
+             oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
         return None
     try:
-        result = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor)
+        result = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
+                       calendar_pilot, todo_pilot)
         with conn.transaction():
             actor = profile_subject(conn, lease)
+            principal = Principal(tenant, installation, actor)
+            if isinstance(result, _WriteHandoff):
+                if _handoff_write_proposal(conn, lease, principal, result, cipher):
+                    return lease.task_id
+                result = ReadResult(ProfileCheck("CredentialRevoked"))
+            if isinstance(result, _TodoReadOutcome):
+                stage_todo_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
+                                 is_done=result.is_done)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, tuple):
-                calendar, credential_ref = result
-                stage_calendar_reply(conn, lease, Principal(tenant, installation, actor),
-                                     calendar, credential_ref, cipher)
+                calendar, credential_ref, date_range = result
+                stage_calendar_reply(conn, lease, principal, calendar, credential_ref, cipher,
+                                     date_range=date_range)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 """, lease.key)
                 return lease.task_id
             status = result.check.status
-            if status == "OK" and not cipher.credential_is_current(
-                conn, Principal(tenant, installation, actor), result.credential_ref,
-            ):
+            if status == "OK" and not cipher.credential_is_current(conn, principal, result.credential_ref):
                 status = "CredentialRevoked"
             conn.execute("""
                 INSERT INTO self_profile_checks (tenant_id, installation_id, task_id, result_code)
@@ -54,6 +145,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 finish_with_reply(conn, lease, template="profile_ok_v1")
             elif status in {"PermissionDenied", "CredentialRevoked"}:
                 finish_with_reply(conn, lease, template="profile_denied_v1", status="FAILED")
+            elif command == "model_query" and status == "Unsupported":
+                finish_with_reply(conn, lease, template="help_v1", status="FAILED")
             else:
                 finish_with_reply(conn, lease, template="profile_unavailable_v1", status="FAILED")
     except PermissionError:
@@ -62,7 +155,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     return lease.task_id
 
 
-def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor):
+def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
+          calendar_pilot=None, todo_pilot=None):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         with conn.transaction():
@@ -80,11 +174,48 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor):
             return ReadResult(ProfileCheck("InvalidArgument"))
         try:
             calendar_enabled = oauth is not None and actor == calendar_actor
-            tool = planner.select_tool(question, calendar_enabled=True) if calendar_enabled else planner.select_tool(question)
-            if tool == CALENDAR_TODAY_TOOL:
+            calendar_write_enabled = (oauth is not None and calendar_pilot is not None
+                                      and actor == calendar_pilot.actor)
+            todo_write_enabled = oauth is not None and todo_pilot is not None and actor == todo_pilot.actor
+            todo_read_enabled = todo_write_enabled
+            proposal = planner.plan_tool(
+                question, calendar_enabled=calendar_enabled,
+                calendar_write_enabled=calendar_write_enabled,
+                todo_read_enabled=todo_read_enabled,
+                todo_write_enabled=todo_write_enabled,
+            )
+            if proposal is None:
+                return ReadResult(ProfileCheck("Unsupported"))
+            if proposal.tool_id == CALENDAR_TODAY_TOOL:
                 if not calendar_enabled:
-                    return CalendarResult("denied"), credential_ref
-                return read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor), credential_ref
+                    return CalendarResult("denied"), credential_ref, None
+                return read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor), credential_ref, None
+            if proposal.tool_id == CALENDAR_RANGE_TOOL:
+                date_range = (proposal.start_date, proposal.end_date)
+                if not calendar_enabled:
+                    return CalendarResult("denied"), credential_ref, date_range
+                return (
+                    read_calendar_range(conn, oauth, lease, proposal.start_date, proposal.end_date,
+                                        pilot_actor=calendar_actor),
+                    credential_ref, date_range,
+                )
+            if proposal.tool_id == CALENDAR_PROPOSE_TOOL:
+                if not calendar_write_enabled or not proposal.calendar_request:
+                    return ReadResult(ProfileCheck("PermissionDenied"))
+                return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot)
+            if proposal.tool_id == TODO_LIST_TOOL:
+                if not todo_read_enabled:
+                    return _TodoReadOutcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done)
+                return _TodoReadOutcome(
+                    read_todo_list(conn, oauth, lease, is_done=proposal.todo_is_done,
+                                   pilot_actor=todo_pilot.actor),
+                    credential_ref, proposal.todo_is_done,
+                )
+            if proposal.tool_id == TODO_PROPOSE_TOOL:
+                if not todo_write_enabled or not proposal.todo_subject:
+                    return ReadResult(ProfileCheck("PermissionDenied"))
+                return _WriteHandoff("todo", proposal.todo_subject, credential_ref, todo_pilot)
+            tool = proposal.tool_id
         except PlanningFailed:
             return ReadResult(ProfileCheck("Transient"))
     return invoke(conn, lease, tool, {}, version=1,
@@ -99,5 +230,9 @@ def discard_expired_questions(conn, tenant, installation):
         """, (tenant, installation))
         conn.execute("""
             DELETE FROM eureka_secrets.calendar_read_replies
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
+        conn.execute("""
+            DELETE FROM eureka_secrets.todo_read_replies
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
         """, (tenant, installation))

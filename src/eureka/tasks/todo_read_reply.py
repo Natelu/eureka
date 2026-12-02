@@ -1,0 +1,65 @@
+"""Stage and consume a short-lived org todo list result for the original private task."""
+from eureka.integrations.dingtalk.todo import PRIORITY_LABELS, format_due_time_beijing
+from eureka.tasks.leases import finish_with_reply
+
+TEMPLATE = "todo_read_v1"
+SCOPE_NOTE = "钉钉开放平台接口仅覆盖企业集成待办，不含客户端手建的纯个人待办"
+
+
+def _status_label(is_done: bool | None) -> str:
+    if is_done is False:
+        return "未完成"
+    if is_done is True:
+        return "已完成"
+    return "全部"
+
+
+def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False):
+    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
+        conn, principal, credential_ref,
+    )
+    label = _status_label(is_done)
+    if authorized:
+        if result.status == "no_match":
+            lines = [f"当前未查到你的{label}企业待办（{SCOPE_NOTE}）。"]
+        else:
+            lines = [f"你的{label}企业待办（{SCOPE_NOTE}）："]
+            for item in result.items[:15]:
+                title = "".join(c if c.isprintable() else " " for c in item.subject)[:100].strip() or "未命名待办"
+                state = "已完成" if item.done else "未完成"
+                extras = []
+                if item.due_time is not None:
+                    extras.append(f"截止 {format_due_time_beijing(item.due_time)}")
+                if item.priority is not None:
+                    extras.append(f"优先级：{PRIORITY_LABELS[item.priority]}")
+                suffix = f"（{'，'.join(extras)}）" if extras else ""
+                lines.append(f"• [{state}] {title}{suffix}")
+            if result.status == "partial" or len(result.items) > 15:
+                lines.append("这里只显示部分结果，完整待办请查看钉钉待办。")
+    elif result.status == "denied":
+        lines = ["待办读取缺少有效授权，请检查权限或发送 /authorize。"]
+    else:
+        lines = ["暂时无法读取你的企业待办，请稍后重试。"]
+    sealed = cipher.seal_todo_reply(principal, lease.task_id, "\n".join(lines))
+    conn.execute("""
+        INSERT INTO eureka_secrets.todo_read_replies
+            (tenant_id, installation_id, task_id, credential_ref, ciphertext)
+        VALUES (%s,%s,%s,%s,%s)
+    """, (*lease.key, credential_ref if authorized else None, sealed))
+    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
+
+
+def take_todo_reply(conn, principal, task_id, cipher):
+    row = conn.execute("""
+        DELETE FROM eureka_secrets.todo_read_replies p USING tasks t, event_inbox e
+        WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+          AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s AND p.task_id=%s
+          AND e.command='model_query' AND e.conversation_kind='private' AND p.expires_at>clock_timestamp()
+          AND ((t.status='SUCCEEDED' AND p.credential_ref IS NOT NULL)
+            OR (t.status='FAILED' AND p.credential_ref IS NULL))
+        RETURNING p.credential_ref, p.ciphertext
+    """, (*principal.scope, task_id)).fetchone()
+    if row is None or (row[0] is not None and not cipher.credential_is_current(conn, principal, row[0])):
+        return None
+    return cipher.open_todo_reply(principal, task_id, row[1])

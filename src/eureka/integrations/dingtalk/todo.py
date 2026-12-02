@@ -1,9 +1,13 @@
-"""Candidate creation and readback for a self-owned DingTalk personal todo."""
+"""Candidate creation, readback, and org-list query for a self-owned DingTalk todo."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import re
 from typing import Literal
 from urllib.parse import quote
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -20,6 +24,14 @@ TOOL = "todo.create"
 PROVIDER = "dingtalk-open-api"
 CREATE_PATH = "/v1.0/todo/users/me/personalTasks"
 MAX_READBACK_ATTEMPTS = 3
+MAX_LIST_PAGES = 3
+PRIORITY_LABELS = {10: "较低", 20: "普通", 30: "紧急", 40: "非常紧急"}
+ALLOWED_PRIORITIES = frozenset(PRIORITY_LABELS)
+ALLOWED_REQUEST_KEYS = frozenset({"subject", "description", "due_time", "priority"})
+TIMESTAMP_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})")
+MIN_DUE_TIME_MS = int(datetime(2000, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+MAX_DUE_TIME_MS = int(datetime(2100, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+BEIJING = ZoneInfo("Asia/Shanghai")
 
 
 @dataclass(frozen=True)
@@ -28,6 +40,24 @@ class TodoReadback:
     ref: str | None = field(default=None, repr=False)
     subject: str | None = field(default=None, repr=False)
     done: bool | None = None
+    description: str | None = field(default=None, repr=False)
+    due_time: int | None = None
+    priority: int | None = None
+
+
+@dataclass(frozen=True)
+class TodoItem:
+    ref: str = field(repr=False)
+    subject: str = field(repr=False)
+    done: bool
+    due_time: int | None = None
+    priority: int | None = None
+
+
+@dataclass(frozen=True)
+class TodoListResult:
+    status: Literal["ok", "no_match", "denied", "partial", "unavailable"]
+    items: tuple[TodoItem, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -38,8 +68,11 @@ class OwnTodoSource:
     grant_is_current: Callable[[], bool] = field(repr=False)
     credential_ref: UUID | None = field(default=None, repr=False)
 
-    def read_back(self, actor: Principal, receipt: str, expected_subject: str) -> TodoReadback:
-        """Use the trusted receipt and confirmed subject, then independently verify their binding."""
+    def read_back(self, actor: Principal, receipt: str, expected_subject: str, *,
+                  expected_description: str | None = None,
+                  expected_due_time: int | None = None,
+                  expected_priority: int | None = None) -> TodoReadback:
+        """Use the trusted receipt and confirmed fields, then independently verify their binding."""
         if actor != self.principal or self.grant_is_current() is not True:
             return TodoReadback("denied")
         if (not all(_identifier(value) for value in (*actor.scope, self.union_id, receipt))
@@ -63,12 +96,111 @@ class OwnTodoSource:
             return TodoReadback("denied")
         if not isinstance(body, dict):
             return TodoReadback("unavailable")
+        participants = body.get("participantIds")
+        participants_ok = participants in ([], [self.union_id])
+        tenant_id = body.get("tenantId")
+        tenant_ok = (
+            (body.get("tenantType") == "user" and tenant_id == self.union_id)
+            or tenant_id in (None, "", actor.tenant)
+        )
         if (body.get("id") != receipt or body.get("subject") != expected_subject
                 or body.get("creatorId") != self.union_id or body.get("executorIds") != [self.union_id]
-                or body.get("participantIds") != [] or body.get("tenantId") not in (None, "", actor.tenant)
+                or not participants_ok or not tenant_ok
                 or type(body.get("done")) is not bool):
             return TodoReadback("mismatch")
-        return TodoReadback("ok", receipt, expected_subject, body["done"])
+        observed_description = None
+        if expected_description is not None:
+            if body.get("description") != expected_description:
+                return TodoReadback("mismatch")
+            observed_description = expected_description
+        observed_due_time = None
+        if expected_due_time is not None:
+            if type(body.get("dueTime")) is not int or body.get("dueTime") != expected_due_time:
+                return TodoReadback("mismatch")
+            observed_due_time = expected_due_time
+        observed_priority = None
+        if expected_priority is not None:
+            if type(body.get("priority")) is not int or body.get("priority") != expected_priority:
+                return TodoReadback("mismatch")
+            observed_priority = expected_priority
+        return TodoReadback(
+            "ok", receipt, expected_subject, body["done"],
+            description=observed_description, due_time=observed_due_time, priority=observed_priority,
+        )
+
+    def list_org_tasks(self, actor: Principal, *, is_done: bool | None = False) -> TodoListResult:
+        """Read bounded organization todo cards visible to this exact delegated principal."""
+        if actor != self.principal or self.grant_is_current() is not True:
+            return TodoListResult("denied")
+        if (is_done not in (None, True, False)
+                or not all(_identifier(value) for value in (*actor.scope, self.union_id))
+                or not isinstance(self.access_token, str) or not self.access_token.strip()):
+            return TodoListResult("unavailable")
+        union_id = quote(self.union_id, safe="")
+        url = f"{ORIGIN}/v1.0/todo/users/{union_id}/org/tasks/query"
+        cursor = None
+        seen_cursors: set[str] = set()
+        seen_ids: set[str] = set()
+        items: list[TodoItem] = []
+        for _ in range(MAX_LIST_PAGES):
+            if self.grant_is_current() is not True:
+                return TodoListResult("denied")
+            payload: dict = {}
+            if is_done is not None:
+                payload["isDone"] = is_done
+            if cursor is not None:
+                payload["nextToken"] = cursor
+            try:
+                response = requests.post(
+                    url, json=payload,
+                    headers={"x-acs-dingtalk-access-token": self.access_token},
+                    timeout=(3, 8), allow_redirects=False,
+                )
+                if response.status_code in (401, 403):
+                    return TodoListResult("denied")
+                if response.status_code != 200:
+                    return TodoListResult("unavailable")
+                body = response.json()
+            except (ValueError, requests.RequestException):
+                return TodoListResult("unavailable")
+            if self.grant_is_current() is not True:
+                return TodoListResult("denied")
+            if not isinstance(body, dict):
+                return TodoListResult("unavailable")
+            cards = body.get("todoCards")
+            if cards is None and isinstance(body.get("requestId"), str):
+                cards = []
+            if not isinstance(cards, list):
+                return TodoListResult("unavailable")
+            for card in cards:
+                item = _parse_todo_card(card)
+                if item is None:
+                    return TodoListResult("unavailable")
+                if item.ref not in seen_ids:
+                    seen_ids.add(item.ref)
+                    items.append(item)
+            next_token = body.get("nextToken")
+            if next_token in (None, ""):
+                return TodoListResult("ok", tuple(items)) if items else TodoListResult("no_match")
+            if not isinstance(next_token, str) or next_token in seen_cursors:
+                return TodoListResult("partial", tuple(items))
+            seen_cursors.add(next_token)
+            cursor = next_token
+        return TodoListResult("partial", tuple(items))
+
+
+def _parse_todo_card(card) -> TodoItem | None:
+    if not isinstance(card, dict):
+        return None
+    ref, subject, done = card.get("taskId"), card.get("subject"), card.get("isDone")
+    if (not _identifier(ref) or not isinstance(subject, str) or not subject.strip()
+            or type(done) is not bool):
+        return None
+    raw_due = card.get("dueTime")
+    due_time = raw_due if type(raw_due) is int and MIN_DUE_TIME_MS <= raw_due <= MAX_DUE_TIME_MS else None
+    raw_priority = card.get("priority")
+    priority = raw_priority if type(raw_priority) is int and raw_priority in ALLOWED_PRIORITIES else None
+    return TodoItem(ref=ref, subject=subject.strip(), done=done, due_time=due_time, priority=priority)
 
 
 def _identifier(value):
@@ -82,13 +214,92 @@ def validate_todo_subject(subject):
         raise ValueError("invalid personal todo subject")
 
 
-def personal_todo_plan(source, subject):
+def _validate_description(value) -> str:
+    if (not isinstance(value, str) or not 1 <= len(value) <= 1000
+            or not value.strip() or not all(ch.isprintable() or ch == "\n" for ch in value)):
+        raise ValueError("invalid personal todo description")
+    return value.strip()
+
+
+def _validate_due_time(value) -> int:
+    if type(value) is int:
+        ms = value
+    elif isinstance(value, str) and TIMESTAMP_TEXT.fullmatch(value.strip()):
+        try:
+            dt = datetime.fromisoformat(value.strip())
+        except ValueError:
+            raise ValueError("invalid personal todo due_time") from None
+        if dt.utcoffset() is None:
+            raise ValueError("invalid personal todo due_time")
+        ms = int(dt.astimezone(timezone.utc).timestamp() * 1000)
+    else:
+        raise ValueError("invalid personal todo due_time")
+    if not MIN_DUE_TIME_MS <= ms <= MAX_DUE_TIME_MS:
+        raise ValueError("invalid personal todo due_time")
+    return ms
+
+
+def _validate_priority(value) -> int:
+    if type(value) is not int or value not in ALLOWED_PRIORITIES:
+        raise ValueError("invalid personal todo priority")
+    return value
+
+
+def parse_todo_request(request: str) -> dict:
+    """Parse either a legacy single-line subject or a structured JSON personal todo request."""
+    if not isinstance(request, str) or not 1 <= len(request.encode()) <= 4096:
+        raise ValueError("invalid personal todo request")
+    if not request.startswith("{"):
+        validate_todo_subject(request)
+        return {"subject": request}
+    try:
+        payload = json.loads(request)
+    except ValueError:
+        raise ValueError("invalid personal todo request") from None
+    if not isinstance(payload, dict) or not set(payload.keys()).issubset(ALLOWED_REQUEST_KEYS):
+        raise ValueError("invalid personal todo request")
+    subject = payload.get("subject")
+    validate_todo_subject(subject)
+    parsed: dict = {"subject": subject}
+    if payload.get("description") is not None:
+        parsed["description"] = _validate_description(payload["description"])
+    if payload.get("due_time") is not None:
+        parsed["due_time"] = _validate_due_time(payload["due_time"])
+    if payload.get("priority") is not None:
+        parsed["priority"] = _validate_priority(payload["priority"])
+    return parsed
+
+
+def serialize_todo_request(payload: dict) -> str:
+    """Validate and serialize a personal todo request (plain subject if no optional fields)."""
+    if not isinstance(payload, dict) or not set(payload.keys()).issubset(ALLOWED_REQUEST_KEYS):
+        raise ValueError("invalid personal todo request")
+    if set(payload.keys()) == {"subject"}:
+        subject = payload["subject"]
+        validate_todo_subject(subject)
+        return subject
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    parse_todo_request(text)
+    return text
+
+
+def format_due_time_beijing(due_time_ms: int) -> str:
+    dt = datetime.fromtimestamp(due_time_ms / 1000, tz=timezone.utc).astimezone(BEIJING)
+    return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def personal_todo_plan(source, subject, *, description=None, due_time=None, priority=None):
     validate_todo_subject(subject)
     if not _identifier(source.union_id):
         raise ValueError("invalid personal todo owner")
-    return WritePlan(TOOL, PROVIDER, source.union_id, {
-        "subject": subject, "executorIds": [source.union_id], "participantIds": [],
-    })
+    args: dict = {"subject": subject, "executorIds": [source.union_id], "participantIds": []}
+    if description is not None:
+        args["description"] = _validate_description(description)
+    if due_time is not None:
+        args["dueTime"] = _validate_due_time(due_time)
+    if priority is not None:
+        args["priority"] = _validate_priority(priority)
+    return WritePlan(TOOL, PROVIDER, source.union_id, args)
 
 
 def _matches_private_task(conn, lease, source):
@@ -103,8 +314,14 @@ def _matches_private_task(conn, lease, source):
 
 def _matches_plan(source, plan):
     try:
-        return plan == personal_todo_plan(source, plan.arguments.get("subject"))
-    except ValueError:
+        args = plan.arguments
+        return plan == personal_todo_plan(
+            source, args.get("subject"),
+            description=args.get("description"),
+            due_time=args.get("dueTime"),
+            priority=args.get("priority"),
+        )
+    except (AttributeError, ValueError):
         return False
 
 
@@ -148,10 +365,23 @@ def verify_personal_todo(conn, lease, source, plan, operation, *, admitted):
             RETURNING operation_id
         """, (operation, MAX_READBACK_ATTEMPTS)).fetchone() is None:
             return False
-    observed = source.read_back(source.principal, receipt, plan.arguments["subject"])
+    observed = source.read_back(
+        source.principal, receipt, plan.arguments["subject"],
+        expected_description=plan.arguments.get("description"),
+        expected_due_time=plan.arguments.get("dueTime"),
+        expected_priority=plan.arguments.get("priority"),
+    )
     if observed.status != "ok":
         return False
-    evidence = WriteReadback(observed.ref, personal_todo_plan(source, observed.subject))
+    evidence = WriteReadback(
+        observed.ref,
+        personal_todo_plan(
+            source, observed.subject,
+            description=observed.description,
+            due_time=observed.due_time,
+            priority=observed.priority,
+        ),
+    )
     with conn.transaction():
         if (not _matches_private_task(conn, lease, source)
                 or not record_write_readback(conn, lease, plan, operation, evidence)):

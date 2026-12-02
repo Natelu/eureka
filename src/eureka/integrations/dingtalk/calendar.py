@@ -95,13 +95,21 @@ def _fetch(url, params, token):
         if response.status_code != 200:
             return None
         body = response.json()
-        if not isinstance(body, dict) or not isinstance(body.get("events"), list):
+        if not isinstance(body, dict):
+            return None
+        if "events" in body:
+            raw_events = body["events"]
+            if not isinstance(raw_events, list):
+                return None
+        elif isinstance(body.get("requestId"), str) and body["requestId"].strip():
+            raw_events = []
+        else:
             return None
         cursor = body.get("nextToken")
         if (cursor not in (None, "") and (not isinstance(cursor, str) or not cursor.strip())
-                or len(body["events"]) > PAGE_SIZE):
+                or len(raw_events) > PAGE_SIZE):
             return None
-        return tuple(_event(item) for item in body["events"]), cursor
+        return tuple(_event(item) for item in raw_events), cursor
     except (requests.RequestException, ValueError, TypeError, KeyError, OverflowError):
         return None
 

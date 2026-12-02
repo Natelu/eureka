@@ -1,14 +1,40 @@
-"""Bounded Chat Completions tool selection for the opt-in read-only pilot."""
+"""Bounded Chat Completions tool selection for the opt-in model pilot."""
+
+from datetime import date, datetime
 import json
 import os
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import requests
 
-from eureka.tools.gateway import CALENDAR_TODAY_TOOL, SELF_PROFILE_TOOL
+from eureka.tools.calendar_tools import (
+    CALENDAR_FUNCTION,
+    CALENDAR_PROPOSE,
+    CALENDAR_PROPOSE_FUNCTION as CALENDAR_PROPOSE_FUNCTION,
+    CALENDAR_PROPOSE_TOOL as CALENDAR_PROPOSE_TOOL,
+    CALENDAR_RANGE,
+    CALENDAR_RANGE_FUNCTION as CALENDAR_RANGE_FUNCTION,
+)
+from eureka.tools.gateway import CALENDAR_TODAY_TOOL
+from eureka.tools.profile_tools import SELF_PROFILE
+from eureka.tools.proposals import ToolProposal as ToolProposal
+from eureka.tools.todo_tools import (
+    TODO_LIST,
+    TODO_LIST_FUNCTION as TODO_LIST_FUNCTION,
+    TODO_PROPOSE,
+    TODO_PROPOSE_FUNCTION as TODO_PROPOSE_FUNCTION,
+    TODO_PROPOSE_TOOL as TODO_PROPOSE_TOOL,
+)
 
-FUNCTION = "check_my_directory_permission"
-CALENDAR_FUNCTION = "list_my_calendar_today"
+
+FUNCTION = SELF_PROFILE.name
+CALENDAR_ZONE = ZoneInfo("Asia/Shanghai")
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_TOOLS_BY_ID = {
+    tool.tool_id: tool
+    for tool in (SELF_PROFILE, CALENDAR_RANGE, CALENDAR_PROPOSE, TODO_LIST, TODO_PROPOSE)
+}
 
 
 class PlanningFailed(Exception):
@@ -34,41 +60,71 @@ class ChatPlanner:
                    os.environ["MODEL_API_KEY"])
 
     def select_tool(self, question, *, calendar_enabled=False):
-        tools = {FUNCTION: ("Verify access to the current employee's own directory data", SELF_PROFILE_TOOL)}
+        proposal = self.plan_tool(question, calendar_enabled=calendar_enabled)
+        return proposal.tool_id if proposal is not None else None
+
+    def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
+                  todo_read_enabled=False, todo_write_enabled=False, today: date | None = None,
+                  now: datetime | None = None) -> ToolProposal | None:
+        current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
+        reference_day = today if type(today) is date else current_dt.date()
+        time_note = (
+            f"Current Beijing date (Asia/Shanghai): {reference_day.isoformat()} ({WEEKDAYS[reference_day.weekday()]})"
+            if type(today) is date
+            else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
+                 f"({WEEKDAYS[reference_day.weekday()]})"
+        )
+        tools = [SELF_PROFILE]
         if calendar_enabled:
-            tools[CALENDAR_FUNCTION] = ("List today's events in the current employee's main calendar",
-                                        CALENDAR_TODAY_TOOL)
+            tools.append(CALENDAR_RANGE)
+        if calendar_write_enabled:
+            tools.append(CALENDAR_PROPOSE)
+        if todo_read_enabled:
+            tools.append(TODO_LIST)
+        if todo_write_enabled:
+            tools.append(TODO_PROPOSE)
+
+        allowed_tools = {tool.name: tool.tool_id for tool in tools}
+        if calendar_enabled:
+            # Accept the legacy today tool without advertising a second read schema.
+            allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
+        write_rule = (
+            "Write-proposal tools only generate a confirmation draft and never execute directly; "
+            "do not call them when inviting/assigning other people or when required time/title is missing. "
+            if (calendar_write_enabled or todo_write_enabled)
+            else "For write actions, do not call any tool. "
+        )
+        system_prompt = (
+            "Select an available tool for the requester's own DingTalk data. "
+            f"{time_note}. "
+            f"{write_rule}"
+            "For requests about another person or other resources, do not call any tool. "
+            "Do not answer with personal information."
+        )
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
                 allow_redirects=False, timeout=(3, 8), json={
                     "model": self._model,
                     "messages": [
-                        {"role": "system", "content":
-                         "Select an available read-only tool for the requester's own DingTalk data. "
-                         "For requests about another person, other resources, or actions, do not call any tool. "
-                         "Do not answer with personal information."},
+                        {"role": "system", "content": system_prompt},
                         {"role": "user", "content": question},
                     ],
-                    "tools": [{"type": "function", "function": {
-                        "name": name, "description": description,
-                        "strict": True, "parameters": {"type": "object", "properties": {},
-                                                        "required": [], "additionalProperties": False},
-                    }} for name, (description, _) in tools.items()],
+                    "tools": [tool.function_schema() for tool in tools],
                     "tool_choice": "auto", "parallel_tool_calls": False,
                     "max_completion_tokens": 256, "store": False,
                 },
             )
             if response.status_code == 200:
-                return parse_tool_choice(response.json(), {name: tool for name, (_, tool) in tools.items()})
+                return parse_tool_proposal(response.json(), allowed_tools)
         except (requests.RequestException, ValueError):
             pass
         raise PlanningFailed("model tool selection unavailable")
 
 
-def parse_tool_choice(body, allowed_tools=None):
+def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
     if allowed_tools is None:
-        allowed_tools = {FUNCTION: SELF_PROFILE_TOOL}
+        allowed_tools = {FUNCTION: SELF_PROFILE.tool_id}
     try:
         choice, = body["choices"]
         message = choice["message"]
@@ -79,8 +135,21 @@ def parse_tool_choice(body, allowed_tools=None):
         if choice["finish_reason"] != "tool_calls" or call["type"] != "function":
             raise ValueError
         function = call["function"]
-        if function["name"] not in allowed_tools or json.loads(function["arguments"]) != {}:
+        name = function["name"]
+        if name not in allowed_tools:
             raise ValueError
-        return allowed_tools[function["name"]]
+        arguments = json.loads(function["arguments"])
+        tool_id = allowed_tools[name]
+        tool = _TOOLS_BY_ID.get(tool_id)
+        if tool is not None and tool.parse_arguments is not None:
+            return tool.parse_arguments(arguments)
+        if arguments != {}:
+            raise ValueError
+        return ToolProposal(tool_id)
     except (AttributeError, KeyError, TypeError, ValueError):
         raise PlanningFailed("invalid model tool proposal") from None
+
+
+def parse_tool_choice(body, allowed_tools=None):
+    proposal = parse_tool_proposal(body, allowed_tools)
+    return proposal.tool_id if proposal is not None else None

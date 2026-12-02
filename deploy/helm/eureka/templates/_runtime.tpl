@@ -23,4 +23,10 @@
       name: {{ $secret | quote }}
       key: {{ $key }}
 {{- end }}
+- name: EUREKA_OAUTH_CALLBACK_PATH
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: EUREKA_OAUTH_CALLBACK_PATH
+      optional: true
 {{- end -}}

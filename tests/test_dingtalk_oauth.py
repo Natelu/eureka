@@ -64,3 +64,60 @@ def test_exchange_distinguishes_provider_failure_and_denial(status, expected):
     with patch("requests.post", return_value=Mock(status_code=status, json=lambda: [])):
         with pytest.raises(expected):
             redeem_code(ACTOR, "app", "fixture", "code")
+
+
+@pytest.mark.parametrize("read_actor,write_actor,todo_actor,expected_scope", [
+    (None, None, None, "openid corpid Contact.User.Read"),
+    ("employee", None, None, "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read"),
+    ("other", "other", "other", "openid corpid Contact.User.Read"),
+    (None, "employee", None, "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read Calendar.Event.Write"),
+    ("employee", "employee", None, "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read Calendar.Event.Write"),
+    ("employee", "employee", "employee", "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read Calendar.Event.Write Todo.PersonalTodo.Write"),
+    (None, None, "employee", "openid corpid Contact.User.Read Todo.PersonalTodo.Write"),
+])
+def test_invitation_scopes_bind_calendar_write_to_pilot_actor(read_actor, write_actor, todo_actor, expected_scope):
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+    from uuid import uuid4
+
+    from eureka.integrations.dingtalk.oauth import send_invitation
+
+    cipher = Mock()
+    cipher.read_pending_state.return_value = "synthetic-state"
+    settings = SimpleNamespace(cipher=cipher, client_id="app", redirect_uri="https://test.invalid/callbacks/dingtalk/oauth")
+    sender = Mock()
+    sender.send_authorization.return_value = ("ACCEPTED", "receipt")
+
+    send_invitation(
+        object(), ACTOR, uuid4(), settings=settings, sender=sender, profile_enabled=True,
+        calendar_read_actor=read_actor, calendar_write_actor=write_actor, todo_write_actor=todo_actor,
+    )
+    recipient, url = sender.send_authorization.call_args.args
+    assert recipient == "employee"
+    assert parse_qs(urlsplit(url).query)["scope"] == [expected_scope]
+
+
+def test_oauth_settings_allow_explicit_prefixed_callback_path():
+    from base64 import b64encode
+
+    from eureka.apps.oauth_callback import OAuthSettings, oauth_router
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+
+    binding = StreamBinding("T", "I", "bot")
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    settings = OAuthSettings(
+        binding, "https://test.invalid/alpha/callbacks/dingtalk/oauth",
+        "app", "fixture", "postgresql://example.invalid/db", cipher,
+        callback_path="/alpha/callbacks/dingtalk/oauth",
+    )
+    routes = {route.path for route in oauth_router(settings).routes}
+    assert routes == {"/alpha/callbacks/dingtalk/oauth"}
+
+    with pytest.raises(ValueError):
+        OAuthSettings(binding, "https://test.invalid/alpha/callbacks/dingtalk/oauth",
+                      "app", "fixture", "postgresql://example.invalid/db", cipher)
+    for bad_path in ("/alpha/beta/callbacks/dingtalk/oauth", "/../callbacks/dingtalk/oauth", "/ALPHA/callbacks/dingtalk/oauth", "/other"):
+        with pytest.raises(ValueError):
+            OAuthSettings(binding, f"https://test.invalid{bad_path}",
+                          "app", "fixture", "postgresql://example.invalid/db", cipher, callback_path=bad_path)

@@ -471,3 +471,17 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 2026-12-01 E-002 部署预演（IN_PROGRESS）：Makefile、scripts/deploy.sh、README.md、tests/test_helm_image_placement.py 已调整。复用 release values，预演和执行共用 Helm 参数，预演失败时停止。make lint 通过，uv run --locked --group integration pytest -q 实测 291 项通过。make deploy IMAGE_TAG=20261201-b214 在 eureka-dev 服务端预演显示 API、Bot、Worker 均使用推送摘要，三者策略均为 Never。节点镜像可用性和实际 rollout 未验证；本次未执行升级或回滚，变更未提交。
 
 2026-12-01 E-002 补充：push 日志确认 20261201-b214 对应部署摘要 80d16183b3a8。scripts/deploy.sh 使用 deploy/helm/registry-pull.yaml 清除旧 release 的预加载节点，显式环境 values 或 PRELOADED_IMAGE_NODE 仍可覆盖。API、runtime、migration 模板显式指定仓库模式 IfNotPresent。make deploy IMAGE_TAG=20261201-b214 服务端预演确认三个 Deployment 的摘要和策略，make lint 通过，集成依赖组全量测试 291 项通过。未执行 rollout，节点拉取及就绪待验；未提交。
+
+### 2026-12-01 E-010/E-011 独立测试组织日历读写本地实测
+
+- IN_PROGRESS。在独立自建测试组织（`EurekaLocal`，本地 HTTPS 回调 + 本地 PostgreSQL）完成单员工日历读写联调。
+- 实测发现钉钉 `eventsview` 在查询窗口无日程时返回 HTTP 200 `{"requestId": "..."}` 且省略 `events` 字段；更新 `src/eureka/integrations/dingtalk/calendar.py` 兼容该空结果契约并保持缺失 `requestId` 或非法 `events` 类型仍判为 `unavailable`。
+- 更新 `src/eureka/integrations/dingtalk/oauth.py` 与 `src/eureka/apps/worker.py`，仅在单员工日程写入试点开启时向该试点员工的 `/authorize` 邀请附带 `Calendar.Calendar.Read`、`Calendar.Event.Read`、`Calendar.Event.Write`。
+- 实测结果（脱敏）：开通三项日历个人（SNS）权限并在私聊重新 `/authorize` 后，只读探测脚本 `scripts/probe-calendar-read.py` 首次返回 `no_match`（退出码 0）；随后通过私聊 `/propose-calendar` → 一次性 `/confirm-calendar` 创建一条单人无邀请测试日程，收到「日程已创建，并通过钉钉日历回查确认」回复；再次运行只读探测脚本返回 `ok`（退出码 0）。
+- 未验证项：A/B 双员工跨账号日历隔离、多人会议邀请、远端 K8s 集群发布及故障注入仍待验收，E-010/E-011 保持 IN_PROGRESS。
+
+### 2026-12-02 E-006/E-010/E-011/E-012 模型工具模块拆分
+
+- IN_PROGRESS。将通讯录、日历和待办的模型工具定义与参数解析移到 src/eureka/tools 下的 profile_tools.py、calendar_tools.py 和 todo_tools.py，共享定义与 ToolProposal 放在 proposals.py。ChatPlanner 负责工具选择请求和返回校验，沿用现有 Gateway、任务和确认链路。
+- 模拟模型响应比对重构前后 16 种工具开关组合、272 个场景，模型请求和提议结果一致。运行 python -m pytest -q tests/test_dingtalk_calendar.py tests/test_dingtalk_todo.py tests/test_robot_replies.py，48 项通过。使用独立临时目录运行 python -m pytest -q --tb=short --basetemp <独立目录>，301 项通过、16 项跳过，3 项健康探针受 Windows pass_fds 限制，1 项备份测试因查找 pg_dump 文件名失败。用拆分前的 Planner 复现这 4 项。
+- 本轮为本地重构，真实钉钉联调及集群发布未执行。应用可回退至上一镜像，无数据库迁移。提交用 git log -1 -- src/eureka/agent/planner.py 定位。

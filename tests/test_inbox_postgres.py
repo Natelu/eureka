@@ -838,6 +838,7 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("revoked_before_dispatch", 0, "CredentialRevoked"),
     ("revoked_during_dispatch", 0, "CredentialRevoked"),
     ("calendar", 0, None),
+    ("calendar_range", 0, None),
     ("calendar_revoked_before_delivery", 0, None),
     ("timeout", 0, "Transient"),
 ])
@@ -875,7 +876,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     flags = dict(authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault)
     assert accept_callback(conn, binding, BOT_TOPIC,
                            dict(message, conversationType="2", isInAtList=True), **flags) is None
-    if outcome in {"no_tool", "calendar", "calendar_revoked_before_delivery"}:
+    if outcome in {"no_tool", "calendar", "calendar_range", "calendar_revoked_before_delivery"}:
         message["text"] = {"content": question}
     task = accept_callback(conn, binding, BOT_TOPIC, message, **flags)
     assert accept_callback(conn, binding, BOT_TOPIC, message, **flags) == task
@@ -894,7 +895,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         revoke(conn, principal)
 
     call = {"type": "function", "function": {"name": FUNCTION, "arguments": "{}"}}
-    if outcome.startswith("calendar"):
+    if outcome == "calendar_range":
+        call["function"]["name"] = "list_my_calendar_events"
+        call["function"]["arguments"] = '{"start_date":"2026-12-02","end_date":"2026-12-04"}'
+    elif outcome.startswith("calendar"):
         call["function"]["name"] = "list_my_calendar_today"
     if outcome == "identity_injection":
         call["function"]["arguments"] = '{"actor":"B","url":"https://fixture.invalid/"}'
@@ -918,16 +922,29 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     monkeypatch.setattr("requests.get", office_http)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-model-token")
     if outcome.startswith("calendar"):
+        from datetime import date as cal_date
         from types import SimpleNamespace
-        from eureka.integrations.dingtalk.calendar import CalendarResult
+        from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
         from eureka.tasks.delivery import deliver_one
 
-        read = Mock(return_value=CalendarResult("no_match"))
-        monkeypatch.setattr("eureka.tasks.profile_check.read_today_calendar", read)
+        if outcome == "calendar_range":
+            event = CalendarEvent(
+                "evt-1",
+                datetime(2026, 12, 2, 2, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 2, 2, 30, tzinfo=timezone.utc),
+                "项目周会",
+            )
+            read = Mock(return_value=CalendarResult("ok", (event,)))
+            monkeypatch.setattr("eureka.tasks.profile_check.read_calendar_range", read)
+        else:
+            read = Mock(return_value=CalendarResult("no_match"))
+            monkeypatch.setattr("eureka.tasks.profile_check.read_today_calendar", read)
         oauth = SimpleNamespace(cipher=vault)
         assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
                                    oauth=oauth, calendar_actor="A") == task
         read.assert_called_once()
+        if outcome == "calendar_range":
+            assert read.call_args.args[3:5] == (cal_date(2026, 12, 2), cal_date(2026, 12, 4))
         sender = Mock()
         sender.send_calendar_read_result.return_value = ("ACCEPTED", "fixture-receipt")
         if outcome == "calendar_revoked_before_delivery":
@@ -935,6 +952,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
         if outcome == "calendar_revoked_before_delivery":
             sender.send_calendar_read_result.assert_not_called()
+        elif outcome == "calendar_range":
+            sender.send_calendar_read_result.assert_called_once_with(
+                "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间）。\n• 12-02 10:00 项目周会",
+            )
         else:
             sender.send_calendar_read_result.assert_called_once_with("A", "今天主日历没有日程（北京时间）。")
         assert not deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
@@ -956,7 +977,374 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         assert office_http.call_args.kwargs["headers"] == {"x-acs-dingtalk-access-token": "fixture-dingtalk-token"}
     assert conn.execute("SELECT result_code FROM self_profile_checks WHERE task_id=%s", (task,)).fetchone() == (code,)
     assert conn.execute("SELECT destination_ref FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == ("A",)
+    if outcome == "no_tool":
+        assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == ("help_v1",)
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("scenario", [
+    "calendar_confirmed",
+    "calendar_all_day_extras",
+    "calendar_extras_readback_mismatch",
+    "todo_preview",
+    "revoked_during_model",
+])
+def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledgers(conn, monkeypatch, scenario):
+    import json
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from eureka.agent.planner import CALENDAR_PROPOSE_FUNCTION, TODO_PROPOSE_FUNCTION, ChatPlanner
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.integrations.dingtalk.todo import OwnTodoSource
+    from eureka.tasks.calendar_jobs import process_calendar_write
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.profile_check import process_model_query
+    from eureka.tasks.todo_jobs import process_todo_write
+
+    vault = CredentialCipher(b64encode(bytes(32)).decode())
+    prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
+    cal_vault = CredentialCipher(b64encode(b"c" * 32).decode())
+    todo_vault = CredentialCipher(b64encode(b"t" * 32).decode())
+    principal = Principal("T", "I", "A")
+    auth_task = receive(conn, replace(EVENT, event_key="grant-nl-write"))
+    redirect = "https://test.invalid/callbacks/dingtalk/oauth"
+    nonce = begin_authorization(conn, principal, auth_task, redirect)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=5),
+                           sealed_token=vault.seal(principal, ref, "fixture-dingtalk-token"))
+
+    binding = StreamBinding("T", "I", "bot")
+    if scenario == "todo_preview":
+        text = "帮我建个待办：提交周报"
+        fn, args = TODO_PROPOSE_FUNCTION, {"subject": "提交周报"}
+    elif scenario in ("calendar_all_day_extras", "calendar_extras_readback_mismatch"):
+        text = "后天全天建个日程出差北京，地点首都机场，提前30分钟提醒，拉视频会议，备注带电脑"
+        fn, args = CALENDAR_PROPOSE_FUNCTION, {
+            "summary": "出差北京",
+            "is_all_day": True,
+            "start_date": "2026-12-03",
+            "end_date": "2026-12-03",
+            "location": "首都机场",
+            "description": "带电脑",
+            "reminder_minutes": 30,
+            "online_meeting": True,
+        }
+    else:
+        text = "明天上午10点到10点半建个评审会"
+        fn, args = CALENDAR_PROPOSE_FUNCTION, {
+            "start_at": "2026-12-02T10:00:00+08:00",
+            "end_at": "2026-12-02T10:30:00+08:00",
+            "summary": "评审会",
+        }
+    msg = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+               senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId=f"nl-{scenario}",
+               conversationId="private", msgtype="text", text={"content": text})
+    parent_task = accept_callback(
+        conn, binding, BOT_TOPIC, msg,
+        authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+    )
+
+    reply_json = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+        {"type": "function", "function": {"name": fn, "arguments": json.dumps(args)}},
+    ]}}]}
+
+    def fake_model(*_a, **_kw):
+        if scenario == "revoked_during_model":
+            revoke(conn, principal)
+        return Mock(status_code=200, json=lambda: reply_json)
+
+    monkeypatch.setattr("requests.post", Mock(side_effect=fake_model))
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    oauth = SimpleNamespace(cipher=vault)
+    cal_pilot = WritePilot("A", cal_vault)
+    todo_pilot = WritePilot("A", todo_vault)
+
+    assert process_model_query(
+        conn, "T", "I", vault, planner, prompt_vault,
+        oauth=oauth, calendar_actor="A", calendar_pilot=cal_pilot, todo_pilot=todo_pilot,
+    ) == parent_task
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
+
+    if scenario == "revoked_during_model":
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (parent_task,)).fetchone() == ("profile_denied_v1",)
+        return
+
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (parent_task,)).fetchone() == ("SUCCEEDED",)
+
+    sender = Mock()
+    sender.send_calendar_confirmation.return_value = ("ACCEPTED", "cal-confirm-receipt")
+    sender.send_todo_confirmation.return_value = ("ACCEPTED", "todo-confirm-receipt")
+    sender.send_calendar_verified.return_value = ("ACCEPTED", "cal-verified-receipt")
+
+    if scenario == "todo_preview":
+        todo_source = OwnTodoSource(principal, "union-a", "fixture-dingtalk-token", lambda: True, ref)
+        child_task = process_todo_write(
+            conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A",
+        )
+        assert child_task is not None and child_task != parent_task
+        assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_vault, todo_pilot_actor="A")
+        recipient, preview = sender.send_todo_confirmation.call_args.args
+        assert recipient == "A" and "提交周报" in preview and "/confirm-todo " in preview
+        return
+
+    cal_source = OwnCalendarSource(principal, "union-a", "primary-cal", "fixture-dingtalk-token", lambda: True, ref)
+    child_task = process_calendar_write(conn, "T", "I", cal_vault, lambda _p, _pl: cal_source, pilot_actor="A")
+    assert child_task is not None and child_task != parent_task
+    assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A")
+    recipient, preview = sender.send_calendar_confirmation.call_args.args
+    assert recipient == "A"
+    if scenario == "calendar_confirmed":
+        assert "评审会" in preview
+        for absent_label in ("地点：", "描述：", "提醒：", "视频会议："):
+            assert absent_label not in preview
+    else:
+        for expected in (
+            "出差北京",
+            "时间：全天（2026-12-03）",
+            "地点：首都机场",
+            "描述：带电脑",
+            "提醒：提前 30 分钟（钉钉提醒）",
+            "视频会议：钉钉视频会议",
+        ):
+            assert expected in preview
+    confirm_line = [line for line in preview.splitlines() if line.startswith("/confirm-calendar ")][0]
+
+    # Confirm via normal private Stream ingress -> submit once -> readback verify -> deliver final reply.
+    confirm_msg = dict(msg, msgId=f"nl-confirm-{scenario}", text={"content": confirm_line})
+    assert accept_callback(
+        conn, binding, BOT_TOPIC, confirm_msg,
+        authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+        calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A",
+    ) == child_task
+
+    if scenario == "calendar_confirmed":
+        # DingTalk attaches a default 15m reminder when omitted; readback MUST still pass when unrequested.
+        created_payload = {
+            "id": "evt-nl-1",
+            "summary": "评审会",
+            "isAllDay": False,
+            "start": {"dateTime": "2026-12-02T10:00:00+08:00", "timeZone": "Asia/Shanghai"},
+            "end": {"dateTime": "2026-12-02T10:30:00+08:00", "timeZone": "Asia/Shanghai"},
+            "reminders": [{"method": "dingtalk", "minutes": 15}],
+            "attendees": [],
+        }
+    elif scenario == "calendar_all_day_extras":
+        created_payload = {
+            "id": "evt-nl-2",
+            "summary": "出差北京",
+            "isAllDay": True,
+            "start": {"date": "2026-12-03"},
+            "end": {"date": "2026-12-04"},
+            "location": {"displayName": "首都机场"},
+            "description": "带电脑",
+            "reminders": [{"method": "dingtalk", "minutes": 30}],
+            "onlineMeetingInfo": {"type": "dingtalk", "conferenceId": "conf-1"},
+            "attendees": [],
+        }
+    else:
+        # Provider silently dropped requested location and reminder; readback MUST NOT claim verified.
+        created_payload = {
+            "id": "evt-nl-3",
+            "summary": "出差北京",
+            "isAllDay": True,
+            "start": {"date": "2026-12-03"},
+            "end": {"date": "2026-12-04"},
+            "description": "带电脑",
+            "reminders": [{"method": "dingtalk", "minutes": 15}],
+            "onlineMeetingInfo": {"type": "dingtalk"},
+            "attendees": [],
+        }
+    event_id = created_payload["id"]
+    post_http = Mock(return_value=Mock(status_code=200, json=lambda: {"id": event_id}))
+    get_http = Mock(return_value=Mock(status_code=200, json=lambda: created_payload))
+    monkeypatch.setattr("requests.post", post_http)
+    monkeypatch.setattr("requests.get", get_http)
+
+    assert process_calendar_write(conn, "T", "I", cal_vault, lambda _p, _pl: cal_source, pilot_actor="A") == child_task
+    post_http.assert_called_once()
+    sent_body = post_http.call_args.kwargs["json"]
+    if scenario == "calendar_confirmed":
+        for absent_key in ("description", "location", "reminders", "onlineMeetingInfo"):
+            assert absent_key not in sent_body
+    else:
+        assert sent_body == {
+            "summary": "出差北京",
+            "isAllDay": True,
+            "start": {"date": "2026-12-03"},
+            "end": {"date": "2026-12-04"},
+            "location": {"displayName": "首都机场"},
+            "description": "带电脑",
+            "reminders": [{"method": "dingtalk", "minutes": 30}],
+            "onlineMeetingInfo": {"type": "dingtalk"},
+        }
+    get_http.assert_called_once()
+    if scenario == "calendar_extras_readback_mismatch":
+        assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (child_task,)).fetchone() == ("VERIFYING",)
+        sender.send_calendar_verified.assert_not_called()
+        return
+    assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A")
+    sender.send_calendar_verified.assert_called_once_with("A")
+
+
+@pytest.mark.parametrize("scenario", ["todo_rich_confirmed", "todo_rich_mismatch", "todo_list_ok", "todo_list_empty"])
+def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch, scenario):
+    import json
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from eureka.agent.planner import TODO_LIST_FUNCTION, TODO_PROPOSE_FUNCTION, ChatPlanner
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.integrations.dingtalk.todo import OwnTodoSource
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.profile_check import process_model_query
+    from eureka.tasks.todo_jobs import process_todo_write
+
+    vault = CredentialCipher(b64encode(bytes(32)).decode())
+    prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
+    todo_vault = CredentialCipher(b64encode(b"t" * 32).decode())
+    principal = Principal("T", "I", "A")
+    auth_task = receive(conn, replace(EVENT, event_key="grant-nl-todo"))
+    redirect = "https://test.invalid/callbacks/dingtalk/oauth"
+    nonce = begin_authorization(conn, principal, auth_task, redirect)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=5),
+                           sealed_token=vault.seal(principal, ref, "fixture-dingtalk-token"))
+
+    binding = StreamBinding("T", "I", "bot")
+    oauth = SimpleNamespace(
+        binding=SimpleNamespace(tenant_id="T", installation_id="I"),
+        cipher=vault, client_id="app", client_secret="secret",
+    )
+    todo_pilot = WritePilot("A", todo_vault)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+
+    if scenario.startswith("todo_list_"):
+        text = "我有什么未完成的待办？"
+        msg = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                   senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId=f"nl-{scenario}",
+                   conversationId="private", msgtype="text", text={"content": text})
+        task_id = accept_callback(
+            conn, binding, BOT_TOPIC, msg,
+            authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+        )
+        model_reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"type": "function", "function": {"name": TODO_LIST_FUNCTION, "arguments": json.dumps({"status": "undone"})}},
+        ]}}]}
+        cards = ([{"taskId": "org-t1", "subject": "审批报销单", "isDone": False, "dueTime": 1796288400000, "priority": 30}]
+                 if scenario == "todo_list_ok" else [])
+        monkeypatch.setattr("eureka.tools.gateway.resolve_employee_union_id", Mock(return_value="union-a"))
+        post = Mock(side_effect=[
+            Mock(status_code=200, json=lambda: model_reply),
+            Mock(status_code=200, json=lambda: {"todoCards": cards, "totalCount": len(cards)}),
+        ])
+        monkeypatch.setattr("requests.post", post)
+        assert process_model_query(
+            conn, "T", "I", vault, planner, prompt_vault, oauth=oauth, todo_pilot=todo_pilot,
+        ) == task_id
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task_id,)).fetchone() == ("SUCCEEDED",)
+
+        sender = Mock()
+        sender.send_todo_read_result.return_value = ("ACCEPTED", "todo-read-receipt")
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_pilot_actor="A")
+        recipient, reply_text = sender.send_todo_read_result.call_args.args
+        assert recipient == "A"
+        assert "不含客户端手建的纯个人待办" in reply_text
+        if scenario == "todo_list_ok":
+            assert "审批报销单" in reply_text and "紧急" in reply_text
+        else:
+            assert "未查到你的未完成企业待办" in reply_text
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_read_replies").fetchone() == (0,)
+        return
+
+    # Rich personal todo create with optional fields + real DingTalk readback shape.
+    text = "帮我建个紧急待办：提交周报，明天下午5点前截止，备注补充测试数据"
+    msg = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+               senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId=f"nl-{scenario}",
+               conversationId="private", msgtype="text", text={"content": text})
+    parent_task = accept_callback(
+        conn, binding, BOT_TOPIC, msg,
+        authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+    )
+    due_iso = "2026-12-03T17:00:00+08:00"
+    due_ms = int(datetime.fromisoformat(due_iso).astimezone(timezone.utc).timestamp() * 1000)
+    model_reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function",
+        "function": {
+            "name": TODO_PROPOSE_FUNCTION,
+            "arguments": json.dumps({
+                "subject": "提交周报", "description": "补充测试数据", "due_time": due_iso, "priority": 30,
+            }),
+        },
+    }]}}]}
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: model_reply)))
+    assert process_model_query(
+        conn, "T", "I", vault, planner, prompt_vault, oauth=oauth, todo_pilot=todo_pilot,
+    ) == parent_task
+
+    todo_source = OwnTodoSource(principal, "union-a", "fixture-dingtalk-token", lambda: True, ref)
+    child_task = process_todo_write(conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A")
+    assert child_task is not None and child_task != parent_task
+
+    sender = Mock()
+    sender.send_todo_confirmation.return_value = ("ACCEPTED", "todo-confirm-receipt")
+    sender.send_todo_verified.return_value = ("ACCEPTED", "todo-verified-receipt")
+    assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_vault, todo_pilot_actor="A")
+    recipient, preview = sender.send_todo_confirmation.call_args.args
+    assert recipient == "A"
+    for expected in ("提交周报", "截止时间：2026-12-03 17:00（北京时间）", "优先级：紧急", "描述：补充测试数据"):
+        assert expected in preview
+    confirm_line = [line for line in preview.splitlines() if line.startswith("/confirm-todo ")][0]
+
+    confirm_msg = dict(msg, msgId=f"nl-confirm-{scenario}", text={"content": confirm_line})
+    assert accept_callback(
+        conn, binding, BOT_TOPIC, confirm_msg,
+        authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+        todo_confirmation_cipher=todo_vault, todo_pilot_actor="A",
+    ) == child_task
+
+    # Match real DingTalk response shape (participantIds=[union_id], tenantType="user", tenantId=union_id).
+    readback_body = {
+        "id": "todo-nl-1", "subject": "提交周报", "creatorId": "union-a",
+        "executorIds": ["union-a"], "participantIds": ["union-a"],
+        "tenantType": "user", "tenantId": "union-a", "done": False,
+        "description": "补充测试数据", "dueTime": due_ms,
+        "priority": 30 if scenario == "todo_rich_confirmed" else 20,
+    }
+    post_http = Mock(return_value=Mock(status_code=200, json=lambda: {"taskId": "todo-nl-1"}))
+    get_http = Mock(return_value=Mock(status_code=200, json=lambda: readback_body))
+    monkeypatch.setattr("requests.post", post_http)
+    monkeypatch.setattr("requests.get", get_http)
+
+    assert process_todo_write(conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A") == child_task
+    assert post_http.call_args.kwargs["json"] == {
+        "subject": "提交周报", "executorIds": ["union-a"], "participantIds": [],
+        "description": "补充测试数据", "dueTime": due_ms, "priority": 30,
+    }
+    get_http.assert_called_once()
+    if scenario == "todo_rich_mismatch":
+        assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (child_task,)).fetchone() == ("VERIFYING",)
+        sender.send_todo_verified.assert_not_called()
+        return
+    assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_vault, todo_pilot_actor="A")
+    sender.send_todo_verified.assert_called_once_with("A")
 
 
 def _stage_write(conn, plan=None, *, command="help", prepare=None):

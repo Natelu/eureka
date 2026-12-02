@@ -81,6 +81,9 @@ class RobotReplies:
     def send_calendar_read_result(self, employee, message):
         return self._send_text("private", employee, message)
 
+    def send_todo_read_result(self, employee, message):
+        return self._send_text("private", employee, message)
+
     def send_document_reply(self, employee, message):
         return self._send_text("private", employee, message)
 
