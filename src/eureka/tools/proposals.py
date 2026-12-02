@@ -1,0 +1,36 @@
+"""Model-facing tool definitions and validated proposals."""
+
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import date
+
+
+@dataclass(frozen=True)
+class ToolProposal:
+    tool_id: str
+    start_date: date | None = None
+    end_date: date | None = None
+    calendar_request: str | None = None
+    todo_subject: str | None = None
+    todo_is_done: bool | None = None
+
+
+@dataclass(frozen=True)
+class ModelTool:
+    name: str
+    tool_id: str
+    description: str
+    parameters: dict
+    parse_arguments: Callable[[object], ToolProposal] | None = None
+    strict: bool = True
+
+    def function_schema(self) -> dict:
+        function = {
+            "name": self.name,
+            "description": self.description,
+            "parameters": deepcopy(self.parameters),
+        }
+        if self.strict:
+            function["strict"] = True
+        return {"type": "function", "function": function}
