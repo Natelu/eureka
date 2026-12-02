@@ -2,6 +2,7 @@
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
@@ -17,10 +18,10 @@ OUTCOMES = {
 }
 
 
-def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enabled=False,
+def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
-                todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None, oauth=None,
-                calendar_read_actor=None):
+                todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
+                document_pilot=None, oauth=None, calendar_read_actor=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -82,7 +83,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
             if message is not None:
                 status, receipt = sender.send_calendar_read_result(destination, message)
         elif (active and kind == "private" and template == TODO_READ_REPLY
-              and oauth is not None and destination == todo_pilot_actor):
+              and oauth is not None and destination in {todo_pilot_actor, todo_mcp_actor}):
             try:
                 message = take_todo_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
             except PermissionError:
@@ -147,6 +148,11 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
                 status, receipt = invite(conn, Principal(tenant, installation, destination), row[0])
             except PermissionError:
                 # Consumed, expired, revoked or undecryptable state cannot be sent.
+                pass
+        elif active and kind == "private" and template == TEMPLATE_AUTHORIZE_TODO_MCP and todo_mcp_invite is not None:
+            try:
+                status, receipt = todo_mcp_invite(conn, Principal(tenant, installation, destination), row[0])
+            except PermissionError:
                 pass
         conn.execute("""
             UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s

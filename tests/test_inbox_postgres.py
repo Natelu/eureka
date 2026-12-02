@@ -1347,6 +1347,160 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch
     sender.send_todo_verified.assert_called_once_with("A")
 
 
+def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatch):
+    import json
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from urllib.parse import parse_qs, urlsplit
+    from uuid import uuid4
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from eureka.agent.planner import TODO_LIST_FUNCTION, ChatPlanner
+    from eureka.apps.mcp_oauth_callback import todo_mcp_oauth_router
+    from eureka.identity.authorization import (
+        Principal, begin_authorization, complete_authorization, revoke,
+    )
+    from eureka.identity.mcp_authorization import (
+        PROVIDER_TODO_MCP, issue_next_mcp_authorization,
+    )
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings, send_todo_mcp_invitation
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.profile_check import process_model_query
+
+    vault = CredentialCipher(b64encode(bytes(32)).decode())
+    prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
+    mcp_vault = CredentialCipher(b64encode(b"m" * 32).decode())
+    principal = Principal("T", "I", "A")
+    binding = StreamBinding("T", "I", "bot")
+
+    # Baseline DingTalk OAuth grant for A.
+    auth_task = receive(conn, replace(EVENT, event_key="grant-mcp-base"))
+    dt_redirect = "https://test.invalid/callbacks/dingtalk/oauth"
+    nonce = begin_authorization(conn, principal, auth_task, dt_redirect)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, dt_redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=30),
+                           sealed_token=vault.seal(principal, ref, "fixture-dingtalk-token"))
+
+    mcp_settings = TodoMcpSettings(
+        binding=binding, actor="A", client_id="mcp-cid", client_secret="mcp-csec",
+        redirect_uri="https://test.invalid/alpha/callbacks/mcp-todo/oauth",
+        dsn=database, cipher=mcp_vault, callback_path="/alpha/callbacks/mcp-todo/oauth",
+    )
+    oauth = SimpleNamespace(binding=binding, cipher=vault, client_id="app", client_secret="secret")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+
+    # 1. Non-admitted actor B and group chat cannot initiate /authorize-todo.
+    for bad_msg in (
+        dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+             senderId="s-b", chatbotUserId="robot", senderStaffId="B", msgId="mcp-b",
+             conversationId="priv-b", msgtype="text", text={"content": "/authorize-todo"}),
+        dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="2",
+             isInAtList=True, senderId="s-a", chatbotUserId="robot", senderStaffId="A", msgId="mcp-grp",
+             conversationId="grp-1", msgtype="text", text={"content": "/authorize-todo"}),
+    ):
+        assert accept_callback(conn, binding, BOT_TOPIC, bad_msg,
+                               authorization_enabled=True, todo_mcp_actor="A") is None
+
+    # 2. Before /authorize-todo, asking for todos prompts the user cleanly to authorize Todo MCP.
+    ask_before = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                      senderId="s-a", chatbotUserId="robot", senderStaffId="A", msgId="mcp-ask-before",
+                      conversationId="private", msgtype="text", text={"content": "我有什么待办？"})
+    t_before = accept_callback(conn, binding, BOT_TOPIC, ask_before,
+                               authorization_enabled=True, profile_enabled=True,
+                               model_cipher=prompt_vault, todo_mcp_actor="A")
+    model_reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+        {"type": "function", "function": {"name": TODO_LIST_FUNCTION, "arguments": json.dumps({"status": "undone"})}},
+    ]}}]}
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: model_reply)))
+    assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
+                               oauth=oauth, todo_mcp=mcp_settings) == t_before
+    sender = Mock()
+    sender.send_todo_read_result.return_value = ("ACCEPTED", "r-before")
+    sender.send_todo_mcp_authorization.return_value = ("ACCEPTED", "r-invite")
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_mcp_actor="A")
+    assert "/authorize-todo" in sender.send_todo_read_result.call_args.args[1]
+
+    # 3. /authorize-todo issues PKCE S256 invite and FastAPI callback completes once (replay rejected).
+    auth_cmd = dict(ask_before, msgId="mcp-auth-1", text={"content": "/authorize-todo"})
+    mcp_task = accept_callback(conn, binding, BOT_TOPIC, auth_cmd,
+                               authorization_enabled=True, todo_mcp_actor="A")
+    assert issue_next_mcp_authorization(
+        conn, "T", "I", provider=PROVIDER_TODO_MCP,
+        redirect_uri=mcp_settings.redirect_uri, cipher=mcp_vault,
+    ) == mcp_task
+    assert deliver_one(
+        conn, "T", "I", sender,
+        todo_mcp_invite=lambda c, p, tid: send_todo_mcp_invitation(c, p, tid, settings=mcp_settings, sender=sender),
+    )
+    invite_url = sender.send_todo_mcp_authorization.call_args.args[1]
+    qs = parse_qs(urlsplit(invite_url).query)
+    assert qs["code_challenge_method"] == ["S256"] and qs["resource"] == [mcp_settings.resource]
+    state = qs["state"][0]
+
+    tok_ok = Mock(status_code=200, json=lambda: {
+        "access_token": "mcp-acc-1", "refresh_token": "mcp-ref-1", "expires_in": 6900, "token_type": "Bearer",
+    })
+    init_ok = Mock(status_code=200, headers={"content-type": "application/json", "mcp-session-id": "s1"},
+                   text="{}", json=lambda: {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "todo"}}})
+    notif_ok = Mock(status_code=202, headers={}, text="")
+    monkeypatch.setattr("requests.post", Mock(side_effect=[tok_ok, init_ok, notif_ok]))
+
+    app = FastAPI()
+    app.include_router(todo_mcp_oauth_router(mcp_settings))
+    client = TestClient(app)
+    cb = client.get("/alpha/callbacks/mcp-todo/oauth", params={"code": "code-1", "state": state})
+    assert cb.status_code == 200 and "待办授权已完成" in cb.text
+    # Replay must be rejected (400).
+    assert client.get("/alpha/callbacks/mcp-todo/oauth", params={"code": "code-1", "state": state}).status_code == 400
+
+    # 4. Query personal todos via MCP (with token near expiry -> exercises refresh_token rotation!).
+    with conn.transaction():
+        conn.execute(
+            "UPDATE public.mcp_grants SET expires_at=clock_timestamp()+interval '1 minute' "
+            "WHERE tenant_id='T' AND installation_id='I' AND actor_ref='A' AND provider='todo_mcp'"
+        )
+    ask_ok = dict(ask_before, msgId="mcp-ask-ok", text={"content": "我有什么未完成的待办？"})
+    t_ok = accept_callback(conn, binding, BOT_TOPIC, ask_ok,
+                           authorization_enabled=True, profile_enabled=True,
+                           model_cipher=prompt_vault, todo_mcp_actor="A")
+    ref_ok = Mock(status_code=200, json=lambda: {
+        "access_token": "mcp-acc-2", "refresh_token": "mcp-ref-2", "expires_in": 6900, "token_type": "Bearer",
+    })
+    cards_page = Mock(status_code=200, headers={"content-type": "application/json"}, text="", json=lambda: {
+        "jsonrpc": "2.0", "id": 2,
+        "result": {"isError": False, "content": [{"type": "text", "text": json.dumps({
+            "result": {"size": 20, "page": 1, "hasMore": False, "todoCards": [
+                {"taskId": "p1", "subject": "手建个人待办", "finalStatusStage": 0, "dueTime": 1796203800000, "priority": 20},
+                {"taskId": "p2", "subject": "测试待办1", "finalStatusStage": 0, "dueTime": 0, "priority": 30},
+            ]},
+        })}]},
+    })
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        Mock(status_code=200, json=lambda: model_reply),
+        ref_ok, init_ok, notif_ok, cards_page,
+    ]))
+    assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
+                               oauth=oauth, todo_mcp=mcp_settings) == t_ok
+    sender.send_todo_read_result.reset_mock()
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_mcp_actor="A")
+    reply_text = sender.send_todo_read_result.call_args.args[1]
+    assert "你在本组织的未完成待办：" in reply_text
+    assert "手建个人待办" in reply_text and "测试待办1" in reply_text and "优先级：紧急" in reply_text
+
+    # 5. /revoke wipes both DingTalk OAuth and MCP grants/tokens cleanly.
+    revoke(conn, principal)
+    assert conn.execute("SELECT count(*) FROM public.mcp_grants").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.mcp_tokens").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM public.mcp_oauth_states").fetchone() == (0,)
+
+
 def _stage_write(conn, plan=None, *, command="help", prepare=None):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone

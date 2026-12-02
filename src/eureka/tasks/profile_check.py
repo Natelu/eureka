@@ -44,10 +44,12 @@ def process_profile_check(conn, tenant, installation, cipher):
 
 
 def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
-                        oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None):
+                        oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
+                        todo_mcp=None):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
-                    calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot)
+                    calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
+                    todo_mcp=todo_mcp)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -97,14 +99,14 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
 
 
 def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None,
-             oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None):
+             oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
         return None
     try:
         result = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-                       calendar_pilot, todo_pilot)
+                       calendar_pilot, todo_pilot, todo_mcp)
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
@@ -156,7 +158,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
 
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-          calendar_pilot=None, todo_pilot=None):
+          calendar_pilot=None, todo_pilot=None, todo_mcp=None):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         with conn.transaction():
@@ -177,7 +179,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             calendar_write_enabled = (oauth is not None and calendar_pilot is not None
                                       and actor == calendar_pilot.actor)
             todo_write_enabled = oauth is not None and todo_pilot is not None and actor == todo_pilot.actor
-            todo_read_enabled = todo_write_enabled
+            todo_mcp_enabled = oauth is not None and todo_mcp is not None and actor == todo_mcp.actor
+            todo_read_enabled = todo_write_enabled or todo_mcp_enabled
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
@@ -207,8 +210,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if not todo_read_enabled:
                     return _TodoReadOutcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done)
                 return _TodoReadOutcome(
-                    read_todo_list(conn, oauth, lease, is_done=proposal.todo_is_done,
-                                   pilot_actor=todo_pilot.actor),
+                    read_todo_list(
+                        conn, oauth, lease, is_done=proposal.todo_is_done,
+                        pilot_actor=todo_pilot.actor if todo_pilot else None,
+                        todo_mcp=todo_mcp if todo_mcp_enabled else None,
+                    ),
                     credential_ref, proposal.todo_is_done,
                 )
             if proposal.tool_id == TODO_PROPOSE_TOOL:

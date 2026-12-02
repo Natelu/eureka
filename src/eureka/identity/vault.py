@@ -33,6 +33,28 @@ class CredentialCipher:
     def open_todo_reply(self, principal, task_id, ciphertext):
         return self._open("todo-read-reply", principal, task_id, ciphertext)
 
+    def seal_mcp_state(self, principal: Principal, task_id, state: str) -> bytes:
+        return self._seal("mcp-oauth-state", principal, task_id, state)
+
+    def open_mcp_state(self, principal: Principal, task_id, ciphertext: bytes) -> str:
+        return self._open("mcp-oauth-state", principal, task_id, ciphertext)
+
+    def seal_mcp_verifier(self, principal: Principal, task_id, verifier: str) -> bytes:
+        return self._seal("mcp-pkce-verifier", principal, task_id, verifier)
+
+    def open_mcp_verifier(self, principal: Principal, task_id, ciphertext: bytes) -> str:
+        return self._open("mcp-pkce-verifier", principal, task_id, ciphertext)
+
+    def seal_mcp_token(self, principal: Principal, credential_ref, token: str, *, kind: str) -> bytes:
+        if kind not in ("access", "refresh"):
+            raise ValueError("invalid mcp token kind")
+        return self._seal(f"mcp-{kind}-token", principal, credential_ref, token)
+
+    def open_mcp_token(self, principal: Principal, credential_ref, ciphertext: bytes, *, kind: str) -> str:
+        if kind not in ("access", "refresh"):
+            raise ValueError("invalid mcp token kind")
+        return self._open(f"mcp-{kind}-token", principal, credential_ref, ciphertext)
+
     def seal_document_payload(self, principal, task_id, text, *, workspace=None):
         purpose = f"document-reply:{workspace}" if workspace is not None else "document-query"
         return self._seal(purpose, principal, task_id, text)

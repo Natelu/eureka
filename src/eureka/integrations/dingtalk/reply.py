@@ -63,6 +63,9 @@ class RobotReplies:
     def send_authorization(self, employee, url):
         return self._send_text("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}")
 
+    def send_todo_mcp_authorization(self, employee, url):
+        return self._send_text("private", employee, f"请在 5 分钟内完成钉钉个人待办授权，然后返回钉钉。\n{url}")
+
     def send_revocation(self, employee):
         return self._send_text("private", employee, "Eureka 已清除你在本次安装中的个人授权。需要继续时请重新发起授权。")
 

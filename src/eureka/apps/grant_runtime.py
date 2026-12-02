@@ -12,7 +12,9 @@ GRANTS = (
 
     "SELECT, INSERT, UPDATE ON public.tasks, public.reply_outbox",
     "SELECT, INSERT, UPDATE, DELETE ON public.jobs, public.oauth_states, public.personal_grants",
+    "SELECT, INSERT, UPDATE, DELETE ON public.mcp_oauth_states, public.mcp_grants",
     "SELECT, INSERT, DELETE ON eureka_secrets.delegated_tokens, eureka_secrets.oauth_reply_states",
+    "SELECT, INSERT, UPDATE, DELETE ON eureka_secrets.mcp_oauth_pending, eureka_secrets.mcp_tokens",
     "SELECT, INSERT, DELETE ON eureka_secrets.write_plans, eureka_secrets.calendar_confirmation_messages",
     "SELECT, INSERT, DELETE ON eureka_secrets.calendar_requests, eureka_secrets.todo_requests",
     "SELECT, INSERT, DELETE ON eureka_secrets.document_payloads",

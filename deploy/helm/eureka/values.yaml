@@ -41,6 +41,10 @@ todoPilot:
   # Enable only after verifying the personal todo grant and approving test resources.
   enabled: false
   secretName: ""
+todoMcp:
+  # Enable only after registering an OAuth 2.1 client for the official DingTalk Todo MCP server.
+  enabled: false
+  secretName: ""
 documentPilot:
   # Enable only after verifying delegated access to the configured test knowledge base.
   enabled: false

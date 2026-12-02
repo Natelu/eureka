@@ -30,3 +30,24 @@
       key: EUREKA_OAUTH_CALLBACK_PATH
       optional: true
 {{- end -}}
+
+{{- define "eureka.todoMcpSecrets" -}}
+{{- $secret := required "todoMcp.secretName is required when todoMcp.enabled is true" .Values.todoMcp.secretName -}}
+- name: EUREKA_TODO_MCP_ENABLED
+  value: "1"
+{{- range $key := list "EUREKA_TODO_MCP_ACTOR" "EUREKA_TODO_MCP_CLIENT_ID" "EUREKA_TODO_MCP_CLIENT_SECRET" "EUREKA_TODO_MCP_REDIRECT_URI" "EUREKA_TODO_MCP_CREDENTIAL_KEY" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $key }}
+{{- end }}
+{{- range $key := list "EUREKA_TODO_MCP_CALLBACK_PATH" "EUREKA_TODO_MCP_RESOURCE" "EUREKA_TODO_MCP_AUTHORIZE_URL" "EUREKA_TODO_MCP_TOKEN_URL" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $key }}
+      optional: true
+{{- end }}
+{{- end -}}

@@ -41,6 +41,9 @@ spec:
               value: "1"
             {{- include "eureka.installationEnv" . | nindent 12 }}
             {{- include "eureka.oauthSecrets" . | nindent 12 }}
+            {{- if .Values.todoMcp.enabled }}
+            {{- include "eureka.todoMcpSecrets" . | nindent 12 }}
+            {{- end }}
           {{- end }}
           ports:
             - name: http

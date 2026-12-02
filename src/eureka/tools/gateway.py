@@ -7,12 +7,18 @@ from uuid import UUID
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.identity.mcp_authorization import (
+    PROVIDER_TODO_MCP, mcp_grant_is_current, read_active_mcp_grant, update_refreshed_mcp_grant,
+)
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
-from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, resolve_employee_union_id
+from eureka.integrations.dingtalk.oauth import (
+    AuthorizationRejected, AuthorizationUnavailable, resolve_employee_union_id,
+)
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck, check_self_profile
 from eureka.integrations.dingtalk.todo import OwnTodoSource, TodoListResult
+from eureka.integrations.dingtalk.todo_mcp import TodoMcpSource, refresh_todo_mcp_token
 from eureka.tasks.calendar_jobs import process_calendar_write
 from eureka.tasks.leases import profile_subject
 from eureka.tasks.todo_jobs import process_todo_write
@@ -140,13 +146,66 @@ def recheck_document_reply(conn, oauth, principal, scope, expected_ref, items):
     return visible if current() else ()
 
 
-def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor):
-    """Use the private task's actor to read bounded org todo items visible to that employee."""
+def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor=None, todo_mcp=None):
+    """Use the private task's actor to read bounded todo items (MCP personal+org when enabled, else OpenAPI org)."""
     if is_done not in (None, True, False):
         raise ValueError("expected a valid todo status filter")
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+    if todo_mcp is not None:
+        return read_todo_mcp_pilot(conn, todo_mcp, principal, is_done=is_done)
     return read_todo_pilot(conn, oauth, principal, is_done=is_done, pilot_actor=pilot_actor)
+
+
+def read_todo_mcp_pilot(conn, todo_mcp, principal, *, is_done=False):
+    """Read personal + org todos in the current org via the user's OAuth 2.1 Todo MCP grant."""
+    expected = Principal(todo_mcp.binding.tenant_id, todo_mcp.binding.installation_id, todo_mcp.actor)
+    if principal != expected:
+        return TodoListResult("denied", coverage="personal_org")
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("todo MCP pilot requires its own transactions")
+    try:
+        grant = read_active_mcp_grant(conn, principal, provider=PROVIDER_TODO_MCP, cipher=todo_mcp.cipher)
+    except PermissionError:
+        return TodoListResult("denied", coverage="personal_org")
+    if grant is None:
+        return TodoListResult("denied", coverage="personal_org")
+
+    now = datetime.now(timezone.utc)
+    access_token = grant.access_token
+    if grant.expires_at is None or grant.expires_at <= now + timedelta(minutes=5):
+        if grant.refresh_token:
+            try:
+                refreshed = refresh_todo_mcp_token(todo_mcp, grant.refresh_token)
+                sealed_access = todo_mcp.cipher.seal_mcp_token(
+                    principal, grant.credential_ref, refreshed.access_token, kind="access",
+                )
+                sealed_refresh = (
+                    todo_mcp.cipher.seal_mcp_token(
+                        principal, grant.credential_ref, refreshed.refresh_token, kind="refresh",
+                    )
+                    if refreshed.refresh_token is not None else None
+                )
+                if not update_refreshed_mcp_grant(
+                    conn, principal, provider=PROVIDER_TODO_MCP, expected_ref=grant.credential_ref,
+                    new_expires_at=refreshed.expires_at, sealed_access=sealed_access,
+                    sealed_refresh=sealed_refresh,
+                ):
+                    return TodoListResult("denied", coverage="personal_org")
+                access_token = refreshed.access_token
+            except AuthorizationRejected:
+                return TodoListResult("denied", coverage="personal_org")
+            except AuthorizationUnavailable:
+                if grant.expires_at is None or grant.expires_at <= now:
+                    return TodoListResult("unavailable", coverage="personal_org")
+        elif grant.expires_at is None or grant.expires_at <= now:
+            return TodoListResult("denied", coverage="personal_org")
+
+    def current():
+        return mcp_grant_is_current(conn, principal, provider=PROVIDER_TODO_MCP, credential_ref=grant.credential_ref)
+
+    source = TodoMcpSource(principal, todo_mcp.resource, access_token, current, grant.credential_ref)
+    return source.list_personal_todos(principal, is_done=is_done)
 
 
 def read_todo_pilot(conn, oauth, principal, *, is_done=False, pilot_actor):

@@ -153,3 +153,5 @@ E-004 自助撤权沿用私聊 Stream、Task 和 Outbox。与单独的网页或�
 E-014 将三段队列操作分开计时，复用迁移隔离 Job 和真实运行角色，并以模拟发送端注入不明结果。相比单测的精确边界验证，批量并发可以发现任务丢失、错投和重复派发，但实际钉钉传输、限流和持续负载需独立复测。两轮远端出站时延差异较大，现有证据不足以调整队列架构或新增中间件，V2-009 保持 Proposed。实际并发规模明确后再设验收阈值。[并发基线](../evidence/E-014/queue-load.md)
 
 E-008 文档 Outbox 发出前再次读取节点权限，使用原委托和原知识库。当前沿用已有发送事务与有界节点预算，代价是额外 OpenAPI 调用和发送事务内等待。旧文本载荷随短期有效期退场。若后续观察到慢查询影响撤权，再按架构审查 P1-2 处理持锁时间。
+
+E-012/V2-006 针对 OpenAPI `org/tasks/query` 无法覆盖客户端手建个人待办及 `/personalTasks` 待办的缺口，实测钉钉官方 OAuth 2.1 待办 MCP（`mcp-gw.dingtalk.com/oauth/server/todo`）支持逐用户 PKCE 授权与 `refresh_token`，且 `get_user_todos_in_current_org` 可只读覆盖当前组织内的个人待办。本轮以默认关闭的独立通道仅将其接入 Tool Gateway 只读待办列表查询，使用独立加密密钥（Bot 不持有）并与 `/revoke` 联动清除；待办创建、确认与回查继续由既有个人 OpenAPI 账本路径承担。鉴于元数据暂未公布 `revocation_endpoint`，平台级撤权与 A/B 隔离仍待实测，V2-006 保持 Conditional。

@@ -1,4 +1,4 @@
-"""Stage and consume a short-lived org todo list result for the original private task."""
+"""Stage and consume a short-lived todo list result for the original private task."""
 from eureka.integrations.dingtalk.todo import PRIORITY_LABELS, format_due_time_beijing
 from eureka.tasks.leases import finish_with_reply
 
@@ -19,11 +19,18 @@ def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, 
         conn, principal, credential_ref,
     )
     label = _status_label(is_done)
+    personal_org = getattr(result, "coverage", "org_only") == "personal_org"
     if authorized:
         if result.status == "no_match":
-            lines = [f"当前未查到你的{label}企业待办（{SCOPE_NOTE}）。"]
+            if personal_org:
+                lines = [f"当前未查到你在本组织的{label}待办。"]
+            else:
+                lines = [f"当前未查到你的{label}企业待办（{SCOPE_NOTE}）。"]
         else:
-            lines = [f"你的{label}企业待办（{SCOPE_NOTE}）："]
+            if personal_org:
+                lines = [f"你在本组织的{label}待办："]
+            else:
+                lines = [f"你的{label}企业待办（{SCOPE_NOTE}）："]
             for item in result.items[:15]:
                 title = "".join(c if c.isprintable() else " " for c in item.subject)[:100].strip() or "未命名待办"
                 state = "已完成" if item.done else "未完成"
@@ -37,9 +44,15 @@ def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, 
             if result.status == "partial" or len(result.items) > 15:
                 lines.append("这里只显示部分结果，完整待办请查看钉钉待办。")
     elif result.status == "denied":
-        lines = ["待办读取缺少有效授权，请检查权限或发送 /authorize。"]
+        if personal_org:
+            lines = ["个人待办读取缺少有效授权，请先发送 /authorize-todo 完成钉钉待办授权。"]
+        else:
+            lines = ["待办读取缺少有效授权，请检查权限或发送 /authorize。"]
     else:
-        lines = ["暂时无法读取你的企业待办，请稍后重试。"]
+        if personal_org:
+            lines = ["暂时无法读取你在本组织的待办，请稍后重试。"]
+        else:
+            lines = ["暂时无法读取你的企业待办，请稍后重试。"]
     sealed = cipher.seal_todo_reply(principal, lease.task_id, "\n".join(lines))
     conn.execute("""
         INSERT INTO eureka_secrets.todo_read_replies

@@ -485,3 +485,10 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - IN_PROGRESS。将通讯录、日历和待办的模型工具定义与参数解析移到 src/eureka/tools 下的 profile_tools.py、calendar_tools.py 和 todo_tools.py，共享定义与 ToolProposal 放在 proposals.py。ChatPlanner 负责工具选择请求和返回校验，沿用现有 Gateway、任务和确认链路。
 - 模拟模型响应比对重构前后 16 种工具开关组合、272 个场景，模型请求和提议结果一致。运行 python -m pytest -q tests/test_dingtalk_calendar.py tests/test_dingtalk_todo.py tests/test_robot_replies.py，48 项通过。使用独立临时目录运行 python -m pytest -q --tb=short --basetemp <独立目录>，301 项通过、16 项跳过，3 项健康探针受 Windows pass_fds 限制，1 项备份测试因查找 pg_dump 文件名失败。用拆分前的 Planner 复现这 4 项。
 - 本轮为本地重构，真实钉钉联调及集群发布未执行。应用可回退至上一镜像，无数据库迁移。提交用 git log -1 -- src/eureka/agent/planner.py 定位。
+
+### 2026-12-02 E-012 官方 OAuth 2.1 待办 MCP 个人待办查询通道接入
+
+- IN_PROGRESS。先对 `https://mcp-gw.dingtalk.com/oauth/server/todo`（`https://mcp-gw2.dingtalk.com` OAuth 2.1 + PKCE `S256` + `refresh_token`）执行本地只读探测：实测 `get_user_todos_in_current_org` 返回 HTTP 200（`result.todoCards`，以 `finalStatusStage=0/2` 区分未完成/已完成，带 `hasMore` 分页），同时命中客户端手建个人待办与 `/personalTasks` 创建待办，且 `grant_type=refresh_token` 续期与轮换返回 HTTP 200。
+- 新增迁移 `0029_todo_mcp_oauth`（`mcp_oauth_states`、`mcp_grants` 及独立加密表 `eureka_secrets.mcp_oauth_pending`、`eureka_secrets.mcp_tokens`，私聊命令 `/authorize-todo` 与回复模板 `authorize_todo_mcp_v1`）、`src/eureka/identity/mcp_authorization.py`、`src/eureka/integrations/dingtalk/todo_mcp.py`、`src/eureka/apps/mcp_oauth_callback.py` 及默认关闭的 Helm `todoMcp` 配置；接入 Tool Gateway 只读个人待办列表查询、自动续期（带并发撤权防复活校验）及 `/revoke` 同步清除；写操作仍保留既有确认、幂等与详情回查链路。
+- 本地验证：单元测试 `169 passed, 14 skipped`（含 `tests/test_todo_mcp.py`），Helm lint 及 `todoMcp.enabled=true` 模板渲染通过（确认 Bot 不持有 MCP 密钥），PostgreSQL 集成测试 `29 passed`（含 `0029_todo_mcp_oauth` 升降级回环、`grant_runtime`、FastAPI OAuth 2.1 回调、重放拒绝、令牌刷新轮换与 `/revoke` 清除）。
+- 未验证项：独立测试集群 `alpha-eureka-dev` 公网回调与钉钉客户端真人单聊端到端验收、A/B 跨用户隔离及钉钉侧平台撤权语义；V2-006 保持 Conditional，E-012 保持 IN_PROGRESS。

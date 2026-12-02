@@ -19,7 +19,8 @@ logger = logging.getLogger(__name__)
 
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
-                 model_cipher=None, calendar_pilot=None, todo_pilot=None, document_pilot=None, private_members=None):
+                 model_cipher=None, calendar_pilot=None, todo_pilot=None, document_pilot=None,
+                 todo_mcp_actor=None, private_members=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
@@ -29,6 +30,7 @@ class InboxHandler(CallbackHandler):
         self.calendar_pilot = calendar_pilot
         self.todo_pilot = todo_pilot
         self.document_pilot = document_pilot
+        self.todo_mcp_actor = todo_mcp_actor
         self.private_members = private_members
 
     def persist(self, topic, data):
@@ -40,7 +42,9 @@ class InboxHandler(CallbackHandler):
                                    calendar_pilot_actor=self.calendar_pilot.actor if self.calendar_pilot else None,
                                    todo_confirmation_cipher=self.todo_pilot.cipher if self.todo_pilot else None,
                                    todo_pilot_actor=self.todo_pilot.actor if self.todo_pilot else None,
-                                   document_pilot=self.document_pilot, private_members=self.private_members)
+                                   document_pilot=self.document_pilot,
+                                   todo_mcp_actor=self.todo_mcp_actor,
+                                   private_members=self.private_members)
 
     async def process(self, callback):
         try:
@@ -99,11 +103,13 @@ def main():
     )
     model_cipher = (CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"])
                     if os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None)
+    todo_mcp_actor = os.getenv("EUREKA_TODO_MCP_ACTOR") if os.getenv("EUREKA_TODO_MCP_ENABLED") == "1" else None
     handler = InboxHandler(binding, database_url,
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
                            model_cipher=model_cipher, calendar_pilot=WritePilot.from_env("CALENDAR"),
                            todo_pilot=WritePilot.from_env("TODO"), document_pilot=DocumentPilot.from_env(),
+                           todo_mcp_actor=todo_mcp_actor,
                            private_members=parse_private_members(os.getenv("EUREKA_PRIVATE_MEMBERS")))
     client.register_callback_handler(BOT_TOPIC, handler)
     client.start_forever()

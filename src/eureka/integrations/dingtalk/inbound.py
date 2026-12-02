@@ -28,7 +28,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
                     calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                     todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None,
-                    private_members=None) -> UUID | None:
+                    todo_mcp_actor=None, private_members=None) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -110,6 +110,10 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         if kind != "private":
             return None
         command = "authorize"
+    elif authorization_enabled and todo_mcp_actor and command in {"/authorize-todo", "待办授权"}:
+        if kind != "private" or data.get("senderStaffId") != todo_mcp_actor:
+            return None
+        command = "authorize_todo_mcp"
     elif authorization_enabled and command in {"/revoke", "撤销授权"}:
         if kind != "private":
             return None

@@ -58,6 +58,7 @@ class TodoItem:
 class TodoListResult:
     status: Literal["ok", "no_match", "denied", "partial", "unavailable"]
     items: tuple[TodoItem, ...] = field(default=(), repr=False)
+    coverage: Literal["org_only", "personal_org"] = "org_only"
 
 
 @dataclass(frozen=True)

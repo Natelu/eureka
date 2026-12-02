@@ -3,13 +3,18 @@ import psycopg
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from eureka.apps.mcp_oauth_callback import todo_mcp_oauth_router
 from eureka.apps.oauth_callback import OAuthSettings, oauth_router
 from eureka.identity.installations import is_active_installation
+from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 oauth_settings = OAuthSettings.from_env()
 if oauth_settings is not None:
     app.include_router(oauth_router(oauth_settings))
+todo_mcp_settings = TodoMcpSettings.from_env()
+if todo_mcp_settings is not None:
+    app.include_router(todo_mcp_oauth_router(todo_mcp_settings))
 
 
 @app.get("/health/live")
@@ -27,6 +32,8 @@ def ready():
                 if not is_active_installation(conn, binding.tenant_id, binding.installation_id):
                     return JSONResponse({"status": "unavailable"}, status_code=503)
                 conn.execute("SELECT sealed_token FROM eureka_secrets.delegated_tokens LIMIT 0")
+                if todo_mcp_settings is not None:
+                    conn.execute("SELECT sealed_access_token FROM eureka_secrets.mcp_tokens LIMIT 0")
         except psycopg.Error:
             return JSONResponse({"status": "unavailable"}, status_code=503)
     return {"status": "ready"}
