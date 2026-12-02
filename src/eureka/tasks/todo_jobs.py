@@ -3,7 +3,7 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import (
-    COMMAND, MAX_READBACK_ATTEMPTS, submit_personal_todo, validate_todo_subject, verify_personal_todo,
+    COMMAND, MAX_READBACK_ATTEMPTS, parse_todo_request, submit_personal_todo, verify_personal_todo,
 )
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, requeue_after
 from eureka.tasks.todo_confirmation import prepare_todo_confirmation
@@ -70,8 +70,7 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND expires_at>clock_timestamp()
                 """, lease.key).fetchone()
                 if draft is not None:
-                    subject = cipher.open_todo_request(principal, lease.task_id, draft[0])
-                    validate_todo_subject(subject)
+                    subject = parse_todo_request(cipher.open_todo_request(principal, lease.task_id, draft[0]))
                 recovered = None
             else:
                 recovered = load_write_plan(conn, lease, cipher)

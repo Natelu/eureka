@@ -9,12 +9,15 @@ from eureka.integrations.dingtalk.todo import OwnTodoSource
 
 @pytest.mark.parametrize(("changes", "status"), [
     ({}, "ok"),
+    ({"participantIds": ["fixture/user"], "tenantType": "user", "tenantId": "fixture/user", "priority": 20, "dueTime": 0}, "ok"),
     ({"id": "different"}, "mismatch"),
     ({"subject": "different"}, "mismatch"),
     ({"creatorId": "other"}, "mismatch"),
     ({"executorIds": ["fixture/user", "other"]}, "mismatch"),
     ({"participantIds": ["other"]}, "mismatch"),
+    ({"participantIds": ["fixture/user", "other"]}, "mismatch"),
     ({"tenantId": "other"}, "mismatch"),
+    ({"tenantType": "user", "tenantId": "other"}, "mismatch"),
     ({"done": 0}, "mismatch"),
 ])
 def test_todo_readback_checks_identity_and_observed_fields(monkeypatch, changes, status):
@@ -59,3 +62,171 @@ def test_todo_readback_checks_current_grant_before_and_after_network(monkeypatch
     result = source.read_back(actor, "task-1", "fixture todo")
     assert result.status == "denied" and result.ref is None
     get.assert_called_once()
+
+
+def test_todo_optional_fields_roundtrip_and_readback(monkeypatch):
+    from eureka.integrations.dingtalk.todo import (
+        parse_todo_request, personal_todo_plan, serialize_todo_request,
+    )
+
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "fixture/user", "fixture-access", lambda: True)
+
+    # Plain request stays plain text without optional fields.
+    assert serialize_todo_request({"subject": "提交周报"}) == "提交周报"
+    assert parse_todo_request("提交周报") == {"subject": "提交周报"}
+
+    rich_text = serialize_todo_request({
+        "subject": "提交周报",
+        "description": "补充压测数据\n附上截图",
+        "due_time": "2026-12-03T17:00:00+08:00",
+        "priority": 30,
+    })
+    parsed = parse_todo_request(rich_text)
+    assert parsed["subject"] == "提交周报"
+    assert parsed["description"] == "补充压测数据\n附上截图"
+    assert parsed["priority"] == 30
+    due_ms = parsed["due_time"]
+    assert type(due_ms) is int
+
+    plan = personal_todo_plan(source, **parsed)
+    assert plan.arguments == {
+        "subject": "提交周报",
+        "executorIds": ["fixture/user"],
+        "participantIds": [],
+        "description": "补充压测数据\n附上截图",
+        "dueTime": due_ms,
+        "priority": 30,
+    }
+
+    ok_body = {
+        "id": "task/2", "subject": "提交周报", "creatorId": "fixture/user",
+        "executorIds": ["fixture/user"], "participantIds": ["fixture/user"],
+        "tenantType": "user", "tenantId": "fixture/user", "done": False,
+        "description": "补充压测数据\n附上截图", "dueTime": due_ms, "priority": 30,
+    }
+    monkeypatch.setattr("requests.get", Mock(return_value=Mock(status_code=200, json=lambda: ok_body)))
+    obs = source.read_back(
+        actor, "task/2", "提交周报",
+        expected_description="补充压测数据\n附上截图", expected_due_time=due_ms, expected_priority=30,
+    )
+    assert obs.status == "ok" and obs.priority == 30 and obs.due_time == due_ms
+
+    # Provider ignoring requested priority or description must fail readback cleanly.
+    for dropped in ({"priority": 20}, {"description": "different"}, {"dueTime": 0}):
+        bad_body = ok_body | dropped
+        monkeypatch.setattr("requests.get", Mock(return_value=Mock(status_code=200, json=lambda: bad_body)))
+        assert source.read_back(
+            actor, "task/2", "提交周报",
+            expected_description="补充压测数据\n附上截图", expected_due_time=due_ms, expected_priority=30,
+        ).status == "mismatch"
+
+
+def test_org_todo_list_paginates_checks_revocation_and_classifies_errors(monkeypatch):
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "fixture/user", "fixture-access", lambda: True)
+
+    card1 = {"taskId": "t1", "subject": "任务一", "isDone": False, "dueTime": 1796288400000, "priority": 30}
+    card2 = {"taskId": "t2", "subject": "任务二", "isDone": False, "dueTime": 0, "priority": 20}
+    post = Mock(side_effect=[
+        Mock(status_code=200, json=lambda: {"todoCards": [card1], "nextToken": "page-2"}),
+        Mock(status_code=200, json=lambda: {"todoCards": [card1, card2]}),
+    ])
+    monkeypatch.setattr("requests.post", post)
+    res = source.list_org_tasks(actor, is_done=False)
+    assert res.status == "ok" and len(res.items) == 2
+    assert res.items[0].subject == "任务一" and res.items[0].priority == 30 and res.items[0].due_time == 1796288400000
+    assert res.items[1].subject == "任务二" and res.items[1].due_time is None
+    assert "任务一" not in repr(res)
+    first, second = post.call_args_list
+    assert first.args == ("https://api.dingtalk.com/v1.0/todo/users/fixture%2Fuser/org/tasks/query",)
+    assert first.kwargs["json"] == {"isDone": False}
+    assert second.kwargs["json"] == {"isDone": False, "nextToken": "page-2"}
+
+    # Empty, denied, repeated cursor, and revoked mid-request remain distinct.
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {"todoCards": [], "totalCount": 0})))
+    assert source.list_org_tasks(actor, is_done=False).status == "no_match"
+
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {"requestId": "req-1"})))
+    assert source.list_org_tasks(actor, is_done=False).status == "no_match"
+
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {"todoCards": [card1], "nextToken": "dup"})))
+    assert source.list_org_tasks(actor, is_done=False).status == "partial"
+
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=403)))
+    assert source.list_org_tasks(actor, is_done=False).status == "denied"
+
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=429)))
+    assert source.list_org_tasks(actor, is_done=False).status == "unavailable"
+
+    # Wrong actor never calls provider.
+    noop = Mock()
+    monkeypatch.setattr("requests.post", noop)
+    assert source.list_org_tasks(Principal("T", "I", "B"), is_done=False).status == "denied"
+    noop.assert_not_called()
+
+    # Revoked mid-flight discards page.
+    revoking = OwnTodoSource(actor, "fixture/user", "fixture-access", Mock(side_effect=[True, True, False]))
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {"todoCards": [card1]})))
+    assert revoking.list_org_tasks(actor, is_done=False).status == "denied"
+
+
+def test_planner_validates_todo_list_and_optional_create_fields_strictly(monkeypatch):
+    from datetime import date
+    import json
+
+    from eureka.agent.planner import (
+        TODO_LIST_FUNCTION, TODO_PROPOSE_FUNCTION, TODO_PROPOSE_TOOL, ChatPlanner, PlanningFailed, ToolProposal,
+    )
+    from eureka.integrations.dingtalk.todo import parse_todo_request
+    from eureka.tools.gateway import TODO_LIST_TOOL
+
+    def mock_reply(name, arguments):
+        return Mock(status_code=200, json=lambda: {
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {"tool_calls": [{
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments)},
+                }]},
+            }],
+        })
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+
+    for status_str, expected_done in (("undone", False), ("done", True), ("all", None)):
+        monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(TODO_LIST_FUNCTION, {"status": status_str})))
+        assert planner.plan_tool(
+            "我的待办", todo_read_enabled=True, today=date(2026, 12, 2),
+        ) == ToolProposal(TODO_LIST_TOOL, todo_is_done=expected_done)
+
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("我的待办", todo_read_enabled=False, today=date(2026, 12, 2))
+
+    for bad_list in ({"status": "open"}, {"status": "undone", "actor": "B"}, {}):
+        monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(TODO_LIST_FUNCTION, bad_list)))
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("bad list", todo_read_enabled=True, today=date(2026, 12, 2))
+
+    rich_todo = {
+        "subject": "提交周报",
+        "description": "补充测试数据",
+        "due_time": "2026-12-03T17:00:00+08:00",
+        "priority": 30,
+    }
+    monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(TODO_PROPOSE_FUNCTION, rich_todo)))
+    prop = planner.plan_tool("rich todo", todo_write_enabled=True, today=date(2026, 12, 2))
+    assert prop.tool_id == TODO_PROPOSE_TOOL
+    parsed = parse_todo_request(prop.todo_subject)
+    assert parsed["subject"] == "提交周报" and parsed["priority"] == 30 and parsed["description"] == "补充测试数据"
+
+    for bad_todo in (
+        rich_todo | {"priority": 25},
+        rich_todo | {"priority": True},
+        rich_todo | {"due_time": "2026-12-03T17:00:00"},
+        rich_todo | {"executorIds": ["other"]},
+        rich_todo | {"participantIds": ["other"]},
+    ):
+        monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(TODO_PROPOSE_FUNCTION, bad_todo)))
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("bad todo", todo_write_enabled=True, today=date(2026, 12, 2))

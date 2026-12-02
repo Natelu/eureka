@@ -12,7 +12,7 @@ from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, resolve_employee_union_id
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck, check_self_profile
-from eureka.integrations.dingtalk.todo import OwnTodoSource
+from eureka.integrations.dingtalk.todo import OwnTodoSource, TodoListResult
 from eureka.tasks.calendar_jobs import process_calendar_write
 from eureka.tasks.leases import profile_subject
 from eureka.tasks.todo_jobs import process_todo_write
@@ -21,6 +21,7 @@ from eureka.workplace.retrieval import SearchRequest, SearchResult, SearchScope,
 
 CALENDAR_TODAY_TOOL = "workplace.calendar.today"
 CALENDAR_RANGE_TOOL = "workplace.calendar.list_events"
+TODO_LIST_TOOL = "workplace.todo.list_tasks"
 SELF_PROFILE_TOOL = "workplace.people.self_profile"
 MAX_CALENDAR_DAYS = 14
 
@@ -137,6 +138,38 @@ def recheck_document_reply(conn, oauth, principal, scope, expected_ref, items):
     source = WorkspaceDocumentSource(principal, scope, operator, token, current)
     visible = tuple(item for item in items if source.visible(principal, item) is True)
     return visible if current() else ()
+
+
+def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor):
+    """Use the private task's actor to read bounded org todo items visible to that employee."""
+    if is_done not in (None, True, False):
+        raise ValueError("expected a valid todo status filter")
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+    return read_todo_pilot(conn, oauth, principal, is_done=is_done, pilot_actor=pilot_actor)
+
+
+def read_todo_pilot(conn, oauth, principal, *, is_done=False, pilot_actor):
+    """Read the admitted employee's org todo list using their active delegated credential."""
+    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
+    if not pilot_actor or principal != expected:
+        return TodoListResult("denied")
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("todo read pilot requires its own transactions")
+    try:
+        ref, token = oauth.cipher.active_credential(conn, principal)
+        union_id = resolve_employee_union_id(principal, oauth.client_id, oauth.client_secret, token)
+    except PermissionError:
+        return TodoListResult("denied")
+    except AuthorizationUnavailable:
+        return TodoListResult("unavailable")
+
+    def current():
+        with conn.transaction():
+            return oauth.cipher.credential_is_current(conn, principal, ref)
+
+    source = OwnTodoSource(principal, union_id, token, current, ref)
+    return source.list_org_tasks(principal, is_done=is_done)
 
 
 def run_todo_pilot(conn, oauth, pilot):

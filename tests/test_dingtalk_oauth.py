@@ -66,14 +66,16 @@ def test_exchange_distinguishes_provider_failure_and_denial(status, expected):
             redeem_code(ACTOR, "app", "fixture", "code")
 
 
-@pytest.mark.parametrize("read_actor,write_actor,expected_scope", [
-    (None, None, "openid corpid Contact.User.Read"),
-    ("employee", None, "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read"),
-    ("other", "other", "openid corpid Contact.User.Read"),
-    (None, "employee", "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read Calendar.Event.Write"),
-    ("employee", "employee", "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read Calendar.Event.Write"),
+@pytest.mark.parametrize("read_actor,write_actor,todo_actor,expected_scope", [
+    (None, None, None, "openid corpid Contact.User.Read"),
+    ("employee", None, None, "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read"),
+    ("other", "other", "other", "openid corpid Contact.User.Read"),
+    (None, "employee", None, "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read Calendar.Event.Write"),
+    ("employee", "employee", None, "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read Calendar.Event.Write"),
+    ("employee", "employee", "employee", "openid corpid Contact.User.Read Calendar.Calendar.Read Calendar.Event.Read Calendar.Event.Write Todo.PersonalTodo.Write"),
+    (None, None, "employee", "openid corpid Contact.User.Read Todo.PersonalTodo.Write"),
 ])
-def test_invitation_scopes_bind_calendar_write_to_pilot_actor(read_actor, write_actor, expected_scope):
+def test_invitation_scopes_bind_calendar_write_to_pilot_actor(read_actor, write_actor, todo_actor, expected_scope):
     from types import SimpleNamespace
     from urllib.parse import parse_qs, urlsplit
     from uuid import uuid4
@@ -88,7 +90,7 @@ def test_invitation_scopes_bind_calendar_write_to_pilot_actor(read_actor, write_
 
     send_invitation(
         object(), ACTOR, uuid4(), settings=settings, sender=sender, profile_enabled=True,
-        calendar_read_actor=read_actor, calendar_write_actor=write_actor,
+        calendar_read_actor=read_actor, calendar_write_actor=write_actor, todo_write_actor=todo_actor,
     )
     recipient, url = sender.send_authorization.call_args.args
     assert recipient == "employee"

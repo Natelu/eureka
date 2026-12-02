@@ -1197,6 +1197,156 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     sender.send_calendar_verified.assert_called_once_with("A")
 
 
+@pytest.mark.parametrize("scenario", ["todo_rich_confirmed", "todo_rich_mismatch", "todo_list_ok", "todo_list_empty"])
+def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch, scenario):
+    import json
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from eureka.agent.planner import TODO_LIST_FUNCTION, TODO_PROPOSE_FUNCTION, ChatPlanner
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.integrations.dingtalk.todo import OwnTodoSource
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.profile_check import process_model_query
+    from eureka.tasks.todo_jobs import process_todo_write
+
+    vault = CredentialCipher(b64encode(bytes(32)).decode())
+    prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
+    todo_vault = CredentialCipher(b64encode(b"t" * 32).decode())
+    principal = Principal("T", "I", "A")
+    auth_task = receive(conn, replace(EVENT, event_key="grant-nl-todo"))
+    redirect = "https://test.invalid/callbacks/dingtalk/oauth"
+    nonce = begin_authorization(conn, principal, auth_task, redirect)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=5),
+                           sealed_token=vault.seal(principal, ref, "fixture-dingtalk-token"))
+
+    binding = StreamBinding("T", "I", "bot")
+    oauth = SimpleNamespace(
+        binding=SimpleNamespace(tenant_id="T", installation_id="I"),
+        cipher=vault, client_id="app", client_secret="secret",
+    )
+    todo_pilot = WritePilot("A", todo_vault)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+
+    if scenario.startswith("todo_list_"):
+        text = "我有什么未完成的待办？"
+        msg = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                   senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId=f"nl-{scenario}",
+                   conversationId="private", msgtype="text", text={"content": text})
+        task_id = accept_callback(
+            conn, binding, BOT_TOPIC, msg,
+            authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+        )
+        model_reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"type": "function", "function": {"name": TODO_LIST_FUNCTION, "arguments": json.dumps({"status": "undone"})}},
+        ]}}]}
+        cards = ([{"taskId": "org-t1", "subject": "审批报销单", "isDone": False, "dueTime": 1796288400000, "priority": 30}]
+                 if scenario == "todo_list_ok" else [])
+        monkeypatch.setattr("eureka.tools.gateway.resolve_employee_union_id", Mock(return_value="union-a"))
+        post = Mock(side_effect=[
+            Mock(status_code=200, json=lambda: model_reply),
+            Mock(status_code=200, json=lambda: {"todoCards": cards, "totalCount": len(cards)}),
+        ])
+        monkeypatch.setattr("requests.post", post)
+        assert process_model_query(
+            conn, "T", "I", vault, planner, prompt_vault, oauth=oauth, todo_pilot=todo_pilot,
+        ) == task_id
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task_id,)).fetchone() == ("SUCCEEDED",)
+
+        sender = Mock()
+        sender.send_todo_read_result.return_value = ("ACCEPTED", "todo-read-receipt")
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_pilot_actor="A")
+        recipient, reply_text = sender.send_todo_read_result.call_args.args
+        assert recipient == "A"
+        assert "不含客户端手建的纯个人待办" in reply_text
+        if scenario == "todo_list_ok":
+            assert "审批报销单" in reply_text and "紧急" in reply_text
+        else:
+            assert "未查到你的未完成企业待办" in reply_text
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_read_replies").fetchone() == (0,)
+        return
+
+    # Rich personal todo create with optional fields + real DingTalk readback shape.
+    text = "帮我建个紧急待办：提交周报，明天下午5点前截止，备注补充测试数据"
+    msg = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+               senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId=f"nl-{scenario}",
+               conversationId="private", msgtype="text", text={"content": text})
+    parent_task = accept_callback(
+        conn, binding, BOT_TOPIC, msg,
+        authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+    )
+    due_iso = "2026-12-03T17:00:00+08:00"
+    due_ms = int(datetime.fromisoformat(due_iso).astimezone(timezone.utc).timestamp() * 1000)
+    model_reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function",
+        "function": {
+            "name": TODO_PROPOSE_FUNCTION,
+            "arguments": json.dumps({
+                "subject": "提交周报", "description": "补充测试数据", "due_time": due_iso, "priority": 30,
+            }),
+        },
+    }]}}]}
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: model_reply)))
+    assert process_model_query(
+        conn, "T", "I", vault, planner, prompt_vault, oauth=oauth, todo_pilot=todo_pilot,
+    ) == parent_task
+
+    todo_source = OwnTodoSource(principal, "union-a", "fixture-dingtalk-token", lambda: True, ref)
+    child_task = process_todo_write(conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A")
+    assert child_task is not None and child_task != parent_task
+
+    sender = Mock()
+    sender.send_todo_confirmation.return_value = ("ACCEPTED", "todo-confirm-receipt")
+    sender.send_todo_verified.return_value = ("ACCEPTED", "todo-verified-receipt")
+    assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_vault, todo_pilot_actor="A")
+    recipient, preview = sender.send_todo_confirmation.call_args.args
+    assert recipient == "A"
+    for expected in ("提交周报", "截止时间：2026-12-03 17:00（北京时间）", "优先级：紧急", "描述：补充测试数据"):
+        assert expected in preview
+    confirm_line = [line for line in preview.splitlines() if line.startswith("/confirm-todo ")][0]
+
+    confirm_msg = dict(msg, msgId=f"nl-confirm-{scenario}", text={"content": confirm_line})
+    assert accept_callback(
+        conn, binding, BOT_TOPIC, confirm_msg,
+        authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+        todo_confirmation_cipher=todo_vault, todo_pilot_actor="A",
+    ) == child_task
+
+    # Match real DingTalk response shape (participantIds=[union_id], tenantType="user", tenantId=union_id).
+    readback_body = {
+        "id": "todo-nl-1", "subject": "提交周报", "creatorId": "union-a",
+        "executorIds": ["union-a"], "participantIds": ["union-a"],
+        "tenantType": "user", "tenantId": "union-a", "done": False,
+        "description": "补充测试数据", "dueTime": due_ms,
+        "priority": 30 if scenario == "todo_rich_confirmed" else 20,
+    }
+    post_http = Mock(return_value=Mock(status_code=200, json=lambda: {"taskId": "todo-nl-1"}))
+    get_http = Mock(return_value=Mock(status_code=200, json=lambda: readback_body))
+    monkeypatch.setattr("requests.post", post_http)
+    monkeypatch.setattr("requests.get", get_http)
+
+    assert process_todo_write(conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A") == child_task
+    assert post_http.call_args.kwargs["json"] == {
+        "subject": "提交周报", "executorIds": ["union-a"], "participantIds": [],
+        "description": "补充测试数据", "dueTime": due_ms, "priority": 30,
+    }
+    get_http.assert_called_once()
+    if scenario == "todo_rich_mismatch":
+        assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (child_task,)).fetchone() == ("VERIFYING",)
+        sender.send_todo_verified.assert_not_called()
+        return
+    assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_vault, todo_pilot_actor="A")
+    sender.send_todo_verified.assert_called_once_with("A")
+
+
 def _stage_write(conn, plan=None, *, command="help", prepare=None):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone

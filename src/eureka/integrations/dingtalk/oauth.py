@@ -14,7 +14,7 @@ AUTHORIZATION_URL = "https://login.dingtalk.com/oauth2/auth"
 
 
 def send_invitation(conn, principal, task_id, *, settings, sender, profile_enabled=False,
-                    calendar_read_actor=None, calendar_write_actor=None):
+                    calendar_read_actor=None, calendar_write_actor=None, todo_write_actor=None):
     state = settings.cipher.read_pending_state(conn, principal, task_id, settings.redirect_uri)
     scopes = ["openid", "corpid"]
     if profile_enabled:
@@ -24,6 +24,8 @@ def send_invitation(conn, principal, task_id, *, settings, sender, profile_enabl
         scopes.extend(("Calendar.Calendar.Read", "Calendar.Event.Read"))
     if calendar_write_actor is not None and principal.actor == calendar_write_actor:
         scopes.append("Calendar.Event.Write")
+    if todo_write_actor is not None and principal.actor == todo_write_actor:
+        scopes.append("Todo.PersonalTodo.Write")
     query = urlencode({
         "client_id": settings.client_id,
         "redirect_uri": settings.redirect_uri,

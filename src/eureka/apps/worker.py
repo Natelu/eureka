@@ -45,7 +45,8 @@ def main():
     invite = partial(send_invitation, settings=oauth, sender=sender,
                      profile_enabled=profile_enabled,
                      calendar_read_actor=calendar_read_actor,
-                     calendar_write_actor=calendar_pilot.actor if calendar_pilot else None) if oauth else None
+                     calendar_write_actor=calendar_pilot.actor if calendar_pilot else None,
+                     todo_write_actor=todo_pilot.actor if todo_pilot else None) if oauth else None
     while True:
         try:
             with psycopg.connect(database, connect_timeout=5) as conn:

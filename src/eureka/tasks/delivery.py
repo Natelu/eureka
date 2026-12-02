@@ -7,6 +7,7 @@ from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
 from eureka.tasks.private_confirmation import take_confirmation_message
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
+from eureka.tasks.todo_read_reply import TEMPLATE as TODO_READ_REPLY, take_todo_reply
 
 OUTCOMES = {
     "calendar_failed_v1": ("calendar_write", "FAILED"),
@@ -80,6 +81,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, profile_enab
                 message = None
             if message is not None:
                 status, receipt = sender.send_calendar_read_result(destination, message)
+        elif (active and kind == "private" and template == TODO_READ_REPLY
+              and oauth is not None and destination == todo_pilot_actor):
+            try:
+                message = take_todo_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
+            except PermissionError:
+                message = None
+            if message is not None:
+                status, receipt = sender.send_todo_read_result(destination, message)
         elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:
             if destination == document_pilot.actor:
                 try:
