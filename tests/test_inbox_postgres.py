@@ -3200,6 +3200,7 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
         sender = Mock()
         sender.send_form_card.return_value = ("ACCEPTED", None)
         sender.update_form_card.return_value = "ACCEPTED"
+        sender.send_batch_result_text.return_value = ("ACCEPTED", "res-rcpt-1")
         assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
                            calendar_pilot_actor="A", form_card_enabled=True)
         sender.send_form_card.assert_called_once()
@@ -3233,38 +3234,40 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
         assert not any(u.endswith("/evt-1") for u in deleted_urls)
         assert conn.execute("SELECT status FROM batch_selections WHERE batch_id=%s", (del_batch_id,)).fetchone() == ("DONE",)
 
-        # Deliver final result -> updates card in place
+        # Deliver final result -> updates card in place AND sends full per-item text summary
         assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
                            calendar_pilot_actor="A", form_card_enabled=True)
         sender.update_form_card.assert_called_once()
         upd_params = sender.update_form_card.call_args.kwargs["card_param_map"]
         assert upd_params["card_status"] == "submitted"
         assert "2/2 已回查确认" in upd_params["question_desc"]
-        assert "评审会" in upd_params["question_desc"] and "测试会" in upd_params["question_desc"]
-        assert "保留会" not in upd_params["question_desc"]
+        sender.send_batch_result_text.assert_called_once()
+        full_text = sender.send_batch_result_text.call_args.args[1]
+        assert "评审会" in full_text and "测试会" in full_text and "保留会" not in full_text
 
-        # 2. Batch create (default_all=True): POST + GET readback for both items
+        # 2. Batch create: POST + GET readback for both items
         create_spec = BatchSelectionSpec(
             kind="calendar_create",
             title="批量创建日程（共 2 项）",
-            description="已默认全选：",
+            description="请勾选要创建的日程：",
             field_label="待创建日程",
             items=(
-                BatchOption("0", "2026-12-04 10:00-11:00 新会1",
+                BatchOption("opt_1", "12-04 10:00-11:00 新会1",
                             "2026-12-04T10:00:00+08:00 2026-12-04T11:00:00+08:00 Asia/Shanghai 新会1"),
-                BatchOption("1", "2026-12-04 14:00-15:00 新会2",
+                BatchOption("opt_2", "12-04 14:00-15:00 新会2",
                             "2026-12-04T14:00:00+08:00 2026-12-04T15:00:00+08:00 Asia/Shanghai 新会2"),
             ),
-            default_all=True,
+            default_all=False,
         )
         _stage_model_batch(runtime, "create", create_spec)
         sender.reset_mock()
         sender.send_form_card.return_value = ("ACCEPTED", None)
         sender.update_form_card.return_value = "ACCEPTED"
+        sender.send_batch_result_text.return_value = ("ACCEPTED", "res-rcpt-2")
         assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
                            calendar_pilot_actor="A", form_card_enabled=True)
         create_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
-        assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", create_batch_id, "A", False, ("0", "1")), cal_cipher).status == "confirmed"
+        assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", create_batch_id, "A", False, ("opt_1", "opt_2")), cal_cipher).status == "confirmed"
 
         created_bodies = []
 

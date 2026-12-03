@@ -181,18 +181,18 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             if entry is not None:
                 batch_id, summary = entry
                 if form_card_enabled:
+                    first_line = summary.splitlines()[0].rstrip("：:")
                     card_status = sender.update_form_card(
                         out_track_id=str(batch_id),
                         card_param_map=build_form_card_update(
                             card_status="submitted",
-                            description=summary,
+                            description=f"{first_line}，详细结果见下方消息。",
                             button_text="已完成",
                         ),
                     )
-                    if card_status != "FAILED":
-                        status, receipt = card_status, None
-                    else:
-                        status, receipt = sender.send_batch_result_text(destination, summary)
+                    # Always send the full per-item breakdown in text because the card description clips at 2 lines.
+                    text_status, receipt = sender.send_batch_result_text(destination, summary)
+                    status = text_status if text_status != "FAILED" else card_status
                 else:
                     status, receipt = sender.send_batch_result_text(destination, summary)
         elif active and kind == "private" and template == "calendar_verified_v1":

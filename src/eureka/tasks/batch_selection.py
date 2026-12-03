@@ -110,6 +110,8 @@ class BatchCallbackOutcome:
 
 def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str, str]:
     """Build stringified cardParamMap for DingTalk's native MULTI_CHECKBOX_GROUP form template."""
+    # DingTalk's MULTI_CHECKBOX_GROUP widget mishandles falsy/numeric "0" option values and
+    # object-shaped defaultValue payloads; always use non-numeric values and no defaultValue.
     field: dict = {
         "name": FORM_FIELD_NAME,
         "label": spec.field_label,
@@ -117,16 +119,12 @@ def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str
         "required": True,
         "options": [{"value": item.index, "text": item.label} for item in spec.items],
     }
-    if spec.default_all:
-        indices = list(range(len(spec.items)))
-        values = [item.index for item in spec.items]
-        field["defaultValue"] = {"index": indices, "value": values}
     return {
         "question_id": str(batch_id),
         "question_title": spec.title,
         "question_desc": f"{spec.description}\n{AI_SIGNATURE}",
         "card_status": "pending",
-        "form_btn_text": "确认执行",
+        "form_btn_text": "待确认",
         "selected_text": "",
         "selected_values": "[]",
         "form": json.dumps({"fields": [field]}, ensure_ascii=False, separators=(",", ":")),
@@ -170,8 +168,11 @@ def _read_selected_values(value) -> list[str]:
     return [text]
 
 
-def parse_stream_form_callback(payload: dict) -> ParsedFormCallback:
-    """Parse DingTalk Stream /v1.0/card/instances/callback for a native form card submission."""
+def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
+    """Parse DingTalk Stream /v1.0/card/instances/callback for a native form card submission.
+
+    Returns None for non-business card callbacks (neither form submission nor cancellation).
+    """
     if not isinstance(payload, dict):
         raise ValueError("form callback payload must be a dict")
     corp_id = payload.get("corpId")
@@ -189,14 +190,22 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback:
             raise ValueError("invalid callback content JSON") from None
     if not isinstance(content, dict):
         content = {}
-    private_data = content.get("cardPrivateData")
+    value_obj = payload.get("value")
+    if isinstance(value_obj, str):
+        try:
+            value_obj = json.loads(value_obj)
+        except ValueError:
+            value_obj = {}
+    if not isinstance(value_obj, dict):
+        value_obj = {}
+    private_data = content.get("cardPrivateData") or value_obj.get("cardPrivateData")
     if not isinstance(private_data, dict):
         private_data = content
-    params = private_data.get("params")
+    params = private_data.get("params") or content.get("params") or value_obj.get("params")
     if not isinstance(params, dict):
         params = {}
 
-    raw_track = payload.get("outTrackId")
+    raw_track = payload.get("outTrackId") or content.get("outTrackId") or value_obj.get("outTrackId")
     if not raw_track:
         action_ids = private_data.get("actionIds")
         if isinstance(action_ids, list) and action_ids and isinstance(action_ids[0], str):
@@ -211,11 +220,9 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback:
     cancel_flag = params.get("user_cancel")
     cancelled = cancel_flag is True or (isinstance(cancel_flag, str) and cancel_flag.lower() in ("true", "1", "yes"))
     form = params.get("form")
-    selected: list[str] = []
-    if not cancelled:
-        if not isinstance(form, dict):
-            raise ValueError("missing form payload")
-        selected = _read_selected_values(form.get(FORM_FIELD_NAME))
+    if not cancelled and not isinstance(form, dict):
+        return None
+    selected = [] if cancelled else _read_selected_values(form.get(FORM_FIELD_NAME))
     return ParsedFormCallback(
         corp_id=corp_id.strip() if corp_id is not None else None,
         batch_id=batch_id,

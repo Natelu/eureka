@@ -72,6 +72,8 @@ class FormCardCallbackHandler(CallbackHandler):
 
     def handle(self, data):
         parsed = parse_stream_form_callback(data)
+        if parsed is None:
+            return "ignored", "SKIPPED"
         if self.private_members is not None and parsed.user_id not in self.private_members:
             raise PermissionError("actor not in private members allowlist")
         if self.calendar_pilot.actor is not None and parsed.user_id != self.calendar_pilot.actor:

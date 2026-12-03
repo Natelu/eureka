@@ -125,6 +125,15 @@ def _format_event_window(event, zone: ZoneInfo) -> str:
     return f"全天（{event.start.isoformat()} 至 {last_inclusive.isoformat()}）"
 
 
+def _format_compact_window(event, zone: ZoneInfo, *, single_day: bool) -> str:
+    if isinstance(event.start, datetime) and isinstance(event.end, datetime):
+        s_loc, e_loc = event.start.astimezone(zone), event.end.astimezone(zone)
+        if s_loc.date() == e_loc.date():
+            return f"{s_loc.strftime('%H:%M')}-{e_loc.strftime('%H:%M')}" if single_day else f"{s_loc.strftime('%m-%d %H:%M')}-{e_loc.strftime('%H:%M')}"
+        return f"{s_loc.strftime('%m-%d %H:%M')}~{e_loc.strftime('%m-%d %H:%M')}"
+    return _format_event_window(event, zone)
+
+
 def _format_request_window(req: dict, zone: ZoneInfo) -> str:
     if req.get("is_all_day"):
         start_d, end_d = req["start"], req["end"]
@@ -134,32 +143,32 @@ def _format_request_window(req: dict, zone: ZoneInfo) -> str:
         return f"全天（{start_d.isoformat()} 至 {last_inclusive.isoformat()}）"
     s_loc, e_loc = req["start"].astimezone(zone), req["end"].astimezone(zone)
     if s_loc.date() == e_loc.date():
-        return f"{s_loc.strftime('%Y-%m-%d %H:%M')}-{e_loc.strftime('%H:%M')}"
-    return f"{s_loc.strftime('%Y-%m-%d %H:%M')} 至 {e_loc.strftime('%Y-%m-%d %H:%M')}"
+        return f"{s_loc.strftime('%m-%d %H:%M')}-{e_loc.strftime('%H:%M')}"
+    return f"{s_loc.strftime('%m-%d %H:%M')} 至 {e_loc.strftime('%m-%d %H:%M')}"
 
 
 def build_calendar_batch_create_spec(requests: tuple[str, ...]) -> BatchSelectionSpec:
     """Build a native multi-select form card spec for batch-creating 2..10 single-person events."""
     zone = ZoneInfo("Asia/Shanghai")
     options: list[BatchOption] = []
-    for idx, raw in enumerate(requests[:MAX_BATCH_ITEMS]):
+    for idx, raw in enumerate(requests[:MAX_BATCH_ITEMS], start=1):
         req = parse_calendar_request(raw)
         win = _format_request_window(req, zone)
-        title = "".join(c if c.isprintable() else " " for c in req["summary"])[:80].strip() or "未命名日程"
+        title = "".join(c if c.isprintable() else " " for c in req["summary"])[:60].strip() or "未命名日程"
         extras = []
         if req.get("location"):
-            extras.append(req["location"][:30])
+            extras.append(req["location"][:20])
         if req.get("online_meeting"):
             extras.append("线上会议")
         suffix = f"（{' / '.join(extras)}）" if extras else ""
-        options.append(BatchOption(index=str(idx), label=f"{win} {title}{suffix}", request_json=raw))
+        options.append(BatchOption(index=f"opt_{idx}", label=f"{win} {title}{suffix}", request_json=raw))
     return BatchSelectionSpec(
         kind="calendar_create",
         title=f"批量创建日程（共 {len(options)} 项）",
-        description="已默认全选，取消不需要的日程后点击下方按钮确认创建：",
+        description="请勾选要创建的日程，点击下方「确定」执行：",
         field_label="请选择要创建的日程",
         items=tuple(options),
-        default_all=True,
+        default_all=False,
     )
 
 
@@ -179,10 +188,12 @@ def _is_editable_single_event(detail: dict | None, action: str) -> bool:
     return True
 
 
-def _build_modification_payload(match, detail: dict, spec: dict, zone: ZoneInfo) -> tuple[str, str] | None:
+def _build_modification_payload(match, detail: dict, spec: dict, zone: ZoneInfo,
+                                *, single_day: bool = False) -> tuple[str, str] | None:
     """Build (serialized_request, concise_option_label) for one editable calendar event."""
     orig_summary = "".join(c if c.isprintable() else " " for c in match.summary)[:120].strip() or "未命名日程"
     orig_time_text = _format_event_window(match, zone)
+    compact_time = _format_compact_window(match, zone, single_day=single_day)
     loc_obj = detail.get("location")
     orig_location = (
         loc_obj.get("displayName").strip()[:120]
@@ -199,7 +210,7 @@ def _build_modification_payload(match, detail: dict, spec: dict, zone: ZoneInfo)
         }
         if orig_location:
             payload["original_location"] = orig_location
-        return serialize_calendar_request(payload), f"{orig_time_text} {orig_summary[:60]}"
+        return serialize_calendar_request(payload), f"{compact_time} {orig_summary[:50]}"
 
     payload: dict = {
         "action": "update",
@@ -210,7 +221,7 @@ def _build_modification_payload(match, detail: dict, spec: dict, zone: ZoneInfo)
     }
     change_notes: list[str] = []
     if spec.get("new_summary"):
-        change_notes.append(f"标题->{spec['new_summary'][:30]}")
+        change_notes.append(spec["new_summary"][:20])
 
     if "offset_minutes" in spec:
         if not (isinstance(match.start, datetime) and isinstance(match.end, datetime)):
@@ -225,12 +236,12 @@ def _build_modification_payload(match, detail: dict, spec: dict, zone: ZoneInfo)
         new_win = (f"{new_start.strftime('%H:%M')}-{new_end.strftime('%H:%M')}"
                    if new_start.date() == match.start.astimezone(zone).date() and new_start.date() == new_end.date()
                    else f"{new_start.strftime('%m-%d %H:%M')}-{new_end.strftime('%H:%M')}")
-        change_notes.append(f"改至 {new_win}")
+        change_notes.append(new_win)
     elif spec.get("new_is_all_day") is True:
         payload["is_all_day"] = True
         payload["start_date"] = spec["new_start_date"]
         payload["end_date"] = spec["new_end_date"]
-        change_notes.append("改为全天")
+        change_notes.append("全天")
     elif "new_start_at" in spec:
         new_start = datetime.fromisoformat(spec["new_start_at"]).astimezone(zone)
         if "new_end_at" in spec:
@@ -243,7 +254,7 @@ def _build_modification_payload(match, detail: dict, spec: dict, zone: ZoneInfo)
         payload["start"] = new_start.isoformat()
         payload["end"] = new_end.isoformat()
         payload["time_zone"] = zone.key
-        change_notes.append(f"改至 {new_start.strftime('%H:%M')}-{new_end.strftime('%H:%M')}")
+        change_notes.append(f"{new_start.strftime('%H:%M')}-{new_end.strftime('%H:%M')}")
     elif isinstance(match.start, datetime) and isinstance(match.end, datetime):
         orig_zone_name = detail.get("start", {}).get("timeZone") if isinstance(detail.get("start"), dict) else None
         try:
@@ -261,13 +272,13 @@ def _build_modification_payload(match, detail: dict, spec: dict, zone: ZoneInfo)
 
     if "new_location" in spec:
         payload["location"] = spec["new_location"]
-        change_notes.append(f"地点->{spec['new_location'][:24]}")
+        change_notes.append(spec["new_location"][:16])
     if "new_description" in spec:
         payload["description"] = spec["new_description"]
         change_notes.append("更新备注")
 
-    suffix = f"（{'，'.join(change_notes)}）" if change_notes else ""
-    return serialize_calendar_request(payload), f"{orig_time_text} {orig_summary[:45]}{suffix}"
+    suffix = f" → {' '.join(change_notes)}" if change_notes else ""
+    return serialize_calendar_request(payload), f"{compact_time} {orig_summary[:24]}{suffix}"
 
 
 def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False):
@@ -332,17 +343,18 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
 
         options: list[BatchOption] = []
         skipped = 0
+        single_day = start_day == end_day
         for ev in matches[:MAX_BATCH_ITEMS]:
             detail = fetch_calendar_event_detail(source, ev.ref)
             if not _is_editable_single_event(detail, spec["action"]):
                 skipped += 1
                 continue
-            built = _build_modification_payload(ev, detail, spec, zone)
+            built = _build_modification_payload(ev, detail, spec, zone, single_day=single_day)
             if built is None:
                 skipped += 1
                 continue
             req_json, label = built
-            options.append(BatchOption(index=str(len(options)), label=label, request_json=req_json))
+            options.append(BatchOption(index=f"opt_{len(options) + 1}", label=label, request_json=req_json))
         if not options:
             return "notice", f"在 {span_label} 找到的日程均包含其他参与人、非本人组织、属于重复日程或不适用于当前调整方式，暂不支持批量操作。"
         if len(options) == 1:

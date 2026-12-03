@@ -24,11 +24,11 @@ from eureka.tools.gateway import build_calendar_batch_create_spec, resolve_calen
 
 def _make_sample_spec(*, default_all=False, kind="calendar_delete"):
     items = (
-        BatchOption("0", "2026-12-04 10:00-11:00 评审会", serialize_calendar_request({
+        BatchOption("opt_1", "10:00-11:00 评审会", serialize_calendar_request({
             "action": "delete", "event_id": "evt-0",
             "original_summary": "评审会", "original_time_text": "2026-12-04 10:00-11:00",
         })),
-        BatchOption("1", "2026-12-04 14:00-15:00 周会", serialize_calendar_request({
+        BatchOption("opt_2", "14:00-15:00 周会", serialize_calendar_request({
             "action": "delete", "event_id": "evt-1",
             "original_summary": "周会", "original_time_text": "2026-12-04 14:00-15:00",
         })),
@@ -46,21 +46,22 @@ def test_build_form_card_params_uses_native_multi_checkbox_group():
     params = build_form_card_params(batch_id, spec_unchecked)
     assert params["question_id"] == str(batch_id)
     assert params["card_status"] == "pending"
+    assert params["form_btn_text"] == "待确认"
     assert "由 AI 代发" in params["question_desc"]
     form = json.loads(params["form"])
     field = form["fields"][0]
     assert field["type"] == "MULTI_CHECKBOX_GROUP"
     assert field["name"] == "selected_items"
     assert field["options"] == [
-        {"value": "0", "text": "2026-12-04 10:00-11:00 评审会"},
-        {"value": "1", "text": "2026-12-04 14:00-15:00 周会"},
+        {"value": "opt_1", "text": "10:00-11:00 评审会"},
+        {"value": "opt_2", "text": "14:00-15:00 周会"},
     ]
     assert "defaultValue" not in field
 
-    spec_checked = _make_sample_spec(default_all=True, kind="calendar_create")
-    params_checked = build_form_card_params(batch_id, spec_checked)
-    field_checked = json.loads(params_checked["form"])["fields"][0]
-    assert field_checked["defaultValue"] == {"index": [0, 1], "value": ["0", "1"]}
+    # Even if default_all=True is passed, defaultValue must stay omitted so DingTalk checkbox widget remains interactive.
+    spec_create = _make_sample_spec(default_all=True, kind="calendar_create")
+    params_create = build_form_card_params(batch_id, spec_create)
+    assert "defaultValue" not in json.loads(params_create["form"])["fields"][0]
 
     upd = build_form_card_update(card_status="submitted", description="已完成 2/2", button_text="已完成")
     assert upd["card_status"] == "submitted" and "已完成 2/2" in upd["question_desc"] and "由 AI 代发" in upd["question_desc"]
@@ -110,11 +111,13 @@ def test_parse_stream_form_callback_handles_cancel_and_rejects_malformed():
     assert parsed.batch_id == batch_id
     assert parsed.selected_indices == ()
 
+    # Non-business lifecycle callbacks (no form and no user_cancel) return None cleanly
+    assert parse_stream_form_callback({"userId": "staff-a", "outTrackId": str(batch_id), "content": "{}"}) is None
+
     for bad in (
         "not-a-dict",
         {"userId": "staff-a", "outTrackId": "not-a-uuid", "content": "{}"},
         {"userId": "", "outTrackId": str(batch_id), "content": "{}"},
-        {"userId": "staff-a", "outTrackId": str(batch_id), "content": "{}"},
     ):
         with pytest.raises(ValueError):
             parse_stream_form_callback(bad)
@@ -181,7 +184,8 @@ def test_batch_create_and_offset_update_tool_parsing():
     assert proposal.tool_id == CALENDAR_BATCH_CREATE_TOOL
     assert len(proposal.calendar_batch_create) == 2
     spec = build_calendar_batch_create_spec(proposal.calendar_batch_create)
-    assert spec.kind == "calendar_create" and spec.default_all is True
+    assert spec.kind == "calendar_create" and spec.default_all is False
+    assert [item.index for item in spec.items] == ["opt_1", "opt_2"]
     assert "评审会（A会议室）" in spec.items[0].label
     assert "周会（线上会议）" in spec.items[1].label
 
@@ -306,9 +310,10 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
         pilot_actor="A", form_card_enabled=True,
     )
     assert kind_upd == "batch" and spec_upd.kind == "calendar_update"
+    assert [item.index for item in spec_upd.items] == ["opt_1", "opt_2"]
     req0 = parse_calendar_request(spec_upd.items[0].request_json)
     assert req0["start"].hour == 11 and req0["end"].hour == 12 and req0["location"] == "B会议室"
-    assert "改至 11:00-12:00" in spec_upd.items[0].label and "地点->B会议室" in spec_upd.items[0].label
+    assert "→ 11:00-12:00 B会议室" in spec_upd.items[0].label
 
 
 def test_planner_advertises_batch_create_only_when_form_card_enabled(monkeypatch):
