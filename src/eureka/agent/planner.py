@@ -98,8 +98,11 @@ class ChatPlanner:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
         write_rule = (
+            "You execute ONLY ONE tool call per message (there is no follow-up turn). "
             "Write-proposal tools only generate a confirmation draft and never execute directly; "
-            "do not call them when inviting/assigning other people or when required time/title is missing. "
+            "for modifying or cancelling an existing calendar event, call propose_my_calendar_update or "
+            "propose_my_calendar_cancel DIRECTLY (never call list_my_calendar_events first, because the server looks up the event). "
+            "Do not call write tools when inviting/assigning other people or when required target/time/title is missing. "
             if (calendar_write_enabled or todo_write_enabled)
             else "For write actions, do not call any tool. "
         )

@@ -39,8 +39,10 @@ def _parse_calendar_dates(arguments) -> ToolProposal:
 CALENDAR_RANGE = ModelTool(
     CALENDAR_RANGE_FUNCTION,
     CALENDAR_RANGE_TOOL,
-    "List events in the current employee's main calendar for an inclusive Beijing date range "
-    f"(YYYY-MM-DD, up to {MAX_CALENDAR_DAYS} days). Use the same start_date and end_date for a single day.",
+    "Read-only query: list events in the current employee's main calendar for an inclusive Beijing date range "
+    f"(YYYY-MM-DD, up to {MAX_CALENDAR_DAYS} days). Use the same start_date and end_date for a single day. "
+    "Use ONLY when the user wants to view/check their schedule; NEVER call this to look up an event before "
+    "modifying or cancelling it (call propose_my_calendar_update or propose_my_calendar_cancel directly instead).",
     {
         "type": "object",
         "properties": {
@@ -266,8 +268,9 @@ def _parse_calendar_update(arguments) -> ToolProposal:
 CALENDAR_UPDATE = ModelTool(
     CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL,
-    "Prepare a confirmation card to modify an existing single-person event on the requester's own main calendar. "
-    "Use when the user asks to reschedule, rename, or update location/description of an existing event. "
+    "DIRECTLY prepare a confirmation card to modify an existing single-person event on the requester's own main calendar "
+    "(the server automatically looks up the event for you — NEVER call list_my_calendar_events first). "
+    "Use whenever the user asks to reschedule, move, rename, or update location/description of an existing event. "
     "Specify the target date range (YYYY-MM-DD, Asia/Shanghai), target_summary keyword, and optional target_start_time (HH:MM) "
     "to locate the event, plus ONLY the fields the user explicitly wants to change. "
     "If the user only gives a new start time without a new end time (e.g. '改到下午3点'), provide new_start_at and omit new_end_at "
@@ -299,8 +302,9 @@ CALENDAR_UPDATE = ModelTool(
 CALENDAR_CANCEL = ModelTool(
     CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL,
-    "Prepare a confirmation card to cancel/delete an existing single-person event on the requester's own main calendar. "
-    "Use when the user asks to cancel, delete, or remove an existing calendar event. "
+    "DIRECTLY prepare a confirmation card to cancel/delete an existing single-person event on the requester's own main calendar "
+    "(the server automatically looks up the event for you — NEVER call list_my_calendar_events first). "
+    "Use whenever the user asks to cancel, delete, or remove an existing calendar event. "
     "Specify the target date range (YYYY-MM-DD, Asia/Shanghai), target_summary keyword, and optional target_start_time (HH:MM).",
     {
         "type": "object",
