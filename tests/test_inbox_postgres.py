@@ -3234,16 +3234,14 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
         assert not any(u.endswith("/evt-1") for u in deleted_urls)
         assert conn.execute("SELECT status FROM batch_selections WHERE batch_id=%s", (del_batch_id,)).fetchone() == ("DONE",)
 
-        # Deliver final result -> updates card in place AND sends full per-item text summary
+        # Deliver final result -> updates card in place without redundant text message
         assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
                            calendar_pilot_actor="A", form_card_enabled=True)
         sender.update_form_card.assert_called_once()
         upd_params = sender.update_form_card.call_args.kwargs["card_param_map"]
         assert upd_params["card_status"] == "submitted"
         assert "2/2 已回查确认" in upd_params["question_desc"]
-        sender.send_batch_result_text.assert_called_once()
-        full_text = sender.send_batch_result_text.call_args.args[1]
-        assert "评审会" in full_text and "测试会" in full_text and "保留会" not in full_text
+        sender.send_batch_result_text.assert_not_called()
 
         # 2. Batch create: POST + GET readback for both items
         create_spec = BatchSelectionSpec(
