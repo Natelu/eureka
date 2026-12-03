@@ -20,6 +20,7 @@ from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.oauth import send_invitation
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings, send_todo_mcp_invitation
+from eureka.tasks.batch_selection import discard_expired_batch_selections
 from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.document_jobs import discard_expired_document_payloads, process_document_search
@@ -27,7 +28,7 @@ from eureka.tasks.help_reply import process_help
 from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
 from eureka.tasks.todo_jobs import discard_expired_todo_requests
 from eureka.tasks.write_operations import discard_expired_write_plans
-from eureka.tools.gateway import run_calendar_pilot, run_todo_pilot
+from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot, run_todo_pilot
 
 
 def main():
@@ -36,6 +37,7 @@ def main():
     database = os.environ["DATABASE_URL"]
     oauth = OAuthSettings.from_env()
     card_callback = CardCallbackSettings.from_env()
+    form_card_enabled = os.getenv("EUREKA_FORM_CARD_ENABLED") == "1"
     calendar_pilot = WritePilot.from_env("CALENDAR")
     todo_pilot = WritePilot.from_env("TODO")
     todo_mcp = TodoMcpSettings.from_env()
@@ -69,6 +71,7 @@ def main():
                         discard_expired_todo_requests(conn, tenant, installation)
                         discard_expired_document_payloads(conn, tenant, installation)
                         discard_expired_write_plans(conn, tenant, installation)
+                        discard_expired_batch_selections(conn, tenant, installation)
                         discard_expired_mcp_states(conn, tenant, installation)
                         next_cleanup = time.monotonic() + 60
                     revoked = oauth and process_revocation(conn, tenant, installation)
@@ -85,8 +88,10 @@ def main():
                         conn, tenant, installation, oauth.cipher, planner, question_cipher,
                         oauth=oauth, calendar_actor=calendar_read_actor,
                         calendar_pilot=calendar_pilot, todo_pilot=todo_pilot, todo_mcp=todo_mcp,
+                        form_card_enabled=form_card_enabled,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
+                    calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(conn, oauth, calendar_pilot)
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)
                     document_task = document_pilot and process_document_search(conn, oauth, document_pilot)
                     sent = deliver_one(conn, tenant, installation, sender, invite=invite,
@@ -99,10 +104,12 @@ def main():
                                        todo_mcp_actor=todo_mcp.actor if todo_mcp else None,
                                        document_pilot=document_pilot, oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
-                                       card_callback=card_callback)
+                                       card_callback=card_callback,
+                                       form_card_enabled=form_card_enabled)
                     checked = verify_one(conn, tenant, installation, sender)
                     if task is None and not any((revoked, issued, issued_mcp, checked_profile, model_task,
-                                                 calendar_task, todo_task, document_task, sent, checked)):
+                                                 calendar_task, calendar_batch_task, todo_task, document_task,
+                                                 sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:
             logging.error("Worker database unavailable")

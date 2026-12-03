@@ -13,6 +13,9 @@
 {{- if and .Values.confirmationCard.enabled (not .Values.oauth.enabled) }}
 {{- fail "confirmationCard.enabled requires oauth.enabled" }}
 {{- end }}
+{{- if and .Values.formCard.enabled (not (and .Values.oauth.enabled .Values.calendarPilot.enabled)) }}
+{{- fail "formCard.enabled requires oauth.enabled and calendarPilot.enabled" }}
+{{- end }}
 {{- range $component := list "bot" "worker" }}
 {{- if index $.Values.runtime $component }}
 ---
@@ -76,6 +79,10 @@ spec:
               value: "1"
             {{- if $.Values.oauth.selfProfile }}
             - name: EUREKA_SELF_PROFILE_ENABLED
+              value: "1"
+            {{- end }}
+            {{- if $.Values.formCard.enabled }}
+            - name: EUREKA_FORM_CARD_ENABLED
               value: "1"
             {{- end }}
             {{- if eq $component "worker" }}

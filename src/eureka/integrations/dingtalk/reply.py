@@ -101,6 +101,87 @@ class RobotReplies:
     def send_todo_outcome(self, employee, template):
         return self._send_text("private", employee, TODO_OUTCOME_REPLIES[template])
 
+    def send_batch_result_text(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_form_card(self, employee, *, out_track_id, template_id, card_param_map):
+        """Create and deliver a DingTalk native form card to a single private-chat user."""
+        if (not employee or not out_track_id or not template_id
+                or not isinstance(card_param_map, dict)):
+            raise ValueError("invalid form card parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED", None
+        body = {
+            "cardTemplateId": template_id,
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": {str(k): str(v) for k, v in card_param_map.items()},
+            },
+            "callbackType": "STREAM",
+            "imRobotOpenSpaceModel": {"supportForward": False},
+            "openSpaceId": f"dtv1.card//IM_ROBOT.{employee}",
+            "userIdType": 1,
+            "imRobotOpenDeliverModel": {
+                "spaceType": "IM_ROBOT",
+                "robotCode": self.robot_code,
+                "extension": {"dynamicSummary": "true"},
+            },
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/card/instances/createAndDeliver",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code in (400, 401, 403):
+                return "FAILED", None
+            if response.status_code != 200:
+                return "UNKNOWN", None
+            data = response.json()
+            if not isinstance(data, dict):
+                return "UNKNOWN", None
+            result = data.get("result")
+            if isinstance(result, dict):
+                deliver_results = result.get("deliverResults")
+                if isinstance(deliver_results, list) and any(
+                    isinstance(entry, dict) and entry.get("success") is False
+                    for entry in deliver_results
+                ):
+                    return "FAILED", None
+            return "ACCEPTED", None
+        except (requests.RequestException, ValueError):
+            pass
+        return "UNKNOWN", None
+
+    def update_form_card(self, *, out_track_id, card_param_map) -> str:
+        """Update an existing DingTalk native form card in place via cardParamMap keys."""
+        if not out_track_id or not isinstance(card_param_map, dict):
+            raise ValueError("invalid form card update parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED"
+        body = {
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": {str(k): str(v) for k, v in card_param_map.items()},
+            },
+            "cardUpdateOptions": {"updateCardDataByKey": True},
+        }
+        try:
+            response = requests.put(
+                ORIGIN + "/v1.0/card/instances",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code == 200:
+                return "ACCEPTED"
+            if response.status_code in (400, 401, 403, 404):
+                return "FAILED"
+        except requests.RequestException:
+            pass
+        return "UNKNOWN"
+
     def send_confirmation_card(self, employee, *, card_biz_id, card_data, callback_url):
         """Send a StandardCard interactive confirmation card to a single private-chat user."""
         if not employee or not card_biz_id or not isinstance(card_data, dict) or not callback_url:

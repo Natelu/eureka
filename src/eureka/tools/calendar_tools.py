@@ -3,6 +3,7 @@
 from datetime import date, datetime, timedelta
 import re
 
+from eureka.tasks.batch_selection import MAX_BATCH_ITEMS
 from eureka.tasks.calendar_request import (
     MAX_ALL_DAY_SPAN, MAX_REMINDER_MINUTES, TIMESTAMP, parse_calendar_request, serialize_calendar_request,
 )
@@ -14,12 +15,15 @@ CALENDAR_FUNCTION = "list_my_calendar_today"
 CALENDAR_RANGE_FUNCTION = "list_my_calendar_events"
 CALENDAR_PROPOSE_FUNCTION = "propose_my_calendar_event"
 CALENDAR_PROPOSE_TOOL = "workplace.calendar.propose_event"
+CALENDAR_BATCH_CREATE_FUNCTION = "propose_my_calendar_batch_create"
+CALENDAR_BATCH_CREATE_TOOL = "workplace.calendar.propose_batch_create"
 CALENDAR_UPDATE_FUNCTION = "propose_my_calendar_update"
 CALENDAR_UPDATE_TOOL = "workplace.calendar.propose_update"
 CALENDAR_CANCEL_FUNCTION = "propose_my_calendar_cancel"
 CALENDAR_CANCEL_TOOL = "workplace.calendar.propose_cancel"
 DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TIME_HM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+MAX_OFFSET_MINUTES = 7 * 24 * 60
 
 
 def _parse_calendar_dates(arguments) -> ToolProposal:
@@ -62,7 +66,7 @@ ALLOWED_CALENDAR_PROPOSE_KEYS = frozenset({
 })
 
 
-def _parse_calendar_proposal(arguments) -> ToolProposal:
+def _parse_single_calendar_request(arguments) -> str:
     if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(ALLOWED_CALENDAR_PROPOSE_KEYS):
         raise ValueError("unexpected calendar proposal arguments")
     summary = arguments.get("summary")
@@ -125,39 +129,82 @@ def _parse_calendar_proposal(arguments) -> ToolProposal:
     if not is_all_day and set(payload.keys()) == {"summary", "is_all_day", "start", "end", "time_zone"}:
         request_text = f"{payload['start']} {payload['end']} Asia/Shanghai {summary}"
         parse_calendar_request(request_text)
-        return ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request=request_text)
-    return ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request=serialize_calendar_request(payload))
+        return request_text
+    return serialize_calendar_request(payload)
 
+
+def _parse_calendar_proposal(arguments) -> ToolProposal:
+    return ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request=_parse_single_calendar_request(arguments))
+
+
+def _parse_calendar_batch_create(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or set(arguments.keys()) != {"events"}:
+        raise ValueError("unexpected calendar batch create arguments")
+    events = arguments.get("events")
+    if not isinstance(events, list) or not 1 <= len(events) <= MAX_BATCH_ITEMS:
+        raise ValueError("calendar batch create requires 1 to 10 events")
+    parsed = tuple(_parse_single_calendar_request(item) for item in events)
+    if len(parsed) == 1:
+        return ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request=parsed[0])
+    return ToolProposal(CALENDAR_BATCH_CREATE_TOOL, calendar_batch_create=parsed)
+
+
+_CALENDAR_EVENT_ITEM_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string", "description": "Concise single-line event title (1-120 chars)"},
+        "is_all_day": {"type": "boolean", "description": "Set true ONLY if the user explicitly asks for an all-day event; otherwise false"},
+        "start_at": {"type": "string", "description": "Required when is_all_day=false: start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-02T10:00:00+08:00. Omit when is_all_day=true."},
+        "end_at": {"type": "string", "description": "Required when is_all_day=false: end datetime ISO 8601 with +08:00 offset, after start_at. Omit when is_all_day=true."},
+        "start_date": {"type": "string", "description": "Required when is_all_day=true: inclusive start date YYYY-MM-DD. Omit when is_all_day=false."},
+        "end_date": {"type": "string", "description": "Required when is_all_day=true: inclusive end date YYYY-MM-DD (same as start_date for one day). Omit when is_all_day=false."},
+        "location": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly specifies a place/room/address; otherwise OMIT."},
+        "description": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly provides agenda/notes/description; otherwise OMIT."},
+        "reminder_minutes": {"type": "integer", "description": f"OPTIONAL. Fill ONLY if user explicitly requests a reminder (0-{MAX_REMINDER_MINUTES} minutes before start); otherwise OMIT."},
+        "online_meeting": {"type": "boolean", "description": "OPTIONAL. Set true ONLY if user explicitly asks for a DingTalk video/online meeting; otherwise OMIT."},
+    },
+    "required": ["summary", "is_all_day"],
+    "additionalProperties": False,
+}
 
 CALENDAR_PROPOSE = ModelTool(
     CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL,
-    "Prepare a confirmation draft to create a single-person event on the requester's own main calendar "
-    "(no other attendees). Call ONLY when the user gives a clear title and either (a) a timed date+start time "
-    "(default 30 min duration if end time is omitted; do NOT call if start time is missing) or "
+    "Prepare a confirmation draft to create ONE single-person event on the requester's own main calendar "
+    "(no other attendees). Call ONLY when the user wants to create a SINGLE event with a clear title and either "
+    "(a) a timed date+start time (default 30 min duration if end time is omitted; do NOT call if start time is missing) or "
     "(b) an explicit all-day event (is_all_day=true with inclusive start_date and end_date). "
     "STRICT NO-GUESSING RULE: OMIT optional fields (description, location, reminder_minutes, online_meeting) "
     "unless the user EXPLICITLY mentions them. Never invent a location, never paraphrase summary into description, "
     "never add a default reminder, and never enable online_meeting unless explicitly requested.",
+    _CALENDAR_EVENT_ITEM_SCHEMA,
+    strict=False,
+    parse_arguments=_parse_calendar_proposal,
+)
+
+CALENDAR_BATCH_CREATE = ModelTool(
+    CALENDAR_BATCH_CREATE_FUNCTION,
+    CALENDAR_BATCH_CREATE_TOOL,
+    f"Prepare a native multi-select confirmation card to batch-create 2 to {MAX_BATCH_ITEMS} single-person events "
+    "on the requester's own main calendar (no other attendees). Call whenever the user asks to create MULTIPLE "
+    "calendar events in one message (e.g. '帮我建两个日程：明天10点评审会、明天14点周会'). "
+    "Default 30 min duration if an event's end time is omitted. Follow the same STRICT NO-GUESSING RULE for optional fields.",
     {
         "type": "object",
         "properties": {
-            "summary": {"type": "string", "description": "Concise single-line event title (1-120 chars)"},
-            "is_all_day": {"type": "boolean", "description": "Set true ONLY if the user explicitly asks for an all-day event; otherwise false"},
-            "start_at": {"type": "string", "description": "Required when is_all_day=false: start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-02T10:00:00+08:00. Omit when is_all_day=true."},
-            "end_at": {"type": "string", "description": "Required when is_all_day=false: end datetime ISO 8601 with +08:00 offset, after start_at. Omit when is_all_day=true."},
-            "start_date": {"type": "string", "description": "Required when is_all_day=true: inclusive start date YYYY-MM-DD. Omit when is_all_day=false."},
-            "end_date": {"type": "string", "description": "Required when is_all_day=true: inclusive end date YYYY-MM-DD (same as start_date for one day). Omit when is_all_day=false."},
-            "location": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly specifies a place/room/address; otherwise OMIT."},
-            "description": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly provides agenda/notes/description; otherwise OMIT."},
-            "reminder_minutes": {"type": "integer", "description": f"OPTIONAL. Fill ONLY if user explicitly requests a reminder (0-{MAX_REMINDER_MINUTES} minutes before start); otherwise OMIT."},
-            "online_meeting": {"type": "boolean", "description": "OPTIONAL. Set true ONLY if user explicitly asks for a DingTalk video/online meeting; otherwise OMIT."},
+            "events": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": MAX_BATCH_ITEMS,
+                "items": _CALENDAR_EVENT_ITEM_SCHEMA,
+                "description": f"List of 2 to {MAX_BATCH_ITEMS} single-person calendar events to create",
+            },
         },
-        "required": ["summary", "is_all_day"],
+        "required": ["events"],
         "additionalProperties": False,
     },
     strict=False,
-    parse_arguments=_parse_calendar_proposal,
+    parse_arguments=_parse_calendar_batch_create,
 )
 
 
@@ -166,7 +213,7 @@ ALLOWED_CALENDAR_CANCEL_KEYS = frozenset({
 })
 ALLOWED_CALENDAR_UPDATE_KEYS = ALLOWED_CALENDAR_CANCEL_KEYS | frozenset({
     "new_summary", "new_is_all_day", "new_start_at", "new_end_at",
-    "new_start_date", "new_end_date", "new_location", "new_description",
+    "new_start_date", "new_end_date", "offset_minutes", "new_location", "new_description",
 })
 
 
@@ -226,14 +273,23 @@ def _parse_calendar_update(arguments) -> ToolProposal:
             raise ValueError("invalid new_description")
         changes["new_description"] = desc.strip()
 
+    offset = arguments.get("offset_minutes")
+    if offset is not None:
+        if type(offset) is not int or offset == 0 or not -MAX_OFFSET_MINUTES <= offset <= MAX_OFFSET_MINUTES:
+            raise ValueError("invalid offset_minutes")
+
     new_all_day = arguments.get("new_is_all_day")
     if new_all_day is not None and type(new_all_day) is not bool:
         raise ValueError("invalid new_is_all_day")
     has_timed = any(arguments.get(k) not in (None, "") for k in ("new_start_at", "new_end_at"))
     has_dates = any(arguments.get(k) not in (None, "") for k in ("new_start_date", "new_end_date"))
+    if offset is not None and (has_timed or has_dates or new_all_day is not None):
+        raise ValueError("cannot combine offset_minutes with explicit time/date update fields")
     if has_timed and has_dates:
         raise ValueError("cannot specify both timed and all-day update fields")
-    if new_all_day is True or has_dates:
+    if offset is not None:
+        changes["offset_minutes"] = offset
+    elif new_all_day is True or has_dates:
         if has_timed or new_all_day is False:
             raise ValueError("inconsistent all-day update fields")
         sd, ed = arguments.get("new_start_date"), arguments.get("new_end_date")
@@ -269,26 +325,28 @@ def _parse_calendar_update(arguments) -> ToolProposal:
 CALENDAR_UPDATE = ModelTool(
     CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL,
-    "DIRECTLY prepare a confirmation card to modify an existing single-person event on the requester's own main calendar "
-    "(the server automatically looks up the event and asks for clarification if multiple events match — NEVER call "
-    "list_my_calendar_events first). Use whenever the user asks to reschedule, move, rename, or update location/description "
-    "of an existing event, EVEN IF the user only gives a date or generic word like '会议'/'日程' without an exact title "
-    "(omit target_summary in that case). Provide ONLY the fields the user explicitly wants to change. "
-    "If the user only gives a new start time without a new end time (e.g. '改到下午3点'), provide new_start_at and omit new_end_at "
-    "so the server preserves the original duration.",
+    "DIRECTLY prepare a confirmation or multi-select batch card to modify one or multiple existing single-person events "
+    "on the requester's own main calendar (the server automatically looks up matching events and lets the user pick/check "
+    "them if multiple match — NEVER call list_my_calendar_events first). Use whenever the user asks to reschedule, shift, "
+    "move, rename, or batch-update location/time/description of existing event(s), EVEN IF the user only gives a date or "
+    "generic word like '会议'/'日程' without an exact title (omit target_summary in that case). Provide ONLY the fields "
+    "the user explicitly wants to change. Use offset_minutes for relative time shifts (e.g. '都延后1小时' -> offset_minutes=60, "
+    "'提前30分钟' -> offset_minutes=-30). If the user gives a new absolute start time without an end time, provide new_start_at "
+    "and omit new_end_at so the server preserves the original duration.",
     {
         "type": "object",
         "properties": {
-            "target_start_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD to search the existing event"},
+            "target_start_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD to search existing event(s)"},
             "target_end_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD (same as target_start_date for a single day)"},
-            "target_summary": {"type": "string", "description": "OPTIONAL. Specific title or distinctive keyword of the existing event; OMIT if the user only says generic '会议'/'日程'"},
+            "target_summary": {"type": "string", "description": "OPTIONAL. Specific title or distinctive keyword of the existing event; OMIT if the user says generic '会议'/'日程'/'所有日程'"},
             "target_start_time": {"type": "string", "description": "OPTIONAL. Original Beijing start time HH:MM if mentioned by the user to disambiguate"},
             "new_summary": {"type": "string", "description": "OPTIONAL. New title ONLY if the user explicitly asks to rename the event"},
             "new_is_all_day": {"type": "boolean", "description": "OPTIONAL. Set true ONLY if changing to an all-day event"},
-            "new_start_at": {"type": "string", "description": "OPTIONAL. New start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-04T15:00:00+08:00"},
-            "new_end_at": {"type": "string", "description": "OPTIONAL. New end datetime ISO 8601 with +08:00 offset; omit to keep original duration"},
+            "new_start_at": {"type": "string", "description": "OPTIONAL. New absolute start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-04T15:00:00+08:00"},
+            "new_end_at": {"type": "string", "description": "OPTIONAL. New absolute end datetime ISO 8601 with +08:00 offset; omit to keep original duration"},
             "new_start_date": {"type": "string", "description": "OPTIONAL. New inclusive all-day start date YYYY-MM-DD (when new_is_all_day=true)"},
             "new_end_date": {"type": "string", "description": "OPTIONAL. New inclusive all-day end date YYYY-MM-DD (when new_is_all_day=true)"},
+            "offset_minutes": {"type": "integer", "description": "OPTIONAL. Relative time shift in minutes for timed event(s) (positive=later e.g. 60 for 延后1小时, negative=earlier e.g. -30 for 提前30分钟). Do not combine with new_start_at/new_start_date."},
             "new_location": {"type": "string", "description": "OPTIONAL. New location ONLY if explicitly requested"},
             "new_description": {"type": "string", "description": "OPTIONAL. New description ONLY if explicitly requested"},
         },
@@ -303,17 +361,17 @@ CALENDAR_UPDATE = ModelTool(
 CALENDAR_CANCEL = ModelTool(
     CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL,
-    "DIRECTLY prepare a confirmation card to cancel/delete an existing single-person event on the requester's own main calendar "
-    "(the server automatically looks up the event and lists candidates if multiple events match — NEVER call "
-    "list_my_calendar_events first). Use whenever the user asks to cancel, delete, or remove an existing calendar event, "
-    "EVEN IF the user only specifies a date or generic word like '明天的会议'/'今天的日程' without an exact title "
-    "(omit target_summary when no specific title is given).",
+    "DIRECTLY prepare a confirmation or multi-select batch card to cancel/delete one or multiple existing single-person events "
+    "on the requester's own main calendar (the server automatically looks up matching events and lets the user check items "
+    "if multiple match — NEVER call list_my_calendar_events first). Use whenever the user asks to cancel, delete, or batch-cancel "
+    "existing calendar event(s), EVEN IF the user only specifies a date or generic word like '明天的会议'/'批量取消明天的日程' "
+    "without an exact title (omit target_summary when no specific title is given).",
     {
         "type": "object",
         "properties": {
-            "target_start_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD to search the existing event"},
+            "target_start_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD to search existing event(s)"},
             "target_end_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD (same as target_start_date for a single day)"},
-            "target_summary": {"type": "string", "description": "OPTIONAL. Specific title or distinctive keyword of the existing event; OMIT if the user only says generic '会议'/'日程'"},
+            "target_summary": {"type": "string", "description": "OPTIONAL. Specific title or distinctive keyword of the existing event; OMIT if the user says generic '会议'/'日程'/'所有日程'"},
             "target_start_time": {"type": "string", "description": "OPTIONAL. Original Beijing start time HH:MM if mentioned by the user to disambiguate"},
         },
         "required": ["target_start_date", "target_end_date"],

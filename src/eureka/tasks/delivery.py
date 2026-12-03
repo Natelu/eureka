@@ -6,6 +6,10 @@ from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
 from eureka.integrations.dingtalk.reply import (
     CALENDAR_OUTCOME_REPLIES, CALENDAR_VERIFIED_REPLY, TODO_OUTCOME_REPLIES, TODO_VERIFIED_REPLY,
 )
+from eureka.tasks.batch_selection import (
+    FORM_CARD_TEMPLATE_ID, TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION,
+    build_form_card_params, build_form_card_update, take_batch_result, take_batch_selection_card,
+)
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.confirmation_card import (
@@ -46,7 +50,8 @@ def _deliver_write_result(conn, sender, card_callback, principal, task_id, comma
 def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
-                document_pilot=None, oauth=None, calendar_read_actor=None, card_callback=None):
+                document_pilot=None, oauth=None, calendar_read_actor=None, card_callback=None,
+                form_card_enabled=False):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -60,13 +65,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             SELECT o.task_id, o.template FROM reply_outbox o
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
-              AND (o.template<>%s OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
+              AND (o.template NOT IN (%s, %s, %s) OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
               AND (o.template<>%s OR (%s AND o.destination_ref=%s))
               AND (o.template<>%s OR o.destination_ref=%s)
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
-        """, (*scope, CALENDAR_CONFIRMATION, calendar_confirmation_cipher is not None,
-              calendar_pilot_actor, calendar_pilot_actor, TODO_CONFIRMATION, todo_confirmation_cipher is not None,
-              todo_pilot_actor, DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
+        """, (*scope, CALENDAR_CONFIRMATION, BATCH_SELECTION, BATCH_RESULT,
+              calendar_confirmation_cipher is not None, calendar_pilot_actor, calendar_pilot_actor,
+              TODO_CONFIRMATION, todo_confirmation_cipher is not None, todo_pilot_actor,
+              DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
         if row is None:
             return False
         key = (*scope, *row)
@@ -147,6 +153,48 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 else:
                     text = parsed.to_fallback_text() if parsed is not None else raw_message
                     status, receipt = fallback_send(destination, text)
+        elif active and kind == "private" and template == BATCH_SELECTION and calendar_confirmation_cipher is not None:
+            principal = Principal(tenant, installation, destination)
+            try:
+                entry = take_batch_selection_card(conn, principal, row[0], calendar_confirmation_cipher)
+            except (PermissionError, ValueError):
+                entry = None
+            if entry is not None:
+                batch_id, spec = entry
+                if form_card_enabled:
+                    status, receipt = sender.send_form_card(
+                        destination,
+                        out_track_id=str(batch_id),
+                        template_id=FORM_CARD_TEMPLATE_ID,
+                        card_param_map=build_form_card_params(batch_id, spec),
+                    )
+                    if status == "FAILED":
+                        status, receipt = sender.send_batch_result_text(destination, spec.to_fallback_text())
+                else:
+                    status, receipt = sender.send_batch_result_text(destination, spec.to_fallback_text())
+        elif active and kind == "private" and template == BATCH_RESULT and calendar_confirmation_cipher is not None:
+            principal = Principal(tenant, installation, destination)
+            try:
+                entry = take_batch_result(conn, principal, row[0], calendar_confirmation_cipher)
+            except (PermissionError, ValueError):
+                entry = None
+            if entry is not None:
+                batch_id, summary = entry
+                if form_card_enabled:
+                    card_status = sender.update_form_card(
+                        out_track_id=str(batch_id),
+                        card_param_map=build_form_card_update(
+                            card_status="submitted",
+                            description=summary,
+                            button_text="已完成",
+                        ),
+                    )
+                    if card_status != "FAILED":
+                        status, receipt = card_status, None
+                    else:
+                        status, receipt = sender.send_batch_result_text(destination, summary)
+                else:
+                    status, receipt = sender.send_batch_result_text(destination, summary)
         elif active and kind == "private" and template == "calendar_verified_v1":
             verified = conn.execute("""
                 SELECT 1 FROM write_operations w JOIN tasks t USING (tenant_id, installation_id, task_id)

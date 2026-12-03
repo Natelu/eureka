@@ -20,8 +20,11 @@ from eureka.integrations.dingtalk.oauth import (
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck, check_self_profile
 from eureka.integrations.dingtalk.todo import OwnTodoSource, TodoListResult
 from eureka.integrations.dingtalk.todo_mcp import TodoMcpSource, refresh_todo_mcp_token
+from eureka.tasks.batch_selection import (
+    BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS, process_calendar_batch,
+)
 from eureka.tasks.calendar_jobs import process_calendar_write
-from eureka.tasks.calendar_request import serialize_calendar_request
+from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
 from eureka.tasks.leases import profile_subject
 from eureka.tasks.todo_jobs import process_todo_write
 from eureka.workplace.query import DateRange
@@ -99,6 +102,17 @@ def run_calendar_pilot(conn, oauth, pilot):
     return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
 
 
+def run_calendar_batch_pilot(conn, oauth, pilot):
+    """Run one confirmed calendar batch selection job under the configured pilot."""
+    tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
+
+    def resolve(principal, _plan):
+        return resolve_own_calendar(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
+                                    admitted=principal == Principal(tenant, installation, pilot.actor))
+
+    return process_calendar_batch(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
+
+
 def _format_event_window(event, zone: ZoneInfo) -> str:
     if isinstance(event.start, datetime) and isinstance(event.end, datetime):
         s_loc, e_loc = event.start.astimezone(zone), event.end.astimezone(zone)
@@ -111,8 +125,153 @@ def _format_event_window(event, zone: ZoneInfo) -> str:
     return f"全天（{event.start.isoformat()} 至 {last_inclusive.isoformat()}）"
 
 
-def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor):
-    """Locate a single editable event on the requester's main calendar and build a confirmation draft."""
+def _format_request_window(req: dict, zone: ZoneInfo) -> str:
+    if req.get("is_all_day"):
+        start_d, end_d = req["start"], req["end"]
+        last_inclusive = end_d - timedelta(days=1)
+        if start_d == last_inclusive:
+            return f"全天（{start_d.isoformat()}）"
+        return f"全天（{start_d.isoformat()} 至 {last_inclusive.isoformat()}）"
+    s_loc, e_loc = req["start"].astimezone(zone), req["end"].astimezone(zone)
+    if s_loc.date() == e_loc.date():
+        return f"{s_loc.strftime('%Y-%m-%d %H:%M')}-{e_loc.strftime('%H:%M')}"
+    return f"{s_loc.strftime('%Y-%m-%d %H:%M')} 至 {e_loc.strftime('%Y-%m-%d %H:%M')}"
+
+
+def build_calendar_batch_create_spec(requests: tuple[str, ...]) -> BatchSelectionSpec:
+    """Build a native multi-select form card spec for batch-creating 2..10 single-person events."""
+    zone = ZoneInfo("Asia/Shanghai")
+    options: list[BatchOption] = []
+    for idx, raw in enumerate(requests[:MAX_BATCH_ITEMS]):
+        req = parse_calendar_request(raw)
+        win = _format_request_window(req, zone)
+        title = "".join(c if c.isprintable() else " " for c in req["summary"])[:80].strip() or "未命名日程"
+        extras = []
+        if req.get("location"):
+            extras.append(req["location"][:30])
+        if req.get("online_meeting"):
+            extras.append("线上会议")
+        suffix = f"（{' / '.join(extras)}）" if extras else ""
+        options.append(BatchOption(index=str(idx), label=f"{win} {title}{suffix}", request_json=raw))
+    return BatchSelectionSpec(
+        kind="calendar_create",
+        title=f"批量创建日程（共 {len(options)} 项）",
+        description="已默认全选，取消不需要的日程后点击下方按钮确认创建：",
+        field_label="请选择要创建的日程",
+        items=tuple(options),
+        default_all=True,
+    )
+
+
+def _is_editable_single_event(detail: dict | None, action: str) -> bool:
+    if detail is None or detail.get("status") == "cancelled":
+        return False
+    attendees = detail.get("attendees")
+    has_other_attendees = isinstance(attendees, list) and any(
+        not isinstance(a, dict) or a.get("self") is not True for a in attendees
+    )
+    organizer = detail.get("organizer")
+    not_organizer = isinstance(organizer, dict) and organizer.get("self") is False
+    if has_other_attendees or detail.get("recurrence") or detail.get("seriesMasterId") or (
+        action == "update" and not_organizer
+    ):
+        return False
+    return True
+
+
+def _build_modification_payload(match, detail: dict, spec: dict, zone: ZoneInfo) -> tuple[str, str] | None:
+    """Build (serialized_request, concise_option_label) for one editable calendar event."""
+    orig_summary = "".join(c if c.isprintable() else " " for c in match.summary)[:120].strip() or "未命名日程"
+    orig_time_text = _format_event_window(match, zone)
+    loc_obj = detail.get("location")
+    orig_location = (
+        loc_obj.get("displayName").strip()[:120]
+        if isinstance(loc_obj, dict) and isinstance(loc_obj.get("displayName"), str) and loc_obj["displayName"].strip()
+        else None
+    )
+
+    if spec["action"] == "delete":
+        payload = {
+            "action": "delete",
+            "event_id": match.ref,
+            "original_summary": orig_summary,
+            "original_time_text": orig_time_text,
+        }
+        if orig_location:
+            payload["original_location"] = orig_location
+        return serialize_calendar_request(payload), f"{orig_time_text} {orig_summary[:60]}"
+
+    payload: dict = {
+        "action": "update",
+        "event_id": match.ref,
+        "original_summary": orig_summary,
+        "original_time_text": orig_time_text,
+        "summary": spec.get("new_summary") or orig_summary,
+    }
+    change_notes: list[str] = []
+    if spec.get("new_summary"):
+        change_notes.append(f"标题->{spec['new_summary'][:30]}")
+
+    if "offset_minutes" in spec:
+        if not (isinstance(match.start, datetime) and isinstance(match.end, datetime)):
+            return None
+        delta = timedelta(minutes=spec["offset_minutes"])
+        new_start = match.start.astimezone(zone) + delta
+        new_end = match.end.astimezone(zone) + delta
+        payload["is_all_day"] = False
+        payload["start"] = new_start.isoformat()
+        payload["end"] = new_end.isoformat()
+        payload["time_zone"] = zone.key
+        new_win = (f"{new_start.strftime('%H:%M')}-{new_end.strftime('%H:%M')}"
+                   if new_start.date() == match.start.astimezone(zone).date() and new_start.date() == new_end.date()
+                   else f"{new_start.strftime('%m-%d %H:%M')}-{new_end.strftime('%H:%M')}")
+        change_notes.append(f"改至 {new_win}")
+    elif spec.get("new_is_all_day") is True:
+        payload["is_all_day"] = True
+        payload["start_date"] = spec["new_start_date"]
+        payload["end_date"] = spec["new_end_date"]
+        change_notes.append("改为全天")
+    elif "new_start_at" in spec:
+        new_start = datetime.fromisoformat(spec["new_start_at"]).astimezone(zone)
+        if "new_end_at" in spec:
+            new_end = datetime.fromisoformat(spec["new_end_at"]).astimezone(zone)
+        elif isinstance(match.start, datetime) and isinstance(match.end, datetime):
+            new_end = new_start + (match.end - match.start)
+        else:
+            new_end = new_start + timedelta(minutes=30)
+        payload["is_all_day"] = False
+        payload["start"] = new_start.isoformat()
+        payload["end"] = new_end.isoformat()
+        payload["time_zone"] = zone.key
+        change_notes.append(f"改至 {new_start.strftime('%H:%M')}-{new_end.strftime('%H:%M')}")
+    elif isinstance(match.start, datetime) and isinstance(match.end, datetime):
+        orig_zone_name = detail.get("start", {}).get("timeZone") if isinstance(detail.get("start"), dict) else None
+        try:
+            target_zone = ZoneInfo(orig_zone_name) if isinstance(orig_zone_name, str) and orig_zone_name else zone
+        except Exception:
+            target_zone = zone
+        payload["is_all_day"] = False
+        payload["start"] = match.start.astimezone(target_zone).isoformat()
+        payload["end"] = match.end.astimezone(target_zone).isoformat()
+        payload["time_zone"] = target_zone.key
+    else:
+        payload["is_all_day"] = True
+        payload["start_date"] = match.start.isoformat()
+        payload["end_date"] = match.end.isoformat()
+
+    if "new_location" in spec:
+        payload["location"] = spec["new_location"]
+        change_notes.append(f"地点->{spec['new_location'][:24]}")
+    if "new_description" in spec:
+        payload["description"] = spec["new_description"]
+        change_notes.append("更新备注")
+
+    suffix = f"（{'，'.join(change_notes)}）" if change_notes else ""
+    return serialize_calendar_request(payload), f"{orig_time_text} {orig_summary[:45]}{suffix}"
+
+
+def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False):
+    """Locate editable event(s) on the requester's main calendar and build a single or batch confirmation draft."""
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
     expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
@@ -137,7 +296,7 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
         return "notice", "暂时无法读取本人主日历，请稍后重试。"
 
     query = (spec.get("target_summary") or "").strip()
-    generic_terms = frozenset({"会议", "日程", "安排", "活动", "约会", "那个会", "这个会", "event", "meeting"})
+    generic_terms = frozenset({"会议", "日程", "安排", "活动", "约会", "那个会", "这个会", "所有日程", "全部日程", "所有会议", "全部会议", "event", "meeting"})
     candidates = list(result.events)
     if query:
         query_cf = query.casefold()
@@ -159,94 +318,62 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
         if query and query.casefold() not in generic_terms:
             return "notice", f"在 {span_label} 的本人主日历中未找到匹配「{query}」的日程，请确认日期或标题后重试。"
         return "notice", f"在 {span_label} 的本人主日历中没有找到可操作的日程。"
+
     if len(matches) > 1:
-        header = (f"在 {span_label} 找到多条匹配「{query}」的日程，请补充更具体的标题或开始时间后重试："
-                  if query and query.casefold() not in generic_terms
-                  else f"在 {span_label} 找到多条日程，请明确要操作的标题或开始时间后重试：")
-        lines = [header]
-        for ev in matches[:10]:
-            title = "".join(c if c.isprintable() else " " for c in ev.summary)[:100].strip() or "未命名日程"
-            lines.append(f"• {_format_event_window(ev, zone)} {title}")
-        return "notice", "\n".join(lines)
+        if not form_card_enabled:
+            header = (f"在 {span_label} 找到多条匹配「{query}」的日程，请补充更具体的标题或开始时间后重试："
+                      if query and query.casefold() not in generic_terms
+                      else f"在 {span_label} 找到多条日程，请明确要操作的标题或开始时间后重试：")
+            lines = [header]
+            for ev in matches[:MAX_BATCH_ITEMS]:
+                title = "".join(c if c.isprintable() else " " for c in ev.summary)[:100].strip() or "未命名日程"
+                lines.append(f"• {_format_event_window(ev, zone)} {title}")
+            return "notice", "\n".join(lines)
+
+        options: list[BatchOption] = []
+        skipped = 0
+        for ev in matches[:MAX_BATCH_ITEMS]:
+            detail = fetch_calendar_event_detail(source, ev.ref)
+            if not _is_editable_single_event(detail, spec["action"]):
+                skipped += 1
+                continue
+            built = _build_modification_payload(ev, detail, spec, zone)
+            if built is None:
+                skipped += 1
+                continue
+            req_json, label = built
+            options.append(BatchOption(index=str(len(options)), label=label, request_json=req_json))
+        if not options:
+            return "notice", f"在 {span_label} 找到的日程均包含其他参与人、非本人组织、属于重复日程或不适用于当前调整方式，暂不支持批量操作。"
+        if len(options) == 1:
+            return "proposal", options[0].request_json
+        action_verb = "取消" if spec["action"] == "delete" else "修改"
+        kind = "calendar_delete" if spec["action"] == "delete" else "calendar_update"
+        notes = []
+        if skipped:
+            notes.append(f"已自动跳过 {skipped} 条多人/重复/不可调整日程")
+        if len(matches) > MAX_BATCH_ITEMS:
+            notes.append(f"仅展示前 {MAX_BATCH_ITEMS} 条")
+        extra_note = f"（{'；'.join(notes)}）" if notes else ""
+        return "batch", BatchSelectionSpec(
+            kind=kind,
+            title=f"批量{action_verb}日程（{span_label}，共 {len(options)} 项）",
+            description=f"请勾选要{action_verb}的日程，点击下方按钮确认执行{extra_note}：",
+            field_label=f"请选择要{action_verb}的日程",
+            items=tuple(options),
+            default_all=False,
+        )
 
     match = matches[0]
     detail = fetch_calendar_event_detail(source, match.ref)
     if detail is None or detail.get("status") == "cancelled":
         return "notice", f"未能核实日程「{match.summary}」的最新详情（可能已被取消），请刷新日历后重试。"
-    attendees = detail.get("attendees")
-    has_other_attendees = isinstance(attendees, list) and any(
-        not isinstance(a, dict) or a.get("self") is not True for a in attendees
-    )
-    organizer = detail.get("organizer")
-    not_organizer = isinstance(organizer, dict) and organizer.get("self") is False
-    if has_other_attendees or detail.get("recurrence") or detail.get("seriesMasterId") or (
-        spec["action"] == "update" and not_organizer
-    ):
+    if not _is_editable_single_event(detail, spec["action"]):
         return "notice", f"日程「{match.summary}」包含其他参与人、非本人组织或属于重复日程，目前仅支持修改或取消本人组织的单人非重复日程。"
-
-    orig_summary = "".join(c if c.isprintable() else " " for c in match.summary)[:120].strip() or "未命名日程"
-    orig_time_text = _format_event_window(match, zone)
-    loc_obj = detail.get("location")
-    orig_location = (
-        loc_obj.get("displayName").strip()[:120]
-        if isinstance(loc_obj, dict) and isinstance(loc_obj.get("displayName"), str) and loc_obj["displayName"].strip()
-        else None
-    )
-
-    if spec["action"] == "delete":
-        payload = {
-            "action": "delete",
-            "event_id": match.ref,
-            "original_summary": orig_summary,
-            "original_time_text": orig_time_text,
-        }
-        if orig_location:
-            payload["original_location"] = orig_location
-        return "proposal", serialize_calendar_request(payload)
-
-    payload = {
-        "action": "update",
-        "event_id": match.ref,
-        "original_summary": orig_summary,
-        "original_time_text": orig_time_text,
-        "summary": spec.get("new_summary") or orig_summary,
-    }
-    if spec.get("new_is_all_day") is True:
-        payload["is_all_day"] = True
-        payload["start_date"] = spec["new_start_date"]
-        payload["end_date"] = spec["new_end_date"]
-    elif "new_start_at" in spec:
-        new_start = datetime.fromisoformat(spec["new_start_at"]).astimezone(zone)
-        if "new_end_at" in spec:
-            new_end = datetime.fromisoformat(spec["new_end_at"]).astimezone(zone)
-        elif isinstance(match.start, datetime) and isinstance(match.end, datetime):
-            new_end = new_start + (match.end - match.start)
-        else:
-            new_end = new_start + timedelta(minutes=30)
-        payload["is_all_day"] = False
-        payload["start"] = new_start.isoformat()
-        payload["end"] = new_end.isoformat()
-        payload["time_zone"] = zone.key
-    elif isinstance(match.start, datetime) and isinstance(match.end, datetime):
-        orig_zone_name = detail.get("start", {}).get("timeZone") if isinstance(detail.get("start"), dict) else None
-        try:
-            target_zone = ZoneInfo(orig_zone_name) if isinstance(orig_zone_name, str) and orig_zone_name else zone
-        except Exception:
-            target_zone = zone
-        payload["is_all_day"] = False
-        payload["start"] = match.start.astimezone(target_zone).isoformat()
-        payload["end"] = match.end.astimezone(target_zone).isoformat()
-        payload["time_zone"] = target_zone.key
-    else:
-        payload["is_all_day"] = True
-        payload["start_date"] = match.start.isoformat()
-        payload["end_date"] = match.end.isoformat()
-
-    if "new_location" in spec:
-        payload["location"] = spec["new_location"]
-    if "new_description" in spec:
-        payload["description"] = spec["new_description"]
-    return "proposal", serialize_calendar_request(payload)
+    built = _build_modification_payload(match, detail, spec, zone)
+    if built is None:
+        return "notice", f"日程「{match.summary}」为全天日程，不支持按分钟顺延/提前，请直接指定新日期。"
+    return "proposal", built[0]
 
 
 def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace):

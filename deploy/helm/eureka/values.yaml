@@ -48,6 +48,9 @@ todoMcp:
 confirmationCard:
   # Enable interactive confirmation cards with Confirm/Cancel buttons (requires /callbacks/dingtalk/card route).
   enabled: false
+formCard:
+  # Enable DingTalk native multi-select form cards over Stream callback (requires Card.Instance.Write).
+  enabled: false
 documentPilot:
   # Enable only after verifying delegated access to the configured test knowledge base.
   enabled: false

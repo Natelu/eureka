@@ -286,6 +286,10 @@ def _revoke_locked(conn, principal):
         WHERE c.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
     """, principal.scope)
     conn.execute("""
+        DELETE FROM eureka_secrets.batch_selection_payloads p USING batch_selections b
+        WHERE p.batch_id=b.batch_id AND b.tenant_id=%s AND b.installation_id=%s AND b.actor_ref=%s
+    """, principal.scope)
+    conn.execute("""
         DELETE FROM public.mcp_oauth_states
         WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
     """, principal.scope)

@@ -3123,3 +3123,213 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch)
                            calendar_pilot_actor="A", card_callback=card_settings)
         sender.update_confirmation_card.assert_called_once()
         assert "日程已取消，并通过钉钉日历回查确认。" in sender.update_confirmation_card.call_args.kwargs["card_data"]["contents"][0]["text"]
+
+
+def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+    from uuid import UUID, uuid4
+
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.identity.authorization import Principal, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.tasks.batch_selection import (
+        BatchOption, BatchSelectionSpec, ParsedFormCallback,
+        discard_expired_batch_selections, handle_batch_form_callback,
+        process_calendar_batch, stage_batch_selection,
+    )
+    from eureka.tasks.calendar_request import serialize_calendar_request
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.inbox import InboundEvent, receive
+    from eureka.tasks.leases import claim
+
+    role = "fixture_batch_runtime"
+    conn.execute("CREATE ROLE fixture_batch_runtime LOGIN")
+    grant_runtime(conn, role)
+
+    cal_cipher = CredentialCipher(b64encode(bytes(range(32, 64))).decode())
+    binding = StreamBinding("T", "I", "bot")
+    principal = Principal("T", "I", "A")
+    ref = uuid4()
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s)", (ref, future))
+    conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
+                 (ref, cal_cipher.seal(principal, ref, "tok-a")))
+    source = OwnCalendarSource(principal, "union-a", "primary-cal", "tok-a", lambda: True, ref)
+
+    def _stage_model_batch(runtime, key_suffix, spec):
+        task_id = receive(
+            runtime,
+            InboundEvent("T", "I", f"batch-q-{key_suffix}", "A", "priv-a", "private", "model_query"),
+            question="批量操作明天的日程",
+            cipher=cal_cipher,
+        )
+        with runtime.transaction():
+            lease = claim(runtime, "T", "I", command="model_query", actor="A")
+            assert lease is not None and lease.task_id == task_id
+            assert stage_batch_selection(runtime, lease, principal, ref, spec, cal_cipher)
+        return task_id
+
+    with psycopg.connect(database, user=role, autocommit=True) as runtime:
+        # 1. Batch cancel: 3 candidates -> deliver form card -> reject wrong user/tenant -> select ["0","2"] -> execute ONLY 0 & 2 -> in-place card result
+        del_spec = BatchSelectionSpec(
+            kind="calendar_delete",
+            title="批量取消日程（共 3 项）",
+            description="请勾选要取消的日程：",
+            field_label="待取消日程",
+            items=(
+                BatchOption("0", "10:00-11:00 评审会", serialize_calendar_request({
+                    "action": "delete", "event_id": "evt-0",
+                    "original_summary": "评审会", "original_time_text": "10:00-11:00",
+                })),
+                BatchOption("1", "14:00-15:00 保留会", serialize_calendar_request({
+                    "action": "delete", "event_id": "evt-1",
+                    "original_summary": "保留会", "original_time_text": "14:00-15:00",
+                })),
+                BatchOption("2", "16:00-17:00 测试会", serialize_calendar_request({
+                    "action": "delete", "event_id": "evt-2",
+                    "original_summary": "测试会", "original_time_text": "16:00-17:00",
+                })),
+            ),
+            default_all=False,
+        )
+        _stage_model_batch(runtime, "del", del_spec)
+        sender = Mock()
+        sender.send_form_card.return_value = ("ACCEPTED", None)
+        sender.update_form_card.return_value = "ACCEPTED"
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        sender.send_form_card.assert_called_once()
+        del_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
+
+        # Wrong tenant or wrong actor must be rejected
+        with pytest.raises(PermissionError):
+            handle_batch_form_callback(runtime, binding, ParsedFormCallback("OTHER", del_batch_id, "A", False, ("0",)), cal_cipher)
+        with pytest.raises(PermissionError):
+            handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", del_batch_id, "B", False, ("0",)), cal_cipher)
+
+        # Valid selection of items 0 and 2 (item 1 NOT selected)
+        outcome = handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", del_batch_id, "A", False, ("0", "2")), cal_cipher)
+        assert outcome.status == "confirmed"
+        # Duplicate submit must not enqueue a second job
+        dup = handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", del_batch_id, "A", False, ("0", "2")), cal_cipher)
+        assert dup.status == "already_confirmed"
+
+        deleted_urls = []
+
+        def fake_delete(url, **kwargs):
+            deleted_urls.append(url)
+            return Mock(status_code=204)
+
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.delete", fake_delete)
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.get", Mock(return_value=Mock(status_code=404)))
+        batch_task = process_calendar_batch(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A")
+        assert batch_task is not None
+        assert len(deleted_urls) == 2
+        assert deleted_urls[0].endswith("/evt-0") and deleted_urls[1].endswith("/evt-2")
+        assert not any(u.endswith("/evt-1") for u in deleted_urls)
+        assert conn.execute("SELECT status FROM batch_selections WHERE batch_id=%s", (del_batch_id,)).fetchone() == ("DONE",)
+
+        # Deliver final result -> updates card in place
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        sender.update_form_card.assert_called_once()
+        upd_params = sender.update_form_card.call_args.kwargs["card_param_map"]
+        assert upd_params["card_status"] == "submitted"
+        assert "2/2 已回查确认" in upd_params["question_desc"]
+        assert "评审会" in upd_params["question_desc"] and "测试会" in upd_params["question_desc"]
+        assert "保留会" not in upd_params["question_desc"]
+
+        # 2. Batch create (default_all=True): POST + GET readback for both items
+        create_spec = BatchSelectionSpec(
+            kind="calendar_create",
+            title="批量创建日程（共 2 项）",
+            description="已默认全选：",
+            field_label="待创建日程",
+            items=(
+                BatchOption("0", "2026-12-04 10:00-11:00 新会1",
+                            "2026-12-04T10:00:00+08:00 2026-12-04T11:00:00+08:00 Asia/Shanghai 新会1"),
+                BatchOption("1", "2026-12-04 14:00-15:00 新会2",
+                            "2026-12-04T14:00:00+08:00 2026-12-04T15:00:00+08:00 Asia/Shanghai 新会2"),
+            ),
+            default_all=True,
+        )
+        _stage_model_batch(runtime, "create", create_spec)
+        sender.reset_mock()
+        sender.send_form_card.return_value = ("ACCEPTED", None)
+        sender.update_form_card.return_value = "ACCEPTED"
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        create_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
+        assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", create_batch_id, "A", False, ("0", "1")), cal_cipher).status == "confirmed"
+
+        created_bodies = []
+
+        def fake_post(url, **kwargs):
+            eid = f"created-{len(created_bodies)}"
+            created_bodies.append((eid, kwargs["json"]))
+            return Mock(status_code=200, json=lambda: {"id": eid})
+
+        def fake_get(url, **kwargs):
+            for eid, b in created_bodies:
+                if url.endswith("/" + eid):
+                    return Mock(status_code=200, json=lambda b=b, eid=eid: b | {"id": eid, "attendees": [{"self": True}]})
+            return Mock(status_code=404)
+
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.post", fake_post)
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.get", fake_get)
+        assert process_calendar_batch(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") is not None
+        assert len(created_bodies) == 2
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        assert "2/2 已回查确认" in sender.update_form_card.call_args.kwargs["card_param_map"]["question_desc"]
+
+        # 3. Cancel via form card cancels cleanly and purges payloads
+        _stage_model_batch(runtime, "cancel", del_spec)
+        sender.reset_mock()
+        sender.send_form_card.return_value = ("ACCEPTED", None)
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        cancel_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
+        c_out = handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", cancel_batch_id, "A", True, ()), cal_cipher)
+        assert c_out.status == "cancelled"
+        assert conn.execute("SELECT status FROM batch_selections WHERE batch_id=%s", (cancel_batch_id,)).fetchone() == ("CANCELLED",)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (cancel_batch_id,)).fetchone() == (0,)
+
+        # 4. Mid-batch crash fencing: RUNNING batch must transition to UNKNOWN without calling provider
+        _stage_model_batch(runtime, "crash", del_spec)
+        sender.reset_mock()
+        sender.send_form_card.return_value = ("ACCEPTED", None)
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        crash_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
+        assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", crash_batch_id, "A", False, ("0",)), cal_cipher).status == "confirmed"
+        conn.execute("UPDATE batch_selections SET status='RUNNING' WHERE batch_id=%s", (crash_batch_id,))
+        crash_delete = Mock()
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.delete", crash_delete)
+        crash_task = process_calendar_batch(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A")
+        assert crash_task is not None
+        crash_delete.assert_not_called()
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (crash_task,)).fetchone() == ("UNKNOWN",)
+
+        # 5. Expiry cleanup closes overdue WAITING batches and removes encrypted payloads
+        _stage_model_batch(runtime, "expire", del_spec)
+        exp_batch_id, = conn.execute(
+            "SELECT batch_id FROM batch_selections WHERE status='WAITING' ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        conn.execute("UPDATE batch_selections SET expires_at=clock_timestamp()-interval '1 second' WHERE batch_id=%s", (exp_batch_id,))
+        discard_expired_batch_selections(runtime, "T", "I")
+        assert conn.execute("SELECT status FROM batch_selections WHERE batch_id=%s", (exp_batch_id,)).fetchone() == ("EXPIRED",)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (exp_batch_id,)).fetchone() == (0,)
+
+        # 6. /revoke wipes remaining batch payloads
+        _stage_model_batch(runtime, "revoke", del_spec)
+        rev_batch_id, = conn.execute(
+            "SELECT batch_id FROM batch_selections WHERE status='WAITING' ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        revoke(runtime, principal)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (rev_batch_id,)).fetchone() == (0,)
+        assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", rev_batch_id, "A", False, ("0",)), cal_cipher).status == "expired"

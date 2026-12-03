@@ -90,6 +90,16 @@ class CredentialCipher:
     def open_confirmation_card(self, principal: Principal, operation_id, ciphertext: bytes) -> str:
         return self._open("confirmation-card", principal, operation_id, ciphertext)
 
+    def seal_batch_payload(self, principal: Principal, batch_id, payload: str, *, part: str) -> bytes:
+        if part not in ("items", "selected", "result"):
+            raise ValueError("invalid batch payload part")
+        return self._seal(f"batch-{part}", principal, batch_id, payload)
+
+    def open_batch_payload(self, principal: Principal, batch_id, ciphertext: bytes, *, part: str) -> str:
+        if part not in ("items", "selected", "result"):
+            raise ValueError("invalid batch payload part")
+        return self._open(f"batch-{part}", principal, batch_id, ciphertext)
+
     def seal_todo_request(self, principal: Principal, task_id, request: str) -> bytes:
         return self._seal("todo-request", principal, task_id, request)
 

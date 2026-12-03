@@ -13,6 +13,8 @@ from eureka.apps.write_pilot import WritePilot
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+from eureka.integrations.dingtalk.reply import RobotReplies
+from eureka.tasks.batch_selection import handle_batch_form_callback, parse_stream_form_callback
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,45 @@ class InboxHandler(CallbackHandler):
             return AckMessage.STATUS_SYSTEM_EXCEPTION, "storage unavailable"
         logger.info("stream callback outcome=%s", "accepted" if task_id is not None else "ignored")
         return AckMessage.STATUS_OK, "ok"
+
+
+class FormCardCallbackHandler(CallbackHandler):
+    def __init__(self, binding, database_url, *, calendar_pilot, sender, private_members=None):
+        super().__init__()
+        self.binding = binding
+        self.database_url = database_url
+        self.calendar_pilot = calendar_pilot
+        self.sender = sender
+        self.private_members = private_members
+
+    def handle(self, data):
+        parsed = parse_stream_form_callback(data)
+        if self.private_members is not None and parsed.user_id not in self.private_members:
+            raise PermissionError("actor not in private members allowlist")
+        if self.calendar_pilot.actor is not None and parsed.user_id != self.calendar_pilot.actor:
+            raise PermissionError("actor does not match calendar pilot")
+        with psycopg.connect(self.database_url, connect_timeout=5) as connection:
+            outcome = handle_batch_form_callback(
+                connection, self.binding, parsed, self.calendar_pilot.cipher,
+            )
+        updated = self.sender.update_form_card(
+            out_track_id=str(outcome.batch_id),
+            card_param_map=outcome.card_params,
+        )
+        return outcome.status, updated
+
+    async def process(self, callback):
+        try:
+            status, updated = await asyncio.to_thread(self.handle, callback.data)
+        except (PermissionError, ValueError) as exc:
+            top_keys = sorted(callback.data.keys()) if isinstance(callback.data, dict) else []
+            logger.warning("stream form card outcome=rejected error=%s keys=%s", type(exc).__name__, top_keys)
+            return AckMessage.STATUS_BAD_REQUEST, "rejected"
+        except psycopg.Error:
+            logger.warning("stream form card outcome=db_unavailable")
+            return AckMessage.STATUS_SYSTEM_EXCEPTION, "storage unavailable"
+        logger.warning("stream form card outcome=%s updated=%s", status, updated)
+        return AckMessage.STATUS_OK, {}
 
 
 class StreamLogFormatter(logging.Formatter):
@@ -104,14 +145,26 @@ def main():
     model_cipher = (CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"])
                     if os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None)
     todo_mcp_actor = os.getenv("EUREKA_TODO_MCP_ACTOR") if os.getenv("EUREKA_TODO_MCP_ENABLED") == "1" else None
+    calendar_pilot = WritePilot.from_env("CALENDAR")
+    private_members = parse_private_members(os.getenv("EUREKA_PRIVATE_MEMBERS"))
     handler = InboxHandler(binding, database_url,
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
-                           model_cipher=model_cipher, calendar_pilot=WritePilot.from_env("CALENDAR"),
+                           model_cipher=model_cipher, calendar_pilot=calendar_pilot,
                            todo_pilot=WritePilot.from_env("TODO"), document_pilot=DocumentPilot.from_env(),
                            todo_mcp_actor=todo_mcp_actor,
-                           private_members=parse_private_members(os.getenv("EUREKA_PRIVATE_MEMBERS")))
+                           private_members=private_members)
     client.register_callback_handler(BOT_TOPIC, handler)
+    if os.getenv("EUREKA_FORM_CARD_ENABLED") == "1" and calendar_pilot is not None:
+        sender = RobotReplies(
+            os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
+            os.environ["DINGTALK_ROBOT_CODE"],
+        )
+        form_handler = FormCardCallbackHandler(
+            binding, database_url, calendar_pilot=calendar_pilot,
+            sender=sender, private_members=private_members,
+        )
+        client.register_callback_handler(CallbackHandler.TOPIC_CARD_CALLBACK, form_handler)
     client.start_forever()
 
 

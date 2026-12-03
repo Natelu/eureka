@@ -3,12 +3,14 @@ from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
-    CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL, CALENDAR_UPDATE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
+    CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL,
+    CALENDAR_UPDATE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
 )
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
+from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selection
 from eureka.tasks.calendar_read_reply import stage_calendar_notice, stage_calendar_reply
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
@@ -19,6 +21,7 @@ from eureka.tools.gateway import (
     SELF_PROFILE_TOOL,
     TODO_LIST_TOOL,
     ReadResult,
+    build_calendar_batch_create_spec,
     invoke,
     read_calendar_range,
     read_todo_list,
@@ -31,6 +34,13 @@ from eureka.tools.gateway import (
 class _WriteHandoff:
     kind: str
     payload: str = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+    pilot: object = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _BatchHandoff:
+    spec: BatchSelectionSpec = field(repr=False)
     credential_ref: UUID = field(repr=False)
     pilot: object = field(repr=False)
 
@@ -55,11 +65,11 @@ def process_profile_check(conn, tenant, installation, cipher):
 
 def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
-                        todo_mcp=None):
+                        todo_mcp=None, form_card_enabled=False):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
-                    todo_mcp=todo_mcp)
+                    todo_mcp=todo_mcp, form_card_enabled=form_card_enabled)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -109,19 +119,25 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
 
 
 def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None,
-             oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None):
+             oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
+             form_card_enabled=False):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
         return None
     try:
         result = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-                       calendar_pilot, todo_pilot, todo_mcp)
+                       calendar_pilot, todo_pilot, todo_mcp, form_card_enabled=form_card_enabled)
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
             if isinstance(result, _WriteHandoff):
                 if _handoff_write_proposal(conn, lease, principal, result, cipher):
+                    return lease.task_id
+                result = ReadResult(ProfileCheck("CredentialRevoked"))
+            if isinstance(result, _BatchHandoff):
+                if stage_batch_selection(conn, lease, principal, result.credential_ref,
+                                         result.spec, result.pilot.cipher):
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, _CalendarNoticeOutcome):
@@ -176,7 +192,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
 
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-          calendar_pilot=None, todo_pilot=None, todo_mcp=None):
+          calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, form_card_enabled=False):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         with conn.transaction():
@@ -204,6 +220,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_write_enabled=calendar_write_enabled,
                 todo_read_enabled=todo_read_enabled,
                 todo_write_enabled=todo_write_enabled,
+                form_card_enabled=form_card_enabled,
             )
             if proposal is None:
                 return ReadResult(ProfileCheck("Unsupported"))
@@ -224,14 +241,22 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if not calendar_write_enabled or not proposal.calendar_request:
                     return ReadResult(ProfileCheck("PermissionDenied"))
                 return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot)
+            if proposal.tool_id == CALENDAR_BATCH_CREATE_TOOL:
+                if not (calendar_write_enabled and form_card_enabled and proposal.calendar_batch_create):
+                    return ReadResult(ProfileCheck("PermissionDenied"))
+                spec = build_calendar_batch_create_spec(proposal.calendar_batch_create)
+                return _BatchHandoff(spec, credential_ref, calendar_pilot)
             if proposal.tool_id in (CALENDAR_UPDATE_TOOL, CALENDAR_CANCEL_TOOL):
                 if not calendar_write_enabled or not proposal.calendar_modify:
                     return ReadResult(ProfileCheck("PermissionDenied"))
                 kind, content = resolve_calendar_modification(
-                    conn, oauth, lease, proposal.calendar_modify, pilot_actor=calendar_pilot.actor,
+                    conn, oauth, lease, proposal.calendar_modify,
+                    pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled,
                 )
                 if kind == "proposal":
                     return _WriteHandoff("calendar", content, credential_ref, calendar_pilot)
+                if kind == "batch":
+                    return _BatchHandoff(content, credential_ref, calendar_pilot)
                 return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice"))
             if proposal.tool_id == TODO_LIST_TOOL:
                 if not todo_read_enabled:
