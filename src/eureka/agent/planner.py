@@ -9,12 +9,18 @@ from zoneinfo import ZoneInfo
 import requests
 
 from eureka.tools.calendar_tools import (
+    CALENDAR_CANCEL,
+    CALENDAR_CANCEL_FUNCTION as CALENDAR_CANCEL_FUNCTION,
+    CALENDAR_CANCEL_TOOL as CALENDAR_CANCEL_TOOL,
     CALENDAR_FUNCTION,
     CALENDAR_PROPOSE,
     CALENDAR_PROPOSE_FUNCTION as CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL as CALENDAR_PROPOSE_TOOL,
     CALENDAR_RANGE,
     CALENDAR_RANGE_FUNCTION as CALENDAR_RANGE_FUNCTION,
+    CALENDAR_UPDATE,
+    CALENDAR_UPDATE_FUNCTION as CALENDAR_UPDATE_FUNCTION,
+    CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
 from eureka.tools.profile_tools import SELF_PROFILE
@@ -33,7 +39,10 @@ CALENDAR_ZONE = ZoneInfo("Asia/Shanghai")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _TOOLS_BY_ID = {
     tool.tool_id: tool
-    for tool in (SELF_PROFILE, CALENDAR_RANGE, CALENDAR_PROPOSE, TODO_LIST, TODO_PROPOSE)
+    for tool in (
+        SELF_PROFILE, CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_UPDATE, CALENDAR_CANCEL,
+        TODO_LIST, TODO_PROPOSE,
+    )
 }
 
 
@@ -78,7 +87,7 @@ class ChatPlanner:
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
-            tools.append(CALENDAR_PROPOSE)
+            tools.extend((CALENDAR_PROPOSE, CALENDAR_UPDATE, CALENDAR_CANCEL))
         if todo_read_enabled:
             tools.append(TODO_LIST)
         if todo_write_enabled:

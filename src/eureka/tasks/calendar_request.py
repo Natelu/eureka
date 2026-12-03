@@ -11,9 +11,11 @@ DATE_ONLY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 MAX_REMINDER_MINUTES = 40320
 MAX_ALL_DAY_SPAN = 14
 ALLOWED_JSON_KEYS = frozenset({
+    "action", "event_id", "original_summary", "original_time_text", "original_location",
     "summary", "is_all_day", "start", "end", "time_zone",
     "start_date", "end_date", "description", "location", "reminder_minutes", "online_meeting",
 })
+VALID_ACTIONS = frozenset({"create", "update", "delete"})
 
 
 def _single_line(value, *, max_len):
@@ -82,6 +84,12 @@ def parse_calendar_request(request):
     return dict(summary=summary, start=start, end=end, time_zone=zone.key)
 
 
+def _event_id(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= 512 or value.strip() != value or value in (".", ".."):
+        raise ValueError("invalid calendar event id")
+    return value
+
+
 def _parse_json_request(request):
     try:
         payload = json.loads(request)
@@ -89,11 +97,38 @@ def _parse_json_request(request):
         raise ValueError("invalid calendar request") from None
     if not isinstance(payload, dict) or not set(payload.keys()).issubset(ALLOWED_JSON_KEYS):
         raise ValueError("invalid calendar request")
+    action = payload.get("action", "create")
+    if not isinstance(action, str) or action not in VALID_ACTIONS:
+        raise ValueError("invalid calendar request")
+    preview = {}
+    if payload.get("original_summary") is not None:
+        preview["original_summary"] = _single_line(payload["original_summary"], max_len=120)
+    if payload.get("original_time_text") is not None:
+        preview["original_time_text"] = _single_line(payload["original_time_text"], max_len=120)
+    if payload.get("original_location") is not None:
+        preview["original_location"] = _single_line(payload["original_location"], max_len=120)
+    if action == "delete":
+        event_id = _event_id(payload.get("event_id"))
+        if "original_summary" not in preview:
+            raise ValueError("invalid calendar delete request")
+        return {"action": "delete", "event_id": event_id, **preview}
+
+    event_id = None
+    if action == "update":
+        event_id = _event_id(payload.get("event_id"))
+    elif payload.get("event_id") is not None:
+        raise ValueError("invalid calendar request")
+
     summary = _single_line(payload.get("summary"), max_len=120)
     is_all_day = payload.get("is_all_day", False)
     if type(is_all_day) is not bool:
         raise ValueError("invalid calendar request")
     extra = _parse_optional_fields(payload)
+    base = {"summary": summary, **extra}
+    if action == "update":
+        base["action"] = "update"
+        base["event_id"] = event_id
+        base.update(preview)
     if is_all_day:
         if any(payload.get(k) is not None for k in ("start", "end", "time_zone")):
             raise ValueError("invalid calendar request")
@@ -109,7 +144,7 @@ def _parse_json_request(request):
         if (not 2000 <= start_day.year <= 2100 or not 2000 <= end_day.year <= 2100
                 or start_day >= end_day or (end_day - start_day) > timedelta(days=MAX_ALL_DAY_SPAN)):
             raise ValueError("invalid calendar request")
-        return dict(summary=summary, is_all_day=True, start=start_day, end=end_day, **extra)
+        return dict(is_all_day=True, start=start_day, end=end_day, **base)
     if any(payload.get(k) is not None for k in ("start_date", "end_date")):
         raise ValueError("invalid calendar request")
     start_text, end_text, zone_name = payload.get("start"), payload.get("end"), payload.get("time_zone")
@@ -124,4 +159,4 @@ def _parse_json_request(request):
         raise ValueError("invalid calendar request") from None
     if not valid_offset or start >= end:
         raise ValueError("invalid calendar request")
-    return dict(summary=summary, is_all_day=False, start=start, end=end, time_zone=zone.key, **extra)
+    return dict(is_all_day=False, start=start, end=end, time_zone=zone.key, **base)

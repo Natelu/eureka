@@ -508,3 +508,10 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 本地用工作区虚拟环境执行 `python -m pytest -q --basetemp <临时目录> tests/test_confirmation_card.py tests/test_inbox_postgres.py -k "confirmation_card or todo_worker_requeues_only_readback or calendar_write_uses_confirmed_resource"`，25 项通过。覆盖待办成功回查、已知失败、业务结果未知、卡片更新失败降级、卡片更新结果未知及原有日程与卡片确认回归。钉钉响应使用合成数据，数据库使用临时 PostgreSQL。
 - 工作区全量 `python -m pytest -q --basetemp <临时目录>` 共 321 项通过、16 项跳过，3 项健康探针因 Windows 不支持 `pass_fds` 无法启动，1 项备份还原用例因 Windows 下的 `pg_dump.exe` 文件名匹配失败。
 - 真实钉钉单聊终态更新待验收。本次无新增迁移，回滚可恢复上一版 API 和 Worker 镜像。提交主题为 `fix: show write results on confirmation cards`。
+
+### 2026-12-03 E-011 自然语言修改与取消本人主日历单人日程
+
+- IN_PROGRESS。复用已有 `Calendar.Event.Read`、`Calendar.Event.Write`（零新增权限、零新增数据库迁移）与 C03 通用互动卡片确认框架，补齐本人主日历单人非重复日程的修改与取消闭环。
+- 新增模型工具 `propose_my_calendar_update` 与 `propose_my_calendar_cancel`（[calendar_tools.py](file:///e:/实习/eureka/src/eureka/tools/calendar_tools.py)），由可信服务端在 [gateway.py](file:///e:/实习/eureka/src/eureka/tools/gateway.py) `resolve_calendar_modification` 中按日期范围、标题关键词与可选开始时间确定性匹配本人主日历日程，0 命中或多条歧义直接返回加密提示而不创建写入；命中唯一日程后读取详情复核无其他参与人、非重复日程且本人有权操作，仅修改开始时间时自动保留原日程时长。
+- [calendar_write.py](file:///e:/实习/eureka/src/eureka/integrations/dingtalk/calendar_write.py) 扩展 `calendar.update`（`PUT .../events/{eventId}` + `GET` 全字段回查）与 `calendar.delete`（`DELETE .../events/{eventId}` + `GET` 404/`cancelled` 回查），确认卡片自动展示原时间/变更对比并由终态投递原位刷新为「日程已修改 / 已取消，并通过钉钉日历回查确认。」。
+- 本地验证：全量单元测试 `181 passed, 14 skipped`（含 [test_calendar_modify.py](file:///e:/实习/eureka/tests/test_calendar_modify.py)），定向 PostgreSQL 集成测试 `7 passed`（覆盖日程修改/取消确认卡片、PUT/DELETE 派发、独立回查与原位终态刷新）。真机钉钉单聊修改与取消实测待发布后验收。

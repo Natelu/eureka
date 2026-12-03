@@ -9,8 +9,8 @@ from eureka.integrations.dingtalk.reply import (
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.confirmation_card import (
-    ConfirmationMessage, build_pending_card, build_resolved_card, delete_confirmation_card, lock_result_card,
-    register_confirmation_card,
+    VERIFIED_CARD_LABELS, ConfirmationMessage, build_pending_card, build_resolved_card,
+    delete_confirmation_card, lock_result_card, register_confirmation_card,
 )
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
 from eureka.tasks.private_confirmation import take_confirmation_entry
@@ -33,9 +33,10 @@ def _deliver_write_result(conn, sender, card_callback, principal, task_id, comma
             card = None
         if card is not None:
             operation_id, spec = card
+            label = VERIFIED_CARD_LABELS.get(spec.tool, message) if message == CALENDAR_VERIFIED_REPLY else message
             status = sender.update_confirmation_card(
                 card_biz_id=str(operation_id),
-                card_data=build_resolved_card(spec, status_label=message),
+                card_data=build_resolved_card(spec, status_label=label),
             )
             if status != "FAILED":
                 return status, None
@@ -100,7 +101,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
         elif (active and kind == "private" and template == CALENDAR_READ_REPLY
-              and oauth is not None and destination == calendar_read_actor):
+              and oauth is not None and destination in {calendar_read_actor, calendar_pilot_actor}):
             try:
                 message = take_calendar_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
             except PermissionError:

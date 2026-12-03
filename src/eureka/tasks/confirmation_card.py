@@ -24,6 +24,11 @@ STATUS_CANCELLED = "🚫 **已取消**，未执行任何写入操作。"
 STATUS_EXPIRED = "⌛ **该确认已过期**，如需继续请重新发起请求。"
 STATUS_GRANT_REVOKED = "⚠️ **个人授权已失效或已撤销**，未能执行。请发送 `/authorize` 重新授权后再试。"
 
+VERIFIED_CARD_LABELS = {
+    "calendar.update": "日程已修改，并通过钉钉日历回查确认。",
+    "calendar.delete": "日程已取消，并通过钉钉日历回查确认。",
+}
+
 
 @dataclass(frozen=True)
 class ConfirmationCardSpec:

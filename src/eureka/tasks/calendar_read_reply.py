@@ -62,6 +62,18 @@ def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher,
     finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
 
 
+def stage_calendar_notice(conn, lease, principal, message: str, credential_ref, cipher, *, ok=True):
+    """Stage an encrypted private calendar notice (e.g. disambiguation or no-match message)."""
+    authorized = ok and credential_ref is not None and cipher.credential_is_current(conn, principal, credential_ref)
+    sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
+    conn.execute("""
+        INSERT INTO eureka_secrets.calendar_read_replies
+            (tenant_id, installation_id, task_id, credential_ref, ciphertext)
+        VALUES (%s,%s,%s,%s,%s)
+    """, (*lease.key, credential_ref if authorized else None, sealed))
+    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
+
+
 def take_calendar_reply(conn, principal, task_id, cipher):
     row = conn.execute("""
         DELETE FROM eureka_secrets.calendar_read_replies p USING tasks t, event_inbox e

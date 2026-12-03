@@ -13,8 +13,8 @@ PROFILE_REPLIES = {
 CALENDAR_VERIFIED_REPLY = "日程已创建，并通过钉钉日历回查确认。"
 TODO_VERIFIED_REPLY = "个人待办已创建，并通过钉钉待办详情回查确认。"
 CALENDAR_OUTCOME_REPLIES = {
-    "calendar_failed_v1": "本次日程未提交创建。请检查个人授权和日程参数后重新发起提议。",
-    "calendar_unknown_v1": "本次日程的创建结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
+    "calendar_failed_v1": "本次日程变更未提交执行。请检查个人授权和日程参数后重新发起。",
+    "calendar_unknown_v1": "本次日程变更的执行结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
 }
 TODO_OUTCOME_REPLIES = {
     "todo_failed_v1": "本次个人待办未提交创建。请检查个人授权和待办标题后重新发起。",

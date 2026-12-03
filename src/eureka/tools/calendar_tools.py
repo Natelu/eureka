@@ -1,10 +1,10 @@
 """Model-facing tools for reading and proposing changes to the employee's calendar."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import re
 
 from eureka.tasks.calendar_request import (
-    MAX_ALL_DAY_SPAN, MAX_REMINDER_MINUTES, parse_calendar_request, serialize_calendar_request,
+    MAX_ALL_DAY_SPAN, MAX_REMINDER_MINUTES, TIMESTAMP, parse_calendar_request, serialize_calendar_request,
 )
 from eureka.tools.gateway import CALENDAR_RANGE_TOOL, MAX_CALENDAR_DAYS
 from eureka.tools.proposals import ModelTool, ToolProposal
@@ -14,7 +14,12 @@ CALENDAR_FUNCTION = "list_my_calendar_today"
 CALENDAR_RANGE_FUNCTION = "list_my_calendar_events"
 CALENDAR_PROPOSE_FUNCTION = "propose_my_calendar_event"
 CALENDAR_PROPOSE_TOOL = "workplace.calendar.propose_event"
+CALENDAR_UPDATE_FUNCTION = "propose_my_calendar_update"
+CALENDAR_UPDATE_TOOL = "workplace.calendar.propose_update"
+CALENDAR_CANCEL_FUNCTION = "propose_my_calendar_cancel"
+CALENDAR_CANCEL_TOOL = "workplace.calendar.propose_cancel"
 DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+TIME_HM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 
 def _parse_calendar_dates(arguments) -> ToolProposal:
@@ -151,4 +156,163 @@ CALENDAR_PROPOSE = ModelTool(
     },
     strict=False,
     parse_arguments=_parse_calendar_proposal,
+)
+
+
+ALLOWED_CALENDAR_CANCEL_KEYS = frozenset({
+    "target_start_date", "target_end_date", "target_summary", "target_start_time",
+})
+ALLOWED_CALENDAR_UPDATE_KEYS = ALLOWED_CALENDAR_CANCEL_KEYS | frozenset({
+    "new_summary", "new_is_all_day", "new_start_at", "new_end_at",
+    "new_start_date", "new_end_date", "new_location", "new_description",
+})
+
+
+def _parse_target_selector(arguments) -> dict:
+    start_raw, end_raw = arguments.get("target_start_date"), arguments.get("target_end_date")
+    if (not isinstance(start_raw, str) or not isinstance(end_raw, str)
+            or not DATE_TEXT.fullmatch(start_raw.strip()) or not DATE_TEXT.fullmatch(end_raw.strip())):
+        raise ValueError("invalid target calendar date range")
+    start_day = date.fromisoformat(start_raw.strip())
+    end_day = date.fromisoformat(end_raw.strip())
+    if (not 2000 <= start_day.year <= 2100 or not 2000 <= end_day.year <= 2100
+            or start_day > end_day or (end_day - start_day).days >= MAX_CALENDAR_DAYS):
+        raise ValueError("target calendar date range out of bounds")
+    summary = arguments.get("target_summary")
+    if (not isinstance(summary, str) or not summary.strip() or len(summary.strip()) > 120
+            or not all(ch.isprintable() for ch in summary.strip())):
+        raise ValueError("invalid target calendar summary")
+    selector = {
+        "target_start_date": start_day.isoformat(),
+        "target_end_date": end_day.isoformat(),
+        "target_summary": summary.strip(),
+    }
+    if arguments.get("target_start_time") not in (None, ""):
+        hm = arguments["target_start_time"]
+        if not isinstance(hm, str) or not TIME_HM.fullmatch(hm.strip()):
+            raise ValueError("invalid target_start_time")
+        selector["target_start_time"] = hm.strip()
+    return selector
+
+
+def _parse_calendar_cancel(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(ALLOWED_CALENDAR_CANCEL_KEYS):
+        raise ValueError("unexpected calendar cancel arguments")
+    selector = _parse_target_selector(arguments)
+    return ToolProposal(CALENDAR_CANCEL_TOOL, calendar_modify={"action": "delete", **selector})
+
+
+def _parse_calendar_update(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(ALLOWED_CALENDAR_UPDATE_KEYS):
+        raise ValueError("unexpected calendar update arguments")
+    selector = _parse_target_selector(arguments)
+    changes: dict = {}
+    if arguments.get("new_summary") not in (None, ""):
+        s = arguments["new_summary"]
+        if not isinstance(s, str) or not s.strip() or len(s.strip()) > 120 or not all(ch.isprintable() for ch in s.strip()):
+            raise ValueError("invalid new_summary")
+        changes["new_summary"] = s.strip()
+    if arguments.get("new_location") not in (None, ""):
+        loc = arguments["new_location"]
+        if not isinstance(loc, str) or not loc.strip() or len(loc.strip()) > 120 or not all(ch.isprintable() for ch in loc.strip()):
+            raise ValueError("invalid new_location")
+        changes["new_location"] = loc.strip()
+    if arguments.get("new_description") not in (None, ""):
+        desc = arguments["new_description"]
+        if not isinstance(desc, str) or not desc.strip() or len(desc.strip()) > 1000 or not all(ch.isprintable() or ch == "\n" for ch in desc):
+            raise ValueError("invalid new_description")
+        changes["new_description"] = desc.strip()
+
+    new_all_day = arguments.get("new_is_all_day")
+    if new_all_day is not None and type(new_all_day) is not bool:
+        raise ValueError("invalid new_is_all_day")
+    has_timed = any(arguments.get(k) not in (None, "") for k in ("new_start_at", "new_end_at"))
+    has_dates = any(arguments.get(k) not in (None, "") for k in ("new_start_date", "new_end_date"))
+    if has_timed and has_dates:
+        raise ValueError("cannot specify both timed and all-day update fields")
+    if new_all_day is True or has_dates:
+        if has_timed or new_all_day is False:
+            raise ValueError("inconsistent all-day update fields")
+        sd, ed = arguments.get("new_start_date"), arguments.get("new_end_date")
+        if (not isinstance(sd, str) or not isinstance(ed, str)
+                or not DATE_TEXT.fullmatch(sd.strip()) or not DATE_TEXT.fullmatch(ed.strip())):
+            raise ValueError("invalid all-day update dates")
+        start_day, end_inclusive = date.fromisoformat(sd.strip()), date.fromisoformat(ed.strip())
+        if start_day > end_inclusive or (end_inclusive - start_day).days >= MAX_ALL_DAY_SPAN:
+            raise ValueError("all-day update span out of bounds")
+        changes["new_is_all_day"] = True
+        changes["new_start_date"] = start_day.isoformat()
+        changes["new_end_date"] = (end_inclusive + timedelta(days=1)).isoformat()
+    elif has_timed:
+        ns, ne = arguments.get("new_start_at"), arguments.get("new_end_at")
+        if not isinstance(ns, str) or not TIMESTAMP.fullmatch(ns.strip()):
+            raise ValueError("invalid new_start_at")
+        changes["new_is_all_day"] = False
+        changes["new_start_at"] = ns.strip()
+        if ne not in (None, ""):
+            if not isinstance(ne, str) or not TIMESTAMP.fullmatch(ne.strip()):
+                raise ValueError("invalid new_end_at")
+            if datetime.fromisoformat(ns.strip()) >= datetime.fromisoformat(ne.strip()):
+                raise ValueError("new_end_at must be after new_start_at")
+            changes["new_end_at"] = ne.strip()
+    elif new_all_day is False:
+        raise ValueError("new_is_all_day=false requires new_start_at")
+
+    if not changes:
+        raise ValueError("calendar update requires at least one changed field")
+    return ToolProposal(CALENDAR_UPDATE_TOOL, calendar_modify={"action": "update", **selector, **changes})
+
+
+CALENDAR_UPDATE = ModelTool(
+    CALENDAR_UPDATE_FUNCTION,
+    CALENDAR_UPDATE_TOOL,
+    "Prepare a confirmation card to modify an existing single-person event on the requester's own main calendar. "
+    "Use when the user asks to reschedule, rename, or update location/description of an existing event. "
+    "Specify the target date range (YYYY-MM-DD, Asia/Shanghai), target_summary keyword, and optional target_start_time (HH:MM) "
+    "to locate the event, plus ONLY the fields the user explicitly wants to change. "
+    "If the user only gives a new start time without a new end time (e.g. '改到下午3点'), provide new_start_at and omit new_end_at "
+    "so the server preserves the original duration.",
+    {
+        "type": "object",
+        "properties": {
+            "target_start_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD to search the existing event"},
+            "target_end_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD (same as target_start_date for a single day)"},
+            "target_summary": {"type": "string", "description": "Title or distinctive keyword of the existing event to modify"},
+            "target_start_time": {"type": "string", "description": "OPTIONAL. Original Beijing start time HH:MM if mentioned by the user to disambiguate"},
+            "new_summary": {"type": "string", "description": "OPTIONAL. New title ONLY if the user explicitly asks to rename the event"},
+            "new_is_all_day": {"type": "boolean", "description": "OPTIONAL. Set true ONLY if changing to an all-day event"},
+            "new_start_at": {"type": "string", "description": "OPTIONAL. New start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-04T15:00:00+08:00"},
+            "new_end_at": {"type": "string", "description": "OPTIONAL. New end datetime ISO 8601 with +08:00 offset; omit to keep original duration"},
+            "new_start_date": {"type": "string", "description": "OPTIONAL. New inclusive all-day start date YYYY-MM-DD (when new_is_all_day=true)"},
+            "new_end_date": {"type": "string", "description": "OPTIONAL. New inclusive all-day end date YYYY-MM-DD (when new_is_all_day=true)"},
+            "new_location": {"type": "string", "description": "OPTIONAL. New location ONLY if explicitly requested"},
+            "new_description": {"type": "string", "description": "OPTIONAL. New description ONLY if explicitly requested"},
+        },
+        "required": ["target_start_date", "target_end_date", "target_summary"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_calendar_update,
+)
+
+
+CALENDAR_CANCEL = ModelTool(
+    CALENDAR_CANCEL_FUNCTION,
+    CALENDAR_CANCEL_TOOL,
+    "Prepare a confirmation card to cancel/delete an existing single-person event on the requester's own main calendar. "
+    "Use when the user asks to cancel, delete, or remove an existing calendar event. "
+    "Specify the target date range (YYYY-MM-DD, Asia/Shanghai), target_summary keyword, and optional target_start_time (HH:MM).",
+    {
+        "type": "object",
+        "properties": {
+            "target_start_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD to search the existing event"},
+            "target_end_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD (same as target_start_date for a single day)"},
+            "target_summary": {"type": "string", "description": "Title or distinctive keyword of the existing event to cancel"},
+            "target_start_time": {"type": "string", "description": "OPTIONAL. Original Beijing start time HH:MM if mentioned by the user to disambiguate"},
+        },
+        "required": ["target_start_date", "target_end_date", "target_summary"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_calendar_cancel,
 )

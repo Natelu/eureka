@@ -2999,3 +2999,127 @@ def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
         conn.execute("UPDATE eureka_secrets.confirmation_cards SET expires_at=now()-interval '1 second'")
         discard_expired_write_plans(runtime, "T", "I")
         assert conn.execute("SELECT count(*) FROM eureka_secrets.confirmation_cards").fetchone() == (0,)
+
+
+def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from urllib.parse import urlsplit
+    from unittest.mock import Mock
+    from uuid import UUID, uuid4
+
+    from eureka.apps.card_callback import CardCallbackSettings
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.identity.authorization import Principal
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.tasks.calendar_jobs import process_calendar_write
+    from eureka.tasks.calendar_request import serialize_calendar_request
+    from eureka.tasks.confirmation_card import ParsedCardCallback, handle_card_click
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.inbox import InboundEvent, receive
+
+    role = "fixture_calmod_runtime"
+    conn.execute("CREATE ROLE fixture_calmod_runtime LOGIN")
+    grant_runtime(conn, role)
+
+    card_cipher = CredentialCipher(b64encode(bytes(range(32))).decode())
+    cal_cipher = CredentialCipher(b64encode(bytes(range(32, 64))).decode())
+    binding = StreamBinding("T", "I", "bot")
+    principal = Principal("T", "I", "A")
+    card_settings = CardCallbackSettings(
+        binding=binding,
+        callback_url="https://example.test/alpha/callbacks/dingtalk/card",
+        callback_path="/alpha/callbacks/dingtalk/card",
+        client_id="cid", client_secret="sec", dsn=database, cipher=card_cipher,
+    )
+    ref = uuid4()
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s)", (ref, future))
+    conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
+                 (ref, card_cipher.seal(principal, ref, "tok-a")))
+    source = OwnCalendarSource(principal, "union-a", "primary-cal", "tok-a", lambda: True, ref)
+
+    with psycopg.connect(database, user=role, autocommit=True) as runtime:
+        # 1. Update flow: propose -> send card -> click confirm -> PUT + GET readback -> in-place verified card
+        upd_req = serialize_calendar_request({
+            "action": "update",
+            "event_id": "evt-upd-1",
+            "original_summary": "架构评审",
+            "original_time_text": "2026-12-04 10:00-11:00",
+            "summary": "架构评审V2",
+            "is_all_day": False,
+            "start": "2026-12-04T15:00:00+08:00",
+            "end": "2026-12-04T16:00:00+08:00",
+            "time_zone": "Asia/Shanghai",
+            "location": "A会议室",
+        })
+        upd_task = receive(runtime, InboundEvent("T", "I", "cal-upd-1", "A", "priv-a", "private", "calendar_write"),
+                           calendar_request=upd_req, cipher=cal_cipher)
+        assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == upd_task
+        sender = Mock()
+        sender.send_confirmation_card.return_value = ("ACCEPTED", "card-upd")
+        sender.update_confirmation_card.return_value = "ACCEPTED"
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", card_callback=card_settings)
+        upd_kwargs = sender.send_confirmation_card.call_args.kwargs
+        assert upd_kwargs["card_data"]["header"]["title"]["text"] == "请确认修改日程"
+        assert "原时间：2026-12-04 10:00-11:00" in upd_kwargs["card_data"]["contents"][0]["text"]
+        upd_op = UUID(upd_kwargs["card_biz_id"])
+        upd_token = urlsplit(upd_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+
+        assert handle_card_click(runtime, binding, upd_token, ParsedCardCallback("T", upd_op, "A", "confirm"), card_cipher).status == "confirmed"
+        updated_body = {
+            "id": "evt-upd-1", "summary": "架构评审V2", "isAllDay": False,
+            "start": {"dateTime": "2026-12-04T15:00:00+08:00", "timeZone": "Asia/Shanghai"},
+            "end": {"dateTime": "2026-12-04T16:00:00+08:00", "timeZone": "Asia/Shanghai"},
+            "location": {"displayName": "A会议室"},
+            "attendees": [{"self": True}],
+        }
+        put_mock = Mock(return_value=Mock(status_code=200, json=lambda: updated_body))
+        get_mock = Mock(return_value=Mock(status_code=200, json=lambda: updated_body))
+        monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.put", put_mock)
+        monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.get", get_mock)
+        assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == upd_task
+        put_mock.assert_called_once()
+        get_mock.assert_called_once()
+        assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (upd_op,)).fetchone() == ("VERIFIED",)
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", card_callback=card_settings)
+        sender.update_confirmation_card.assert_called_once()
+        assert "日程已修改，并通过钉钉日历回查确认。" in sender.update_confirmation_card.call_args.kwargs["card_data"]["contents"][0]["text"]
+
+        # 2. Delete flow: propose -> send card -> click confirm -> DELETE + GET 404 readback -> in-place verified card
+        del_req = serialize_calendar_request({
+            "action": "delete",
+            "event_id": "evt-del-1",
+            "original_summary": "测试取消日程",
+            "original_time_text": "2026-12-04 10:00-10:30",
+        })
+        del_task = receive(runtime, InboundEvent("T", "I", "cal-del-1", "A", "priv-a", "private", "calendar_write"),
+                           calendar_request=del_req, cipher=cal_cipher)
+        assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == del_task
+        sender.reset_mock()
+        sender.send_confirmation_card.return_value = ("ACCEPTED", "card-del")
+        sender.update_confirmation_card.return_value = "ACCEPTED"
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", card_callback=card_settings)
+        del_kwargs = sender.send_confirmation_card.call_args.kwargs
+        assert del_kwargs["card_data"]["header"]["title"]["text"] == "请确认取消日程"
+        del_op = UUID(del_kwargs["card_biz_id"])
+        del_token = urlsplit(del_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+
+        assert handle_card_click(runtime, binding, del_token, ParsedCardCallback("T", del_op, "A", "confirm"), card_cipher).status == "confirmed"
+        del_mock = Mock(return_value=Mock(status_code=204))
+        get_404 = Mock(return_value=Mock(status_code=404))
+        monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.delete", del_mock)
+        monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.get", get_404)
+        assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == del_task
+        del_mock.assert_called_once()
+        get_404.assert_called_once()
+        assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (del_op,)).fetchone() == ("VERIFIED",)
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", card_callback=card_settings)
+        sender.update_confirmation_card.assert_called_once()
+        assert "日程已取消，并通过钉钉日历回查确认。" in sender.update_confirmation_card.call_args.kwargs["card_data"]["contents"][0]["text"]

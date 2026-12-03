@@ -14,6 +14,10 @@ from eureka.tasks.write_operations import (
 )
 
 TOOL = "calendar.create"
+CREATE_TOOL = TOOL
+UPDATE_TOOL = "calendar.update"
+DELETE_TOOL = "calendar.delete"
+CALENDAR_TOOLS = (CREATE_TOOL, UPDATE_TOOL, DELETE_TOOL)
 PROVIDER = "dingtalk-open-api"
 MAX_REMINDER_MINUTES = 40320
 MAX_ALL_DAY_SPAN = 14
@@ -29,6 +33,10 @@ def _resource(source):
     user = _segment(source.calendar_user_id)
     calendar = _segment(source.primary_calendar_id)
     return f"/v1.0/calendar/users/{user}/calendars/{calendar}/events"
+
+
+def _event_resource(source, event_id):
+    return f"{_resource(source)}/{_segment(event_id)}"
 
 
 def _validate_optional(*, description=None, location=None, reminder_minutes=None, online_meeting=False):
@@ -56,6 +64,32 @@ def _validate_optional(*, description=None, location=None, reminder_minutes=None
 
 def calendar_write_plan(source, *, summary, start, end, time_zone=None, is_all_day=False,
                         description=None, location=None, reminder_minutes=None, online_meeting=False):
+    args = _build_event_arguments(
+        summary=summary, start=start, end=end, time_zone=time_zone, is_all_day=is_all_day,
+        description=description, location=location,
+        reminder_minutes=reminder_minutes, online_meeting=online_meeting,
+    )
+    return WritePlan(CREATE_TOOL, PROVIDER, _resource(source), args)
+
+
+def calendar_update_plan(source, *, event_id, summary, start, end, time_zone=None, is_all_day=False,
+                         description=None, location=None, reminder_minutes=None, online_meeting=False):
+    _segment(event_id)
+    args = _build_event_arguments(
+        summary=summary, start=start, end=end, time_zone=time_zone, is_all_day=is_all_day,
+        description=description, location=location,
+        reminder_minutes=reminder_minutes, online_meeting=online_meeting,
+    )
+    return WritePlan(UPDATE_TOOL, PROVIDER, _event_resource(source, event_id), {"event_id": event_id, **args})
+
+
+def calendar_delete_plan(source, *, event_id):
+    _segment(event_id)
+    return WritePlan(DELETE_TOOL, PROVIDER, _event_resource(source, event_id), {"event_id": event_id})
+
+
+def _build_event_arguments(*, summary, start, end, time_zone=None, is_all_day=False,
+                           description=None, location=None, reminder_minutes=None, online_meeting=False):
     if not isinstance(summary, str) or not summary.strip() or type(is_all_day) is not bool:
         raise ValueError("invalid calendar event")
     extra = _validate_optional(
@@ -66,24 +100,31 @@ def calendar_write_plan(source, *, summary, start, end, time_zone=None, is_all_d
         if (type(start) is not date or type(end) is not date or time_zone is not None
                 or start >= end or (end - start) > timedelta(days=MAX_ALL_DAY_SPAN)):
             raise ValueError("invalid all-day calendar event")
-        return WritePlan(TOOL, PROVIDER, _resource(source), {
+        return {
             "summary": summary, "is_all_day": True,
             "start_date": start.isoformat(), "end_date": end.isoformat(),
             **extra,
-        })
+        }
     if (not isinstance(time_zone, str)
             or not isinstance(start, datetime) or not isinstance(end, datetime) or start.utcoffset() is None
             or end.utcoffset() is None or start.astimezone(timezone.utc) >= end.astimezone(timezone.utc)):
         raise ValueError("invalid timed calendar event")
     zone = ZoneInfo(time_zone)
-    return WritePlan(TOOL, PROVIDER, _resource(source), {
+    return {
         "summary": summary, "start": start.astimezone(timezone.utc).isoformat(),
         "end": end.astimezone(timezone.utc).isoformat(), "time_zone": zone.key,
         **extra,
-    })
+    }
 
 
 def _request_body(source, plan):
+    if plan.tool == DELETE_TOOL:
+        event_id = plan.arguments.get("event_id")
+        if calendar_delete_plan(source, event_id=event_id) != plan:
+            raise ValueError("expected the exact confirmed calendar delete plan")
+        return {"id": event_id}
+    if plan.tool not in (CREATE_TOOL, UPDATE_TOOL):
+        raise ValueError("unsupported calendar write tool")
     args = plan.arguments
     is_all_day = bool(args.get("is_all_day", False))
     optional = {
@@ -95,9 +136,15 @@ def _request_body(source, plan):
     if is_all_day:
         start_day = date.fromisoformat(args["start_date"])
         end_day = date.fromisoformat(args["end_date"])
-        canonical = calendar_write_plan(
-            source, summary=args["summary"], start=start_day, end=end_day, is_all_day=True, **optional,
-        )
+        if plan.tool == UPDATE_TOOL:
+            canonical = calendar_update_plan(
+                source, event_id=args["event_id"], summary=args["summary"],
+                start=start_day, end=end_day, is_all_day=True, **optional,
+            )
+        else:
+            canonical = calendar_write_plan(
+                source, summary=args["summary"], start=start_day, end=end_day, is_all_day=True, **optional,
+            )
         if canonical != plan:
             raise ValueError("expected the exact confirmed calendar plan")
         body = {
@@ -107,9 +154,15 @@ def _request_body(source, plan):
         }
     else:
         start, end = (datetime.fromisoformat(args[key]) for key in ("start", "end"))
-        canonical = calendar_write_plan(
-            source, summary=args["summary"], start=start, end=end, time_zone=args["time_zone"], **optional,
-        )
+        if plan.tool == UPDATE_TOOL:
+            canonical = calendar_update_plan(
+                source, event_id=args["event_id"], summary=args["summary"],
+                start=start, end=end, time_zone=args["time_zone"], **optional,
+            )
+        else:
+            canonical = calendar_write_plan(
+                source, summary=args["summary"], start=start, end=end, time_zone=args["time_zone"], **optional,
+            )
         if canonical != plan:
             raise ValueError("expected the exact confirmed calendar plan")
         zone = ZoneInfo(args["time_zone"])
@@ -118,6 +171,8 @@ def _request_body(source, plan):
             "start": {"dateTime": start.astimezone(zone).isoformat(), "timeZone": zone.key},
             "end": {"dateTime": end.astimezone(zone).isoformat(), "timeZone": zone.key},
         }
+    if plan.tool == UPDATE_TOOL:
+        body["id"] = args["event_id"]
     if "description" in args:
         body["description"] = args["description"]
     if "location" in args:
@@ -129,25 +184,45 @@ def _request_body(source, plan):
     return body
 
 
+def fetch_calendar_event_detail(source, event_id):
+    """Fetch full event detail for a single event on the verified owner's main calendar."""
+    if source.grant_is_current() is not True:
+        return None
+    path = _event_resource(source, event_id)
+    body = _provider_json(requests.get, source, path)
+    if not isinstance(body, dict) or body.get("id") != event_id:
+        return None
+    if source.grant_is_current() is not True:
+        return None
+    return body
+
+
 def _matches_task(conn, lease, source):
     actor, _, kind, _ = _require_owner(conn, lease)
     return (kind == "private" and source.principal == Principal(lease.tenant, lease.installation, actor)
             and source.grant_is_current() is True)
 
 
-def _provider_json(method, source, path, **kwargs):
+def _provider_response(method, source, path, **kwargs):
     try:
-        response = method(ORIGIN + path, headers={"x-acs-dingtalk-access-token": source.access_token},
-                          timeout=(3, 8), allow_redirects=False, **kwargs)
-        if response.status_code == 200:
-            return response.json()
-    except (requests.RequestException, ValueError):
-        pass
-    return None
+        return method(ORIGIN + path, headers={"x-acs-dingtalk-access-token": source.access_token},
+                      timeout=(3, 8), allow_redirects=False, **kwargs)
+    except requests.RequestException:
+        return None
+
+
+def _provider_json(method, source, path, **kwargs):
+    response = _provider_response(method, source, path, **kwargs)
+    if response is None or response.status_code != 200:
+        return None
+    try:
+        return response.json()
+    except ValueError:
+        return None
 
 
 def submit_calendar_write(conn, lease, source, plan):
-    """Return the operation ID after recording acceptance or uncertainty; never retry POST."""
+    """Return the operation ID after recording acceptance or uncertainty; never retry mutations."""
     body = _request_body(source, plan)
     with conn.transaction():
         if not _matches_task(conn, lease, source):
@@ -157,13 +232,22 @@ def submit_calendar_write(conn, lease, source, plan):
         return None
     receipt = None
     if source.grant_is_current() is True:
-        result = _provider_json(requests.post, source, plan.resource, json=body)
-        if isinstance(result, dict):
-            try:
-                _segment(result.get("id"))
-                receipt = result["id"]
-            except ValueError:
-                pass
+        if plan.tool == CREATE_TOOL:
+            result = _provider_json(requests.post, source, plan.resource, json=body)
+            if isinstance(result, dict):
+                try:
+                    _segment(result.get("id"))
+                    receipt = result["id"]
+                except ValueError:
+                    pass
+        elif plan.tool == UPDATE_TOOL:
+            result = _provider_json(requests.put, source, plan.resource, json=body)
+            if isinstance(result, dict) and result.get("id") == plan.arguments["event_id"]:
+                receipt = plan.arguments["event_id"]
+        elif plan.tool == DELETE_TOOL:
+            resp = _provider_response(requests.delete, source, plan.resource)
+            if resp is not None and resp.status_code in (200, 204):
+                receipt = plan.arguments["event_id"]
     with conn.transaction():
         if not record_write_receipt(conn, lease, operation_id, receipt):
             return None
@@ -181,8 +265,33 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
         return False
     if source.grant_is_current() is not True:
         return False
+    if plan.tool == DELETE_TOOL:
+        resp = _provider_response(requests.get, source, plan.resource)
+        if resp is None:
+            return False
+        deleted = False
+        if resp.status_code == 404:
+            deleted = True
+        elif resp.status_code == 200:
+            try:
+                body = resp.json()
+                deleted = isinstance(body, dict) and body.get("id") == receipt and body.get("status") == "cancelled"
+            except ValueError:
+                deleted = False
+        if not deleted:
+            return False
+        observed = calendar_delete_plan(source, event_id=receipt)
+        with conn.transaction():
+            if not _matches_task(conn, lease, source) or not record_write_readback(
+                conn, lease, plan, operation_id, WriteReadback(receipt, observed),
+            ):
+                return False
+            finish_with_reply(conn, lease, template="calendar_verified_v1")
+            return True
+
     expected_all_day = bool(plan.arguments.get("is_all_day", False))
-    body = _provider_json(requests.get, source, plan.resource + "/" + _segment(receipt))
+    detail_path = plan.resource if plan.tool == UPDATE_TOOL else plan.resource + "/" + _segment(receipt)
+    body = _provider_json(requests.get, source, detail_path)
     if not isinstance(body, dict) or body.get("id") != receipt or body.get("isAllDay") is not expected_all_day:
         return False
     attendees = body.get("attendees")
@@ -215,17 +324,19 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
         observed_optional["online_meeting"] = isinstance(meeting, dict) and meeting.get("type") == "dingtalk"
     try:
         actual = _event(body)
+        builder = calendar_update_plan if plan.tool == UPDATE_TOOL else calendar_write_plan
+        extra_id = {"event_id": actual.ref} if plan.tool == UPDATE_TOOL else {}
         if expected_all_day:
-            observed = calendar_write_plan(
-                source, summary=actual.summary, start=actual.start, end=actual.end,
+            observed = builder(
+                source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
                 is_all_day=True, **observed_optional,
             )
         else:
             zone = body["start"]["timeZone"]
             if body["end"]["timeZone"] != zone:
                 return False
-            observed = calendar_write_plan(
-                source, summary=actual.summary, start=actual.start, end=actual.end,
+            observed = builder(
+                source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
                 time_zone=zone, **observed_optional,
             )
     except (ValueError, TypeError, KeyError, OverflowError, ZoneInfoNotFoundError):

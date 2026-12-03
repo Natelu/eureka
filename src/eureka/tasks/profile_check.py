@@ -2,12 +2,14 @@
 from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
-from eureka.agent.planner import CALENDAR_PROPOSE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed
+from eureka.agent.planner import (
+    CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL, CALENDAR_UPDATE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
+)
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
-from eureka.tasks.calendar_read_reply import stage_calendar_reply
+from eureka.tasks.calendar_read_reply import stage_calendar_notice, stage_calendar_reply
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.todo_read_reply import stage_todo_reply
@@ -21,6 +23,7 @@ from eureka.tools.gateway import (
     read_calendar_range,
     read_todo_list,
     read_today_calendar,
+    resolve_calendar_modification,
 )
 
 
@@ -30,6 +33,13 @@ class _WriteHandoff:
     payload: str = field(repr=False)
     credential_ref: UUID = field(repr=False)
     pilot: object = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _CalendarNoticeOutcome:
+    message: str = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+    ok: bool = True
 
 
 @dataclass(frozen=True)
@@ -114,6 +124,14 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 if _handoff_write_proposal(conn, lease, principal, result, cipher):
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
+            if isinstance(result, _CalendarNoticeOutcome):
+                stage_calendar_notice(conn, lease, principal, result.message, result.credential_ref, cipher,
+                                      ok=result.ok)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, _TodoReadOutcome):
                 stage_todo_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
                                  is_done=result.is_done)
@@ -206,6 +224,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if not calendar_write_enabled or not proposal.calendar_request:
                     return ReadResult(ProfileCheck("PermissionDenied"))
                 return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot)
+            if proposal.tool_id in (CALENDAR_UPDATE_TOOL, CALENDAR_CANCEL_TOOL):
+                if not calendar_write_enabled or not proposal.calendar_modify:
+                    return ReadResult(ProfileCheck("PermissionDenied"))
+                kind, content = resolve_calendar_modification(
+                    conn, oauth, lease, proposal.calendar_modify, pilot_actor=calendar_pilot.actor,
+                )
+                if kind == "proposal":
+                    return _WriteHandoff("calendar", content, credential_ref, calendar_pilot)
+                return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice"))
             if proposal.tool_id == TODO_LIST_TOOL:
                 if not todo_read_enabled:
                     return _TodoReadOutcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done)
