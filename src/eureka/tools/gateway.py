@@ -136,10 +136,17 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     if result.status == "unavailable":
         return "notice", "暂时无法读取本人主日历，请稍后重试。"
 
-    query = spec["target_summary"].strip()
-    query_cf = query.casefold()
-    exact = [ev for ev in result.events if ev.summary.strip().casefold() == query_cf]
-    matches = exact if exact else [ev for ev in result.events if query_cf in ev.summary.strip().casefold()]
+    query = (spec.get("target_summary") or "").strip()
+    generic_terms = frozenset({"会议", "日程", "安排", "活动", "约会", "那个会", "这个会", "event", "meeting"})
+    candidates = list(result.events)
+    if query:
+        query_cf = query.casefold()
+        exact = [ev for ev in candidates if ev.summary.strip().casefold() == query_cf]
+        matches = exact if exact else [ev for ev in candidates if query_cf in ev.summary.strip().casefold()]
+        if not matches and query_cf in generic_terms:
+            matches = candidates
+    else:
+        matches = candidates
     target_hm = spec.get("target_start_time")
     if target_hm:
         matches = [
@@ -147,10 +154,16 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
             if isinstance(ev.start, datetime) and ev.start.astimezone(zone).strftime("%H:%M") == target_hm
         ]
 
+    span_label = start_day.isoformat() if start_day == end_day else f"{start_day.isoformat()} 至 {end_day.isoformat()}"
     if not matches:
-        return "notice", f"在 {start_day.isoformat()} 至 {end_day.isoformat()} 的本人主日历中未找到匹配「{query}」的日程，请确认日期或标题后重试。"
+        if query and query.casefold() not in generic_terms:
+            return "notice", f"在 {span_label} 的本人主日历中未找到匹配「{query}」的日程，请确认日期或标题后重试。"
+        return "notice", f"在 {span_label} 的本人主日历中没有找到可操作的日程。"
     if len(matches) > 1:
-        lines = [f"找到多条匹配「{query}」的日程，请补充更具体的标题或开始时间后重试："]
+        header = (f"在 {span_label} 找到多条匹配「{query}」的日程，请补充更具体的标题或开始时间后重试："
+                  if query and query.casefold() not in generic_terms
+                  else f"在 {span_label} 找到多条日程，请明确要操作的标题或开始时间后重试：")
+        lines = [header]
         for ev in matches[:10]:
             title = "".join(c if c.isprintable() else " " for c in ev.summary)[:100].strip() or "未命名日程"
             lines.append(f"• {_format_event_window(ev, zone)} {title}")

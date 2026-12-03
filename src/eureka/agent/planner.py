@@ -101,8 +101,9 @@ class ChatPlanner:
             "You execute ONLY ONE tool call per message (there is no follow-up turn). "
             "Write-proposal tools only generate a confirmation draft and never execute directly; "
             "for modifying or cancelling an existing calendar event, call propose_my_calendar_update or "
-            "propose_my_calendar_cancel DIRECTLY (never call list_my_calendar_events first, because the server looks up the event). "
-            "Do not call write tools when inviting/assigning other people or when required target/time/title is missing. "
+            "propose_my_calendar_cancel DIRECTLY (never call list_my_calendar_events first, because the server looks up "
+            "and disambiguates events — even when the user says '取消明天的会议' or '把明天的日程改到下午3点' without an exact title). "
+            "Do not call write tools when inviting/assigning other people, or when creating a new event/todo without required title/time. "
             if (calendar_write_enabled or todo_write_enabled)
             else "For write actions, do not call any tool. "
         )

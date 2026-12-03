@@ -180,15 +180,16 @@ def _parse_target_selector(arguments) -> dict:
     if (not 2000 <= start_day.year <= 2100 or not 2000 <= end_day.year <= 2100
             or start_day > end_day or (end_day - start_day).days >= MAX_CALENDAR_DAYS):
         raise ValueError("target calendar date range out of bounds")
-    summary = arguments.get("target_summary")
-    if (not isinstance(summary, str) or not summary.strip() or len(summary.strip()) > 120
-            or not all(ch.isprintable() for ch in summary.strip())):
-        raise ValueError("invalid target calendar summary")
     selector = {
         "target_start_date": start_day.isoformat(),
         "target_end_date": end_day.isoformat(),
-        "target_summary": summary.strip(),
     }
+    if arguments.get("target_summary") not in (None, ""):
+        summary = arguments["target_summary"]
+        if (not isinstance(summary, str) or not summary.strip() or len(summary.strip()) > 120
+                or not all(ch.isprintable() for ch in summary.strip())):
+            raise ValueError("invalid target calendar summary")
+        selector["target_summary"] = summary.strip()
     if arguments.get("target_start_time") not in (None, ""):
         hm = arguments["target_start_time"]
         if not isinstance(hm, str) or not TIME_HM.fullmatch(hm.strip()):
@@ -269,10 +270,10 @@ CALENDAR_UPDATE = ModelTool(
     CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL,
     "DIRECTLY prepare a confirmation card to modify an existing single-person event on the requester's own main calendar "
-    "(the server automatically looks up the event for you — NEVER call list_my_calendar_events first). "
-    "Use whenever the user asks to reschedule, move, rename, or update location/description of an existing event. "
-    "Specify the target date range (YYYY-MM-DD, Asia/Shanghai), target_summary keyword, and optional target_start_time (HH:MM) "
-    "to locate the event, plus ONLY the fields the user explicitly wants to change. "
+    "(the server automatically looks up the event and asks for clarification if multiple events match — NEVER call "
+    "list_my_calendar_events first). Use whenever the user asks to reschedule, move, rename, or update location/description "
+    "of an existing event, EVEN IF the user only gives a date or generic word like '会议'/'日程' without an exact title "
+    "(omit target_summary in that case). Provide ONLY the fields the user explicitly wants to change. "
     "If the user only gives a new start time without a new end time (e.g. '改到下午3点'), provide new_start_at and omit new_end_at "
     "so the server preserves the original duration.",
     {
@@ -280,7 +281,7 @@ CALENDAR_UPDATE = ModelTool(
         "properties": {
             "target_start_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD to search the existing event"},
             "target_end_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD (same as target_start_date for a single day)"},
-            "target_summary": {"type": "string", "description": "Title or distinctive keyword of the existing event to modify"},
+            "target_summary": {"type": "string", "description": "OPTIONAL. Specific title or distinctive keyword of the existing event; OMIT if the user only says generic '会议'/'日程'"},
             "target_start_time": {"type": "string", "description": "OPTIONAL. Original Beijing start time HH:MM if mentioned by the user to disambiguate"},
             "new_summary": {"type": "string", "description": "OPTIONAL. New title ONLY if the user explicitly asks to rename the event"},
             "new_is_all_day": {"type": "boolean", "description": "OPTIONAL. Set true ONLY if changing to an all-day event"},
@@ -291,7 +292,7 @@ CALENDAR_UPDATE = ModelTool(
             "new_location": {"type": "string", "description": "OPTIONAL. New location ONLY if explicitly requested"},
             "new_description": {"type": "string", "description": "OPTIONAL. New description ONLY if explicitly requested"},
         },
-        "required": ["target_start_date", "target_end_date", "target_summary"],
+        "required": ["target_start_date", "target_end_date"],
         "additionalProperties": False,
     },
     strict=False,
@@ -303,18 +304,19 @@ CALENDAR_CANCEL = ModelTool(
     CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL,
     "DIRECTLY prepare a confirmation card to cancel/delete an existing single-person event on the requester's own main calendar "
-    "(the server automatically looks up the event for you — NEVER call list_my_calendar_events first). "
-    "Use whenever the user asks to cancel, delete, or remove an existing calendar event. "
-    "Specify the target date range (YYYY-MM-DD, Asia/Shanghai), target_summary keyword, and optional target_start_time (HH:MM).",
+    "(the server automatically looks up the event and lists candidates if multiple events match — NEVER call "
+    "list_my_calendar_events first). Use whenever the user asks to cancel, delete, or remove an existing calendar event, "
+    "EVEN IF the user only specifies a date or generic word like '明天的会议'/'今天的日程' without an exact title "
+    "(omit target_summary when no specific title is given).",
     {
         "type": "object",
         "properties": {
             "target_start_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD to search the existing event"},
             "target_end_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD (same as target_start_date for a single day)"},
-            "target_summary": {"type": "string", "description": "Title or distinctive keyword of the existing event to cancel"},
+            "target_summary": {"type": "string", "description": "OPTIONAL. Specific title or distinctive keyword of the existing event; OMIT if the user only says generic '会议'/'日程'"},
             "target_start_time": {"type": "string", "description": "OPTIONAL. Original Beijing start time HH:MM if mentioned by the user to disambiguate"},
         },
-        "required": ["target_start_date", "target_end_date", "target_summary"],
+        "required": ["target_start_date", "target_end_date"],
         "additionalProperties": False,
     },
     strict=False,

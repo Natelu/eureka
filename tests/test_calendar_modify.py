@@ -196,3 +196,20 @@ def test_resolve_calendar_modification_matching_disambiguation_and_safety(monkey
     assert parsed["action"] == "update" and parsed["event_id"] == "evt-1"
     assert parsed["start"].isoformat() == "2026-12-04T15:00:00+08:00"
     assert parsed["end"].isoformat() == "2026-12-04T16:30:00+08:00"
+
+    # 5. Vague/generic target ('取消明天的会议' without exact title) lists candidates when 2 exist,
+    #    or directly builds proposal when only 1 event exists on that day!
+    kind, msg = resolve_calendar_modification(mock_conn, oauth, lease, {
+        "action": "delete", "target_start_date": "2026-12-04",
+        "target_end_date": "2026-12-04", "target_summary": "会议",
+    }, pilot_actor="A")
+    assert kind == "notice" and "找到多条日程" in msg and "10:00-11:30" in msg
+
+    fake_source.list_events.return_value = CalendarResult("ok", (ev1,))
+    with patch("eureka.tools.gateway.fetch_calendar_event_detail", return_value={
+        "id": "evt-1", "summary": "评审会", "isAllDay": False, "attendees": [{"self": True}],
+    }):
+        kind, payload = resolve_calendar_modification(mock_conn, oauth, lease, {
+            "action": "delete", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04",
+        }, pilot_actor="A")
+    assert kind == "proposal" and parse_calendar_request(payload)["event_id"] == "evt-1"
