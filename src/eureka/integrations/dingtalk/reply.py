@@ -10,6 +10,8 @@ PROFILE_REPLIES = {
     "profile_denied_v1": "本次读取缺少有效的个人授权。请先检查权限或发送 /authorize。",
     "profile_unavailable_v1": "本次未能验证本人资料读取能力。请稍后重试。",
 }
+CALENDAR_VERIFIED_REPLY = "日程已创建，并通过钉钉日历回查确认。"
+TODO_VERIFIED_REPLY = "个人待办已创建，并通过钉钉待办详情回查确认。"
 CALENDAR_OUTCOME_REPLIES = {
     "calendar_failed_v1": "本次日程未提交创建。请检查个人授权和日程参数后重新发起提议。",
     "calendar_unknown_v1": "本次日程的创建结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
@@ -73,10 +75,10 @@ class RobotReplies:
         return self._send_text("private", employee, PROFILE_REPLIES[template])
 
     def send_calendar_verified(self, employee):
-        return self._send_text("private", employee, "日程已创建，并通过钉钉日历回查确认。")
+        return self._send_text("private", employee, CALENDAR_VERIFIED_REPLY)
 
     def send_todo_verified(self, employee):
-        return self._send_text("private", employee, "个人待办已创建，并通过钉钉待办详情回查确认。")
+        return self._send_text("private", employee, TODO_VERIFIED_REPLY)
 
     def send_todo_confirmation(self, employee, message):
         return self._send_text("private", employee, message)
@@ -136,13 +138,13 @@ class RobotReplies:
             pass
         return "UNKNOWN", None
 
-    def update_confirmation_card(self, *, card_biz_id, card_data):
-        """Update an existing StandardCard in place after confirmation, cancellation or expiry."""
+    def update_confirmation_card(self, *, card_biz_id, card_data) -> str:
+        """Report whether DingTalk accepted an in-place update of an existing StandardCard."""
         if not card_biz_id or not isinstance(card_data, dict):
             raise ValueError("invalid card update parameters")
         token = self._token()
         if token is None:
-            return False
+            return "FAILED"
         body = {
             "cardBizId": card_biz_id,
             "cardData": json.dumps(card_data, ensure_ascii=False),
@@ -153,9 +155,13 @@ class RobotReplies:
                 json=body, headers={"x-acs-dingtalk-access-token": token},
                 allow_redirects=False, timeout=(3, 8),
             )
-            return response.status_code == 200
+            if response.status_code == 200:
+                return "ACCEPTED"
+            if response.status_code in (400, 401, 403, 404):
+                return "FAILED"
         except requests.RequestException:
-            return False
+            pass  # The platform may already have applied the update.
+        return "UNKNOWN"
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

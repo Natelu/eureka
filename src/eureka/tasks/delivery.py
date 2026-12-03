@@ -3,10 +3,14 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
+from eureka.integrations.dingtalk.reply import (
+    CALENDAR_OUTCOME_REPLIES, CALENDAR_VERIFIED_REPLY, TODO_OUTCOME_REPLIES, TODO_VERIFIED_REPLY,
+)
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.confirmation_card import (
-    ConfirmationMessage, build_pending_card, delete_confirmation_card, register_confirmation_card,
+    ConfirmationMessage, build_pending_card, build_resolved_card, delete_confirmation_card, lock_result_card,
+    register_confirmation_card,
 )
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
 from eureka.tasks.private_confirmation import take_confirmation_entry
@@ -19,6 +23,23 @@ OUTCOMES = {
     "todo_failed_v1": ("todo_write", "FAILED"),
     "todo_unknown_v1": ("todo_write", "UNKNOWN"),
 }
+
+
+def _deliver_write_result(conn, sender, card_callback, principal, task_id, command, message, fallback, *args):
+    if card_callback is not None:
+        try:
+            card = lock_result_card(conn, principal, task_id, command, card_callback.cipher)
+        except PermissionError:
+            card = None
+        if card is not None:
+            operation_id, spec = card
+            status = sender.update_confirmation_card(
+                card_biz_id=str(operation_id),
+                card_data=build_resolved_card(spec, status_label=message),
+            )
+            if status != "FAILED":
+                return status, None
+    return fallback(principal.actor, *args)
 
 
 def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_invite=None, profile_enabled=False,
@@ -132,7 +153,10 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                   AND w.actor_ref=%s AND w.status='VERIFIED' AND t.status='SUCCEEDED'
             """, (*key[:3], destination)).fetchone()
             if verified is not None:
-                status, receipt = sender.send_calendar_verified(destination)
+                status, receipt = _deliver_write_result(
+                    conn, sender, card_callback, Principal(tenant, installation, destination), row[0],
+                    "calendar_write", CALENDAR_VERIFIED_REPLY, sender.send_calendar_verified,
+                )
         elif active and kind == "private" and template == "todo_verified_v1":
             verified = conn.execute("""
                 SELECT 1 FROM write_operations w JOIN tasks t USING (tenant_id, installation_id, task_id)
@@ -142,7 +166,10 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                   AND e.conversation_kind='private' AND w.status='VERIFIED' AND t.status='SUCCEEDED'
             """, (*key[:3], destination)).fetchone()
             if verified is not None:
-                status, receipt = sender.send_todo_verified(destination)
+                status, receipt = _deliver_write_result(
+                    conn, sender, card_callback, Principal(tenant, installation, destination), row[0],
+                    "todo_write", TODO_VERIFIED_REPLY, sender.send_todo_verified,
+                )
         elif active and kind == "private" and template in OUTCOMES:
             command, task_status = OUTCOMES[template]
             bound = conn.execute("""
@@ -155,8 +182,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                         AND w.status IN ('DISPATCHED','VERIFYING','UNKNOWN') AND w.dispatch_lease IS NOT NULL))
             """, (*key[:3], destination, command, task_status)).fetchone()
             if bound is not None:
-                send = sender.send_calendar_outcome if command == "calendar_write" else sender.send_todo_outcome
-                status, receipt = send(destination, template)
+                if command == "calendar_write":
+                    message, send = CALENDAR_OUTCOME_REPLIES[template], sender.send_calendar_outcome
+                else:
+                    message, send = TODO_OUTCOME_REPLIES[template], sender.send_todo_outcome
+                status, receipt = _deliver_write_result(
+                    conn, sender, card_callback, Principal(tenant, installation, destination), row[0],
+                    command, message, send, template,
+                )
         elif active and kind == "private" and template == "authorize_v1" and invite is not None:
             try:
                 status, receipt = invite(conn, Principal(tenant, installation, destination), row[0])

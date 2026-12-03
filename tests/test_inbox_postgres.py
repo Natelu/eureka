@@ -2224,17 +2224,28 @@ def test_personal_todo_reuses_confirmed_write_ledger(conn, monkeypatch, scenario
     post.assert_called_once()
 
 
-@pytest.mark.parametrize("scenario", ["recovered", "exhausted", "timeout", "no_binding", "lost_worker"])
-def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, monkeypatch, scenario):
+@pytest.mark.parametrize("scenario,card_update", [
+    ("recovered", None), ("exhausted", None), ("timeout", None), ("no_binding", None), ("lost_worker", None),
+    ("recovered", "ACCEPTED"), ("exhausted", "ACCEPTED"), ("no_binding", "ACCEPTED"),
+    ("recovered", "FAILED"), ("recovered", "UNKNOWN"),
+])
+def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, monkeypatch, scenario, card_update):
     from base64 import b64encode
     from dataclasses import replace
+    from types import SimpleNamespace
     from unittest.mock import Mock
 
     import requests
 
     from eureka.identity.authorization import Principal
     from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.integrations.dingtalk.reply import TODO_OUTCOME_REPLIES, TODO_VERIFIED_REPLY
     from eureka.integrations.dingtalk.todo import COMMAND, OwnTodoSource, personal_todo_plan
+    from eureka.tasks.confirmation_card import (
+        ConfirmationCardSpec, ConfirmationMessage, ParsedCardCallback, handle_card_click,
+        register_confirmation_card,
+    )
     from eureka.tasks.delivery import deliver_one
     from eureka.tasks.leases import claim
     from eureka.tasks.todo_jobs import process_todo_write
@@ -2247,8 +2258,23 @@ def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, m
     credential_ref, = conn.execute("SELECT credential_ref FROM personal_grants").fetchone()
     source = replace(source, credential_ref=credential_ref)
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
-    with conn.transaction():
-        assert confirm_write(conn, actor, "private", plan, offer)
+    card_settings = None
+    if card_update is None:
+        with conn.transaction():
+            assert confirm_write(conn, actor, "private", plan, offer)
+    else:
+        card_settings = SimpleNamespace(cipher=cipher)
+        spec = ConfirmationCardSpec(
+            task_command=COMMAND, tool=plan.tool, provider=plan.provider, title="请确认创建个人待办",
+            subject="synthetic todo", details=(), notice="请确认。", confirm_command="/confirm-todo",
+        )
+        message = ConfirmationMessage(spec, offer.operation_id, offer.nonce)
+        token = register_confirmation_card(conn, actor, offer.operation_id, "private", plan.digest(), message, cipher)
+        clicked = handle_card_click(
+            conn, StreamBinding("T", "I", "bot"), token, ParsedCardCallback("T", offer.operation_id, "A", "confirm"),
+            cipher,
+        )
+        assert clicked.status == "confirmed"
     if scenario == "lost_worker":
         with conn.transaction():
             abandoned = claim(conn, "T", "I", command=COMMAND)
@@ -2287,15 +2313,39 @@ def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, m
     template = "todo_verified_v1" if expected == "SUCCEEDED" else f"todo_{expected.lower()}_v1"
     assert conn.execute("SELECT template,destination_ref FROM reply_outbox").fetchall() == [(template, "A")]
     sender = Mock()
-    if expected != "SUCCEEDED":
-        sender.send_todo_outcome.return_value = ("ACCEPTED", "fixture-todo-outcome")
-        if scenario == "lost_worker":
-            conn.execute("UPDATE reply_outbox SET destination_ref='B'")
-            assert deliver_one(conn, "T", "I", sender)
-            assert sender.mock_calls == []
+    sender.update_confirmation_card.return_value = card_update
+    sender.send_todo_verified.return_value = ("ACCEPTED", "fixture-todo-outcome")
+    sender.send_todo_outcome.return_value = ("ACCEPTED", "fixture-todo-outcome")
+    if scenario == "lost_worker":
+        conn.execute("UPDATE reply_outbox SET destination_ref='B'")
+        assert deliver_one(conn, "T", "I", sender)
+        assert sender.mock_calls == []
+        return
+
+    assert deliver_one(conn, "T", "I", sender, card_callback=card_settings)
+    assert not deliver_one(conn, "T", "I", sender, card_callback=card_settings)
+    if card_settings is None:
+        sender.update_confirmation_card.assert_not_called()
+    else:
+        sender.update_confirmation_card.assert_called_once()
+        update = sender.update_confirmation_card.call_args.kwargs
+        assert update["card_biz_id"] == str(offer.operation_id)
+        contents = update["card_data"]["contents"]
+        expected_text = TODO_VERIFIED_REPLY if expected == "SUCCEEDED" else TODO_OUTCOME_REPLIES[template]
+        assert expected_text in contents[0]["text"]
+        assert len(contents) == 1
+
+    if card_update in ("ACCEPTED", "UNKNOWN"):
+        sender.send_todo_outcome.assert_not_called()
+        sender.send_todo_verified.assert_not_called()
+        delivery_result = (card_update, None)
+    else:
+        if expected == "SUCCEEDED":
+            sender.send_todo_verified.assert_called_once_with("A")
         else:
-            assert deliver_one(conn, "T", "I", sender)
             sender.send_todo_outcome.assert_called_once_with("A", template)
+        delivery_result = ("ACCEPTED", "fixture-todo-outcome")
+    assert conn.execute("SELECT delivery_status, process_query_key FROM reply_outbox").fetchone() == delivery_result
 
 
 def test_todo_private_confirmation_is_scoped_to_employee_conversation_and_command(conn, database):

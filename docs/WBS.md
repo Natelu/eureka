@@ -500,3 +500,11 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 安全与容错：关闭卡片转发（`enableForward=false`）；点击回调校验一次性令牌、`corpId`、`userId`、`cardBizId/outTrackId`、`plan_hash`、`confirmation_hash` 与当前个人授权；重复点击拒绝不重复入队；点击取消立即清除加密计划；`/revoke` 与过期清理同步回收卡片上下文；卡片发送失败或开关关闭时自动降级回文本确认。
 - 本地验证：单元测试 `175 passed, 14 skipped`（含 `tests/test_confirmation_card.py`），PostgreSQL 集成测试 `138 passed`（1 项既有 Windows `pg_dump` 文件名差异除外，含 `0030_confirmation_cards` 升降级回环、`grant_runtime`、确认/取消/重复点击/跨主体/过期/撤权/失败降级全链路），Helm lint 与模板渲染通过。
 - 真机验收（`alpha-eureka-dev` Revision 8，镜像 `fd44982`，`2026-12-03`）：修复钉钉 `callbackUrl` 不允许带 Query 参数的平台限制（改为路径令牌 `/alpha/callbacks/dingtalk/card/<token>` 并补齐按钮 `params`）后，真机钉钉单聊实测全部通过——点 **「取消」** 返回 `card callback outcome=cancelled card_updated=True`、卡片原地变为「🚫 已取消，未执行任何写入操作。」且 `write_operations.status=CANCELLED`（零写入）；点 **「确认执行」** 返回 `card callback outcome=confirmed card_updated=True`、卡片原地变为「✅ 已确认，正在执行并回查结果…」，随后完成创建并回查确认（`write_operations.status=VERIFIED`）。C03 标记为 `VERIFIED`；A/B 双员工真机跨账号隔离待后续补测。
+
+### 2026-12-03 E-011/C03 在原确认卡片显示最终结果
+
+- IN_PROGRESS。调整 `tasks/delivery.py`、`tasks/confirmation_card.py`、`apps/card_callback.py` 和 `integrations/dingtalk/reply.py`。日程和待办的终态 Outbox 优先更新原卡片，回查成功、未提交和结果无法确认沿用各自文案。回调和终态投递按同一卡片串行更新，避免迟到的点击回调覆盖终态。
+- 原卡片不可用或钉钉明确拒绝更新时发送文本结果。更新结果不明时记录 Outbox `UNKNOWN`，避免钉钉可能已更新的情况下再发一条消息。
+- 本地用工作区虚拟环境执行 `python -m pytest -q --basetemp <临时目录> tests/test_confirmation_card.py tests/test_inbox_postgres.py -k "confirmation_card or todo_worker_requeues_only_readback or calendar_write_uses_confirmed_resource"`，25 项通过。覆盖待办成功回查、已知失败、业务结果未知、卡片更新失败降级、卡片更新结果未知及原有日程与卡片确认回归。钉钉响应使用合成数据，数据库使用临时 PostgreSQL。
+- 工作区全量 `python -m pytest -q --basetemp <临时目录>` 共 321 项通过、16 项跳过，3 项健康探针因 Windows 不支持 `pass_fds` 无法启动，1 项备份还原用例因 Windows 下的 `pg_dump.exe` 文件名匹配失败。
+- 真实钉钉单聊终态更新待验收。本次无新增迁移，回滚可恢复上一版 API 和 Worker 镜像。提交主题为 `fix: show write results on confirmation cards`。

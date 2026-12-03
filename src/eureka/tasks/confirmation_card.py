@@ -335,6 +335,39 @@ def delete_confirmation_card(conn, operation_id: UUID) -> None:
     conn.execute("DELETE FROM eureka_secrets.confirmation_cards WHERE operation_id=%s", (operation_id,))
 
 
+def _open_card_context(card_cipher, principal, operation_id, sealed_context, conversation_ref, plan_hash):
+    raw = card_cipher.open_confirmation_card(principal, operation_id, sealed_context)
+    try:
+        ctx = json.loads(raw)
+        spec = ConfirmationCardSpec.from_dict(ctx["spec"])
+        ctx_hash = bytes.fromhex(ctx["plan_hash"])
+    except (ValueError, KeyError, TypeError):
+        raise PermissionError("corrupted confirmation card context") from None
+    if (ctx.get("operation_id") != str(operation_id)
+            or ctx.get("conversation_ref") != conversation_ref
+            or ctx_hash != bytes(plan_hash)):
+        raise PermissionError("confirmation card binding mismatch")
+    return spec, ctx.get("nonce")
+
+
+def lock_result_card(conn, principal: Principal, task_id: UUID, command: str, card_cipher):
+    """Find the original recipient's card and serialize its update with callback refreshes."""
+    row = conn.execute("""
+        SELECT w.operation_id, c.sealed_context, w.conversation_ref, w.plan_hash
+        FROM write_operations w JOIN eureka_secrets.confirmation_cards c USING (operation_id)
+        WHERE w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s AND w.task_id=%s
+          AND c.expires_at > clock_timestamp()
+        FOR UPDATE OF c
+    """, (*principal.scope, task_id)).fetchone()
+    if row is None:
+        return None
+    operation_id, *context = row
+    spec, _ = _open_card_context(card_cipher, principal, operation_id, *context)
+    if spec.task_command != command:
+        raise PermissionError("confirmation card command mismatch")
+    return operation_id, spec
+
+
 def _resolved_label_for_status(status: str) -> str:
     if status == "CANCELLED":
         return STATUS_CANCELLED
@@ -373,17 +406,9 @@ def handle_card_click(conn, binding, token: str, callback: ParsedCardCallback, c
         if not active or operation_id != callback.operation_id or actor_ref != callback.user_id:
             raise PermissionError("card callback actor or operation mismatch")
         principal = Principal(binding.tenant_id, binding.installation_id, actor_ref)
-        raw_ctx = card_cipher.open_confirmation_card(principal, operation_id, sealed_context)
-        try:
-            ctx = json.loads(raw_ctx)
-            spec = ConfirmationCardSpec.from_dict(ctx.get("spec"))
-            ctx_hash = bytes.fromhex(ctx["plan_hash"])
-        except (ValueError, KeyError, TypeError):
-            raise PermissionError("corrupted confirmation card context") from None
-        if (ctx.get("operation_id") != str(operation_id)
-                or ctx.get("conversation_ref") != conversation_ref
-                or ctx_hash != bytes(plan_hash)):
-            raise PermissionError("confirmation card binding mismatch")
+        spec, nonce = _open_card_context(
+            card_cipher, principal, operation_id, sealed_context, conversation_ref, plan_hash,
+        )
 
         if status != "WAITING":
             return CardClickOutcome(
@@ -413,7 +438,6 @@ def handle_card_click(conn, binding, token: str, callback: ParsedCardCallback, c
                 operation_id=operation_id, status_label=STATUS_EXPIRED,
             )
 
-        nonce = ctx.get("nonce")
         if not isinstance(nonce, str) or not NONCE.fullmatch(nonce):
             return CardClickOutcome(
                 status="already_processed", spec=spec, task_id=task_id,

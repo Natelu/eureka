@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
+import requests
 
 from eureka.apps.card_callback import (
     CardCallbackSettings, card_callback_router, derive_card_callback_url,
@@ -157,11 +158,20 @@ def test_robot_replies_send_and_update_confirmation_card():
         assert sender.update_confirmation_card(
             card_biz_id="op-1",
             card_data=build_resolved_card(_sample_spec(), status_label=STATUS_CANCELLED),
-        ) is True
+        ) == "ACCEPTED"
     assert put.call_args.args[0].endswith("/v1.0/im/robots/interactiveCards")
 
 
-def test_card_callback_http_route():
+@pytest.mark.parametrize("response,status", [(Mock(status_code=403), "FAILED"), (requests.Timeout, "UNKNOWN")])
+def test_card_update_distinguishes_rejection_from_unknown_result(response, status):
+    sender = RobotReplies("cid", "csec", "robot-1")
+    with (patch.object(sender, "_token", return_value="app-token"),
+          patch("eureka.integrations.dingtalk.reply.requests.put", side_effect=[response])):
+        assert sender.update_confirmation_card(card_biz_id="op-1", card_data={}) == status
+
+
+@pytest.mark.parametrize("refresh", [(1,), None])
+def test_card_callback_http_route(refresh):
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
     settings = CardCallbackSettings(
         binding=StreamBinding("T", "I", "bot"),
@@ -170,7 +180,7 @@ def test_card_callback_http_route():
         client_id="cid", client_secret="sec", dsn="postgresql://u@h/d", cipher=cipher,
     )
     updater = Mock()
-    updater.update_confirmation_card.return_value = True
+    updater.update_confirmation_card.return_value = "ACCEPTED"
     app = FastAPI()
     app.include_router(card_callback_router(settings, card_updater=updater))
     client = TestClient(app)
@@ -193,13 +203,18 @@ def test_card_callback_http_route():
     mock_conn = Mock()
     mock_conn.__enter__ = Mock(return_value=mock_conn)
     mock_conn.__exit__ = Mock(return_value=False)
+    mock_conn.transaction.return_value = mock_conn
+    mock_conn.execute.return_value.fetchone.return_value = refresh
     with (patch("eureka.apps.card_callback.psycopg.connect", return_value=mock_conn),
           patch("eureka.apps.card_callback.handle_card_click", return_value=outcome)):
         res = client.post("/alpha/callbacks/dingtalk/card/" + "A" * 43, json=valid_body)
     assert res.status_code == 200
     assert res.json() == {"status": "confirmed"}
-    updater.update_confirmation_card.assert_called_once()
-    assert updater.update_confirmation_card.call_args.kwargs["card_biz_id"] == str(op_id)
+    if refresh is None:
+        updater.update_confirmation_card.assert_not_called()
+    else:
+        updater.update_confirmation_card.assert_called_once()
+        assert updater.update_confirmation_card.call_args.kwargs["card_biz_id"] == str(op_id)
 
     updater.reset_mock()
     with (patch("eureka.apps.card_callback.psycopg.connect", return_value=mock_conn),

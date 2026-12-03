@@ -131,6 +131,20 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
         try:
             with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
                 outcome = handle_card_click(conn, settings.binding, token, parsed, settings.cipher)
+                # Lock the same card row as terminal delivery so an in-flight progress refresh
+                # finishes before the Worker updates the card to its final state.
+                with conn.transaction():
+                    refresh = conn.execute("""
+                        SELECT 1 FROM eureka_secrets.confirmation_cards c
+                        JOIN write_operations w USING (operation_id)
+                        JOIN tasks t USING (tenant_id, installation_id, task_id)
+                        WHERE c.operation_id=%s AND t.status NOT IN ('SUCCEEDED', 'FAILED', 'UNKNOWN')
+                        FOR UPDATE OF c
+                    """, (outcome.operation_id,)).fetchone()
+                    updated = refresh is not None and updater.update_confirmation_card(
+                        card_biz_id=str(outcome.operation_id),
+                        card_data=build_resolved_card(outcome.spec, status_label=outcome.status_label),
+                    ) == "ACCEPTED"
         except PermissionError:
             logger.warning("card callback outcome=rejected shape=%s", _safe_payload_shape(payload))
             return _json_response({"error": "forbidden"}, 403)
@@ -138,10 +152,6 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
             logger.warning("card callback outcome=db_unavailable")
             return _json_response({"error": "unavailable"}, 503)
 
-        updated = updater.update_confirmation_card(
-            card_biz_id=str(outcome.operation_id),
-            card_data=build_resolved_card(outcome.spec, status_label=outcome.status_label),
-        )
         logger.warning("card callback outcome=%s card_updated=%s", outcome.status, updated)
         return _json_response({"status": outcome.status}, 200)
 
