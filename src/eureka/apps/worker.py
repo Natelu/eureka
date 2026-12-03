@@ -7,6 +7,7 @@ from functools import partial
 import psycopg
 
 from eureka.agent.planner import ChatPlanner
+from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
@@ -34,6 +35,7 @@ def main():
     installation = os.environ["DINGTALK_INSTALLATION_ID"]
     database = os.environ["DATABASE_URL"]
     oauth = OAuthSettings.from_env()
+    card_callback = CardCallbackSettings.from_env()
     calendar_pilot = WritePilot.from_env("CALENDAR")
     todo_pilot = WritePilot.from_env("TODO")
     todo_mcp = TodoMcpSettings.from_env()
@@ -95,7 +97,9 @@ def main():
                                        todo_confirmation_cipher=todo_pilot.cipher if todo_pilot else None,
                                        todo_pilot_actor=todo_pilot.actor if todo_pilot else None,
                                        todo_mcp_actor=todo_mcp.actor if todo_mcp else None,
-                                       document_pilot=document_pilot, oauth=oauth, calendar_read_actor=calendar_read_actor)
+                                       document_pilot=document_pilot, oauth=oauth,
+                                       calendar_read_actor=calendar_read_actor,
+                                       card_callback=card_callback)
                     checked = verify_one(conn, tenant, installation, sender)
                     if task is None and not any((revoked, issued, issued_mcp, checked_profile, model_task,
                                                  calendar_task, todo_task, document_task, sent, checked)):

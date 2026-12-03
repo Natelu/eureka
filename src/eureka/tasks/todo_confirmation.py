@@ -3,7 +3,8 @@ from eureka.integrations.dingtalk.todo import (
     COMMAND, PRIORITY_LABELS, PROVIDER, TOOL, _matches_private_task,
     format_due_time_beijing, parse_todo_request, personal_todo_plan,
 )
-from eureka.tasks.private_confirmation import accept_confirmation, store_confirmation_message
+from eureka.tasks.confirmation_card import ConfirmationCardSpec, store_confirmation_card_message
+from eureka.tasks.private_confirmation import accept_confirmation
 from eureka.tasks.write_operations import offer_write
 
 PROPOSE_COMMAND = "/propose-todo"
@@ -17,19 +18,24 @@ def prepare_todo_confirmation(conn, lease, source, request, cipher):
     fields = request if isinstance(request, dict) else parse_todo_request(request)
     plan = personal_todo_plan(source, **fields)
     offer = offer_write(conn, lease, plan, source.credential_ref, cipher)
-    lines = [f"请确认创建个人待办「{plan.arguments['subject']}」"]
+    details = []
     if "dueTime" in plan.arguments:
-        lines.append(f"截止时间：{format_due_time_beijing(plan.arguments['dueTime'])}（北京时间）")
+        details.append(f"截止时间：{format_due_time_beijing(plan.arguments['dueTime'])}（北京时间）")
     if "priority" in plan.arguments:
-        lines.append(f"优先级：{PRIORITY_LABELS[plan.arguments['priority']]}")
+        details.append(f"优先级：{PRIORITY_LABELS[plan.arguments['priority']]}")
     if "description" in plan.arguments:
-        lines.append(f"描述：{plan.arguments['description']}")
-    lines.extend((
-        "执行人：本人。无其他参与人。口令自生成起 5 分钟内有效。请在本私聊回复：",
-        f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}",
-    ))
-    store_confirmation_message(conn, lease, source.principal, offer, "\n".join(lines), cipher,
-                               task_command=COMMAND, template=TEMPLATE)
+        details.append(f"描述：{plan.arguments['description']}")
+    spec = ConfirmationCardSpec(
+        task_command=COMMAND,
+        tool=TOOL,
+        provider=PROVIDER,
+        title="请确认创建个人待办",
+        subject=plan.arguments["subject"],
+        details=tuple(details),
+        notice="执行人：本人。无其他参与人。请在 5 分钟内确认。",
+        confirm_command=CONFIRM_COMMAND,
+    )
+    store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)
 
 
 def accept_todo_confirmation(conn, principal, conversation, command, cipher):

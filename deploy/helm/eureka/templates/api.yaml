@@ -44,6 +44,10 @@ spec:
             {{- if .Values.todoMcp.enabled }}
             {{- include "eureka.todoMcpSecrets" . | nindent 12 }}
             {{- end }}
+            {{- if .Values.confirmationCard.enabled }}
+            - name: EUREKA_CARD_CALLBACK_ENABLED
+              value: "1"
+            {{- end }}
           {{- end }}
           ports:
             - name: http

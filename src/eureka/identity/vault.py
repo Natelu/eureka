@@ -84,6 +84,12 @@ class CredentialCipher:
     def open_confirmation(self, task_command, principal: Principal, operation_id, ciphertext: bytes) -> str:
         return self._open(f"{task_command.removesuffix('_write')}-confirmation", principal, operation_id, ciphertext)
 
+    def seal_confirmation_card(self, principal: Principal, operation_id, context: str) -> bytes:
+        return self._seal("confirmation-card", principal, operation_id, context)
+
+    def open_confirmation_card(self, principal: Principal, operation_id, ciphertext: bytes) -> str:
+        return self._open("confirmation-card", principal, operation_id, ciphertext)
+
     def seal_todo_request(self, principal: Principal, task_id, request: str) -> bytes:
         return self._seal("todo-request", principal, task_id, request)
 

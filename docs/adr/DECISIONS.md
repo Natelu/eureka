@@ -155,3 +155,5 @@ E-014 将三段队列操作分开计时，复用迁移隔离 Job 和真实运行
 E-008 文档 Outbox 发出前再次读取节点权限，使用原委托和原知识库。当前沿用已有发送事务与有界节点预算，代价是额外 OpenAPI 调用和发送事务内等待。旧文本载荷随短期有效期退场。若后续观察到慢查询影响撤权，再按架构审查 P1-2 处理持锁时间。
 
 E-012/V2-006 针对 OpenAPI `org/tasks/query` 无法覆盖客户端手建个人待办及 `/personalTasks` 待办的缺口，实测钉钉官方 OAuth 2.1 待办 MCP（`mcp-gw.dingtalk.com/oauth/server/todo`）支持逐用户 PKCE 授权与 `refresh_token`，且 `get_user_todos_in_current_org` 可只读覆盖当前组织内的个人待办。本轮以默认关闭的独立通道仅将其接入 Tool Gateway 只读待办列表查询，使用独立加密密钥（Bot 不持有）并与 `/revoke` 联动清除；待办创建、确认与回查继续由既有个人 OpenAPI 账本路径承担。鉴于元数据暂未公布 `revocation_endpoint`，平台级撤权与 A/B 隔离仍待实测，V2-006 保持 Conditional。
+
+E-011/C03 通用互动卡片确认选用钉钉 `StandardCard`（`POST /v1.0/im/v1.0/robot/interactiveCards/send` 与 `PUT /v1.0/im/robots/interactiveCards`）而非 `createAndDeliver`（实测返回 403 缺 `Card.Instance.Write` 权限），实现零新增应用权限、零卡片搭建平台模板即可提供私聊「确认执行 / 取消」按钮与原地状态刷新，并关闭卡片转发（`enableForward=false`）。每张待确认卡片在发送前持久化独立 256 位随机回调令牌摘要与 AES-GCM 加密上下文（`eureka_secrets.confirmation_cards`），公网回调校验令牌、`corpId`、`userId`、`cardBizId/outTrackId`、`plan_hash`、`confirmation_hash` 与当前个人授权后才原子推进账本（`WAITING -> CONFIRMED/CANCELLED/EXPIRED`），拒绝跨主体和重复点击；所有后续写入能力复用同一 `ConfirmationCardSpec` 契约，且在卡片发送失败或关闭开关时自动降级回文本确认。

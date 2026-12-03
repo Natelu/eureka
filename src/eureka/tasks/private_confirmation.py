@@ -22,8 +22,8 @@ def store_confirmation_message(conn, lease, principal, offer, message, cipher, *
     """, (*lease.key, principal.actor, template))
 
 
-def take_confirmation_message(conn, principal, task_id, cipher, *, task_command):
-    """Take a pending message only while its original private operation remains confirmable."""
+def take_confirmation_entry(conn, principal, task_id, cipher, *, task_command):
+    """Take a pending message and its write binding only while the operation remains confirmable."""
     row = conn.execute("""
         DELETE FROM eureka_secrets.calendar_confirmation_messages m
         USING write_operations w, tasks t, event_inbox e
@@ -34,11 +34,18 @@ def take_confirmation_message(conn, principal, task_id, cipher, *, task_command)
           AND w.actor_ref=e.actor_ref AND w.conversation_ref=e.conversation_ref
           AND e.conversation_kind='private' AND e.command=%s
           AND t.status='WAITING_CONFIRMATION' AND w.status='WAITING' AND w.expires_at>clock_timestamp()
-        RETURNING m.operation_id, m.ciphertext, w.credential_ref
+        RETURNING m.operation_id, m.ciphertext, w.credential_ref, w.conversation_ref, w.plan_hash
     """, (*principal.scope, task_id, task_command)).fetchone()
     if row is None or not cipher.credential_is_current(conn, principal, row[2]):
         return None
-    return cipher.open_confirmation(task_command, principal, row[0], row[1])
+    operation_id, ciphertext, _, conversation_ref, plan_hash = row
+    return operation_id, conversation_ref, bytes(plan_hash), cipher.open_confirmation(task_command, principal, operation_id, ciphertext)
+
+
+def take_confirmation_message(conn, principal, task_id, cipher, *, task_command):
+    """Take a pending message only while its original private operation remains confirmable."""
+    entry = take_confirmation_entry(conn, principal, task_id, cipher, task_command=task_command)
+    return entry[3] if entry is not None else None
 
 
 def accept_confirmation(conn, principal, conversation, command, cipher, *, verb, task_command, tool, provider):

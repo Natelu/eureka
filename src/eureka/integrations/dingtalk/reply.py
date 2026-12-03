@@ -99,6 +99,64 @@ class RobotReplies:
     def send_todo_outcome(self, employee, template):
         return self._send_text("private", employee, TODO_OUTCOME_REPLIES[template])
 
+    def send_confirmation_card(self, employee, *, card_biz_id, card_data, callback_url):
+        """Send a StandardCard interactive confirmation card to a single private-chat user."""
+        if not employee or not card_biz_id or not isinstance(card_data, dict) or not callback_url:
+            raise ValueError("invalid confirmation card parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED", None
+        body = {
+            "cardTemplateId": "StandardCard",
+            "robotCode": self.robot_code,
+            "singleChatReceiver": json.dumps({"userId": employee}, ensure_ascii=False),
+            "cardBizId": card_biz_id,
+            "cardData": json.dumps(card_data, ensure_ascii=False),
+            "callbackUrl": callback_url,
+            "sendOptions": {"atAll": False},
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/im/v1.0/robot/interactiveCards/send",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code in (400, 401, 403):
+                return "FAILED", None
+            if response.status_code != 200:
+                return "UNKNOWN", None
+            data = response.json()
+            if not isinstance(data, dict):
+                return "UNKNOWN", None
+            receipt = data.get("processQueryKey")
+            if isinstance(receipt, str) and receipt.strip():
+                return "ACCEPTED", receipt
+            return "ACCEPTED", None
+        except (requests.RequestException, ValueError):
+            pass
+        return "UNKNOWN", None
+
+    def update_confirmation_card(self, *, card_biz_id, card_data):
+        """Update an existing StandardCard in place after confirmation, cancellation or expiry."""
+        if not card_biz_id or not isinstance(card_data, dict):
+            raise ValueError("invalid card update parameters")
+        token = self._token()
+        if token is None:
+            return False
+        body = {
+            "cardBizId": card_biz_id,
+            "cardData": json.dumps(card_data, ensure_ascii=False),
+        }
+        try:
+            response = requests.put(
+                ORIGIN + "/v1.0/im/robots/interactiveCards",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            return response.status_code == 200
+        except requests.RequestException:
+            return False
+
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:
             raise ValueError("invalid reply destination")

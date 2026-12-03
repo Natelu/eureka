@@ -492,3 +492,11 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 新增迁移 `0029_todo_mcp_oauth`（`mcp_oauth_states`、`mcp_grants` 及独立加密表 `eureka_secrets.mcp_oauth_pending`、`eureka_secrets.mcp_tokens`，私聊命令 `/authorize-todo` 与回复模板 `authorize_todo_mcp_v1`）、`src/eureka/identity/mcp_authorization.py`、`src/eureka/integrations/dingtalk/todo_mcp.py`、`src/eureka/apps/mcp_oauth_callback.py` 及默认关闭的 Helm `todoMcp` 配置；接入 Tool Gateway 只读个人待办列表查询、自动续期（带并发撤权防复活校验）及 `/revoke` 同步清除；写操作仍保留既有确认、幂等与详情回查链路。
 - 本地验证：单元测试 `169 passed, 14 skipped`（含 `tests/test_todo_mcp.py`），Helm lint 及 `todoMcp.enabled=true` 模板渲染通过（确认 Bot 不持有 MCP 密钥），PostgreSQL 集成测试 `29 passed`（含 `0029_todo_mcp_oauth` 升降级回环、`grant_runtime`、FastAPI OAuth 2.1 回调、重放拒绝、令牌刷新轮换与 `/revoke` 清除）。
 - 未验证项：独立测试集群 `alpha-eureka-dev` 公网回调与钉钉客户端真人单聊端到端验收、A/B 跨用户隔离及钉钉侧平台撤权语义；V2-006 保持 Conditional，E-012 保持 IN_PROGRESS。
+
+### 2026-12-03 E-011/C03 通用互动卡片确认与取消机制
+
+- IN_PROGRESS。实测确认 `POST /v1.0/im/v1.0/robot/interactiveCards/send`（`StandardCard`）与 `PUT /v1.0/im/robots/interactiveCards` 均复用既有「企业内机器人发送消息」权限（零新增权限、零卡片搭建平台模板），而 `createAndDeliver` 与 `card/callbacks/register` 返回 HTTP 403（缺少 `Card.Instance.Write`）。
+- 新增迁移 `0030_confirmation_cards`（为 `write_operations` 增加 `CANCELLED` 终态，并新增加密表 `eureka_secrets.confirmation_cards` 存储每张卡片的 256 位随机回调令牌摘要与 AES-GCM 上下文）、通用模块 `src/eureka/tasks/confirmation_card.py`、公网回调路由 `src/eureka/apps/card_callback.py`（默认关闭，通过 Helm `confirmationCard.enabled` 启用），并重构日程与待办确认统一复用 `ConfirmationCardSpec`，确保所有后续写入能力零重复样板直接复用同一卡片确认与取消链路。
+- 安全与容错：关闭卡片转发（`enableForward=false`）；点击回调校验一次性令牌、`corpId`、`userId`、`cardBizId/outTrackId`、`plan_hash`、`confirmation_hash` 与当前个人授权；重复点击拒绝不重复入队；点击取消立即清除加密计划；`/revoke` 与过期清理同步回收卡片上下文；卡片发送失败或开关关闭时自动降级回文本确认。
+- 本地验证：单元测试 `175 passed, 14 skipped`（含 `tests/test_confirmation_card.py`），PostgreSQL 集成测试 `138 passed`（1 项既有 Windows `pg_dump` 文件名差异除外，含 `0030_confirmation_cards` 升降级回环、`grant_runtime`、确认/取消/重复点击/跨主体/过期/撤权/失败降级全链路），Helm lint 与模板渲染通过。
+- 未验证项：云端测试环境 `alpha-eureka-dev` 公网卡片回调与钉钉单聊真机点击（确认、取消、重复点击与原地刷新）验收；C03 暂保持 UNVERIFIED。

@@ -4,8 +4,9 @@ from datetime import date, timedelta
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_write import PROVIDER, TOOL, _request_body
 from eureka.tasks.calendar_request import COMMAND
+from eureka.tasks.confirmation_card import ConfirmationCardSpec, store_confirmation_card_message
 from eureka.tasks.leases import _require_owner
-from eureka.tasks.private_confirmation import accept_confirmation, store_confirmation_message
+from eureka.tasks.private_confirmation import accept_confirmation
 from eureka.tasks.write_operations import offer_write
 
 CONFIRM_COMMAND = "/confirm-calendar"
@@ -24,36 +25,38 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
     if any(not character.isprintable() for character in title):
         raise ValueError("calendar title must be one printable line")
     offer = offer_write(conn, lease, plan, credential_ref, cipher)
-    lines = [
-        f"请确认创建日程「{title}」",
-        "日历：本人主日历",
-    ]
+    details = ["日历：本人主日历"]
     if body["isAllDay"]:
         start_day = date.fromisoformat(body["start"]["date"])
         last_inclusive = date.fromisoformat(body["end"]["date"]) - timedelta(days=1)
         span = start_day.isoformat() if start_day == last_inclusive else f"{start_day.isoformat()} 至 {last_inclusive.isoformat()}"
-        lines.append(f"时间：全天（{span}）")
+        details.append(f"时间：全天（{span}）")
     else:
-        lines.extend((
+        details.extend((
             f"开始：{body['start']['dateTime']}",
             f"结束：{body['end']['dateTime']}",
             f"时区：{body['start']['timeZone']}",
         ))
     if "location" in body:
-        lines.append(f"地点：{body['location']['displayName']}")
+        details.append(f"地点：{body['location']['displayName']}")
     if "description" in body:
-        lines.append(f"描述：{body['description']}")
+        details.append(f"描述：{body['description']}")
     if "reminders" in body:
         minutes = body["reminders"][0]["minutes"]
-        lines.append("提醒：开始时提醒（钉钉提醒）" if minutes == 0 else f"提醒：提前 {minutes} 分钟（钉钉提醒）")
+        details.append("提醒：开始时提醒（钉钉提醒）" if minutes == 0 else f"提醒：提前 {minutes} 分钟（钉钉提醒）")
     if "onlineMeetingInfo" in body:
-        lines.append("视频会议：钉钉视频会议")
-    lines.extend((
-        "不会邀请其他人。口令自生成起 5 分钟内有效。请在本私聊回复：",
-        f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}",
-    ))
-    store_confirmation_message(conn, lease, source.principal, offer, "\n".join(lines), cipher,
-                               task_command=COMMAND, template=TEMPLATE)
+        details.append("视频会议：钉钉视频会议")
+    spec = ConfirmationCardSpec(
+        task_command=COMMAND,
+        tool=TOOL,
+        provider=PROVIDER,
+        title="请确认创建日程",
+        subject=title,
+        details=tuple(details),
+        notice="不会邀请其他人。请在 5 分钟内确认。",
+        confirm_command=CONFIRM_COMMAND,
+    )
+    store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)
 
 
 def accept_calendar_confirmation(conn, principal, conversation, command, cipher):

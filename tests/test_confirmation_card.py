@@ -1,0 +1,209 @@
+"""Unit tests for reusable interactive confirmation cards and DingTalk callbacks."""
+from base64 import b64encode
+import json
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from eureka.apps.card_callback import (
+    CardCallbackSettings, card_callback_router, derive_card_callback_url,
+)
+from eureka.identity.vault import CredentialCipher
+from eureka.integrations.dingtalk.inbound import StreamBinding
+from eureka.integrations.dingtalk.reply import RobotReplies
+from eureka.tasks.confirmation_card import (
+    ACTION_CANCEL, ACTION_CONFIRM, STATUS_CANCELLED, STATUS_CONFIRMED,
+    CardClickOutcome, ConfirmationCardSpec, ConfirmationMessage,
+    build_pending_card, build_resolved_card, parse_dingtalk_card_callback,
+)
+
+
+def _sample_spec():
+    return ConfirmationCardSpec(
+        task_command="calendar_write",
+        tool="calendar.create",
+        provider="dingtalk-open-api",
+        title="请确认创建日程",
+        subject="评审会",
+        details=("日历：本人主日历", "开始：2026-12-04T10:00:00+08:00"),
+        notice="不会邀请其他人。请在 5 分钟内确认。",
+        confirm_command="/confirm-calendar",
+    )
+
+
+def test_confirmation_message_roundtrip_and_fallback_text():
+    op_id = uuid4()
+    nonce = "A" * 43
+    msg = ConfirmationMessage(spec=_sample_spec(), operation_id=op_id, nonce=nonce)
+    raw = msg.to_json()
+    restored = ConfirmationMessage.from_json(raw)
+    assert restored == msg
+    fallback = restored.to_fallback_text()
+    assert "请确认创建日程「评审会」" in fallback
+    assert "日历：本人主日历" in fallback
+    assert f"/confirm-calendar {op_id} {nonce}" in fallback
+    assert ConfirmationMessage.from_json("legacy plain text confirmation") is None
+
+
+def test_build_pending_and_resolved_standard_cards():
+    spec = _sample_spec()
+    pending = build_pending_card(spec)
+    assert pending["config"]["enableForward"] is False
+    assert pending["header"]["title"]["text"] == "请确认创建日程"
+    assert "**评审会**" in pending["contents"][0]["text"]
+    assert "由 AI 代发" in pending["contents"][0]["text"]
+    action_block = pending["contents"][2]
+    assert action_block["type"] == "action"
+    buttons = action_block["actions"]
+    assert [b["id"] for b in buttons] == [ACTION_CONFIRM, ACTION_CANCEL]
+    assert all(b["actionType"] == "request" for b in buttons)
+
+    resolved = build_resolved_card(spec, status_label=STATUS_CONFIRMED)
+    assert resolved["config"]["enableForward"] is False
+    assert len(resolved["contents"]) == 1
+    assert STATUS_CONFIRMED in resolved["contents"][0]["text"]
+    assert all(item["type"] != "action" for item in resolved["contents"])
+
+
+def test_parse_dingtalk_card_callback_variants_and_rejections():
+    op_id = uuid4()
+    parsed = parse_dingtalk_card_callback({
+        "corpId": "corp-1",
+        "outTrackId": str(op_id),
+        "userId": "staff-a",
+        "type": "actionCallback",
+        "content": json.dumps({"cardPrivateData": {"actionIds": [ACTION_CONFIRM]}}),
+    })
+    assert parsed.corp_id == "corp-1"
+    assert parsed.operation_id == op_id
+    assert parsed.user_id == "staff-a"
+    assert parsed.action == "confirm"
+
+    parsed_cancel = parse_dingtalk_card_callback({
+        "cardBizId": str(op_id),
+        "userId": "staff-a",
+        "content": {"cardPrivateData": {"params": {"action": "cancel"}}},
+    })
+    assert parsed_cancel.corp_id is None
+    assert parsed_cancel.operation_id == op_id
+    assert parsed_cancel.action == "cancel"
+
+    for bad in (
+        {"outTrackId": str(op_id), "cardBizId": str(uuid4()), "userId": "a", "content": {"actionIds": [ACTION_CONFIRM]}},
+        {"outTrackId": "not-a-uuid", "userId": "a", "content": {"actionIds": [ACTION_CONFIRM]}},
+        {"outTrackId": str(op_id), "userId": "", "content": {"actionIds": [ACTION_CONFIRM]}},
+        {"outTrackId": str(op_id), "userId": "a", "content": {"actionIds": [ACTION_CONFIRM, ACTION_CANCEL]}},
+        {"outTrackId": str(op_id), "userId": "a", "content": {"actionIds": ["unknown"]}},
+    ):
+        with pytest.raises(ValueError):
+            parse_dingtalk_card_callback(bad)
+
+
+def test_card_callback_settings_derivation_and_validation():
+    assert derive_card_callback_url("https://example.test/callbacks/dingtalk/oauth") == (
+        "https://example.test/callbacks/dingtalk/card"
+    )
+    assert derive_card_callback_url("https://example.test/alpha/callbacks/dingtalk/oauth") == (
+        "https://example.test/alpha/callbacks/dingtalk/card"
+    )
+    with pytest.raises(ValueError):
+        derive_card_callback_url("https://example.test/other/path")
+
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    binding = StreamBinding("T", "I", "bot")
+    with pytest.raises(ValueError):
+        CardCallbackSettings(
+            binding=binding,
+            callback_url="http://example.test/callbacks/dingtalk/card",
+            callback_path="/callbacks/dingtalk/card",
+            client_id="cid", client_secret="sec", dsn="postgresql://u@h/d", cipher=cipher,
+        )
+
+
+def test_robot_replies_send_and_update_confirmation_card():
+    sender = RobotReplies("cid", "csec", "robot-1")
+    token_resp = Mock(status_code=200)
+    token_resp.json.return_value = {"accessToken": "app-token"}
+    send_resp = Mock(status_code=200)
+    send_resp.json.return_value = {"processQueryKey": "card-pqk-1"}
+    with patch("eureka.integrations.dingtalk.reply.requests.post", side_effect=[token_resp, send_resp]) as post:
+        status, receipt = sender.send_confirmation_card(
+            "staff-a",
+            card_biz_id="op-1",
+            card_data=build_pending_card(_sample_spec()),
+            callback_url="https://example.test/callbacks/dingtalk/card?token=tok",
+        )
+    assert (status, receipt) == ("ACCEPTED", "card-pqk-1")
+    call_url = post.call_args_list[1].args[0]
+    call_body = post.call_args_list[1].kwargs["json"]
+    assert call_url.endswith("/v1.0/im/v1.0/robot/interactiveCards/send")
+    assert call_body["cardTemplateId"] == "StandardCard"
+    assert call_body["cardBizId"] == "op-1"
+    assert json.loads(call_body["singleChatReceiver"]) == {"userId": "staff-a"}
+    assert call_body["callbackUrl"] == "https://example.test/callbacks/dingtalk/card?token=tok"
+
+    forbidden = Mock(status_code=403)
+    with patch("eureka.integrations.dingtalk.reply.requests.post", side_effect=[token_resp, forbidden]):
+        assert sender.send_confirmation_card(
+            "staff-a", card_biz_id="op-1", card_data={}, callback_url="https://example.test/c",
+        ) == ("FAILED", None)
+
+    put_resp = Mock(status_code=200)
+    with (patch("eureka.integrations.dingtalk.reply.requests.post", return_value=token_resp),
+          patch("eureka.integrations.dingtalk.reply.requests.put", return_value=put_resp) as put):
+        assert sender.update_confirmation_card(
+            card_biz_id="op-1",
+            card_data=build_resolved_card(_sample_spec(), status_label=STATUS_CANCELLED),
+        ) is True
+    assert put.call_args.args[0].endswith("/v1.0/im/robots/interactiveCards")
+
+
+def test_card_callback_http_route():
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    settings = CardCallbackSettings(
+        binding=StreamBinding("T", "I", "bot"),
+        callback_url="https://example.test/alpha/callbacks/dingtalk/card",
+        callback_path="/alpha/callbacks/dingtalk/card",
+        client_id="cid", client_secret="sec", dsn="postgresql://u@h/d", cipher=cipher,
+    )
+    updater = Mock()
+    updater.update_confirmation_card.return_value = True
+    app = FastAPI()
+    app.include_router(card_callback_router(settings, card_updater=updater))
+    client = TestClient(app)
+
+    op_id = uuid4()
+    valid_body = {
+        "corpId": "T",
+        "outTrackId": str(op_id),
+        "userId": "A",
+        "content": json.dumps({"cardPrivateData": {"actionIds": [ACTION_CONFIRM]}}),
+    }
+
+    assert client.post("/alpha/callbacks/dingtalk/card", json=valid_body).status_code == 403
+    assert client.post("/alpha/callbacks/dingtalk/card?token=" + "A" * 43, content=b"not-json").status_code == 400
+
+    outcome = CardClickOutcome(
+        status="confirmed", spec=_sample_spec(), task_id=uuid4(),
+        operation_id=op_id, status_label=STATUS_CONFIRMED,
+    )
+    mock_conn = Mock()
+    mock_conn.__enter__ = Mock(return_value=mock_conn)
+    mock_conn.__exit__ = Mock(return_value=False)
+    with (patch("eureka.apps.card_callback.psycopg.connect", return_value=mock_conn),
+          patch("eureka.apps.card_callback.handle_card_click", return_value=outcome)):
+        res = client.post("/alpha/callbacks/dingtalk/card?token=" + "A" * 43, json=valid_body)
+    assert res.status_code == 200
+    assert res.json() == {"status": "confirmed"}
+    updater.update_confirmation_card.assert_called_once()
+    assert updater.update_confirmation_card.call_args.kwargs["card_biz_id"] == str(op_id)
+
+    updater.reset_mock()
+    with (patch("eureka.apps.card_callback.psycopg.connect", return_value=mock_conn),
+          patch("eureka.apps.card_callback.handle_card_click", side_effect=PermissionError("bad"))):
+        res = client.post("/alpha/callbacks/dingtalk/card?token=" + "B" * 43, json=valid_body)
+    assert res.status_code == 403
+    updater.update_confirmation_card.assert_not_called()

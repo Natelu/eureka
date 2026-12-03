@@ -5,8 +5,11 @@ from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
+from eureka.tasks.confirmation_card import (
+    ConfirmationMessage, build_pending_card, delete_confirmation_card, register_confirmation_card,
+)
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
-from eureka.tasks.private_confirmation import take_confirmation_message
+from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 from eureka.tasks.todo_read_reply import TEMPLATE as TODO_READ_REPLY, take_todo_reply
 
@@ -21,7 +24,7 @@ OUTCOMES = {
 def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
-                document_pilot=None, oauth=None, calendar_read_actor=None):
+                document_pilot=None, oauth=None, calendar_read_actor=None, card_callback=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -50,6 +53,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
         """, key)
     # The committed SENDING marker survives a crash in the following transaction.
+    pending_card = None
     with conn.transaction():
         target = conn.execute("""
             SELECT o.conversation_kind, o.destination_ref, i.active, o.template FROM reply_outbox o
@@ -102,15 +106,25 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         elif active and kind == "private" and template in (CALENDAR_CONFIRMATION, TODO_CONFIRMATION):
             calendar = template == CALENDAR_CONFIRMATION
             cipher = calendar_confirmation_cipher if calendar else todo_confirmation_cipher
+            principal = Principal(tenant, installation, destination)
             try:
-                message = take_confirmation_message(conn, Principal(tenant, installation, destination),
-                                                    row[0], cipher,
-                                                    task_command="calendar_write" if calendar else "todo_write")
+                entry = take_confirmation_entry(conn, principal, row[0], cipher,
+                                                task_command="calendar_write" if calendar else "todo_write")
             except PermissionError:
-                message = None
-            if message is not None:
-                send = sender.send_calendar_confirmation if calendar else sender.send_todo_confirmation
-                status, receipt = send(destination, message)
+                entry = None
+            if entry is not None:
+                operation_id, conversation_ref, plan_hash, raw_message = entry
+                parsed = ConfirmationMessage.from_json(raw_message)
+                fallback_send = sender.send_calendar_confirmation if calendar else sender.send_todo_confirmation
+                if parsed is not None and card_callback is not None:
+                    token = register_confirmation_card(
+                        conn, principal, operation_id, conversation_ref, plan_hash,
+                        parsed, card_callback.cipher,
+                    )
+                    pending_card = (destination, operation_id, parsed, token, fallback_send)
+                else:
+                    text = parsed.to_fallback_text() if parsed is not None else raw_message
+                    status, receipt = fallback_send(destination, text)
         elif active and kind == "private" and template == "calendar_verified_v1":
             verified = conn.execute("""
                 SELECT 1 FROM write_operations w JOIN tasks t USING (tenant_id, installation_id, task_id)
@@ -154,10 +168,29 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 status, receipt = todo_mcp_invite(conn, Principal(tenant, installation, destination), row[0])
             except PermissionError:
                 pass
-        conn.execute("""
-            UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s
-            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
-        """, (status, receipt, *key))
+        if pending_card is None:
+            conn.execute("""
+                UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s
+                WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
+            """, (status, receipt, *key))
+    if pending_card is not None:
+        # confirmation_cards is already committed so immediate button clicks succeed cleanly.
+        destination, operation_id, parsed, token, fallback_send = pending_card
+        status, receipt = sender.send_confirmation_card(
+            destination,
+            card_biz_id=str(operation_id),
+            card_data=build_pending_card(parsed.spec),
+            callback_url=f"{card_callback.callback_url}?token={token}",
+        )
+        if status == "FAILED":
+            with conn.transaction():
+                delete_confirmation_card(conn, operation_id)
+            status, receipt = fallback_send(destination, parsed.to_fallback_text())
+        with conn.transaction():
+            conn.execute("""
+                UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s
+                WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
+            """, (status, receipt, *key))
     return True
 
 

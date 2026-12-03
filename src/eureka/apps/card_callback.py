@@ -1,0 +1,125 @@
+"""Authenticated DingTalk interactive card button callback for write confirmations."""
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+import psycopg
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from eureka.apps.oauth_callback import CALLBACK_PATH as OAUTH_CALLBACK_PATH
+from eureka.identity.vault import CredentialCipher
+from eureka.integrations.dingtalk.inbound import StreamBinding
+from eureka.integrations.dingtalk.reply import RobotReplies
+from eureka.tasks.confirmation_card import (
+    build_resolved_card, handle_card_click, parse_dingtalk_card_callback,
+)
+
+logger = logging.getLogger(__name__)
+
+CARD_CALLBACK_PATH = "/callbacks/dingtalk/card"
+CARD_CALLBACK_PATH_PATTERN = re.compile(r"^(?:/[a-z0-9][a-z0-9-]{0,31})?/callbacks/dingtalk/card$")
+MAX_CALLBACK_BODY_BYTES = 16384
+
+
+def derive_card_callback_url(oauth_redirect_uri: str) -> str:
+    uri = urlsplit(oauth_redirect_uri)
+    if not uri.path.endswith(OAUTH_CALLBACK_PATH):
+        raise ValueError("cannot derive card callback URL from OAuth redirect URI")
+    prefix = uri.path[: -len(OAUTH_CALLBACK_PATH)]
+    return f"{uri.scheme}://{uri.netloc}{prefix}{CARD_CALLBACK_PATH}"
+
+
+@dataclass(frozen=True)
+class CardCallbackSettings:
+    binding: StreamBinding
+    callback_url: str = field(repr=False)
+    callback_path: str
+    client_id: str
+    client_secret: str = field(repr=False)
+    dsn: str = field(repr=False)
+    cipher: CredentialCipher = field(repr=False)
+
+    @classmethod
+    def from_env(cls):
+        if os.getenv("EUREKA_CARD_CALLBACK_ENABLED") != "1" or os.getenv("EUREKA_OAUTH_ENABLED") != "1":
+            return None
+        callback_url = os.getenv("EUREKA_CARD_CALLBACK_URL")
+        if not callback_url:
+            callback_url = derive_card_callback_url(os.environ["DINGTALK_OAUTH_REDIRECT_URI"])
+        uri = urlsplit(callback_url)
+        return cls(
+            binding=StreamBinding(
+                os.environ["DINGTALK_TENANT_ID"],
+                os.environ["DINGTALK_INSTALLATION_ID"],
+                os.environ["DINGTALK_ROBOT_CODE"],
+            ),
+            callback_url=callback_url,
+            callback_path=uri.path,
+            client_id=os.environ["DINGTALK_CLIENT_ID"],
+            client_secret=os.environ["DINGTALK_CLIENT_SECRET"],
+            dsn=os.environ["DATABASE_URL"],
+            cipher=CredentialCipher(os.environ["EUREKA_CREDENTIAL_KEY"]),
+        )
+
+    def __post_init__(self):
+        if not isinstance(self.callback_path, str) or not CARD_CALLBACK_PATH_PATTERN.fullmatch(self.callback_path):
+            raise ValueError("invalid card callback path")
+        uri = urlsplit(self.callback_url)
+        if (uri.scheme != "https" or not uri.hostname or uri.username is not None
+                or uri.password is not None or uri.query or uri.fragment
+                or uri.path != self.callback_path or any(char.isspace() for char in self.callback_url)):
+            raise ValueError("invalid card callback URL")
+
+
+def _json_response(body: dict, status_code: int) -> JSONResponse:
+    return JSONResponse(body, status_code=status_code, headers={
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
+    router = APIRouter()
+    updater = card_updater or RobotReplies(
+        settings.client_id, settings.client_secret, settings.binding.robot_code,
+    )
+
+    @router.post(settings.callback_path, include_in_schema=False)
+    async def card_callback(request: Request):
+        tokens = request.query_params.getlist("token")
+        if len(tokens) != 1 or not tokens[0]:
+            logger.info("card callback outcome=rejected reason=missing_token")
+            return _json_response({"error": "forbidden"}, 403)
+        raw = await request.body()
+        if not raw or len(raw) > MAX_CALLBACK_BODY_BYTES:
+            logger.info("card callback outcome=invalid reason=body_size")
+            return _json_response({"error": "bad_request"}, 400)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            parsed = parse_dingtalk_card_callback(payload)
+        except (UnicodeDecodeError, ValueError):
+            logger.info("card callback outcome=invalid reason=parse_error")
+            return _json_response({"error": "bad_request"}, 400)
+        try:
+            with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
+                outcome = handle_card_click(conn, settings.binding, tokens[0], parsed, settings.cipher)
+        except PermissionError:
+            logger.info("card callback outcome=rejected")
+            return _json_response({"error": "forbidden"}, 403)
+        except psycopg.Error:
+            logger.warning("card callback outcome=db_unavailable")
+            return _json_response({"error": "unavailable"}, 503)
+
+        updated = updater.update_confirmation_card(
+            card_biz_id=str(outcome.operation_id),
+            card_data=build_resolved_card(outcome.spec, status_label=outcome.status_label),
+        )
+        logger.info("card callback outcome=%s card_updated=%s", outcome.status, updated)
+        return _json_response({"status": outcome.status}, 200)
+
+    return router

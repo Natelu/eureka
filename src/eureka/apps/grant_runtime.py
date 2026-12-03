@@ -16,6 +16,7 @@ GRANTS = (
     "SELECT, INSERT, DELETE ON eureka_secrets.delegated_tokens, eureka_secrets.oauth_reply_states",
     "SELECT, INSERT, UPDATE, DELETE ON eureka_secrets.mcp_oauth_pending, eureka_secrets.mcp_tokens",
     "SELECT, INSERT, DELETE ON eureka_secrets.write_plans, eureka_secrets.calendar_confirmation_messages",
+    "SELECT, INSERT, UPDATE, DELETE ON eureka_secrets.confirmation_cards",
     "SELECT, INSERT, DELETE ON eureka_secrets.calendar_requests, eureka_secrets.todo_requests",
     "SELECT, INSERT, DELETE ON eureka_secrets.document_payloads",
     "SELECT, INSERT, DELETE ON eureka_secrets.calendar_read_replies, eureka_secrets.todo_read_replies",
