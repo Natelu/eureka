@@ -99,6 +99,8 @@ Skill 是静态注册的指令/固定流程，初期用函数与审核后的提�
 
 ### 4.1 入站与可靠回复
 
+当前实现的泳道图与类、方法索引见 [Eureka 消息处理架构](message-processing-architecture.md)。
+
 按实际 SDK/事件契约实现单聊、群 @、卡片回调。可信连接或签名验证确定 tenant/installation；回调按官方要求校验挑战、签名、时间戳、防重放（各事件方式不一定相同）。归一化事件字段：event_id、platform_event_key、tenant_id、installation_id、event_type、actor_ref、conversation_ref、message_ref、occurred_at、received_at、correlation_id、schema_version、payload_ref。平台事件键不稳定时记录经验证的派生策略。Inbox 唯一约束去重；同一 DB 事务写 Inbox、Task/恢复事件、Job 后 ACK。耗时模型调用不在回调线程。过滤机器人自触发、重复卡片与过期事件；无法持久化时依据官方契约触发重试，不伪造 ACK。
 
 回复使用实际验证的会话回复或主动消息接口；长任务可更新卡片或发送简短进度。Reply Outbox 记录独立投递状态，回调凭证加密短期保存且不可记录日志。回复超时也需按平台能力回查或转 UNKNOWN，不无限重复发消息。任务成功与回复送达分开；任务已完成但回复失败不得重复执行办公动作。
