@@ -182,6 +182,7 @@ def build_pending_card(spec: ConfirmationCardSpec) -> dict:
                         "actionType": "request",
                         "status": "primary",
                         "id": ACTION_CONFIRM,
+                        "params": {"action": "confirm"},
                     },
                     {
                         "type": "button",
@@ -193,6 +194,7 @@ def build_pending_card(spec: ConfirmationCardSpec) -> dict:
                         "actionType": "request",
                         "status": "normal",
                         "id": ACTION_CANCEL,
+                        "params": {"action": "cancel"},
                     },
                 ],
                 "id": "action_confirm_cancel",
@@ -242,10 +244,12 @@ def parse_dingtalk_card_callback(payload: dict) -> ParsedCardCallback:
         operation_id = UUID(raw_id.strip())
     except ValueError:
         raise ValueError("invalid card identifier") from None
-    user_id = payload.get("userId")
+    user_id = payload.get("userId") or payload.get("senderStaffId")
     if not isinstance(user_id, str) or not user_id.strip():
         raise ValueError("missing callback userId")
     content = payload.get("content")
+    if content is None:
+        content = payload.get("value")
     if isinstance(content, str):
         try:
             content = json.loads(content)
@@ -257,6 +261,7 @@ def parse_dingtalk_card_callback(payload: dict) -> ParsedCardCallback:
     if not isinstance(private_data, dict):
         private_data = content
     action_ids = private_data.get("actionIds")
+    single_action_id = private_data.get("actionId") or payload.get("actionId")
     params = private_data.get("params")
     actions = set()
     if isinstance(action_ids, list):
@@ -265,6 +270,11 @@ def parse_dingtalk_card_callback(payload: dict) -> ParsedCardCallback:
                 actions.add("confirm")
             elif item == ACTION_CANCEL:
                 actions.add("cancel")
+    if isinstance(single_action_id, str):
+        if single_action_id == ACTION_CONFIRM:
+            actions.add("confirm")
+        elif single_action_id == ACTION_CANCEL:
+            actions.add("cancel")
     if isinstance(params, dict):
         param_action = params.get("action")
         if param_action in ("confirm", ACTION_CONFIRM):

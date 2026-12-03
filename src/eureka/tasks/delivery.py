@@ -180,7 +180,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             destination,
             card_biz_id=str(operation_id),
             card_data=build_pending_card(parsed.spec),
-            callback_url=f"{card_callback.callback_url}?token={token}",
+            callback_url=f"{card_callback.callback_url}/{token}",
         )
         if status == "FAILED":
             with conn.transaction():

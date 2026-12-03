@@ -195,7 +195,7 @@ def test_card_callback_http_route():
     mock_conn.__exit__ = Mock(return_value=False)
     with (patch("eureka.apps.card_callback.psycopg.connect", return_value=mock_conn),
           patch("eureka.apps.card_callback.handle_card_click", return_value=outcome)):
-        res = client.post("/alpha/callbacks/dingtalk/card?token=" + "A" * 43, json=valid_body)
+        res = client.post("/alpha/callbacks/dingtalk/card/" + "A" * 43, json=valid_body)
     assert res.status_code == 200
     assert res.json() == {"status": "confirmed"}
     updater.update_confirmation_card.assert_called_once()
@@ -204,6 +204,6 @@ def test_card_callback_http_route():
     updater.reset_mock()
     with (patch("eureka.apps.card_callback.psycopg.connect", return_value=mock_conn),
           patch("eureka.apps.card_callback.handle_card_click", side_effect=PermissionError("bad"))):
-        res = client.post("/alpha/callbacks/dingtalk/card?token=" + "B" * 43, json=valid_body)
+        res = client.post("/alpha/callbacks/dingtalk/card/" + "B" * 43, json=valid_body)
     assert res.status_code == 403
     updater.update_confirmation_card.assert_not_called()

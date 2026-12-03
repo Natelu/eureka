@@ -2843,7 +2843,8 @@ def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
         sender.send_confirmation_card.assert_called_once()
         kwargs = sender.send_confirmation_card.call_args.kwargs
         op_id = UUID(kwargs["card_biz_id"])
-        token = parse_qs(urlsplit(kwargs["callback_url"]).query)["token"][0]
+        token = urlsplit(kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+        assert not urlsplit(kwargs["callback_url"]).query
         assert kwargs["card_data"]["config"]["enableForward"] is False
         assert "架构评审" in kwargs["card_data"]["contents"][0]["text"]
 
@@ -2880,7 +2881,7 @@ def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
         )
         todo_kwargs = sender.send_confirmation_card.call_args.kwargs
         todo_op = UUID(todo_kwargs["card_biz_id"])
-        todo_token = parse_qs(urlsplit(todo_kwargs["callback_url"]).query)["token"][0]
+        todo_token = urlsplit(todo_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
 
         cancelled = handle_card_click(runtime, binding, todo_token, ParsedCardCallback("T", todo_op, "A", "cancel"), card_cipher)
         assert cancelled.status == "cancelled" and cancelled.task_id == todo_task
@@ -2905,7 +2906,7 @@ def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
             card_callback=card_settings,
         )
         exp_op = UUID(sender.send_confirmation_card.call_args.kwargs["card_biz_id"])
-        exp_token = parse_qs(urlsplit(sender.send_confirmation_card.call_args.kwargs["callback_url"]).query)["token"][0]
+        exp_token = urlsplit(sender.send_confirmation_card.call_args.kwargs["callback_url"]).path.rsplit("/", 1)[-1]
         conn.execute("UPDATE write_operations SET expires_at=now()-interval '1 second' WHERE operation_id=%s", (exp_op,))
         expired = handle_card_click(runtime, binding, exp_token, ParsedCardCallback("T", exp_op, "A", "confirm"), card_cipher)
         assert expired.status == "expired"
@@ -2939,7 +2940,7 @@ def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
             card_callback=card_settings,
         )
         rev_op = UUID(sender.send_confirmation_card.call_args.kwargs["card_biz_id"])
-        rev_token = parse_qs(urlsplit(sender.send_confirmation_card.call_args.kwargs["callback_url"]).query)["token"][0]
+        rev_token = urlsplit(sender.send_confirmation_card.call_args.kwargs["callback_url"]).path.rsplit("/", 1)[-1]
         revoke(runtime, principal)
         with pytest.raises(PermissionError):
             handle_card_click(runtime, binding, rev_token, ParsedCardCallback("T", rev_op, "A", "confirm"), card_cipher)

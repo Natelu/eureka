@@ -83,33 +83,56 @@ def _json_response(body: dict, status_code: int) -> JSONResponse:
     })
 
 
+def _safe_payload_shape(payload) -> str:
+    if not isinstance(payload, dict):
+        return type(payload).__name__
+    top_keys = sorted(str(k) for k in payload.keys())
+    content = payload.get("content") if "content" in payload else payload.get("value")
+    content_keys = []
+    if isinstance(content, str):
+        try:
+            parsed = json.loads(content)
+            if isinstance(parsed, dict):
+                content_keys = sorted(str(k) for k in parsed.keys())
+        except ValueError:
+            content_keys = ["<non-json-str>"]
+    elif isinstance(content, dict):
+        content_keys = sorted(str(k) for k in content.keys())
+    return f"top={top_keys} content={content_keys}"
+
+
 def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
     router = APIRouter()
     updater = card_updater or RobotReplies(
         settings.client_id, settings.client_secret, settings.binding.robot_code,
     )
 
-    @router.post(settings.callback_path, include_in_schema=False)
-    async def card_callback(request: Request):
-        tokens = request.query_params.getlist("token")
-        if len(tokens) != 1 or not tokens[0]:
-            logger.info("card callback outcome=rejected reason=missing_token")
+    async def _handle(request: Request, token: str | None):
+        if not token:
+            tokens = request.query_params.getlist("token")
+            token = tokens[0] if len(tokens) == 1 and tokens[0] else None
+        if not token:
+            logger.warning("card callback outcome=rejected reason=missing_token")
             return _json_response({"error": "forbidden"}, 403)
         raw = await request.body()
         if not raw or len(raw) > MAX_CALLBACK_BODY_BYTES:
-            logger.info("card callback outcome=invalid reason=body_size")
+            logger.warning("card callback outcome=invalid reason=body_size bytes=%d", len(raw))
             return _json_response({"error": "bad_request"}, 400)
         try:
             payload = json.loads(raw.decode("utf-8"))
-            parsed = parse_dingtalk_card_callback(payload)
         except (UnicodeDecodeError, ValueError):
-            logger.info("card callback outcome=invalid reason=parse_error")
+            logger.warning("card callback outcome=invalid reason=json_decode")
+            return _json_response({"error": "bad_request"}, 400)
+        try:
+            parsed = parse_dingtalk_card_callback(payload)
+        except ValueError as exc:
+            logger.warning("card callback outcome=invalid reason=%s shape=%s", exc, _safe_payload_shape(payload))
             return _json_response({"error": "bad_request"}, 400)
         try:
             with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
-                outcome = handle_card_click(conn, settings.binding, tokens[0], parsed, settings.cipher)
+                outcome = handle_card_click(conn, settings.binding, token, parsed, settings.cipher)
         except PermissionError:
-            logger.info("card callback outcome=rejected")
+            logger.warning("card callback outcome=rejected shape=%s", _safe_payload_shape(payload))
             return _json_response({"error": "forbidden"}, 403)
         except psycopg.Error:
             logger.warning("card callback outcome=db_unavailable")
@@ -119,7 +142,15 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
             card_biz_id=str(outcome.operation_id),
             card_data=build_resolved_card(outcome.spec, status_label=outcome.status_label),
         )
-        logger.info("card callback outcome=%s card_updated=%s", outcome.status, updated)
+        logger.warning("card callback outcome=%s card_updated=%s", outcome.status, updated)
         return _json_response({"status": outcome.status}, 200)
+
+    @router.post(settings.callback_path, include_in_schema=False)
+    async def card_callback_query(request: Request):
+        return await _handle(request, None)
+
+    @router.post(settings.callback_path + "/{token}", include_in_schema=False)
+    async def card_callback_path(token: str, request: Request):
+        return await _handle(request, token)
 
     return router
