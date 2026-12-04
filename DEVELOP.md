@@ -33,6 +33,8 @@ make release REGISTRY=other.example.com PROJECT=demo IMAGE_NAME=eureka ARCH=amd6
 
 ## 日常开发
 
+涉及新增 Alembic 迁移的版本，先按下节分步发布。
+
 ```bash
 make test                       # 本地测试
 make lint                       # Helm 检查
@@ -42,6 +44,13 @@ make status                     # 查看远端状态
 ```
 
 可独立运行 `make build`、`make push`、`make deploy`（仅预览）、`make deploy APPLY=1`、`make smoke`。构建要求干净 Git 工作区，Tag 为完整提交 SHA，推送后记录仓库 Digest。部署失败沿用现有 Helm atomic 机制，后续步骤停止。
+
+## 发布含数据库迁移的版本
+
+1. 本地测试通过后，构建、推送并记录待发布镜像的仓库和 digest。确认当前运行版本兼容前向迁移，核对测试 context、namespace、数据库所有者 Secret 引用及现有运行角色，取得变更授权。
+2. 使用对应镜像渲染并核对 `scripts/migrate.sh` 与 `scripts/migrate.sh --grant-runtime`。设置 `KUBE_CONTEXT`、`NAMESPACE`、`IMAGE_REPOSITORY`、`IMAGE_DIGEST`、`MIGRATION_SECRET_NAME`、`RUNTIME_DATABASE_ROLE`。如启用镜像拉取 Secret 或节点预载，同时设置对应镜像参数。
+3. 依次执行 `APPLY=1 sh scripts/migrate.sh` 与 `APPLY=1 sh scripts/migrate.sh --grant-runtime`，每一步都等 Job 完成。当前 `make release` 和 `make deploy` 不执行这两步。
+4. 预览并部署同一 digest。确认 API、Bot、Worker 的 rollout 和就绪状态，检查 Worker 无启动错误，再运行 `make smoke` 和已授权的单聊回归。API 存活和就绪探针仅覆盖 API。
 
 ## 排障及回滚
 

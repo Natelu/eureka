@@ -249,6 +249,27 @@ def test_stream_callback_contract(conn):
         ("group", "help"), ("private", "help"), ("private", "help")]
 
 
+def test_unsupported_stream_messages_queue_help(conn):
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.tasks.help_reply import process_help
+
+    binding = StreamBinding("T", "I", "bot")
+    private = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId="private-image",
+                   senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="dm",
+                   conversationType="1", msgtype="picture")
+    group = dict(private, msgId="group-image", conversationId="group", conversationType="2")
+    assert accept_callback(conn, binding, BOT_TOPIC, private, private_members={"B"}) is None
+    assert accept_callback(conn, binding, BOT_TOPIC, group) is None
+    for message in (private, dict(group, isInAtList=True)):
+        task = accept_callback(conn, binding, BOT_TOPIC, message)
+        assert task is not None
+        assert accept_callback(conn, binding, BOT_TOPIC, message) == task
+        assert process_help(conn, "T", "I") == task
+    assert conn.execute("""
+        SELECT conversation_kind, destination_ref, template FROM reply_outbox ORDER BY conversation_kind
+    """).fetchall() == [("group", "group", "help_v1"), ("private", "A", "help_v1")]
+
+
 def test_help_outbox_atomic_replay(conn):
     from eureka.tasks.help_reply import process_help
 

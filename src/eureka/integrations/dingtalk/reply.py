@@ -59,6 +59,8 @@ class RobotReplies:
     def send_help(self, kind, destination):
         if kind != "private":
             lines = ["Eureka 当前可用功能", "/help  查看帮助"]
+            if kind == "group":
+                lines.append("请在群里 @Eureka 并发送文本命令。")
             return self._send_text(kind, destination, "\n".join(lines))
 
         nl_ready = self.authorization_enabled and self.profile_enabled and self.model_enabled
@@ -103,6 +105,7 @@ class RobotReplies:
                 lines.extend(("", "也可以直接输入办公问题。"))
             else:
                 lines.extend(("", "请使用上方命令操作。"))
+        lines.extend(("", "请在单聊中发送文本消息。"))
         return self._send_text(kind, destination, "\n".join(lines))
 
     def send_authorization(self, employee, url):

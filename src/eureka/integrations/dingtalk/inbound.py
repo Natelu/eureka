@@ -57,7 +57,10 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if kind == "group" and data.get("isInAtList") is not True:
         return None
     if data.get("msgtype") != "text" or not isinstance(data.get("text"), dict):
-        raise ValueError("unsupported message content")
+        return receive(connection, InboundEvent(
+            binding.tenant_id, binding.installation_id, data.get("msgId"),
+            data.get("senderStaffId"), data.get("conversationId"), kind, "help",
+        ))
     content = data["text"].get("content")
     if not isinstance(content, str):
         raise ValueError("unhandled command")
@@ -128,6 +131,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         question = command.removeprefix("/ask ").strip()
         command = "model_query"
     elif kind == "private" and command and not command.startswith("/"):
+        # TODO: add logging for this case, since it is a potential security risk if the model is not properly configured to handle untrusted input.
         if authorization_enabled and profile_enabled and model_cipher is not None and len(command.encode()) <= 2048:
             question = command
             command = "model_query"

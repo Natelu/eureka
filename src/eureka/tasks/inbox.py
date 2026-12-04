@@ -56,6 +56,7 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
     identity = fields[:3]
     content = (*fields, event.conversation_kind, event.command)
     with connection.transaction():
+        # TODO: use proper db crm integration
         allowed = connection.execute("""
             SELECT 1 FROM installations
             WHERE tenant_id = %s AND installation_id = %s AND active FOR SHARE
