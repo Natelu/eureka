@@ -19,7 +19,8 @@ def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, 
         conn, principal, credential_ref,
     )
     label = _status_label(is_done)
-    personal_org = getattr(result, "coverage", "org_only") == "personal_org"
+    coverage = getattr(result, "coverage", "org_only")
+    personal_org = coverage in {"personal_org", "personal_org_delegated"}
     if authorized:
         if result.status == "no_match":
             if personal_org:
@@ -44,8 +45,10 @@ def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, 
             if result.status == "partial" or len(result.items) > 15:
                 lines.append("这里只显示部分结果，完整待办请查看钉钉待办。")
     elif result.status == "denied":
-        if personal_org:
+        if coverage == "personal_org":
             lines = ["个人待办读取缺少有效授权，请先发送 /authorize-todo 完成钉钉待办授权。"]
+        elif coverage == "personal_org_delegated":
+            lines = ["个人待办读取缺少有效授权，请检查权限或发送 /authorize。"]
         else:
             lines = ["待办读取缺少有效授权，请检查权限或发送 /authorize。"]
     else:

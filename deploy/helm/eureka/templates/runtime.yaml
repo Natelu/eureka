@@ -10,6 +10,9 @@
 {{- if and .Values.todoMcp.enabled (not (and .Values.oauth.enabled .Values.runtime.bot .Values.runtime.worker)) }}
 {{- fail "todoMcp.enabled requires oauth.enabled, runtime.bot and runtime.worker" }}
 {{- end }}
+{{- if and .Values.dwsMcp.enabled (not (and .Values.oauth.enabled .Values.runtime.bot .Values.runtime.worker)) }}
+{{- fail "dwsMcp.enabled requires oauth.enabled, runtime.bot and runtime.worker" }}
+{{- end }}
 {{- if and .Values.confirmationCard.enabled (not .Values.oauth.enabled) }}
 {{- fail "confirmationCard.enabled requires oauth.enabled" }}
 {{- end }}
@@ -96,6 +99,9 @@ spec:
             {{- include "eureka.oauthSecrets" $ | nindent 12 }}
             {{- if $.Values.todoMcp.enabled }}
             {{- include "eureka.todoMcpSecrets" $ | nindent 12 }}
+            {{- end }}
+            {{- if $.Values.dwsMcp.enabled }}
+            {{- include "eureka.dwsMcpSecrets" $ | nindent 12 }}
             {{- end }}
             {{- if $.Values.confirmationCard.enabled }}
             - name: EUREKA_CARD_CALLBACK_ENABLED

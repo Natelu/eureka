@@ -142,3 +142,30 @@ def test_failed_release_preview_prevents_upgrade(tmp_path):
     [preview] = calls.read_text().splitlines()
     assert "upgrade --install custom " in preview
     assert "--dry-run=server" in preview and "--reset-then-reuse-values" in preview
+
+
+def test_dws_mcp_is_opt_in_and_worker_only():
+    render = [
+        "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
+        "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
+    ]
+    default_render = subprocess.run(render, text=True, check=True, capture_output=True, timeout=15)
+    assert "EUREKA_DWS_MCP" not in default_render.stdout
+    incomplete = subprocess.run(render + ["--set", "dwsMcp.enabled=true"],
+                                text=True, capture_output=True, timeout=15)
+    assert incomplete.returncode and "dwsMcp.enabled requires oauth.enabled" in incomplete.stderr
+    rendered = subprocess.run(render + [
+        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true,dwsMcp.enabled=true",
+        "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth",
+        "--set-string", "dwsMcp.secretName=fixture-dws-mcp",
+    ], text=True, check=True, capture_output=True, timeout=15).stdout
+    docs = rendered.split("\n---\n")
+    api = next(doc for doc in docs if "name: fixture-api\n" in doc)
+    bot = next(doc for doc in docs if "name: fixture-bot\n" in doc)
+    worker = next(doc for doc in docs if "name: fixture-worker\n" in doc)
+    assert "EUREKA_DWS_MCP" not in api
+    assert "EUREKA_DWS_MCP" not in bot
+    assert "EUREKA_DWS_MCP_ENABLED" in worker
+    assert 'name: "fixture-dws-mcp"' in worker
+    assert "key: EUREKA_DWS_MCP_ACTORS" in worker
+    assert "key: EUREKA_DWS_MCP_TODO_URL" in worker

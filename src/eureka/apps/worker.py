@@ -17,6 +17,7 @@ from eureka.identity.mcp_authorization import (
     PROVIDER_TODO_MCP, discard_expired_mcp_states, issue_next_mcp_authorization,
 )
 from eureka.identity.vault import CredentialCipher
+from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 from eureka.integrations.dingtalk.oauth import send_invitation
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings, send_todo_mcp_invitation
@@ -41,6 +42,7 @@ def main():
     calendar_pilot = WritePilot.from_env("CALENDAR")
     todo_pilot = WritePilot.from_env("TODO")
     todo_mcp = TodoMcpSettings.from_env()
+    dws_mcp = DwsMcpSettings.from_env()
     document_pilot = DocumentPilot.from_env()
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
@@ -88,7 +90,7 @@ def main():
                         conn, tenant, installation, oauth.cipher, planner, question_cipher,
                         oauth=oauth, calendar_actor=calendar_read_actor,
                         calendar_pilot=calendar_pilot, todo_pilot=todo_pilot, todo_mcp=todo_mcp,
-                        form_card_enabled=form_card_enabled,
+                        dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(conn, oauth, calendar_pilot)
@@ -102,6 +104,7 @@ def main():
                                        todo_confirmation_cipher=todo_pilot.cipher if todo_pilot else None,
                                        todo_pilot_actor=todo_pilot.actor if todo_pilot else None,
                                        todo_mcp_actor=todo_mcp.actor if todo_mcp else None,
+                                       dws_mcp_actors=dws_mcp.actors if dws_mcp else None,
                                        document_pilot=document_pilot, oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,

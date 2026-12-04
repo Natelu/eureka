@@ -51,6 +51,7 @@ class VerifiedGrant:
     principal: Principal
     expires_at: datetime
     access_token: str = field(repr=False)
+    refresh_token: str | None = field(default=None, repr=False)
 
 
 def _object_request(method, url, **kwargs):
@@ -94,8 +95,33 @@ def redeem_code(expected: Principal, client_id: str, client_secret: str, code: s
     if type(lifetime) is not int or not 0 < lifetime <= 86400:
         raise AuthorizationRejected("invalid delegated credential lifetime")
     token = _required_string(grant, "accessToken")
+    raw_refresh = grant.get("refreshToken")
+    refresh = raw_refresh.strip() if isinstance(raw_refresh, str) and raw_refresh.strip() else None
     resolve_employee_union_id(expected, client_id, client_secret, token)
-    return VerifiedGrant(expected, issued_at + timedelta(seconds=lifetime), token)
+    return VerifiedGrant(expected, issued_at + timedelta(seconds=lifetime), token, refresh)
+
+
+def refresh_user_token(expected: Principal, client_id: str, client_secret: str,
+                       refresh_token: str) -> VerifiedGrant:
+    """Refresh an E-004 delegated grant and revalidate that it still resolves to the same employee."""
+    if not all(isinstance(v, str) and v.strip() for v in (*expected.scope, client_id, client_secret, refresh_token)):
+        raise AuthorizationRejected("incomplete refresh context")
+    issued_at = datetime.now(timezone.utc)
+    grant = _object_request(requests.post, ORIGIN + "/v1.0/oauth2/userAccessToken", json={
+        "clientId": client_id, "clientSecret": client_secret,
+        "refreshToken": refresh_token, "grantType": "refresh_token",
+    })
+    corp_id = grant.get("corpId")
+    if corp_id is not None and corp_id != expected.tenant:
+        raise AuthorizationRejected("refreshed grant organization differs from the task")
+    lifetime = grant.get("expireIn")
+    if type(lifetime) is not int or not 0 < lifetime <= 86400:
+        raise AuthorizationRejected("invalid delegated credential lifetime")
+    token = _required_string(grant, "accessToken")
+    raw_refresh = grant.get("refreshToken")
+    rotated_refresh = raw_refresh.strip() if isinstance(raw_refresh, str) and raw_refresh.strip() else None
+    resolve_employee_union_id(expected, client_id, client_secret, token)
+    return VerifiedGrant(expected, issued_at + timedelta(seconds=lifetime), token, rotated_refresh)
 
 
 def resolve_employee_union_id(expected: Principal, client_id: str, client_secret: str, token: str) -> str:

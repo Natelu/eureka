@@ -8,6 +8,7 @@ from eureka.agent.planner import (
 )
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
+from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
 from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selection
@@ -26,6 +27,7 @@ from eureka.tools.gateway import (
     read_calendar_range,
     read_todo_list,
     read_today_calendar,
+    resolve_active_delegated_token,
     resolve_calendar_modification,
 )
 
@@ -65,11 +67,11 @@ def process_profile_check(conn, tenant, installation, cipher):
 
 def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
-                        todo_mcp=None, form_card_enabled=False):
+                        todo_mcp=None, dws_mcp=None, form_card_enabled=False):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
-                    todo_mcp=todo_mcp, form_card_enabled=form_card_enabled)
+                    todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -120,14 +122,15 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
 
 def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None,
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
-             form_card_enabled=False):
+             dws_mcp=None, form_card_enabled=False):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
         return None
     try:
         result = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-                       calendar_pilot, todo_pilot, todo_mcp, form_card_enabled=form_card_enabled)
+                       calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
+                       form_card_enabled=form_card_enabled)
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
@@ -192,16 +195,25 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
 
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-          calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, form_card_enabled=False):
+          calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None, form_card_enabled=False):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(lease.tenant, lease.installation, actor)
+        if oauth is not None:
+            try:
+                credential_ref, _ = resolve_active_delegated_token(conn, oauth, principal)
+            except PermissionError:
+                return ReadResult(ProfileCheck("CredentialRevoked"))
+            except AuthorizationUnavailable:
+                return ReadResult(ProfileCheck("Transient"))
+        else:
             try:
                 credential_ref, _ = cipher.active_credential(conn, principal)
             except PermissionError:
                 return ReadResult(ProfileCheck("CredentialRevoked"))
+        with conn.transaction():
             try:
                 question = question_cipher.take_question(conn, principal, lease.task_id)
             except PermissionError:
@@ -214,7 +226,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                       and actor == calendar_pilot.actor)
             todo_write_enabled = oauth is not None and todo_pilot is not None and actor == todo_pilot.actor
             todo_mcp_enabled = oauth is not None and todo_mcp is not None and actor == todo_mcp.actor
-            todo_read_enabled = todo_write_enabled or todo_mcp_enabled
+            dws_mcp_enabled = oauth is not None and dws_mcp is not None and dws_mcp.allows(principal)
+            todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
@@ -266,6 +279,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         conn, oauth, lease, is_done=proposal.todo_is_done,
                         pilot_actor=todo_pilot.actor if todo_pilot else None,
                         todo_mcp=todo_mcp if todo_mcp_enabled else None,
+                        dws_mcp=dws_mcp if dws_mcp_enabled else None,
                     ),
                     credential_ref, proposal.todo_is_done,
                 )

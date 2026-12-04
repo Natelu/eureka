@@ -50,8 +50,8 @@ def _deliver_write_result(conn, sender, card_callback, principal, task_id, comma
 def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
-                document_pilot=None, oauth=None, calendar_read_actor=None, card_callback=None,
-                form_card_enabled=False):
+                dws_mcp_actors=None, document_pilot=None, oauth=None, calendar_read_actor=None,
+                card_callback=None, form_card_enabled=False):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -115,7 +115,9 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             if message is not None:
                 status, receipt = sender.send_calendar_read_result(destination, message)
         elif (active and kind == "private" and template == TODO_READ_REPLY
-              and oauth is not None and destination in {todo_pilot_actor, todo_mcp_actor}):
+              and oauth is not None
+              and (destination in {todo_pilot_actor, todo_mcp_actor}
+                   or (dws_mcp_actors is not None and destination in dws_mcp_actors))):
             try:
                 message = take_todo_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
             except PermissionError:

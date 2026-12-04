@@ -51,3 +51,17 @@
       optional: true
 {{- end }}
 {{- end -}}
+
+{{- define "eureka.dwsMcpSecrets" -}}
+{{- $secret := required "dwsMcp.secretName is required when dwsMcp.enabled is true" .Values.dwsMcp.secretName -}}
+- name: EUREKA_DWS_MCP_ENABLED
+  value: "1"
+{{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $key }}
+      optional: true
+{{- end }}
+{{- end -}}

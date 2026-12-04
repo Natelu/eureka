@@ -45,6 +45,10 @@ todoMcp:
   # Enable only after registering an OAuth 2.1 client for the official DingTalk Todo MCP server.
   enabled: false
   secretName: ""
+dwsMcp:
+  # Enable only after verifying E-004 delegated token reuse, CLI admission, and per-employee isolation.
+  enabled: false
+  secretName: ""
 confirmationCard:
   # Enable interactive confirmation cards with Confirm/Cancel buttons (requires /callbacks/dingtalk/card route).
   enabled: false

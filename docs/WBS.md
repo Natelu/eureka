@@ -526,3 +526,50 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 本地验证：全量单元测试 `191 passed, 14 skipped`（含 [test_batch_selection.py](file:///e:/实习/eureka/tests/test_batch_selection.py)），全量 PostgreSQL 集成测试 `145 passed, 2 skipped`（含 `0031_batch_selections` 升降级回环、`grant_runtime` 与 `test_batch_selection_form_card_end_to_end`，1 项既有 Windows `pg_dump` 除外），Helm lint 与 `formCard.enabled=true` 模板渲染通过；真实模型（`deepseek-flash`）7/7 用例准确路由到批量创建、单条创建、相对顺延修改、批量改地点、批量取消、模糊取消与只读查询。
 - 未验证项：A/B 双员工跨账号批量隔离与故障注入待后续补测。
 - 真机验收（`alpha-eureka-dev` Revision 12–13，镜像 `b20b210` → `2ed6176`，`2026-12-03`）：修复钉钉 `MULTI_CHECKBOX_GROUP` 首项 `value="0"` 不显示勾号及 `defaultValue` 对象格式阻塞勾选的问题（改用 `opt_1`/`opt_2`... 非数字选项值并移除 `defaultValue`），并过滤非业务卡片回调后，钉钉单聊实测完整通过 **批量创建**（创建「评审会」「周会」）、**批量修改**（从 4 条日程中勾选 2 条顺延 1 小时并改地点到 A 会议室，`2/2 已回查确认`）与 **批量取消**（勾选取消并回查确认），最终仅原地更新卡片展示终态（仅在卡片更新失败时降级文本）。
+
+### 2026-12-04 E-001/E-012 自建应用 DWS 设备授权 PoC
+
+- DONE（仅本次单员工只读 PoC）。使用 `alpha-eureka-dev` 已安装的 Eureka 测试应用和校验过 SHA-256 的 DWS `v1.0.71`，在本机独立临时目录运行 `dws auth login --device --no-browser`。临时脚本仅从已确认的测试安装读取所需绑定，凭证不进入源码或日志。
+- 首次取得设备授权链接，但钉钉授权页面拒绝 `redirect_uri`。测试应用管理员保留原有登记并添加钉钉官方登录地址后，浏览器显示授权成功，后续两次试验均完成换票并进入组织 CLI 准入。未启动 Eureka 公网回调。
+- 早期诊断试验在 CLI 准入阶段以退出码 `2` 结束，脱敏结果为 `DWS_ORGANIZATION_OR_USER_NOT_ENABLED`。随后沿用同一自建应用与试点员工复测，设备授权和 CLI 准入通过（退出码 `0`）。`dws profile list` 返回唯一的 alpha 组织 Profile，`dws contact user get-self` 在线回查与试点员工绑定一致。
+- 在核对组织与本人身份后执行 `dws todo +get-my-tasks --page 1 --size 1 --status false --format json`，成功返回 1 条未完成待办，`hasMore=true`，未记录待办正文。待办类型覆盖、双员工隔离、刷新、平台撤权及机器人端接入仍未验证。
+- 清理已验证。CLI 本地重置未成功，随后删除该次测试独立 Windows 凭证命名空间的 4 条值，复查剩余 0 条且临时授权目录均不存在。此次仅更新 WBS 和能力矩阵，未修改应用代码或部署，未执行远端注销或任务写入。基线 Git `117b814`，证据尚未提交。
+
+### 2026-12-04 E-001/E-012 Python 直调 DWS 待办 MCP PoC
+
+- DONE（仅本次单员工只读 PoC）。复用 alpha 测试应用和试点员工，按 DWS v1.0.71 源码实现设备码请求、员工扫码、后端轮询、OpenAPI 换票及 CLI 准入检查。Python HTTP 客户端全程运行于本机，未启用 Eureka 公网回调。
+- 直接对钉钉 MCP 网关调用 `get_current_user_profile`，核对组织与试点员工身份后，仅调用一次 `get_user_todos_in_current_org`。第 1 页大小为 1，筛选本人作为执行人的未完成待办，实际返回 1 条，`hasMore=true`。待办内容和凭证未写入记录。
+- 首次直调已通过换票和 CLI 准入，本人资料解析未匹配，未发待办请求。按官方 `result[].orgEmployeeModel` 结构解析后，同一试点账号复测通过。另以合成响应验证 6 个场景，包括 CLI 拒绝、组织和员工不匹配时停止和分页格式错误时报告失败。
+- 独立复现脚本 `probe-dws-device-mcp.py` 已按要求移出仓库本地留存（不提交至远端）。PoC 未启动 DWS CLI，未创建员工临时目录或写入持久凭证。跳过部署，无服务变更需回滚。基线 Git `117b814`。双员工隔离、刷新、撤权以及机器人接入仍待验证。
+
+### 2026-12-04 E-004/E-012 浏览器 OAuth 凭证复用 PoC
+
+- DONE（仅本次单员工只读 PoC）。试点员工在 alpha Eureka 单聊执行 `/authorize` 并完成现有浏览器回调。测试前无有效委托，入库后在 `alpha-eureka-dev` 的 Worker 内用 `CredentialCipher.active_credential` 按组织、安装和试点员工读取该委托，网络调用前复查凭证仍为当前有效委托。
+- 用 `kubectl exec -i` 在该 Worker 的 Python 环境运行只读探针，使用镜像已有的 `requests`。同一枚 E-004 Access Token 通过原 OpenAPI 本人核验、`GET /cli/cliAuthEnabled` 和 MCP `get_current_user_profile`，后者回查组织和试点员工均匹配。随后直接调用待办 MCP `get_user_todos_in_current_org`，第 1 页大小为 1，实际返回 1 条本人作为执行人的未完成待办，`hasMore=true`。
+- 本次凭证来源是 E-004 浏览器回调。只有一次员工授权，无单独的 DWS 设备授权、DWS 进程或员工临时目录。探针未写数据库或待办，令牌和业务内容留在 Worker 内存。当前证据仅覆盖上述两个 DWS MCP 服务端点，独立 OAuth 2.1 MCP 端点、其他工具、A/B 隔离、续期与撤权联动待验证。
+- 更新 WBS、能力矩阵和候选决策证据，未改应用代码、部署或准入状态，无服务变更需回滚。基线 Git `117b814`，证据尚未提交。
+
+### 2026-12-04 E-004/E-012 浏览器 OAuth 续期实测
+
+- DONE（仅钉钉侧单员工早期刷新 PoC）。使用 alpha Eureka 自建应用、已登记回调及 `openid corpid` scope，试点员工在独立窗口完成浏览器授权。探针只接收匹配本次 state 的授权码，在 alpha Worker 内换票和刷新，未修改已有 `/authorize` 委托记录。测试浏览器临时目录已清理。
+- `POST /v1.0/oauth2/userAccessToken` 首次换票和 `grantType=refresh_token` 续期均返回 HTTP 200。Access Token 与 Refresh Token 均轮换，新 Access Token 有效期为 7200 秒。刷新前后均通过 OpenAPI 本人核验、`/cli/cliAuthEnabled`、MCP 本人资料与只读待办查询，每次返回 1 条且 `hasMore=true`。令牌与业务内容均未写入证据。
+- 现有 E-004 运行链路仍只保存 Access Token。Refresh Token 加密持久化、同员工并发刷新及与撤权竞争的运行验证属于后续接入范围。未修改应用代码、部署或平台设置。
+
+### 2026-12-04 E-004/E-012 同进程 A/B 凭证与撤权模拟
+
+- DONE（合成验证），双员工钉钉真机 BLOCKED。alpha 的日程与待办试点配置只指向一位员工，当前安装只有一份有效委托。应负责人要求，以两个合成员工和合成 MCP 数据复现，真实 alpha 员工未被撤权。
+- 使用临时 PostgreSQL 并迁移至项目现有 head，以 `CredentialCipher` 为每位员工加密保存不同委托。一个 Python 进程共用同一个 HTTP 客户端，以 MockTransport 模拟 CLI 准入及钉钉 MCP。A、B 交替查询四次，均只返回本人待办；交叉传入对方 Token 的两次请求均在本人核验处拒绝，待办调用为 0。
+- 以真实 Eureka 私聊 `/revoke` 事件入口和撤权处理器撤销合成员工 A。A 的委托与密文清除，原凭证引用失效，后续外部请求为 0。B 保留同一凭证引用并读到相同的本人待办。钉钉平台撤权与真实 B 的资源可见性仍待验。
+- 本地 PoC 进程退出码为 0。以独立 `--basetemp` 运行 `python -B -m pytest -q tests/test_inbox_postgres.py::test_private_stream_revokes_only_requester_and_binds_reply`，两项现有撤权回归通过。测试数据库已停止并移除。仅更新测试记录，未改应用代码或部署。基线 Git `117b814`，证据尚未提交。
+
+### 2026-12-04 E-004/E-012 方案 A 正式接入：复用 E-004 委托与直调 DWS MCP（不保留 CLI 版本一）
+
+- IN_PROGRESS（本地代码、迁移、单测、临时 PostgreSQL 集成测试与 Helm 校验完成；远端集群部署、迁移与真机单聊验收待执行）。按确认方案 A 放弃版本一 DWS CLI 子进程路线，直接复用现有 E-004 浏览器 `/authorize` 个人委托凭证接入钉钉 DWS MCP 网关，不新增生产依赖（继续使用 `requests`），并将本机探测脚本移出仓库避免提交到远端。
+- 数据库与凭证生命周期：新增迁移 [0032_delegated_refresh_tokens.py](../migrations/versions/0032_delegated_refresh_tokens.py) 为 `eureka_secrets.delegated_tokens` 增加可空加密列 `sealed_refresh_token`；更新 [grant_runtime.py](../src/eureka/apps/grant_runtime.py) 授予运行角色对 `delegated_tokens` 的 `UPDATE` 权限（仍拒绝修改 `installations`）；扩展 [vault.py](../src/eureka/identity/vault.py) 独立 AAD 用途 `delegated-refresh-token` 与 `read_delegated_grant`，扩展 [oauth.py](../src/eureka/integrations/dingtalk/oauth.py) 与 [oauth_callback.py](../src/eureka/apps/oauth_callback.py) 保存并轮换 `refresh_token`，并在 [authorization.py](../src/eureka/identity/authorization.py) 提供安装锁内原子续期 `refresh_personal_grant`（拒绝复活已被 `/revoke` 或替换的旧凭证）。
+- 直调 DWS MCP 适配器与网关接线：新增可扩展客户端 [dws_mcp.py](../src/eureka/integrations/dingtalk/dws_mcp.py)（强校验 `https://*.dingtalk.com` 域名白名单、512KB 有界读取、`CLI` 准入核验、通讯录 MCP `get_current_user_profile` 唯一组织与本人身份核验、`DwsTodoMcpSource` 分页去重与途中撤权拦截，支持通过环境变量覆盖端点并保留 `extra_servers` 静态扩展口）；接入 [gateway.py](../src/eureka/tools/gateway.py)（`resolve_active_delegated_token` + `read_todo_dws_mcp_pilot`）、[profile_check.py](../src/eureka/tasks/profile_check.py)、[todo_read_reply.py](../src/eureka/tasks/todo_read_reply.py)（拒绝时引导 `/authorize`）、[delivery.py](../src/eureka/tasks/delivery.py) 与 [worker.py](../src/eureka/apps/worker.py)；新增默认关闭的 Helm 配置 `dwsMcp.enabled`（[values.yaml](../deploy/helm/eureka/values.yaml)、[runtime.yaml](../deploy/helm/eureka/templates/runtime.yaml)、[_runtime.tpl](../deploy/helm/eureka/templates/_runtime.tpl)），仅注入 Worker 容器，Bot 与 API 不接触。
+- 本地测试结果（合成 HTTP + 真实临时 PostgreSQL）：
+  - 单元测试：`tests/test_dws_mcp.py`、`tests/test_dingtalk_oauth.py`、`tests/test_todo_mcp.py` 共 `29 passed`；
+  - 临时 PostgreSQL 集成测试：`tests/test_dws_mcp_postgres.py` `3 passed`（覆盖 `0032` 升降级回环、`grant_runtime`、临期自动续期轮换、续期与 `/revoke` 竞态、A/B 双员工同进程隔离与交叉拒绝、私聊 `model_query` 到待办回复端到端）；
+  - 既有集成回归：`tests/test_inbox_postgres.py` 相关 OAuth / todo / revoke / model_query / readiness 回归通过（`test_oauth_readiness_requires_migrated_database` 单独复测通过；仅既有 Windows 多线程压测 `test_concurrent_queue_load_with_runtime_role` 存在 barrier 超时）；
+  - Helm 校验：`helm lint deploy/helm/eureka` 0 failed，`test_helm_image_placement.py` 4 passed（验证 `dwsMcp.enabled` 默认关闭、缺前置条件报错、开启后仅注入 Worker）。
+- 未验证项与上线步骤：远端镜像构建、在目标命名空间执行迁移 `0032` 与 `--grant-runtime`、创建 `dwsMcp.secretName` 并开启 `dwsMcp.enabled=true`、真机单聊验证单员工及 A/B 双员工待办读取与续期/撤权；回滚只需关闭 `dwsMcp.enabled=false` 回退镜像，迁移 `0032` 新增可空列向后兼容旧版应用。

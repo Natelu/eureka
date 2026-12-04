@@ -147,7 +147,8 @@ def pending_principal(conn, tenant, installation, state, redirect_uri):
 
 
 def complete_authorization(conn, verified_principal, state, redirect_uri, credential_ref: UUID,
-                           expires_at: datetime, *, sealed_token: bytes | None = None):
+                           expires_at: datetime, *, sealed_token: bytes | None = None,
+                           sealed_refresh: bytes | None = None):
     """Called only after provider-side subject verification and secure credential storage."""
     _require_idle(conn)
     if not isinstance(credential_ref, UUID) or expires_at.tzinfo is None:
@@ -184,11 +185,39 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
               credential_ref=excluded.credential_ref, expires_at=excluded.expires_at
         """, (*principal.scope, credential_ref, expires_at))
         if sealed_token is not None:
-            conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
-                         (credential_ref, sealed_token))
+            conn.execute("""
+                INSERT INTO eureka_secrets.delegated_tokens
+                    (credential_ref, sealed_token, sealed_refresh_token)
+                VALUES (%s,%s,%s)
+            """, (credential_ref, sealed_token, sealed_refresh))
         if queued[0] == "QUEUED":
             conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
     return row[0]
+
+
+def refresh_personal_grant(conn, principal: Principal, expected_ref: UUID, new_expires_at: datetime,
+                           *, sealed_token: bytes, sealed_refresh: bytes | None = None) -> bool:
+    """Persist rotated tokens only while the exact grant is still active; never resurrect a revoked grant."""
+    _require_idle(conn)
+    if not isinstance(expected_ref, UUID) or new_expires_at.tzinfo is None:
+        raise ValueError("expected opaque credential reference and timezone-aware expiry")
+    with conn.transaction():
+        _lock_installation(conn, principal)
+        row = conn.execute("""
+            UPDATE personal_grants SET expires_at=%s
+            WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
+              AND credential_ref=%s AND %s::timestamptz>clock_timestamp()
+            RETURNING credential_ref
+        """, (new_expires_at, *principal.scope, expected_ref, new_expires_at)).fetchone()
+        if row is None:
+            return False
+        updated = conn.execute("""
+            UPDATE eureka_secrets.delegated_tokens
+            SET sealed_token=%s, sealed_refresh_token=COALESCE(%s, sealed_refresh_token)
+            WHERE credential_ref=%s
+            RETURNING credential_ref
+        """, (sealed_token, sealed_refresh, expected_ref)).fetchone()
+        return updated is not None
 
 
 def revoke(conn, principal):

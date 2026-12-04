@@ -66,6 +66,12 @@ class CredentialCipher:
     def seal(self, principal: Principal, credential_ref, token: str) -> bytes:
         return self._seal("delegated-token", principal, credential_ref, token)
 
+    def seal_refresh(self, principal: Principal, credential_ref, token: str) -> bytes:
+        return self._seal("delegated-refresh-token", principal, credential_ref, token)
+
+    def open_refresh(self, principal: Principal, credential_ref, ciphertext: bytes) -> str:
+        return self._open("delegated-refresh-token", principal, credential_ref, ciphertext)
+
     def seal_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("oauth-state", principal, task_id, state)
 
@@ -164,6 +170,24 @@ class CredentialCipher:
                 raise PermissionError("delegated credential unavailable")
             ref, value = row
             return ref, self._open("delegated-token", principal, ref, value)
+
+    def read_delegated_grant(self, conn, principal: Principal):
+        """Read the user's current delegated grant including optional refresh token (even if access expired)."""
+        with conn.transaction():
+            row = conn.execute("""
+                SELECT g.credential_ref, g.expires_at, c.sealed_token, c.sealed_refresh_token
+                FROM personal_grants g
+                JOIN installations i USING (tenant_id, installation_id)
+                JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
+                WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND i.active
+            """, principal.scope).fetchone()
+            if row is None:
+                raise PermissionError("delegated credential unavailable")
+            ref, expires_at, sealed_access, sealed_refresh = row
+            access = self._open("delegated-token", principal, ref, sealed_access)
+            refresh = (self.open_refresh(principal, ref, sealed_refresh)
+                       if sealed_refresh is not None else None)
+            return ref, expires_at, access, refresh
 
     def credential_is_current(self, conn, principal: Principal, credential_ref) -> bool:
         return conn.execute("""
