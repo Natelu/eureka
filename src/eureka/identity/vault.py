@@ -33,6 +33,28 @@ class CredentialCipher:
     def open_todo_reply(self, principal, task_id, ciphertext):
         return self._open("todo-read-reply", principal, task_id, ciphertext)
 
+    def seal_mcp_state(self, principal: Principal, task_id, state: str) -> bytes:
+        return self._seal("mcp-oauth-state", principal, task_id, state)
+
+    def open_mcp_state(self, principal: Principal, task_id, ciphertext: bytes) -> str:
+        return self._open("mcp-oauth-state", principal, task_id, ciphertext)
+
+    def seal_mcp_verifier(self, principal: Principal, task_id, verifier: str) -> bytes:
+        return self._seal("mcp-pkce-verifier", principal, task_id, verifier)
+
+    def open_mcp_verifier(self, principal: Principal, task_id, ciphertext: bytes) -> str:
+        return self._open("mcp-pkce-verifier", principal, task_id, ciphertext)
+
+    def seal_mcp_token(self, principal: Principal, credential_ref, token: str, *, kind: str) -> bytes:
+        if kind not in ("access", "refresh"):
+            raise ValueError("invalid mcp token kind")
+        return self._seal(f"mcp-{kind}-token", principal, credential_ref, token)
+
+    def open_mcp_token(self, principal: Principal, credential_ref, ciphertext: bytes, *, kind: str) -> str:
+        if kind not in ("access", "refresh"):
+            raise ValueError("invalid mcp token kind")
+        return self._open(f"mcp-{kind}-token", principal, credential_ref, ciphertext)
+
     def seal_document_payload(self, principal, task_id, text, *, workspace=None):
         purpose = f"document-reply:{workspace}" if workspace is not None else "document-query"
         return self._seal(purpose, principal, task_id, text)
@@ -43,6 +65,12 @@ class CredentialCipher:
 
     def seal(self, principal: Principal, credential_ref, token: str) -> bytes:
         return self._seal("delegated-token", principal, credential_ref, token)
+
+    def seal_refresh(self, principal: Principal, credential_ref, token: str) -> bytes:
+        return self._seal("delegated-refresh-token", principal, credential_ref, token)
+
+    def open_refresh(self, principal: Principal, credential_ref, ciphertext: bytes) -> str:
+        return self._open("delegated-refresh-token", principal, credential_ref, ciphertext)
 
     def seal_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("oauth-state", principal, task_id, state)
@@ -61,6 +89,22 @@ class CredentialCipher:
 
     def open_confirmation(self, task_command, principal: Principal, operation_id, ciphertext: bytes) -> str:
         return self._open(f"{task_command.removesuffix('_write')}-confirmation", principal, operation_id, ciphertext)
+
+    def seal_confirmation_card(self, principal: Principal, operation_id, context: str) -> bytes:
+        return self._seal("confirmation-card", principal, operation_id, context)
+
+    def open_confirmation_card(self, principal: Principal, operation_id, ciphertext: bytes) -> str:
+        return self._open("confirmation-card", principal, operation_id, ciphertext)
+
+    def seal_batch_payload(self, principal: Principal, batch_id, payload: str, *, part: str) -> bytes:
+        if part not in ("items", "selected", "result"):
+            raise ValueError("invalid batch payload part")
+        return self._seal(f"batch-{part}", principal, batch_id, payload)
+
+    def open_batch_payload(self, principal: Principal, batch_id, ciphertext: bytes, *, part: str) -> str:
+        if part not in ("items", "selected", "result"):
+            raise ValueError("invalid batch payload part")
+        return self._open(f"batch-{part}", principal, batch_id, ciphertext)
 
     def seal_todo_request(self, principal: Principal, task_id, request: str) -> bytes:
         return self._seal("todo-request", principal, task_id, request)
@@ -126,6 +170,24 @@ class CredentialCipher:
                 raise PermissionError("delegated credential unavailable")
             ref, value = row
             return ref, self._open("delegated-token", principal, ref, value)
+
+    def read_delegated_grant(self, conn, principal: Principal):
+        """Read the user's current delegated grant including optional refresh token (even if access expired)."""
+        with conn.transaction():
+            row = conn.execute("""
+                SELECT g.credential_ref, g.expires_at, c.sealed_token, c.sealed_refresh_token
+                FROM personal_grants g
+                JOIN installations i USING (tenant_id, installation_id)
+                JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
+                WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND i.active
+            """, principal.scope).fetchone()
+            if row is None:
+                raise PermissionError("delegated credential unavailable")
+            ref, expires_at, sealed_access, sealed_refresh = row
+            access = self._open("delegated-token", principal, ref, sealed_access)
+            refresh = (self.open_refresh(principal, ref, sealed_refresh)
+                       if sealed_refresh is not None else None)
+            return ref, expires_at, access, refresh
 
     def credential_is_current(self, conn, principal: Principal, credential_ref) -> bool:
         return conn.execute("""

@@ -1,0 +1,646 @@
+"""Reusable DingTalk native form-card multi-selection and bounded batch execution."""
+from dataclasses import dataclass
+import json
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfoNotFoundError
+
+import requests
+from psycopg.pq import TransactionStatus
+
+from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.calendar import _event
+from eureka.integrations.dingtalk.calendar_write import (
+    CREATE_TOOL, DELETE_TOOL, UPDATE_TOOL, _provider_json, _provider_response,
+    _request_body, _segment, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
+)
+from eureka.tasks.calendar_request import parse_calendar_request
+from eureka.tasks.leases import _lock_active_installation, _require_owner, claim, finish_with_reply
+from eureka.tasks.write_operations import _grant_current
+
+COMMAND = "calendar_batch"
+TEMPLATE_SELECTION = "batch_selection_v1"
+TEMPLATE_RESULT = "batch_result_v1"
+FORM_CARD_TEMPLATE_ID = "c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema"
+FORM_FIELD_NAME = "selected_items"
+MAX_BATCH_ITEMS = 10
+AI_SIGNATURE = "由 AI 代发"
+VALID_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete"})
+
+
+@dataclass(frozen=True)
+class BatchOption:
+    index: str
+    label: str
+    request_json: str
+
+    def to_dict(self) -> dict:
+        return {"index": self.index, "label": self.label, "request_json": self.request_json}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "BatchOption":
+        if not isinstance(data, dict):
+            raise ValueError("invalid batch option")
+        idx, label, req = data.get("index"), data.get("label"), data.get("request_json")
+        if not all(isinstance(v, str) and v.strip() for v in (idx, label, req)):
+            raise ValueError("invalid batch option fields")
+        return cls(index=idx, label=label, request_json=req)
+
+
+@dataclass(frozen=True)
+class BatchSelectionSpec:
+    kind: str
+    title: str
+    description: str
+    field_label: str
+    items: tuple[BatchOption, ...]
+    default_all: bool = False
+
+    def __post_init__(self):
+        if self.kind not in VALID_KINDS:
+            raise ValueError("unsupported batch selection kind")
+        if not 1 <= len(self.items) <= MAX_BATCH_ITEMS:
+            raise ValueError("batch selection item count out of bounds")
+
+    def to_fallback_text(self) -> str:
+        lines = [self.title, self.description]
+        lines.extend(f"• {item.label}" for item in self.items)
+        return "\n".join(lines)
+
+    def to_json(self) -> str:
+        return json.dumps({
+            "kind": self.kind,
+            "title": self.title,
+            "description": self.description,
+            "field_label": self.field_label,
+            "default_all": self.default_all,
+            "items": [item.to_dict() for item in self.items],
+        }, ensure_ascii=False, separators=(",", ":"))
+
+    @classmethod
+    def from_json(cls, raw: str) -> "BatchSelectionSpec":
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("invalid batch selection payload")
+        items = tuple(BatchOption.from_dict(item) for item in data.get("items", []))
+        return cls(
+            kind=data["kind"],
+            title=data["title"],
+            description=data["description"],
+            field_label=data["field_label"],
+            items=items,
+            default_all=bool(data.get("default_all", False)),
+        )
+
+
+@dataclass(frozen=True)
+class ParsedFormCallback:
+    corp_id: str | None
+    batch_id: UUID
+    user_id: str
+    cancelled: bool
+    selected_indices: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BatchCallbackOutcome:
+    status: str
+    batch_id: UUID
+    card_params: dict[str, str]
+
+
+def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str, str]:
+    """Build stringified cardParamMap for DingTalk's native MULTI_CHECKBOX_GROUP form template."""
+    # DingTalk's MULTI_CHECKBOX_GROUP widget mishandles falsy/numeric "0" option values and
+    # object-shaped defaultValue payloads; always use non-numeric values and no defaultValue.
+    field: dict = {
+        "name": FORM_FIELD_NAME,
+        "label": spec.field_label,
+        "type": "MULTI_CHECKBOX_GROUP",
+        "required": True,
+        "options": [{"value": item.index, "text": item.label} for item in spec.items],
+    }
+    return {
+        "question_id": str(batch_id),
+        "question_title": spec.title,
+        "question_desc": f"{spec.description}\n{AI_SIGNATURE}",
+        "card_status": "pending",
+        "form_btn_text": "待确认",
+        "selected_text": "",
+        "selected_values": "[]",
+        "form": json.dumps({"fields": [field]}, ensure_ascii=False, separators=(",", ":")),
+    }
+
+
+def build_form_card_update(*, card_status: str, description: str, button_text: str,
+                           selected_text: str | None = None) -> dict[str, str]:
+    params = {
+        "card_status": card_status,
+        "question_desc": f"{description}\n{AI_SIGNATURE}",
+        "form_btn_text": button_text,
+    }
+    if selected_text is not None:
+        params["selected_text"] = selected_text
+    return params
+
+
+def _read_selected_values(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    if isinstance(value, dict):
+        raw = value.get("value")
+        if isinstance(raw, list):
+            return [str(v).strip() for v in raw if str(v).strip()]
+        if raw is not None and str(raw).strip():
+            return [str(raw).strip()]
+        return []
+    text = str(value).strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(v).strip() for v in parsed if str(v).strip()]
+        except ValueError:
+            pass
+    return [text]
+
+
+def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
+    """Parse DingTalk Stream /v1.0/card/instances/callback for a native form card submission.
+
+    Returns None for non-business card callbacks (neither form submission nor cancellation).
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("form callback payload must be a dict")
+    corp_id = payload.get("corpId")
+    if corp_id is not None and (not isinstance(corp_id, str) or not corp_id.strip()):
+        raise ValueError("invalid corpId")
+    user_id = payload.get("userId")
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("missing userId")
+
+    content = payload.get("content")
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except ValueError:
+            raise ValueError("invalid callback content JSON") from None
+    if not isinstance(content, dict):
+        content = {}
+    value_obj = payload.get("value")
+    if isinstance(value_obj, str):
+        try:
+            value_obj = json.loads(value_obj)
+        except ValueError:
+            value_obj = {}
+    if not isinstance(value_obj, dict):
+        value_obj = {}
+    private_data = content.get("cardPrivateData") or value_obj.get("cardPrivateData")
+    if not isinstance(private_data, dict):
+        private_data = content
+    params = private_data.get("params") or content.get("params") or value_obj.get("params")
+    if not isinstance(params, dict):
+        params = {}
+
+    raw_track = payload.get("outTrackId") or content.get("outTrackId") or value_obj.get("outTrackId")
+    if not raw_track:
+        action_ids = private_data.get("actionIds")
+        if isinstance(action_ids, list) and action_ids and isinstance(action_ids[0], str):
+            raw_track = action_ids[0]
+    if not isinstance(raw_track, str) or not raw_track.strip():
+        raise ValueError("missing outTrackId")
+    try:
+        batch_id = UUID(raw_track.strip())
+    except ValueError:
+        raise ValueError("invalid batch outTrackId") from None
+
+    cancel_flag = params.get("user_cancel")
+    cancelled = cancel_flag is True or (isinstance(cancel_flag, str) and cancel_flag.lower() in ("true", "1", "yes"))
+    form = params.get("form")
+    if not cancelled and not isinstance(form, dict):
+        return None
+    selected = [] if cancelled else _read_selected_values(form.get(FORM_FIELD_NAME))
+    return ParsedFormCallback(
+        corp_id=corp_id.strip() if corp_id is not None else None,
+        batch_id=batch_id,
+        user_id=user_id.strip(),
+        cancelled=cancelled,
+        selected_indices=tuple(selected),
+    )
+
+
+def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUID,
+                          spec: BatchSelectionSpec, cipher) -> bool:
+    """Create a WAITING_CONFIRMATION batch task and outbox form card in the parent model_query transaction."""
+    actor, conversation, kind, command = _require_owner(conn, lease)
+    if kind != "private" or command != "model_query" or actor != principal.actor:
+        raise PermissionError("batch selection requires the original private model task")
+    if not _grant_current(conn, principal, credential_ref):
+        return False
+
+    event_key = f"model-batch:{lease.task_id}"
+    inserted = conn.execute("""
+        INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
+                                 conversation_kind, command)
+        VALUES (%s,%s,%s,%s,%s,'private',%s)
+        ON CONFLICT DO NOTHING RETURNING event_key
+    """, (lease.tenant, lease.installation, event_key, actor, conversation, COMMAND)).fetchone()
+    if inserted is not None:
+        child_task_id = uuid4()
+        batch_id = uuid4()
+        conn.execute("""
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
+            VALUES (%s,%s,%s,%s,'WAITING_CONFIRMATION')
+        """, (lease.tenant, lease.installation, event_key, child_task_id))
+        conn.execute("""
+            INSERT INTO batch_selections
+                (tenant_id, installation_id, task_id, batch_id, actor_ref, conversation_ref,
+                 credential_ref, kind, status, expires_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'WAITING',clock_timestamp()+interval '5 minutes')
+        """, (lease.tenant, lease.installation, child_task_id, batch_id, actor, conversation,
+              credential_ref, spec.kind))
+        sealed = cipher.seal_batch_payload(principal, batch_id, spec.to_json(), part="items")
+        conn.execute("""
+            INSERT INTO eureka_secrets.batch_selection_payloads (batch_id, sealed_items)
+            VALUES (%s,%s)
+        """, (batch_id, sealed))
+        conn.execute("""
+            INSERT INTO reply_outbox (tenant_id, installation_id, task_id, destination_ref,
+                                      conversation_kind, template)
+            VALUES (%s,%s,%s,%s,'private',%s)
+        """, (lease.tenant, lease.installation, child_task_id, actor, TEMPLATE_SELECTION))
+
+    conn.execute("UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                 lease.key)
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    conn.execute("""
+        DELETE FROM eureka_secrets.model_questions
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, lease.key)
+    return True
+
+
+def take_batch_selection_card(conn, principal: Principal, task_id: UUID, cipher):
+    """Return (batch_id, spec) while the batch remains confirmable under the active grant."""
+    row = conn.execute("""
+        SELECT b.batch_id, b.credential_ref, p.sealed_items
+        FROM batch_selections b
+        JOIN eureka_secrets.batch_selection_payloads p USING (batch_id)
+        JOIN tasks t USING (tenant_id, installation_id, task_id)
+        WHERE b.tenant_id=%s AND b.installation_id=%s AND b.actor_ref=%s AND b.task_id=%s
+          AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+          AND b.expires_at > clock_timestamp()
+    """, (*principal.scope, task_id)).fetchone()
+    if row is None or not _grant_current(conn, principal, row[1]):
+        return None
+    batch_id, _, sealed = row
+    spec = BatchSelectionSpec.from_json(cipher.open_batch_payload(principal, batch_id, sealed, part="items"))
+    return batch_id, spec
+
+
+def take_batch_result(conn, principal: Principal, task_id: UUID, cipher):
+    """Consume the encrypted batch execution summary for in-place card update or text fallback."""
+    row = conn.execute("""
+        SELECT b.batch_id, p.sealed_result
+        FROM batch_selections b
+        JOIN eureka_secrets.batch_selection_payloads p USING (batch_id)
+        WHERE b.tenant_id=%s AND b.installation_id=%s AND b.actor_ref=%s AND b.task_id=%s
+          AND b.status='DONE' AND p.sealed_result IS NOT NULL
+    """, (*principal.scope, task_id)).fetchone()
+    if row is None:
+        return None
+    batch_id, sealed = row
+    text = cipher.open_batch_payload(principal, batch_id, sealed, part="result")
+    conn.execute("UPDATE eureka_secrets.batch_selection_payloads SET sealed_result=NULL WHERE batch_id=%s",
+                 (batch_id,))
+    return batch_id, text
+
+
+def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, cipher) -> BatchCallbackOutcome:
+    """Authenticate and atomically commit a multi-select form submission or cancellation."""
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("batch callback must own its transaction")
+    if callback.corp_id is not None and callback.corp_id != binding.tenant_id:
+        raise PermissionError("batch callback tenant mismatch")
+
+    with conn.transaction():
+        if not _lock_active_installation(conn, binding.tenant_id, binding.installation_id):
+            raise PermissionError("installation inactive")
+        row = conn.execute("""
+            SELECT b.task_id, b.actor_ref, b.credential_ref, b.status,
+                   b.expires_at <= clock_timestamp(), p.sealed_items
+            FROM batch_selections b
+            LEFT JOIN eureka_secrets.batch_selection_payloads p USING (batch_id)
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
+            WHERE b.batch_id=%s AND b.tenant_id=%s AND b.installation_id=%s
+            FOR UPDATE OF b, t
+        """, (callback.batch_id, binding.tenant_id, binding.installation_id)).fetchone()
+        if row is None:
+            raise PermissionError("unknown batch card")
+        task_id, actor_ref, credential_ref, status, is_expired, sealed_items = row
+        if actor_ref != callback.user_id:
+            raise PermissionError("batch callback user mismatch")
+        principal = Principal(binding.tenant_id, binding.installation_id, actor_ref)
+
+        if status != "WAITING":
+            if status == "CANCELLED":
+                params = build_form_card_update(
+                    card_status="cancelled", description="已取消本次批量操作，未执行任何写入。", button_text="已取消",
+                )
+            elif status == "EXPIRED":
+                params = build_form_card_update(
+                    card_status="expired", description="本次选择卡片已过期，请重新发起。", button_text="已失效",
+                )
+            else:
+                params = build_form_card_update(
+                    card_status="submitted", description="该批量操作已受理，无需重复提交。", button_text="已受理",
+                )
+            return BatchCallbackOutcome(f"already_{status.lower()}", callback.batch_id, params)
+
+        if is_expired or sealed_items is None:
+            conn.execute("UPDATE batch_selections SET status='EXPIRED' WHERE batch_id=%s", (callback.batch_id,))
+            conn.execute("UPDATE tasks SET status='EXPIRED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                         (binding.tenant_id, binding.installation_id, task_id))
+            conn.execute("DELETE FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (callback.batch_id,))
+            return BatchCallbackOutcome(
+                "expired", callback.batch_id,
+                build_form_card_update(card_status="expired", description="本次选择卡片已过期，请重新发起。", button_text="已失效"),
+            )
+
+        if callback.cancelled:
+            conn.execute("UPDATE batch_selections SET status='CANCELLED' WHERE batch_id=%s", (callback.batch_id,))
+            conn.execute("UPDATE tasks SET status='CANCELLED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                         (binding.tenant_id, binding.installation_id, task_id))
+            conn.execute("DELETE FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (callback.batch_id,))
+            return BatchCallbackOutcome(
+                "cancelled", callback.batch_id,
+                build_form_card_update(card_status="cancelled", description="已取消本次批量操作，未执行任何写入。", button_text="已取消"),
+            )
+
+        if not _grant_current(conn, principal, credential_ref):
+            return BatchCallbackOutcome(
+                "grant_revoked", callback.batch_id,
+                build_form_card_update(
+                    card_status="expired",
+                    description="个人授权已失效或已撤销，未能执行。请先发送 /authorize 重新授权。",
+                    button_text="已失效",
+                ),
+            )
+
+        spec = BatchSelectionSpec.from_json(cipher.open_batch_payload(principal, callback.batch_id, sealed_items, part="items"))
+        valid_indices = {item.index for item in spec.items}
+        selected = []
+        for idx in callback.selected_indices:
+            if idx in valid_indices and idx not in selected:
+                selected.append(idx)
+        if not selected:
+            conn.execute("UPDATE batch_selections SET status='CANCELLED' WHERE batch_id=%s", (callback.batch_id,))
+            conn.execute("UPDATE tasks SET status='CANCELLED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                         (binding.tenant_id, binding.installation_id, task_id))
+            conn.execute("DELETE FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (callback.batch_id,))
+            return BatchCallbackOutcome(
+                "empty_selection", callback.batch_id,
+                build_form_card_update(card_status="cancelled", description="未勾选任何条目，已取消本次操作。", button_text="已取消"),
+            )
+
+        sealed_selected = cipher.seal_batch_payload(
+            principal, callback.batch_id, json.dumps(selected, separators=(",", ":")), part="selected",
+        )
+        conn.execute("UPDATE batch_selections SET status='CONFIRMED' WHERE batch_id=%s", (callback.batch_id,))
+        conn.execute("UPDATE eureka_secrets.batch_selection_payloads SET sealed_selected=%s WHERE batch_id=%s",
+                     (sealed_selected, callback.batch_id))
+        key = (binding.tenant_id, binding.installation_id, task_id)
+        conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
+        conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+        return BatchCallbackOutcome(
+            "confirmed", callback.batch_id,
+            build_form_card_update(
+                card_status="processing",
+                description=f"已确认 {len(selected)} 项，正在逐条执行并回查结果…",
+                button_text="处理中",
+            ),
+        )
+
+
+def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
+    """Execute one calendar create/update/delete item and independently read back provider state."""
+    if source.grant_is_current() is not True:
+        return "revoked", "授权已失效"
+    req = dict(parse_calendar_request(item.request_json))
+    action = req.pop("action", "create")
+    for key in ("original_summary", "original_time_text", "original_location"):
+        req.pop(key, None)
+
+    if action == "delete":
+        plan = calendar_delete_plan(source, event_id=req["event_id"])
+        resp = _provider_response(requests.delete, source, plan.resource)
+        if resp is None or resp.status_code not in (200, 204):
+            return ("failed", "未提交") if (resp is not None and resp.status_code in (400, 401, 403, 404)) else ("unknown", "结果待核对")
+        check = _provider_response(requests.get, source, plan.resource)
+        if check is not None and check.status_code == 404:
+            return "verified", "已取消并回查确认"
+        if check is not None and check.status_code == 200:
+            try:
+                body = check.json()
+                if isinstance(body, dict) and body.get("id") == req["event_id"] and body.get("status") == "cancelled":
+                    return "verified", "已取消并回查确认"
+            except ValueError:
+                pass
+        return "unknown", "已提交但回查未确认"
+
+    if action == "update":
+        plan = calendar_update_plan(source, **req)
+        body = _request_body(source, plan)
+        result = _provider_json(requests.put, source, plan.resource, json=body)
+        if not isinstance(result, dict) or result.get("id") != req["event_id"]:
+            return "unknown", "结果待核对"
+        detail = _provider_json(requests.get, source, plan.resource)
+        if _verify_event_detail(source, plan, req["event_id"], detail):
+            return "verified", "已修改并回查确认"
+        return "unknown", "已提交但回查未确认"
+
+    # create
+    plan = calendar_write_plan(source, **req)
+    body = _request_body(source, plan)
+    result = _provider_json(requests.post, source, plan.resource, json=body)
+    if not isinstance(result, dict):
+        return "unknown", "结果待核对"
+    try:
+        event_id = result["id"]
+        _segment(event_id)
+    except (KeyError, ValueError):
+        return "unknown", "结果待核对"
+    detail = _provider_json(requests.get, source, plan.resource + "/" + _segment(event_id))
+    if _verify_event_detail(source, plan, event_id, detail):
+        return "verified", "已创建并回查确认"
+    return "unknown", "已提交但回查未确认"
+
+
+def _verify_event_detail(source, plan, expected_id: str, body) -> bool:
+    expected_all_day = bool(plan.arguments.get("is_all_day", False))
+    if not isinstance(body, dict) or body.get("id") != expected_id or body.get("isAllDay") is not expected_all_day:
+        return False
+    attendees = body.get("attendees")
+    if (not isinstance(attendees, list) or any(not isinstance(a, dict) or a.get("self") is not True for a in attendees)
+            or body.get("recurrence") or body.get("seriesMasterId") or body.get("status") == "cancelled"):
+        return False
+    observed_optional = {}
+    if "description" in plan.arguments:
+        observed_optional["description"] = body.get("description")
+    if "location" in plan.arguments:
+        loc = body.get("location")
+        observed_optional["location"] = loc.get("displayName") if isinstance(loc, dict) else None
+    if "reminder_minutes" in plan.arguments:
+        reminders = body.get("reminders")
+        expected_minutes = plan.arguments["reminder_minutes"]
+        matched = None
+        if isinstance(reminders, list):
+            for entry in reminders:
+                if isinstance(entry, dict) and entry.get("method") == "dingtalk":
+                    raw_min = entry.get("minutes")
+                    if raw_min == expected_minutes or (isinstance(raw_min, str) and raw_min == str(expected_minutes)):
+                        matched = expected_minutes
+                        break
+        observed_optional["reminder_minutes"] = matched
+    if plan.arguments.get("online_meeting") is True:
+        meeting = body.get("onlineMeetingInfo")
+        observed_optional["online_meeting"] = isinstance(meeting, dict) and meeting.get("type") == "dingtalk"
+    try:
+        actual = _event(body)
+        builder = calendar_update_plan if plan.tool == UPDATE_TOOL else calendar_write_plan
+        extra_id = {"event_id": actual.ref} if plan.tool == UPDATE_TOOL else {}
+        if expected_all_day:
+            observed = builder(source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
+                               is_all_day=True, **observed_optional)
+        else:
+            zone = body["start"]["timeZone"]
+            if body["end"]["timeZone"] != zone:
+                return False
+            observed = builder(source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
+                               time_zone=zone, **observed_optional)
+    except (ValueError, TypeError, KeyError, OverflowError, ZoneInfoNotFoundError):
+        return False
+    return observed.digest() == plan.digest()
+
+
+def _batch_action_label(kind: str) -> str:
+    return {
+        "calendar_create": "批量创建日程",
+        "calendar_update": "批量修改日程",
+        "calendar_delete": "批量取消日程",
+    }.get(kind, "批量操作")
+
+
+def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *, pilot_actor=None):
+    """Execute one confirmed batch selection job with single-dispatch fencing and per-item readback."""
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("batch worker requires its own transactions")
+
+    with conn.transaction():
+        lease = claim(conn, tenant, installation, command=COMMAND, seconds=120, actor=pilot_actor)
+        if lease is None:
+            return None
+        principal = Principal(tenant, installation, lease.actor)
+        row = conn.execute("""
+            SELECT b.batch_id, b.kind, b.status, b.credential_ref, p.sealed_items, p.sealed_selected
+            FROM batch_selections b
+            LEFT JOIN eureka_secrets.batch_selection_payloads p USING (batch_id)
+            WHERE b.tenant_id=%s AND b.installation_id=%s AND b.task_id=%s
+            FOR UPDATE OF b
+        """, lease.key).fetchone()
+        if row is None:
+            finish_with_reply(conn, lease, template=TEMPLATE_RESULT, status="FAILED")
+            return lease.task_id
+        batch_id, kind, status, credential_ref, sealed_items, sealed_selected = row
+        if status == "RUNNING":
+            # Never blindly replay external mutations after a mid-batch crash.
+            msg = f"{_batch_action_label(kind)}执行中断，部分条目结果无法确认，请先查看钉钉日历后再决定是否重试。"
+            _finish_batch(conn, lease, principal, batch_id, msg, cipher, task_status="UNKNOWN")
+            return lease.task_id
+        if status != "CONFIRMED" or sealed_items is None or sealed_selected is None or not _grant_current(
+            conn, principal, credential_ref,
+        ):
+            msg = f"{_batch_action_label(kind)}未执行（确认状态或个人授权已失效）。"
+            _finish_batch(conn, lease, principal, batch_id, msg, cipher, task_status="FAILED")
+            return lease.task_id
+        spec = BatchSelectionSpec.from_json(cipher.open_batch_payload(principal, batch_id, sealed_items, part="items"))
+        selected_ids = json.loads(cipher.open_batch_payload(principal, batch_id, sealed_selected, part="selected"))
+        by_index = {item.index: item for item in spec.items}
+        selected_items = [by_index[idx] for idx in selected_ids if idx in by_index]
+        # Commit RUNNING before leaving the DB transaction so crashes never re-dispatch writes.
+        conn.execute("UPDATE batch_selections SET status='RUNNING' WHERE batch_id=%s", (batch_id,))
+
+    source = resolve_source(principal, None)
+    if source is None or source.principal != principal:
+        with conn.transaction():
+            msg = f"{_batch_action_label(kind)}未提交执行：未能绑定本人主日历或授权已失效。"
+            _finish_batch(conn, lease, principal, batch_id, msg, cipher, task_status="FAILED")
+        return lease.task_id
+
+    outcomes = []
+    verified_count = 0
+    unknown_count = 0
+    for item in selected_items:
+        code, detail = _execute_single_calendar_item(source, item)
+        if code == "verified":
+            verified_count += 1
+            icon = "✅"
+        elif code == "unknown":
+            unknown_count += 1
+            icon = "⚠️"
+        else:
+            icon = "❌"
+        outcomes.append(f"{icon} {item.label}（{detail}）")
+
+    header = f"{_batch_action_label(kind)}完成（{verified_count}/{len(selected_items)} 已回查确认）："
+    summary = "\n".join([header, *outcomes])
+    final_status = "SUCCEEDED" if verified_count == len(selected_items) else ("UNKNOWN" if unknown_count else "FAILED")
+    with conn.transaction():
+        _finish_batch(conn, lease, principal, batch_id, summary, cipher, task_status=final_status)
+    return lease.task_id
+
+
+def _finish_batch(conn, lease, principal: Principal, batch_id: UUID, summary: str, cipher, *, task_status: str):
+    _require_owner(conn, lease)
+    sealed_result = cipher.seal_batch_payload(principal, batch_id, summary, part="result")
+    conn.execute("UPDATE batch_selections SET status='DONE' WHERE batch_id=%s", (batch_id,))
+    conn.execute("""
+        UPDATE eureka_secrets.batch_selection_payloads
+        SET sealed_selected=NULL, sealed_result=%s, expires_at=clock_timestamp()+interval '15 minutes'
+        WHERE batch_id=%s
+    """, (sealed_result, batch_id))
+    finish_with_reply(conn, lease, template=TEMPLATE_RESULT, status=task_status)
+
+
+def discard_expired_batch_selections(conn, tenant, installation):
+    """Expire overdue WAITING batches and purge expired encrypted payloads."""
+    with conn.transaction():
+        conn.execute("""
+            WITH expired AS (
+                SELECT b.tenant_id, b.installation_id, b.task_id, b.batch_id
+                FROM batch_selections b JOIN tasks t USING (tenant_id, installation_id, task_id)
+                WHERE b.tenant_id=%s AND b.installation_id=%s
+                  AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+                  AND b.expires_at<=clock_timestamp()
+                ORDER BY b.expires_at, b.batch_id LIMIT 100
+                FOR UPDATE OF b, t SKIP LOCKED
+            ), closed AS (
+                UPDATE batch_selections b SET status='EXPIRED' FROM expired e
+                WHERE b.batch_id=e.batch_id
+                RETURNING b.tenant_id, b.installation_id, b.task_id, b.batch_id
+            ), finished AS (
+                UPDATE tasks t SET status='EXPIRED' FROM closed c
+                WHERE (t.tenant_id,t.installation_id,t.task_id)=(c.tenant_id,c.installation_id,c.task_id)
+                RETURNING c.batch_id
+            )
+            DELETE FROM eureka_secrets.batch_selection_payloads p USING finished f
+            WHERE p.batch_id=f.batch_id
+        """, (tenant, installation))
+        conn.execute("""
+            DELETE FROM eureka_secrets.batch_selection_payloads p USING batch_selections b
+            WHERE p.batch_id=b.batch_id AND b.tenant_id=%s AND b.installation_id=%s
+              AND p.expires_at<=clock_timestamp()
+        """, (tenant, installation))

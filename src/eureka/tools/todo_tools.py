@@ -25,7 +25,7 @@ def _parse_todo_list_args(arguments) -> ToolProposal:
 TODO_LIST = ModelTool(
     TODO_LIST_FUNCTION,
     TODO_LIST_TOOL,
-    "List the requester's own DingTalk organization todo tasks. "
+    "List the requester's own DingTalk todo tasks in the current organization. "
     "Use status='undone' by default when the user asks what todos they have; "
     "use 'done' for completed todos, or 'all' if they explicitly ask for both done and undone.",
     {

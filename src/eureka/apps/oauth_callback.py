@@ -69,8 +69,13 @@ def oauth_router(settings: OAuthSettings):
                                         settings.client_id, settings.client_secret)
                 ref = uuid4()
                 sealed_token = settings.cipher.seal(grant.principal, ref, grant.access_token)
+                sealed_refresh = (
+                    settings.cipher.seal_refresh(grant.principal, ref, grant.refresh_token)
+                    if grant.refresh_token is not None else None
+                )
                 complete_authorization(conn, grant.principal, state, settings.redirect_uri, ref,
-                                       grant.expires_at, sealed_token=sealed_token)
+                                       grant.expires_at, sealed_token=sealed_token,
+                                       sealed_refresh=sealed_refresh)
         except PermissionError:
             return _response(rejected, 400)
         except AuthorizationUnavailable:

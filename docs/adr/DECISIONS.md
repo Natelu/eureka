@@ -153,3 +153,17 @@ E-004 自助撤权沿用私聊 Stream、Task 和 Outbox。与单独的网页或�
 E-014 将三段队列操作分开计时，复用迁移隔离 Job 和真实运行角色，并以模拟发送端注入不明结果。相比单测的精确边界验证，批量并发可以发现任务丢失、错投和重复派发，但实际钉钉传输、限流和持续负载需独立复测。两轮远端出站时延差异较大，现有证据不足以调整队列架构或新增中间件，V2-009 保持 Proposed。实际并发规模明确后再设验收阈值。[并发基线](../evidence/E-014/queue-load.md)
 
 E-008 文档 Outbox 发出前再次读取节点权限，使用原委托和原知识库。当前沿用已有发送事务与有界节点预算，代价是额外 OpenAPI 调用和发送事务内等待。旧文本载荷随短期有效期退场。若后续观察到慢查询影响撤权，再按架构审查 P1-2 处理持锁时间。
+
+E-012/V2-006 针对 OpenAPI `org/tasks/query` 无法覆盖客户端手建个人待办及 `/personalTasks` 待办的缺口，实测钉钉官方 OAuth 2.1 待办 MCP（`mcp-gw.dingtalk.com/oauth/server/todo`）支持逐用户 PKCE 授权与 `refresh_token`，且 `get_user_todos_in_current_org` 可只读覆盖当前组织内的个人待办。本轮以默认关闭的独立通道仅将其接入 Tool Gateway 只读待办列表查询，使用独立加密密钥（Bot 不持有）并与 `/revoke` 联动清除；待办创建、确认与回查继续由既有个人 OpenAPI 账本路径承担。鉴于元数据暂未公布 `revocation_endpoint`，平台级撤权与 A/B 隔离仍待实测，V2-006 保持 Conditional。
+
+2026-12-04 E-004/E-012 补充候选证据。alpha 单员工用既有 `/authorize` 所产生的同一枚委托凭证通过 OpenAPI 本人核验、CLI 准入和 DWS MCP 的本人资料及待办只读请求。复用 E-004 委托有望省掉第二次员工授权。还需按工具核对权限与资源范围，并验证 A/B 隔离、续期、撤权与 Tool Gateway 接入，V2-006 保持 Conditional。证据见 [WBS](../WBS.md#2026-12-04-e-004e-012-浏览器-oauth-凭证复用-poc)。
+
+2026-12-04 E-004/E-012 补充令牌生命周期证据。钉钉浏览器 OAuth Refresh Token 续期已在 alpha 通过，续期后新 Access Token 继续通过 CLI 准入并可读本人待办。A/B 交替调用、交叉 Token 拒绝和仅撤权 A 已在真实凭证库及合成 MCP 下验证。真实 A/B、平台级撤权、Eureka 续期持久化和并发语义待验，V2-006 保持 Conditional。证据见 [WBS](../WBS.md#2026-12-04-e-004e-012-浏览器-oauth-续期实测)。
+
+2026-12-04 E-004/E-012/V2-006 正式接入直调 DWS MCP 通道（方案 A，不保留本地 DWS CLI 子进程方案）。复用现有 E-004 浏览器 `/authorize` 个人委托凭证，新增迁移 `0032_delegated_refresh_tokens` 持久化加密 `refresh_token`（独立 AES-GCM 用途域）与安装锁内原子续期（防止与 `/revoke` 竞态复活）；以静态白名单和 `https://*.dingtalk.com` 域名约束封装通用 `DwsMcpClient`（每次调用经 `/cli/cliAuthEnabled` 与通讯录 MCP `get_current_user_profile` 核验组织及本人身份后才访问业务 MCP），首个接入只读待办并挂接默认关闭的 Helm 开关 `dwsMcp.enabled`（仅注入 Worker）。相比维护每用户隔离 CLI 目录与凭证空间，HTTP 直调消除了子进程与本地状态清理风险并便于扩展后续 MCP 工具；需持续跟进上游 DWS MCP 路由与返回契约，且远端真机双员工与平台级撤权仍待验收，V2-006 保持 Conditional。
+
+E-011/C03 通用互动卡片确认选用钉钉 `StandardCard`（`POST /v1.0/im/v1.0/robot/interactiveCards/send` 与 `PUT /v1.0/im/robots/interactiveCards`）而非 `createAndDeliver`（实测返回 403 缺 `Card.Instance.Write` 权限），实现零新增应用权限、零卡片搭建平台模板即可提供私聊「确认执行 / 取消」按钮与原地状态刷新，并关闭卡片转发（`enableForward=false`）。每张待确认卡片在发送前持久化独立 256 位随机回调令牌摘要与 AES-GCM 加密上下文（`eureka_secrets.confirmation_cards`），公网回调校验令牌、`corpId`、`userId`、`cardBizId/outTrackId`、`plan_hash`、`confirmation_hash` 与当前个人授权后才原子推进账本（`WAITING -> CONFIRMED/CANCELLED/EXPIRED`），拒绝跨主体和重复点击；所有后续写入能力复用同一 `ConfirmationCardSpec` 契约，且在卡片发送失败或关闭开关时自动降级回文本确认。
+
+E-011/C03 由原有终态 Outbox 用操作 ID 更新确认卡片。回调和终态投递共用卡片行锁，回调遇到已结束的写任务时跳过进度刷新。原卡片不可用或更新明确被拒绝时沿用文本回执，更新结果不明时记录 Outbox `UNKNOWN`，避免重复通知。钉钉接受更新表示投递已受理。
+
+E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instance.Write` 权限时选用钉钉新版互动卡片（`POST /v1.0/card/instances/createAndDeliver` + `PUT /v1.0/card/instances`）配合公有内置表单模板 `c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema` 的 `MULTI_CHECKBOX_GROUP` 原生复选框与 Stream 卡片回调（`/v1.0/card/instances/callback`），替代在旧版 `StandardCard` 上模拟每次勾选一次网络往返的按钮方案。卡片禁用转发（`supportForward=false`），服务端按 `corpId`、`userId`、`outTrackId` 与当前个人委托核验身份，持久化单次派发围栏（`CONFIRMED -> RUNNING` 提交先于外部写入，崩溃恢复转 `UNKNOWN` 不盲目重试），每条执行独立做 `GET` 回查并原地刷新卡片汇总；批量创建默认全选、批量修改/取消默认不选，单次有界上限 10 条，开关 `formCard.enabled` 默认关闭并在失败时降级为文本清单。

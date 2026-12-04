@@ -41,6 +41,20 @@ todoPilot:
   # Enable only after verifying the personal todo grant and approving test resources.
   enabled: false
   secretName: ""
+todoMcp:
+  # Enable only after registering an OAuth 2.1 client for the official DingTalk Todo MCP server.
+  enabled: false
+  secretName: ""
+dwsMcp:
+  # Enable only after verifying E-004 delegated token reuse, CLI admission, and per-employee isolation.
+  enabled: false
+  secretName: ""
+confirmationCard:
+  # Enable interactive confirmation cards with Confirm/Cancel buttons (requires /callbacks/dingtalk/card route).
+  enabled: false
+formCard:
+  # Enable DingTalk native multi-select form cards over Stream callback (requires Card.Instance.Write).
+  enabled: false
 documentPilot:
   # Enable only after verifying delegated access to the configured test knowledge base.
   enabled: false

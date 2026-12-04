@@ -1347,6 +1347,160 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch
     sender.send_todo_verified.assert_called_once_with("A")
 
 
+def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatch):
+    import json
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from urllib.parse import parse_qs, urlsplit
+    from uuid import uuid4
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from eureka.agent.planner import TODO_LIST_FUNCTION, ChatPlanner
+    from eureka.apps.mcp_oauth_callback import todo_mcp_oauth_router
+    from eureka.identity.authorization import (
+        Principal, begin_authorization, complete_authorization, revoke,
+    )
+    from eureka.identity.mcp_authorization import (
+        PROVIDER_TODO_MCP, issue_next_mcp_authorization,
+    )
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings, send_todo_mcp_invitation
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.profile_check import process_model_query
+
+    vault = CredentialCipher(b64encode(bytes(32)).decode())
+    prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
+    mcp_vault = CredentialCipher(b64encode(b"m" * 32).decode())
+    principal = Principal("T", "I", "A")
+    binding = StreamBinding("T", "I", "bot")
+
+    # Baseline DingTalk OAuth grant for A.
+    auth_task = receive(conn, replace(EVENT, event_key="grant-mcp-base"))
+    dt_redirect = "https://test.invalid/callbacks/dingtalk/oauth"
+    nonce = begin_authorization(conn, principal, auth_task, dt_redirect)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, dt_redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(minutes=30),
+                           sealed_token=vault.seal(principal, ref, "fixture-dingtalk-token"))
+
+    mcp_settings = TodoMcpSettings(
+        binding=binding, actor="A", client_id="mcp-cid", client_secret="mcp-csec",
+        redirect_uri="https://test.invalid/alpha/callbacks/mcp-todo/oauth",
+        dsn=database, cipher=mcp_vault, callback_path="/alpha/callbacks/mcp-todo/oauth",
+    )
+    oauth = SimpleNamespace(binding=binding, cipher=vault, client_id="app", client_secret="secret")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+
+    # 1. Non-admitted actor B and group chat cannot initiate /authorize-todo.
+    for bad_msg in (
+        dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+             senderId="s-b", chatbotUserId="robot", senderStaffId="B", msgId="mcp-b",
+             conversationId="priv-b", msgtype="text", text={"content": "/authorize-todo"}),
+        dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="2",
+             isInAtList=True, senderId="s-a", chatbotUserId="robot", senderStaffId="A", msgId="mcp-grp",
+             conversationId="grp-1", msgtype="text", text={"content": "/authorize-todo"}),
+    ):
+        assert accept_callback(conn, binding, BOT_TOPIC, bad_msg,
+                               authorization_enabled=True, todo_mcp_actor="A") is None
+
+    # 2. Before /authorize-todo, asking for todos prompts the user cleanly to authorize Todo MCP.
+    ask_before = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                      senderId="s-a", chatbotUserId="robot", senderStaffId="A", msgId="mcp-ask-before",
+                      conversationId="private", msgtype="text", text={"content": "我有什么待办？"})
+    t_before = accept_callback(conn, binding, BOT_TOPIC, ask_before,
+                               authorization_enabled=True, profile_enabled=True,
+                               model_cipher=prompt_vault, todo_mcp_actor="A")
+    model_reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+        {"type": "function", "function": {"name": TODO_LIST_FUNCTION, "arguments": json.dumps({"status": "undone"})}},
+    ]}}]}
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: model_reply)))
+    assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
+                               oauth=oauth, todo_mcp=mcp_settings) == t_before
+    sender = Mock()
+    sender.send_todo_read_result.return_value = ("ACCEPTED", "r-before")
+    sender.send_todo_mcp_authorization.return_value = ("ACCEPTED", "r-invite")
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_mcp_actor="A")
+    assert "/authorize-todo" in sender.send_todo_read_result.call_args.args[1]
+
+    # 3. /authorize-todo issues PKCE S256 invite and FastAPI callback completes once (replay rejected).
+    auth_cmd = dict(ask_before, msgId="mcp-auth-1", text={"content": "/authorize-todo"})
+    mcp_task = accept_callback(conn, binding, BOT_TOPIC, auth_cmd,
+                               authorization_enabled=True, todo_mcp_actor="A")
+    assert issue_next_mcp_authorization(
+        conn, "T", "I", provider=PROVIDER_TODO_MCP,
+        redirect_uri=mcp_settings.redirect_uri, cipher=mcp_vault,
+    ) == mcp_task
+    assert deliver_one(
+        conn, "T", "I", sender,
+        todo_mcp_invite=lambda c, p, tid: send_todo_mcp_invitation(c, p, tid, settings=mcp_settings, sender=sender),
+    )
+    invite_url = sender.send_todo_mcp_authorization.call_args.args[1]
+    qs = parse_qs(urlsplit(invite_url).query)
+    assert qs["code_challenge_method"] == ["S256"] and qs["resource"] == [mcp_settings.resource]
+    state = qs["state"][0]
+
+    tok_ok = Mock(status_code=200, json=lambda: {
+        "access_token": "mcp-acc-1", "refresh_token": "mcp-ref-1", "expires_in": 6900, "token_type": "Bearer",
+    })
+    init_ok = Mock(status_code=200, headers={"content-type": "application/json", "mcp-session-id": "s1"},
+                   text="{}", json=lambda: {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "todo"}}})
+    notif_ok = Mock(status_code=202, headers={}, text="")
+    monkeypatch.setattr("requests.post", Mock(side_effect=[tok_ok, init_ok, notif_ok]))
+
+    app = FastAPI()
+    app.include_router(todo_mcp_oauth_router(mcp_settings))
+    client = TestClient(app)
+    cb = client.get("/alpha/callbacks/mcp-todo/oauth", params={"code": "code-1", "state": state})
+    assert cb.status_code == 200 and "待办授权已完成" in cb.text
+    # Replay must be rejected (400).
+    assert client.get("/alpha/callbacks/mcp-todo/oauth", params={"code": "code-1", "state": state}).status_code == 400
+
+    # 4. Query personal todos via MCP (with token near expiry -> exercises refresh_token rotation!).
+    with conn.transaction():
+        conn.execute(
+            "UPDATE public.mcp_grants SET expires_at=clock_timestamp()+interval '1 minute' "
+            "WHERE tenant_id='T' AND installation_id='I' AND actor_ref='A' AND provider='todo_mcp'"
+        )
+    ask_ok = dict(ask_before, msgId="mcp-ask-ok", text={"content": "我有什么未完成的待办？"})
+    t_ok = accept_callback(conn, binding, BOT_TOPIC, ask_ok,
+                           authorization_enabled=True, profile_enabled=True,
+                           model_cipher=prompt_vault, todo_mcp_actor="A")
+    ref_ok = Mock(status_code=200, json=lambda: {
+        "access_token": "mcp-acc-2", "refresh_token": "mcp-ref-2", "expires_in": 6900, "token_type": "Bearer",
+    })
+    cards_page = Mock(status_code=200, headers={"content-type": "application/json"}, text="", json=lambda: {
+        "jsonrpc": "2.0", "id": 2,
+        "result": {"isError": False, "content": [{"type": "text", "text": json.dumps({
+            "result": {"size": 20, "page": 1, "hasMore": False, "todoCards": [
+                {"taskId": "p1", "subject": "手建个人待办", "finalStatusStage": 0, "dueTime": 1796203800000, "priority": 20},
+                {"taskId": "p2", "subject": "测试待办1", "finalStatusStage": 0, "dueTime": 0, "priority": 30},
+            ]},
+        })}]},
+    })
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        Mock(status_code=200, json=lambda: model_reply),
+        ref_ok, init_ok, notif_ok, cards_page,
+    ]))
+    assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
+                               oauth=oauth, todo_mcp=mcp_settings) == t_ok
+    sender.send_todo_read_result.reset_mock()
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_mcp_actor="A")
+    reply_text = sender.send_todo_read_result.call_args.args[1]
+    assert "你在本组织的未完成待办：" in reply_text
+    assert "手建个人待办" in reply_text and "测试待办1" in reply_text and "优先级：紧急" in reply_text
+
+    # 5. /revoke wipes both DingTalk OAuth and MCP grants/tokens cleanly.
+    revoke(conn, principal)
+    assert conn.execute("SELECT count(*) FROM public.mcp_grants").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.mcp_tokens").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM public.mcp_oauth_states").fetchone() == (0,)
+
+
 def _stage_write(conn, plan=None, *, command="help", prepare=None):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
@@ -2070,17 +2224,28 @@ def test_personal_todo_reuses_confirmed_write_ledger(conn, monkeypatch, scenario
     post.assert_called_once()
 
 
-@pytest.mark.parametrize("scenario", ["recovered", "exhausted", "timeout", "no_binding", "lost_worker"])
-def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, monkeypatch, scenario):
+@pytest.mark.parametrize("scenario,card_update", [
+    ("recovered", None), ("exhausted", None), ("timeout", None), ("no_binding", None), ("lost_worker", None),
+    ("recovered", "ACCEPTED"), ("exhausted", "ACCEPTED"), ("no_binding", "ACCEPTED"),
+    ("recovered", "FAILED"), ("recovered", "UNKNOWN"),
+])
+def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, monkeypatch, scenario, card_update):
     from base64 import b64encode
     from dataclasses import replace
+    from types import SimpleNamespace
     from unittest.mock import Mock
 
     import requests
 
     from eureka.identity.authorization import Principal
     from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.integrations.dingtalk.reply import TODO_OUTCOME_REPLIES, TODO_VERIFIED_REPLY
     from eureka.integrations.dingtalk.todo import COMMAND, OwnTodoSource, personal_todo_plan
+    from eureka.tasks.confirmation_card import (
+        ConfirmationCardSpec, ConfirmationMessage, ParsedCardCallback, handle_card_click,
+        register_confirmation_card,
+    )
     from eureka.tasks.delivery import deliver_one
     from eureka.tasks.leases import claim
     from eureka.tasks.todo_jobs import process_todo_write
@@ -2093,8 +2258,23 @@ def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, m
     credential_ref, = conn.execute("SELECT credential_ref FROM personal_grants").fetchone()
     source = replace(source, credential_ref=credential_ref)
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
-    with conn.transaction():
-        assert confirm_write(conn, actor, "private", plan, offer)
+    card_settings = None
+    if card_update is None:
+        with conn.transaction():
+            assert confirm_write(conn, actor, "private", plan, offer)
+    else:
+        card_settings = SimpleNamespace(cipher=cipher)
+        spec = ConfirmationCardSpec(
+            task_command=COMMAND, tool=plan.tool, provider=plan.provider, title="请确认创建个人待办",
+            subject="synthetic todo", details=(), notice="请确认。", confirm_command="/confirm-todo",
+        )
+        message = ConfirmationMessage(spec, offer.operation_id, offer.nonce)
+        token = register_confirmation_card(conn, actor, offer.operation_id, "private", plan.digest(), message, cipher)
+        clicked = handle_card_click(
+            conn, StreamBinding("T", "I", "bot"), token, ParsedCardCallback("T", offer.operation_id, "A", "confirm"),
+            cipher,
+        )
+        assert clicked.status == "confirmed"
     if scenario == "lost_worker":
         with conn.transaction():
             abandoned = claim(conn, "T", "I", command=COMMAND)
@@ -2133,15 +2313,39 @@ def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, m
     template = "todo_verified_v1" if expected == "SUCCEEDED" else f"todo_{expected.lower()}_v1"
     assert conn.execute("SELECT template,destination_ref FROM reply_outbox").fetchall() == [(template, "A")]
     sender = Mock()
-    if expected != "SUCCEEDED":
-        sender.send_todo_outcome.return_value = ("ACCEPTED", "fixture-todo-outcome")
-        if scenario == "lost_worker":
-            conn.execute("UPDATE reply_outbox SET destination_ref='B'")
-            assert deliver_one(conn, "T", "I", sender)
-            assert sender.mock_calls == []
+    sender.update_confirmation_card.return_value = card_update
+    sender.send_todo_verified.return_value = ("ACCEPTED", "fixture-todo-outcome")
+    sender.send_todo_outcome.return_value = ("ACCEPTED", "fixture-todo-outcome")
+    if scenario == "lost_worker":
+        conn.execute("UPDATE reply_outbox SET destination_ref='B'")
+        assert deliver_one(conn, "T", "I", sender)
+        assert sender.mock_calls == []
+        return
+
+    assert deliver_one(conn, "T", "I", sender, card_callback=card_settings)
+    assert not deliver_one(conn, "T", "I", sender, card_callback=card_settings)
+    if card_settings is None:
+        sender.update_confirmation_card.assert_not_called()
+    else:
+        sender.update_confirmation_card.assert_called_once()
+        update = sender.update_confirmation_card.call_args.kwargs
+        assert update["card_biz_id"] == str(offer.operation_id)
+        contents = update["card_data"]["contents"]
+        expected_text = TODO_VERIFIED_REPLY if expected == "SUCCEEDED" else TODO_OUTCOME_REPLIES[template]
+        assert expected_text in contents[0]["text"]
+        assert len(contents) == 1
+
+    if card_update in ("ACCEPTED", "UNKNOWN"):
+        sender.send_todo_outcome.assert_not_called()
+        sender.send_todo_verified.assert_not_called()
+        delivery_result = (card_update, None)
+    else:
+        if expected == "SUCCEEDED":
+            sender.send_todo_verified.assert_called_once_with("A")
         else:
-            assert deliver_one(conn, "T", "I", sender)
             sender.send_todo_outcome.assert_called_once_with("A", template)
+        delivery_result = ("ACCEPTED", "fixture-todo-outcome")
+    assert conn.execute("SELECT delivery_status, process_query_key FROM reply_outbox").fetchone() == delivery_result
 
 
 def test_todo_private_confirmation_is_scoped_to_employee_conversation_and_command(conn, database):
@@ -2607,3 +2811,526 @@ def test_private_members_gate_keeps_group_rules(conn):
     assert accept_callback(conn, binding, BOT_TOPIC, callback, private_members=members) is not None
     group = dict(callback, conversationType="2", isInAtList=True, msgId="allowlist-group", senderStaffId="B")
     assert accept_callback(conn, binding, BOT_TOPIC, group, private_members=members) is not None
+
+
+def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from urllib.parse import parse_qs, urlsplit
+    from unittest.mock import Mock
+    from uuid import UUID, uuid4
+
+    from eureka.apps.card_callback import CardCallbackSettings
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.identity.authorization import Principal, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.integrations.dingtalk.todo import OwnTodoSource
+    from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
+    from eureka.tasks.confirmation_card import ParsedCardCallback, handle_card_click
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.inbox import InboundEvent, receive
+    from eureka.tasks.leases import claim
+    from eureka.tasks.todo_confirmation import prepare_todo_confirmation
+    from eureka.tasks.write_operations import WritePlan, discard_expired_write_plans
+
+    role = "fixture_card_runtime"
+    conn.execute("CREATE ROLE fixture_card_runtime LOGIN")
+    grant_runtime(conn, role)
+
+    card_cipher = CredentialCipher(b64encode(bytes(range(32))).decode())
+    cal_cipher = CredentialCipher(b64encode(bytes(range(32, 64))).decode())
+    todo_cipher = CredentialCipher(b64encode(bytes(range(64, 96))).decode())
+    binding = StreamBinding("T", "I", "bot")
+    principal = Principal("T", "I", "A")
+    card_settings = CardCallbackSettings(
+        binding=binding,
+        callback_url="https://example.test/alpha/callbacks/dingtalk/card",
+        callback_path="/alpha/callbacks/dingtalk/card",
+        client_id="cid", client_secret="sec", dsn=database, cipher=card_cipher,
+    )
+
+    ref = uuid4()
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s)", (ref, future))
+    conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
+                 (ref, card_cipher.seal(principal, ref, "tok-a")))
+
+    def _offer_calendar(runtime, msg_id, summary):
+        task_id = receive(runtime, InboundEvent("T", "I", msg_id, "A", "priv-a", "private", "calendar_write"))
+        source = OwnCalendarSource(principal, "union-a", "primary-cal", "tok-a", lambda: True, ref)
+        plan = calendar_write_plan(
+            source, summary=summary,
+            start=datetime.fromisoformat("2026-12-04T10:00:00+08:00"),
+            end=datetime.fromisoformat("2026-12-04T11:00:00+08:00"),
+            time_zone="Asia/Shanghai",
+        )
+        with runtime.transaction():
+            lease = claim(runtime, "T", "I", command="calendar_write")
+            prepare_calendar_confirmation(runtime, lease, source, plan, ref, cal_cipher)
+        return task_id
+
+    def _offer_todo(runtime, msg_id, subject):
+        task_id = receive(runtime, InboundEvent("T", "I", msg_id, "A", "priv-a", "private", "todo_write"))
+        source = OwnTodoSource(principal, "union-a", "tok-a", lambda: True, ref)
+        with runtime.transaction():
+            lease = claim(runtime, "T", "I", command="todo_write")
+            prepare_todo_confirmation(runtime, lease, source, {"subject": subject}, todo_cipher)
+        return task_id
+
+    with psycopg.connect(database, user=role, autocommit=True) as runtime:
+        # 1. Calendar card: send -> reject bad actor/tenant/token -> confirm once -> reject duplicate & cancel
+        cal_task = _offer_calendar(runtime, "card-cal-1", "架构评审")
+        sender = Mock()
+        sender.send_confirmation_card.return_value = ("ACCEPTED", "card-rcpt-1")
+        assert deliver_one(
+            runtime, "T", "I", sender,
+            calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+            card_callback=card_settings,
+        )
+        sender.send_confirmation_card.assert_called_once()
+        kwargs = sender.send_confirmation_card.call_args.kwargs
+        op_id = UUID(kwargs["card_biz_id"])
+        token = urlsplit(kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+        assert not urlsplit(kwargs["callback_url"]).query
+        assert kwargs["card_data"]["config"]["enableForward"] is False
+        assert "架构评审" in kwargs["card_data"]["contents"][0]["text"]
+
+        with pytest.raises(PermissionError):
+            handle_card_click(runtime, binding, "X" * 43, ParsedCardCallback("T", op_id, "A", "confirm"), card_cipher)
+        with pytest.raises(PermissionError):
+            handle_card_click(runtime, binding, token, ParsedCardCallback("T", op_id, "B", "confirm"), card_cipher)
+        with pytest.raises(PermissionError):
+            handle_card_click(runtime, binding, token, ParsedCardCallback("OTHER", op_id, "A", "confirm"), card_cipher)
+        with pytest.raises(PermissionError):
+            handle_card_click(runtime, binding, token, ParsedCardCallback("T", uuid4(), "A", "confirm"), card_cipher)
+
+        confirmed = handle_card_click(runtime, binding, token, ParsedCardCallback("T", op_id, "A", "confirm"), card_cipher)
+        assert confirmed.status == "confirmed" and confirmed.task_id == cal_task
+        assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (op_id,)).fetchone() == ("CONFIRMED",)
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (cal_task,)).fetchone() == ("QUEUED",)
+        assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (cal_task,)).fetchone() == (1,)
+
+        dup = handle_card_click(runtime, binding, token, ParsedCardCallback("T", op_id, "A", "confirm"), card_cipher)
+        assert dup.status == "already_confirmed"
+        cancel_after = handle_card_click(runtime, binding, token, ParsedCardCallback("T", op_id, "A", "cancel"), card_cipher)
+        assert cancel_after.status == "already_confirmed"
+        assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (cal_task,)).fetchone() == (1,)
+        conn.execute("DELETE FROM jobs WHERE task_id=%s", (cal_task,))
+
+        # 2. Todo card: send -> cancel -> purges write_plans & rejects subsequent confirm
+        todo_task = _offer_todo(runtime, "card-todo-1", "提交月报")
+        sender.reset_mock()
+        sender.send_confirmation_card.return_value = ("ACCEPTED", "card-rcpt-2")
+        assert deliver_one(
+            runtime, "T", "I", sender,
+            todo_confirmation_cipher=todo_cipher, todo_pilot_actor="A",
+            card_callback=card_settings,
+        )
+        todo_kwargs = sender.send_confirmation_card.call_args.kwargs
+        todo_op = UUID(todo_kwargs["card_biz_id"])
+        todo_token = urlsplit(todo_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+
+        cancelled = handle_card_click(runtime, binding, todo_token, ParsedCardCallback("T", todo_op, "A", "cancel"), card_cipher)
+        assert cancelled.status == "cancelled" and cancelled.task_id == todo_task
+        assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (todo_op,)).fetchone() == ("CANCELLED",)
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (todo_task,)).fetchone() == ("CANCELLED",)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.write_plans WHERE operation_id=%s", (todo_op,)).fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (todo_task,)).fetchone() == (0,)
+
+        confirm_after_cancel = handle_card_click(
+            runtime, binding, todo_token, ParsedCardCallback("T", todo_op, "A", "confirm"), card_cipher,
+        )
+        assert confirm_after_cancel.status == "already_cancelled"
+        assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (todo_task,)).fetchone() == (0,)
+
+        # 3. Expired proposal click closes cleanly without queuing
+        exp_task = _offer_todo(runtime, "card-todo-exp", "过期测试")
+        sender.reset_mock()
+        sender.send_confirmation_card.return_value = ("ACCEPTED", "card-rcpt-3")
+        assert deliver_one(
+            runtime, "T", "I", sender,
+            todo_confirmation_cipher=todo_cipher, todo_pilot_actor="A",
+            card_callback=card_settings,
+        )
+        exp_op = UUID(sender.send_confirmation_card.call_args.kwargs["card_biz_id"])
+        exp_token = urlsplit(sender.send_confirmation_card.call_args.kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+        conn.execute("UPDATE write_operations SET expires_at=now()-interval '1 second' WHERE operation_id=%s", (exp_op,))
+        expired = handle_card_click(runtime, binding, exp_token, ParsedCardCallback("T", exp_op, "A", "confirm"), card_cipher)
+        assert expired.status == "expired"
+        assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (exp_op,)).fetchone() == ("EXPIRED",)
+        assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (exp_task,)).fetchone() == (0,)
+
+        # 4. Graceful fallback when send_confirmation_card returns FAILED
+        _offer_calendar(runtime, "card-cal-fallback", "降级回退日程")
+        sender.reset_mock()
+        sender.send_confirmation_card.return_value = ("FAILED", None)
+        sender.send_calendar_confirmation.return_value = ("ACCEPTED", "fallback-rcpt")
+        assert deliver_one(
+            runtime, "T", "I", sender,
+            calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+            card_callback=card_settings,
+        )
+        fb_op = UUID(sender.send_confirmation_card.call_args.kwargs["card_biz_id"])
+        sender.send_calendar_confirmation.assert_called_once()
+        assert "/confirm-calendar " in sender.send_calendar_confirmation.call_args.args[1]
+        assert conn.execute(
+            "SELECT count(*) FROM eureka_secrets.confirmation_cards WHERE operation_id=%s", (fb_op,),
+        ).fetchone() == (0,)
+
+        # 5. Revoked grant purges confirmation_cards and blocks clicks
+        _offer_todo(runtime, "card-todo-revoke", "撤权测试")
+        sender.reset_mock()
+        sender.send_confirmation_card.return_value = ("ACCEPTED", "card-rcpt-4")
+        assert deliver_one(
+            runtime, "T", "I", sender,
+            todo_confirmation_cipher=todo_cipher, todo_pilot_actor="A",
+            card_callback=card_settings,
+        )
+        rev_op = UUID(sender.send_confirmation_card.call_args.kwargs["card_biz_id"])
+        rev_token = urlsplit(sender.send_confirmation_card.call_args.kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+        revoke(runtime, principal)
+        with pytest.raises(PermissionError):
+            handle_card_click(runtime, binding, rev_token, ParsedCardCallback("T", rev_op, "A", "confirm"), card_cipher)
+
+        # 6. Cleanup removes expired confirmation_cards rows
+        conn.execute("UPDATE eureka_secrets.confirmation_cards SET expires_at=now()-interval '1 second'")
+        discard_expired_write_plans(runtime, "T", "I")
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.confirmation_cards").fetchone() == (0,)
+
+
+def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from urllib.parse import urlsplit
+    from unittest.mock import Mock
+    from uuid import UUID, uuid4
+
+    from eureka.apps.card_callback import CardCallbackSettings
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.identity.authorization import Principal
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.tasks.calendar_jobs import process_calendar_write
+    from eureka.tasks.calendar_request import serialize_calendar_request
+    from eureka.tasks.confirmation_card import ParsedCardCallback, handle_card_click
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.inbox import InboundEvent, receive
+
+    role = "fixture_calmod_runtime"
+    conn.execute("CREATE ROLE fixture_calmod_runtime LOGIN")
+    grant_runtime(conn, role)
+
+    card_cipher = CredentialCipher(b64encode(bytes(range(32))).decode())
+    cal_cipher = CredentialCipher(b64encode(bytes(range(32, 64))).decode())
+    binding = StreamBinding("T", "I", "bot")
+    principal = Principal("T", "I", "A")
+    card_settings = CardCallbackSettings(
+        binding=binding,
+        callback_url="https://example.test/alpha/callbacks/dingtalk/card",
+        callback_path="/alpha/callbacks/dingtalk/card",
+        client_id="cid", client_secret="sec", dsn=database, cipher=card_cipher,
+    )
+    ref = uuid4()
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s)", (ref, future))
+    conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
+                 (ref, card_cipher.seal(principal, ref, "tok-a")))
+    source = OwnCalendarSource(principal, "union-a", "primary-cal", "tok-a", lambda: True, ref)
+
+    with psycopg.connect(database, user=role, autocommit=True) as runtime:
+        # 1. Update flow: propose -> send card -> click confirm -> PUT + GET readback -> in-place verified card
+        upd_req = serialize_calendar_request({
+            "action": "update",
+            "event_id": "evt-upd-1",
+            "original_summary": "架构评审",
+            "original_time_text": "2026-12-04 10:00-11:00",
+            "summary": "架构评审V2",
+            "is_all_day": False,
+            "start": "2026-12-04T15:00:00+08:00",
+            "end": "2026-12-04T16:00:00+08:00",
+            "time_zone": "Asia/Shanghai",
+            "location": "A会议室",
+        })
+        upd_task = receive(runtime, InboundEvent("T", "I", "cal-upd-1", "A", "priv-a", "private", "calendar_write"),
+                           calendar_request=upd_req, cipher=cal_cipher)
+        assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == upd_task
+        sender = Mock()
+        sender.send_confirmation_card.return_value = ("ACCEPTED", "card-upd")
+        sender.update_confirmation_card.return_value = "ACCEPTED"
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", card_callback=card_settings)
+        upd_kwargs = sender.send_confirmation_card.call_args.kwargs
+        assert upd_kwargs["card_data"]["header"]["title"]["text"] == "请确认修改日程"
+        assert "原时间：2026-12-04 10:00-11:00" in upd_kwargs["card_data"]["contents"][0]["text"]
+        upd_op = UUID(upd_kwargs["card_biz_id"])
+        upd_token = urlsplit(upd_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+
+        assert handle_card_click(runtime, binding, upd_token, ParsedCardCallback("T", upd_op, "A", "confirm"), card_cipher).status == "confirmed"
+        updated_body = {
+            "id": "evt-upd-1", "summary": "架构评审V2", "isAllDay": False,
+            "start": {"dateTime": "2026-12-04T15:00:00+08:00", "timeZone": "Asia/Shanghai"},
+            "end": {"dateTime": "2026-12-04T16:00:00+08:00", "timeZone": "Asia/Shanghai"},
+            "location": {"displayName": "A会议室"},
+            "attendees": [{"self": True}],
+        }
+        put_mock = Mock(return_value=Mock(status_code=200, json=lambda: updated_body))
+        get_mock = Mock(return_value=Mock(status_code=200, json=lambda: updated_body))
+        monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.put", put_mock)
+        monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.get", get_mock)
+        assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == upd_task
+        put_mock.assert_called_once()
+        get_mock.assert_called_once()
+        assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (upd_op,)).fetchone() == ("VERIFIED",)
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", card_callback=card_settings)
+        sender.update_confirmation_card.assert_called_once()
+        assert "日程已修改，并通过钉钉日历回查确认。" in sender.update_confirmation_card.call_args.kwargs["card_data"]["contents"][0]["text"]
+
+        # 2. Delete flow: propose -> send card -> click confirm -> DELETE + GET 404 readback -> in-place verified card
+        del_req = serialize_calendar_request({
+            "action": "delete",
+            "event_id": "evt-del-1",
+            "original_summary": "测试取消日程",
+            "original_time_text": "2026-12-04 10:00-10:30",
+        })
+        del_task = receive(runtime, InboundEvent("T", "I", "cal-del-1", "A", "priv-a", "private", "calendar_write"),
+                           calendar_request=del_req, cipher=cal_cipher)
+        assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == del_task
+        sender.reset_mock()
+        sender.send_confirmation_card.return_value = ("ACCEPTED", "card-del")
+        sender.update_confirmation_card.return_value = "ACCEPTED"
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", card_callback=card_settings)
+        del_kwargs = sender.send_confirmation_card.call_args.kwargs
+        assert del_kwargs["card_data"]["header"]["title"]["text"] == "请确认取消日程"
+        del_op = UUID(del_kwargs["card_biz_id"])
+        del_token = urlsplit(del_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
+
+        assert handle_card_click(runtime, binding, del_token, ParsedCardCallback("T", del_op, "A", "confirm"), card_cipher).status == "confirmed"
+        del_mock = Mock(return_value=Mock(status_code=204))
+        get_404 = Mock(return_value=Mock(status_code=404))
+        monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.delete", del_mock)
+        monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.get", get_404)
+        assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == del_task
+        del_mock.assert_called_once()
+        get_404.assert_called_once()
+        assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (del_op,)).fetchone() == ("VERIFIED",)
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", card_callback=card_settings)
+        sender.update_confirmation_card.assert_called_once()
+        assert "日程已取消，并通过钉钉日历回查确认。" in sender.update_confirmation_card.call_args.kwargs["card_data"]["contents"][0]["text"]
+
+
+def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import Mock
+    from uuid import UUID, uuid4
+
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.identity.authorization import Principal, revoke
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.tasks.batch_selection import (
+        BatchOption, BatchSelectionSpec, ParsedFormCallback,
+        discard_expired_batch_selections, handle_batch_form_callback,
+        process_calendar_batch, stage_batch_selection,
+    )
+    from eureka.tasks.calendar_request import serialize_calendar_request
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.inbox import InboundEvent, receive
+    from eureka.tasks.leases import claim
+
+    role = "fixture_batch_runtime"
+    conn.execute("CREATE ROLE fixture_batch_runtime LOGIN")
+    grant_runtime(conn, role)
+
+    cal_cipher = CredentialCipher(b64encode(bytes(range(32, 64))).decode())
+    binding = StreamBinding("T", "I", "bot")
+    principal = Principal("T", "I", "A")
+    ref = uuid4()
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s)", (ref, future))
+    conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
+                 (ref, cal_cipher.seal(principal, ref, "tok-a")))
+    source = OwnCalendarSource(principal, "union-a", "primary-cal", "tok-a", lambda: True, ref)
+
+    def _stage_model_batch(runtime, key_suffix, spec):
+        task_id = receive(
+            runtime,
+            InboundEvent("T", "I", f"batch-q-{key_suffix}", "A", "priv-a", "private", "model_query"),
+            question="批量操作明天的日程",
+            cipher=cal_cipher,
+        )
+        with runtime.transaction():
+            lease = claim(runtime, "T", "I", command="model_query", actor="A")
+            assert lease is not None and lease.task_id == task_id
+            assert stage_batch_selection(runtime, lease, principal, ref, spec, cal_cipher)
+        return task_id
+
+    with psycopg.connect(database, user=role, autocommit=True) as runtime:
+        # 1. Batch cancel: 3 candidates -> deliver form card -> reject wrong user/tenant -> select ["0","2"] -> execute ONLY 0 & 2 -> in-place card result
+        del_spec = BatchSelectionSpec(
+            kind="calendar_delete",
+            title="批量取消日程（共 3 项）",
+            description="请勾选要取消的日程：",
+            field_label="待取消日程",
+            items=(
+                BatchOption("0", "10:00-11:00 评审会", serialize_calendar_request({
+                    "action": "delete", "event_id": "evt-0",
+                    "original_summary": "评审会", "original_time_text": "10:00-11:00",
+                })),
+                BatchOption("1", "14:00-15:00 保留会", serialize_calendar_request({
+                    "action": "delete", "event_id": "evt-1",
+                    "original_summary": "保留会", "original_time_text": "14:00-15:00",
+                })),
+                BatchOption("2", "16:00-17:00 测试会", serialize_calendar_request({
+                    "action": "delete", "event_id": "evt-2",
+                    "original_summary": "测试会", "original_time_text": "16:00-17:00",
+                })),
+            ),
+            default_all=False,
+        )
+        _stage_model_batch(runtime, "del", del_spec)
+        sender = Mock()
+        sender.send_form_card.return_value = ("ACCEPTED", None)
+        sender.update_form_card.return_value = "ACCEPTED"
+        sender.send_batch_result_text.return_value = ("ACCEPTED", "res-rcpt-1")
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        sender.send_form_card.assert_called_once()
+        del_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
+
+        # Wrong tenant or wrong actor must be rejected
+        with pytest.raises(PermissionError):
+            handle_batch_form_callback(runtime, binding, ParsedFormCallback("OTHER", del_batch_id, "A", False, ("0",)), cal_cipher)
+        with pytest.raises(PermissionError):
+            handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", del_batch_id, "B", False, ("0",)), cal_cipher)
+
+        # Valid selection of items 0 and 2 (item 1 NOT selected)
+        outcome = handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", del_batch_id, "A", False, ("0", "2")), cal_cipher)
+        assert outcome.status == "confirmed"
+        # Duplicate submit must not enqueue a second job
+        dup = handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", del_batch_id, "A", False, ("0", "2")), cal_cipher)
+        assert dup.status == "already_confirmed"
+
+        deleted_urls = []
+
+        def fake_delete(url, **kwargs):
+            deleted_urls.append(url)
+            return Mock(status_code=204)
+
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.delete", fake_delete)
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.get", Mock(return_value=Mock(status_code=404)))
+        batch_task = process_calendar_batch(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A")
+        assert batch_task is not None
+        assert len(deleted_urls) == 2
+        assert deleted_urls[0].endswith("/evt-0") and deleted_urls[1].endswith("/evt-2")
+        assert not any(u.endswith("/evt-1") for u in deleted_urls)
+        assert conn.execute("SELECT status FROM batch_selections WHERE batch_id=%s", (del_batch_id,)).fetchone() == ("DONE",)
+
+        # Deliver final result -> updates card in place without redundant text message
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        sender.update_form_card.assert_called_once()
+        upd_params = sender.update_form_card.call_args.kwargs["card_param_map"]
+        assert upd_params["card_status"] == "submitted"
+        assert "2/2 已回查确认" in upd_params["question_desc"]
+        sender.send_batch_result_text.assert_not_called()
+
+        # 2. Batch create: POST + GET readback for both items
+        create_spec = BatchSelectionSpec(
+            kind="calendar_create",
+            title="批量创建日程（共 2 项）",
+            description="请勾选要创建的日程：",
+            field_label="待创建日程",
+            items=(
+                BatchOption("opt_1", "12-04 10:00-11:00 新会1",
+                            "2026-12-04T10:00:00+08:00 2026-12-04T11:00:00+08:00 Asia/Shanghai 新会1"),
+                BatchOption("opt_2", "12-04 14:00-15:00 新会2",
+                            "2026-12-04T14:00:00+08:00 2026-12-04T15:00:00+08:00 Asia/Shanghai 新会2"),
+            ),
+            default_all=False,
+        )
+        _stage_model_batch(runtime, "create", create_spec)
+        sender.reset_mock()
+        sender.send_form_card.return_value = ("ACCEPTED", None)
+        sender.update_form_card.return_value = "ACCEPTED"
+        sender.send_batch_result_text.return_value = ("ACCEPTED", "res-rcpt-2")
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        create_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
+        assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", create_batch_id, "A", False, ("opt_1", "opt_2")), cal_cipher).status == "confirmed"
+
+        created_bodies = []
+
+        def fake_post(url, **kwargs):
+            eid = f"created-{len(created_bodies)}"
+            created_bodies.append((eid, kwargs["json"]))
+            return Mock(status_code=200, json=lambda: {"id": eid})
+
+        def fake_get(url, **kwargs):
+            for eid, b in created_bodies:
+                if url.endswith("/" + eid):
+                    return Mock(status_code=200, json=lambda b=b, eid=eid: b | {"id": eid, "attendees": [{"self": True}]})
+            return Mock(status_code=404)
+
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.post", fake_post)
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.get", fake_get)
+        assert process_calendar_batch(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") is not None
+        assert len(created_bodies) == 2
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        assert "2/2 已回查确认" in sender.update_form_card.call_args.kwargs["card_param_map"]["question_desc"]
+
+        # 3. Cancel via form card cancels cleanly and purges payloads
+        _stage_model_batch(runtime, "cancel", del_spec)
+        sender.reset_mock()
+        sender.send_form_card.return_value = ("ACCEPTED", None)
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        cancel_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
+        c_out = handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", cancel_batch_id, "A", True, ()), cal_cipher)
+        assert c_out.status == "cancelled"
+        assert conn.execute("SELECT status FROM batch_selections WHERE batch_id=%s", (cancel_batch_id,)).fetchone() == ("CANCELLED",)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (cancel_batch_id,)).fetchone() == (0,)
+
+        # 4. Mid-batch crash fencing: RUNNING batch must transition to UNKNOWN without calling provider
+        _stage_model_batch(runtime, "crash", del_spec)
+        sender.reset_mock()
+        sender.send_form_card.return_value = ("ACCEPTED", None)
+        assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                           calendar_pilot_actor="A", form_card_enabled=True)
+        crash_batch_id = UUID(sender.send_form_card.call_args.kwargs["out_track_id"])
+        assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", crash_batch_id, "A", False, ("0",)), cal_cipher).status == "confirmed"
+        conn.execute("UPDATE batch_selections SET status='RUNNING' WHERE batch_id=%s", (crash_batch_id,))
+        crash_delete = Mock()
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.delete", crash_delete)
+        crash_task = process_calendar_batch(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A")
+        assert crash_task is not None
+        crash_delete.assert_not_called()
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (crash_task,)).fetchone() == ("UNKNOWN",)
+
+        # 5. Expiry cleanup closes overdue WAITING batches and removes encrypted payloads
+        _stage_model_batch(runtime, "expire", del_spec)
+        exp_batch_id, = conn.execute(
+            "SELECT batch_id FROM batch_selections WHERE status='WAITING' ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        conn.execute("UPDATE batch_selections SET expires_at=clock_timestamp()-interval '1 second' WHERE batch_id=%s", (exp_batch_id,))
+        discard_expired_batch_selections(runtime, "T", "I")
+        assert conn.execute("SELECT status FROM batch_selections WHERE batch_id=%s", (exp_batch_id,)).fetchone() == ("EXPIRED",)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (exp_batch_id,)).fetchone() == (0,)
+
+        # 6. /revoke wipes remaining batch payloads
+        _stage_model_batch(runtime, "revoke", del_spec)
+        rev_batch_id, = conn.execute(
+            "SELECT batch_id FROM batch_selections WHERE status='WAITING' ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        revoke(runtime, principal)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (rev_batch_id,)).fetchone() == (0,)
+        assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", rev_batch_id, "A", False, ("0",)), cal_cipher).status == "expired"

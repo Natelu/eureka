@@ -9,12 +9,21 @@ from zoneinfo import ZoneInfo
 import requests
 
 from eureka.tools.calendar_tools import (
+    CALENDAR_BATCH_CREATE,
+    CALENDAR_BATCH_CREATE_FUNCTION as CALENDAR_BATCH_CREATE_FUNCTION,
+    CALENDAR_BATCH_CREATE_TOOL as CALENDAR_BATCH_CREATE_TOOL,
+    CALENDAR_CANCEL,
+    CALENDAR_CANCEL_FUNCTION as CALENDAR_CANCEL_FUNCTION,
+    CALENDAR_CANCEL_TOOL as CALENDAR_CANCEL_TOOL,
     CALENDAR_FUNCTION,
     CALENDAR_PROPOSE,
     CALENDAR_PROPOSE_FUNCTION as CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL as CALENDAR_PROPOSE_TOOL,
     CALENDAR_RANGE,
     CALENDAR_RANGE_FUNCTION as CALENDAR_RANGE_FUNCTION,
+    CALENDAR_UPDATE,
+    CALENDAR_UPDATE_FUNCTION as CALENDAR_UPDATE_FUNCTION,
+    CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
 from eureka.tools.profile_tools import SELF_PROFILE
@@ -33,7 +42,10 @@ CALENDAR_ZONE = ZoneInfo("Asia/Shanghai")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _TOOLS_BY_ID = {
     tool.tool_id: tool
-    for tool in (SELF_PROFILE, CALENDAR_RANGE, CALENDAR_PROPOSE, TODO_LIST, TODO_PROPOSE)
+    for tool in (
+        SELF_PROFILE, CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE,
+        CALENDAR_UPDATE, CALENDAR_CANCEL, TODO_LIST, TODO_PROPOSE,
+    )
 }
 
 
@@ -64,8 +76,8 @@ class ChatPlanner:
         return proposal.tool_id if proposal is not None else None
 
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
-                  todo_read_enabled=False, todo_write_enabled=False, today: date | None = None,
-                  now: datetime | None = None) -> ToolProposal | None:
+                  todo_read_enabled=False, todo_write_enabled=False, form_card_enabled=False,
+                  today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
         current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
         reference_day = today if type(today) is date else current_dt.date()
         time_note = (
@@ -79,6 +91,9 @@ class ChatPlanner:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
             tools.append(CALENDAR_PROPOSE)
+            if form_card_enabled:
+                tools.append(CALENDAR_BATCH_CREATE)
+            tools.extend((CALENDAR_UPDATE, CALENDAR_CANCEL))
         if todo_read_enabled:
             tools.append(TODO_LIST)
         if todo_write_enabled:
@@ -88,9 +103,21 @@ class ChatPlanner:
         if calendar_enabled:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
+        batch_create_hint = (
+            "To create 1 event call propose_my_calendar_event; to create 2-10 events in one request call "
+            "propose_my_calendar_batch_create. "
+            if (calendar_write_enabled and form_card_enabled)
+            else ""
+        )
         write_rule = (
+            "You execute ONLY ONE tool call per message (there is no follow-up turn). "
             "Write-proposal tools only generate a confirmation draft and never execute directly; "
-            "do not call them when inviting/assigning other people or when required time/title is missing. "
+            f"{batch_create_hint}"
+            "for modifying or cancelling one or multiple existing calendar events, call propose_my_calendar_update or "
+            "propose_my_calendar_cancel DIRECTLY (never call list_my_calendar_events first, because the server looks up "
+            "matching events and shows a selectable card — even when the user says '取消明天的会议', '把明天的日程都延后1小时', "
+            "or '把明天的日程地点都改到A会议室' without an exact title). "
+            "Do not call write tools when inviting/assigning other people, or when creating a new event/todo without required title/time. "
             if (calendar_write_enabled or todo_write_enabled)
             else "For write actions, do not call any tool. "
         )
@@ -104,7 +131,7 @@ class ChatPlanner:
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
-                allow_redirects=False, timeout=(3, 8), json={
+                allow_redirects=False, timeout=(3, 25), json={
                     "model": self._model,
                     "messages": [
                         {"role": "system", "content": system_prompt},
@@ -112,7 +139,7 @@ class ChatPlanner:
                     ],
                     "tools": [tool.function_schema() for tool in tools],
                     "tool_choice": "auto", "parallel_tool_calls": False,
-                    "max_completion_tokens": 256, "store": False,
+                    "max_completion_tokens": 1024, "store": False,
                 },
             )
             if response.status_code == 200:

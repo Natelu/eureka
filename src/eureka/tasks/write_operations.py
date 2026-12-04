@@ -125,11 +125,18 @@ def discard_expired_write_plans(conn, tenant, installation):
             WHERE p.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s
               AND p.expires_at<=clock_timestamp()
         """, (tenant, installation))
+        conn.execute("""
+            DELETE FROM eureka_secrets.confirmation_cards c USING write_operations w
+            WHERE c.operation_id=w.operation_id AND w.tenant_id=%s AND w.installation_id=%s
+              AND c.expires_at<=clock_timestamp()
+        """, (tenant, installation))
 
 
-def confirm_write(conn, principal, conversation, plan, offer):
-    """Consume a matching confirmation and queue the original task in one transaction."""
+def confirm_write_digest(conn, principal, conversation, plan_digest: bytes, offer: WriteConfirmation):
+    """Consume a matching confirmation by plan digest and queue the original task in one transaction."""
     if not isinstance(offer.nonce, str) or len(offer.nonce) != 43:
+        return False
+    if not isinstance(plan_digest, (bytes, bytearray, memoryview)) or len(plan_digest) != 32:
         return False
     if not _lock_active_installation(conn, *principal.scope[:2]):
         return False
@@ -140,7 +147,7 @@ def confirm_write(conn, principal, conversation, plan, offer):
           AND w.operation_id=%s AND w.conversation_ref=%s AND w.plan_hash=%s
           AND w.confirmation_hash=%s AND w.status='WAITING' AND t.status='WAITING_CONFIRMATION'
           AND w.expires_at>clock_timestamp() FOR UPDATE OF w, t
-    """, (*principal.scope, offer.operation_id, conversation, plan.digest(),
+    """, (*principal.scope, offer.operation_id, conversation, bytes(plan_digest),
           hashlib.sha256(offer.nonce.encode()).digest())).fetchone()
     if row is None or not _grant_current(conn, principal, row[1]):
         return False
@@ -153,6 +160,42 @@ def confirm_write(conn, principal, conversation, plan, offer):
         return False
     conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
     conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+    conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s",
+                 (offer.operation_id,))
+    return True
+
+
+def confirm_write(conn, principal, conversation, plan, offer):
+    """Consume a matching confirmation and queue the original task in one transaction."""
+    return confirm_write_digest(conn, principal, conversation, plan.digest(), offer)
+
+
+def cancel_write(conn, principal, conversation, offer: WriteConfirmation):
+    """Cancel a pending confirmation and purge its stored write plan in one transaction."""
+    if not isinstance(offer.nonce, str) or len(offer.nonce) != 43:
+        return False
+    if not _lock_active_installation(conn, *principal.scope[:2]):
+        return False
+    row = conn.execute("""
+        SELECT w.task_id FROM write_operations w
+        JOIN tasks t USING (tenant_id, installation_id, task_id)
+        WHERE w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
+          AND w.operation_id=%s AND w.conversation_ref=%s
+          AND w.confirmation_hash=%s AND w.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+          AND w.expires_at>clock_timestamp() FOR UPDATE OF w, t
+    """, (*principal.scope, offer.operation_id, conversation,
+          hashlib.sha256(offer.nonce.encode()).digest())).fetchone()
+    if row is None:
+        return False
+    key = (*principal.scope[:2], row[0])
+    marked = conn.execute("""
+        UPDATE write_operations SET status='CANCELLED'
+        WHERE operation_id=%s AND status='WAITING' RETURNING operation_id
+    """, (offer.operation_id,)).fetchone()
+    if marked is None:
+        return False
+    conn.execute("UPDATE tasks SET status='CANCELLED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
+    conn.execute("DELETE FROM eureka_secrets.write_plans WHERE operation_id=%s", (offer.operation_id,))
     conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s",
                  (offer.operation_id,))
     return True

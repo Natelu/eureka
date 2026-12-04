@@ -7,14 +7,21 @@ from functools import partial
 import psycopg
 
 from eureka.agent.planner import ChatPlanner
+from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import issue_next_authorization, process_revocation
 from eureka.identity.installations import is_active_installation
+from eureka.identity.mcp_authorization import (
+    PROVIDER_TODO_MCP, discard_expired_mcp_states, issue_next_mcp_authorization,
+)
 from eureka.identity.vault import CredentialCipher
+from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 from eureka.integrations.dingtalk.oauth import send_invitation
 from eureka.integrations.dingtalk.reply import RobotReplies
+from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings, send_todo_mcp_invitation
+from eureka.tasks.batch_selection import discard_expired_batch_selections
 from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.document_jobs import discard_expired_document_payloads, process_document_search
@@ -22,7 +29,7 @@ from eureka.tasks.help_reply import process_help
 from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
 from eureka.tasks.todo_jobs import discard_expired_todo_requests
 from eureka.tasks.write_operations import discard_expired_write_plans
-from eureka.tools.gateway import run_calendar_pilot, run_todo_pilot
+from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot, run_todo_pilot
 
 
 def main():
@@ -30,23 +37,39 @@ def main():
     installation = os.environ["DINGTALK_INSTALLATION_ID"]
     database = os.environ["DATABASE_URL"]
     oauth = OAuthSettings.from_env()
+    card_callback = CardCallbackSettings.from_env()
+    form_card_enabled = os.getenv("EUREKA_FORM_CARD_ENABLED") == "1"
     calendar_pilot = WritePilot.from_env("CALENDAR")
     todo_pilot = WritePilot.from_env("TODO")
+    todo_mcp = TodoMcpSettings.from_env()
+    dws_mcp = DwsMcpSettings.from_env()
     document_pilot = DocumentPilot.from_env()
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
+    calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
+    todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
+    if todo_mcp is not None:
+        todo_read_actors.add(todo_mcp.actor)
+    if todo_pilot is not None:
+        todo_read_actors.add(todo_pilot.actor)
     sender = RobotReplies(
         os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
         os.environ["DINGTALK_ROBOT_CODE"], authorization_enabled=oauth is not None,
         profile_enabled=profile_enabled, model_enabled=planner is not None,
+        calendar_read_actor=calendar_read_actor,
+        calendar_write_actor=calendar_pilot.actor if calendar_pilot else None,
+        todo_read_actors=todo_read_actors,
+        todo_write_actor=todo_pilot.actor if todo_pilot else None,
+        document_actor=document_pilot.actor if document_pilot else None,
+        form_card_enabled=form_card_enabled,
     )
-    calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
     invite = partial(send_invitation, settings=oauth, sender=sender,
                      profile_enabled=profile_enabled,
                      calendar_read_actor=calendar_read_actor,
                      calendar_write_actor=calendar_pilot.actor if calendar_pilot else None,
                      todo_write_actor=todo_pilot.actor if todo_pilot else None) if oauth else None
+    todo_mcp_invite = partial(send_todo_mcp_invitation, settings=todo_mcp, sender=sender) if todo_mcp else None
     while True:
         try:
             with psycopg.connect(database, connect_timeout=5) as conn:
@@ -61,31 +84,46 @@ def main():
                         discard_expired_todo_requests(conn, tenant, installation)
                         discard_expired_document_payloads(conn, tenant, installation)
                         discard_expired_write_plans(conn, tenant, installation)
+                        discard_expired_batch_selections(conn, tenant, installation)
+                        discard_expired_mcp_states(conn, tenant, installation)
                         next_cleanup = time.monotonic() + 60
                     revoked = oauth and process_revocation(conn, tenant, installation)
                     task = process_help(conn, tenant, installation)
                     issued = oauth and issue_next_authorization(
                         conn, tenant, installation, oauth.redirect_uri, oauth.cipher.seal_state,
                     )
+                    issued_mcp = todo_mcp and issue_next_mcp_authorization(
+                        conn, tenant, installation, provider=PROVIDER_TODO_MCP,
+                        redirect_uri=todo_mcp.redirect_uri, cipher=todo_mcp.cipher,
+                    )
                     checked_profile = profile_enabled and process_profile_check(conn, tenant, installation, oauth.cipher)
                     model_task = planner and process_model_query(
                         conn, tenant, installation, oauth.cipher, planner, question_cipher,
                         oauth=oauth, calendar_actor=calendar_read_actor,
-                        calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
+                        calendar_pilot=calendar_pilot, todo_pilot=todo_pilot, todo_mcp=todo_mcp,
+                        dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
+                    calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(conn, oauth, calendar_pilot)
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)
                     document_task = document_pilot and process_document_search(conn, oauth, document_pilot)
                     sent = deliver_one(conn, tenant, installation, sender, invite=invite,
+                                       todo_mcp_invite=todo_mcp_invite,
                                        profile_enabled=profile_enabled,
                                        calendar_confirmation_cipher=calendar_pilot.cipher if calendar_pilot else None,
                                        calendar_pilot_actor=calendar_pilot.actor if calendar_pilot else None,
                                        todo_confirmation_cipher=todo_pilot.cipher if todo_pilot else None,
                                        todo_pilot_actor=todo_pilot.actor if todo_pilot else None,
-                                       document_pilot=document_pilot, oauth=oauth, calendar_read_actor=calendar_read_actor)
+                                       todo_mcp_actor=todo_mcp.actor if todo_mcp else None,
+                                       dws_mcp_actors=dws_mcp.actors if dws_mcp else None,
+                                       document_pilot=document_pilot, oauth=oauth,
+                                       calendar_read_actor=calendar_read_actor,
+                                       card_callback=card_callback,
+                                       form_card_enabled=form_card_enabled)
                     checked = verify_one(conn, tenant, installation, sender)
-                    if task is None and not any((revoked, issued, checked_profile, model_task, calendar_task, todo_task,
-                                                 document_task, sent, checked)):
+                    if task is None and not any((revoked, issued, issued_mcp, checked_profile, model_task,
+                                                 calendar_task, calendar_batch_task, todo_task, document_task,
+                                                 sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:
             logging.error("Worker database unavailable")

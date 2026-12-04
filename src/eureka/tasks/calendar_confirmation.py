@@ -2,17 +2,20 @@
 from datetime import date, timedelta
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.calendar_write import PROVIDER, TOOL, _request_body
+from eureka.integrations.dingtalk.calendar_write import (
+    CALENDAR_TOOLS, DELETE_TOOL, PROVIDER, UPDATE_TOOL, _request_body,
+)
 from eureka.tasks.calendar_request import COMMAND
+from eureka.tasks.confirmation_card import ConfirmationCardSpec, store_confirmation_card_message
 from eureka.tasks.leases import _require_owner
-from eureka.tasks.private_confirmation import accept_confirmation, store_confirmation_message
+from eureka.tasks.private_confirmation import accept_confirmation
 from eureka.tasks.write_operations import offer_write
 
 CONFIRM_COMMAND = "/confirm-calendar"
 TEMPLATE = "calendar_confirmation_v1"
 
 
-def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher):
+def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cipher, *, preview_context=None):
     """Persist the private confirmation and its outbox intent in the task transaction."""
     actor, _, kind, command = _require_owner(conn, lease)
     if (kind != "private" or command != COMMAND
@@ -20,42 +23,79 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
             or source.grant_is_current() is not True):
         raise PermissionError("calendar confirmation requires the original private task")
     body = _request_body(source, plan)
+    ctx = preview_context if isinstance(preview_context, dict) else {}
+
+    if plan.tool == DELETE_TOOL:
+        title = ctx.get("original_summary") or "未命名日程"
+        if any(not character.isprintable() for character in title):
+            raise ValueError("calendar title must be one printable line")
+        offer = offer_write(conn, lease, plan, credential_ref, cipher)
+        details = ["日历：本人主日历"]
+        if ctx.get("original_time_text"):
+            details.append(f"原时间：{ctx['original_time_text']}")
+        if ctx.get("original_location"):
+            details.append(f"地点：{ctx['original_location']}")
+        spec = ConfirmationCardSpec(
+            task_command=COMMAND,
+            tool=DELETE_TOOL,
+            provider=PROVIDER,
+            title="请确认取消日程",
+            subject=title,
+            details=tuple(details),
+            notice="将从本人主日历取消该单人日程（无其他参与人）。请在 5 分钟内确认。",
+            confirm_command=CONFIRM_COMMAND,
+        )
+        store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)
+        return
+
     title = body["summary"]
     if any(not character.isprintable() for character in title):
         raise ValueError("calendar title must be one printable line")
     offer = offer_write(conn, lease, plan, credential_ref, cipher)
-    lines = [
-        f"请确认创建日程「{title}」",
-        "日历：本人主日历",
-    ]
+    is_update = plan.tool == UPDATE_TOOL
+    details = ["日历：本人主日历"]
+    if is_update:
+        orig_summary = ctx.get("original_summary")
+        if orig_summary and orig_summary != title:
+            details.append(f"原标题：{orig_summary}")
+            details.append(f"新标题：{title}")
+        if ctx.get("original_time_text"):
+            details.append(f"原时间：{ctx['original_time_text']}")
+    time_prefix = "新" if is_update else ""
     if body["isAllDay"]:
         start_day = date.fromisoformat(body["start"]["date"])
         last_inclusive = date.fromisoformat(body["end"]["date"]) - timedelta(days=1)
         span = start_day.isoformat() if start_day == last_inclusive else f"{start_day.isoformat()} 至 {last_inclusive.isoformat()}"
-        lines.append(f"时间：全天（{span}）")
+        details.append(f"{time_prefix}时间：全天（{span}）")
     else:
-        lines.extend((
-            f"开始：{body['start']['dateTime']}",
-            f"结束：{body['end']['dateTime']}",
+        details.extend((
+            f"{time_prefix}开始：{body['start']['dateTime']}",
+            f"{time_prefix}结束：{body['end']['dateTime']}",
             f"时区：{body['start']['timeZone']}",
         ))
     if "location" in body:
-        lines.append(f"地点：{body['location']['displayName']}")
+        details.append(f"{time_prefix}地点：{body['location']['displayName']}")
     if "description" in body:
-        lines.append(f"描述：{body['description']}")
+        details.append(f"{time_prefix}描述：{body['description']}")
     if "reminders" in body:
         minutes = body["reminders"][0]["minutes"]
-        lines.append("提醒：开始时提醒（钉钉提醒）" if minutes == 0 else f"提醒：提前 {minutes} 分钟（钉钉提醒）")
+        details.append("提醒：开始时提醒（钉钉提醒）" if minutes == 0 else f"提醒：提前 {minutes} 分钟（钉钉提醒）")
     if "onlineMeetingInfo" in body:
-        lines.append("视频会议：钉钉视频会议")
-    lines.extend((
-        "不会邀请其他人。口令自生成起 5 分钟内有效。请在本私聊回复：",
-        f"{CONFIRM_COMMAND} {offer.operation_id} {offer.nonce}",
-    ))
-    store_confirmation_message(conn, lease, source.principal, offer, "\n".join(lines), cipher,
-                               task_command=COMMAND, template=TEMPLATE)
+        details.append("视频会议：钉钉视频会议")
+    spec = ConfirmationCardSpec(
+        task_command=COMMAND,
+        tool=plan.tool,
+        provider=PROVIDER,
+        title="请确认修改日程" if is_update else "请确认创建日程",
+        subject=title,
+        details=tuple(details),
+        notice=("仅修改本人主日历上的该单人日程。请在 5 分钟内确认。"
+                if is_update else "不会邀请其他人。请在 5 分钟内确认。"),
+        confirm_command=CONFIRM_COMMAND,
+    )
+    store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)
 
 
 def accept_calendar_confirmation(conn, principal, conversation, command, cipher):
     return accept_confirmation(conn, principal, conversation, command, cipher,
-                               verb=CONFIRM_COMMAND, task_command=COMMAND, tool=TOOL, provider=PROVIDER)
+                               verb=CONFIRM_COMMAND, task_command=COMMAND, tool=CALENDAR_TOOLS, provider=PROVIDER)

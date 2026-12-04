@@ -7,6 +7,18 @@
 {{- fail (printf "%sPilot.enabled requires oauth.enabled, runtime.bot and runtime.worker" $kind) }}
 {{- end }}
 {{- end }}
+{{- if and .Values.todoMcp.enabled (not (and .Values.oauth.enabled .Values.runtime.bot .Values.runtime.worker)) }}
+{{- fail "todoMcp.enabled requires oauth.enabled, runtime.bot and runtime.worker" }}
+{{- end }}
+{{- if and .Values.dwsMcp.enabled (not (and .Values.oauth.enabled .Values.runtime.bot .Values.runtime.worker)) }}
+{{- fail "dwsMcp.enabled requires oauth.enabled, runtime.bot and runtime.worker" }}
+{{- end }}
+{{- if and .Values.confirmationCard.enabled (not .Values.oauth.enabled) }}
+{{- fail "confirmationCard.enabled requires oauth.enabled" }}
+{{- end }}
+{{- if and .Values.formCard.enabled (not (and .Values.oauth.enabled .Values.calendarPilot.enabled)) }}
+{{- fail "formCard.enabled requires oauth.enabled and calendarPilot.enabled" }}
+{{- end }}
 {{- range $component := list "bot" "worker" }}
 {{- if index $.Values.runtime $component }}
 ---
@@ -55,12 +67,25 @@ spec:
                   name: {{ $.Values.installationSecretName | quote }}
                   key: EUREKA_PRIVATE_MEMBERS
                   optional: true
+            {{- if $.Values.todoMcp.enabled }}
+            - name: EUREKA_TODO_MCP_ENABLED
+              value: "1"
+            - name: EUREKA_TODO_MCP_ACTOR
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "todoMcp.secretName is required when todoMcp.enabled is true" $.Values.todoMcp.secretName | quote }}
+                  key: EUREKA_TODO_MCP_ACTOR
+            {{- end }}
             {{- end }}
             {{- if $.Values.oauth.enabled }}
             - name: EUREKA_OAUTH_ENABLED
               value: "1"
             {{- if $.Values.oauth.selfProfile }}
             - name: EUREKA_SELF_PROFILE_ENABLED
+              value: "1"
+            {{- end }}
+            {{- if $.Values.formCard.enabled }}
+            - name: EUREKA_FORM_CARD_ENABLED
               value: "1"
             {{- end }}
             {{- if eq $component "worker" }}
@@ -72,6 +97,16 @@ spec:
                   key: EUREKA_CALENDAR_READ_ACTOR
             {{- end }}
             {{- include "eureka.oauthSecrets" $ | nindent 12 }}
+            {{- if $.Values.todoMcp.enabled }}
+            {{- include "eureka.todoMcpSecrets" $ | nindent 12 }}
+            {{- end }}
+            {{- if $.Values.dwsMcp.enabled }}
+            {{- include "eureka.dwsMcpSecrets" $ | nindent 12 }}
+            {{- end }}
+            {{- if $.Values.confirmationCard.enabled }}
+            - name: EUREKA_CARD_CALLBACK_ENABLED
+              value: "1"
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if $.Values.model.askEnabled }}

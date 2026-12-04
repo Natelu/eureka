@@ -3,7 +3,8 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_write import (
-    _request_body, calendar_write_plan, submit_calendar_write, verify_calendar_write,
+    _request_body, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
+    submit_calendar_write, verify_calendar_write,
 )
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND, parse_calendar_request
@@ -52,8 +53,22 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source):
         else:
             try:
                 with conn.transaction():
-                    plan = calendar_write_plan(source, **arguments)
-                    prepare_calendar_confirmation(conn, lease, source, plan, source.credential_ref, cipher)
+                    req = dict(arguments)
+                    action = req.pop("action", "create")
+                    preview_context = {
+                        k: req.pop(k) for k in ("original_summary", "original_time_text", "original_location")
+                        if k in req
+                    }
+                    if action == "delete":
+                        plan = calendar_delete_plan(source, event_id=req["event_id"])
+                    elif action == "update":
+                        plan = calendar_update_plan(source, **req)
+                    else:
+                        plan = calendar_write_plan(source, **req)
+                    prepare_calendar_confirmation(
+                        conn, lease, source, plan, source.credential_ref, cipher,
+                        preview_context=preview_context or None,
+                    )
             except (PermissionError, ValueError):
                 _park(conn, lease, "FAILED")
 

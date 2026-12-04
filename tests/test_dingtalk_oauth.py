@@ -29,7 +29,48 @@ def test_subject_verified_with_distinct_token_purposes():
     grant = redeem({"errcode": 0, "result": {"userid": "employee", "contact_type": 0}})
     assert grant.principal == ACTOR
     assert grant.access_token == "synthetic-delegated"
+    assert grant.refresh_token is None
     assert grant.access_token not in repr(grant)
+
+
+def test_redeem_and_refresh_user_token_preserve_and_rotate_refresh_token():
+    from eureka.integrations.dingtalk.oauth import refresh_user_token
+
+    with patch("requests.post", side_effect=[
+        ok(GRANT | {"refreshToken": "synthetic-refresh-1"}),
+        ok({"accessToken": "synthetic-app"}),
+        ok({"errcode": 0, "result": {"userid": "employee", "contact_type": 0}}),
+    ]), patch("requests.get", return_value=ok({"unionId": "synthetic-union"})):
+        grant = redeem_code(ACTOR, "app", "fixture", "code")
+    assert grant.refresh_token == "synthetic-refresh-1"
+    assert "synthetic-refresh-1" not in repr(grant)
+
+    with patch("requests.post", side_effect=[
+        ok({"corpId": "tenant", "expireIn": 7200, "accessToken": "rotated-access", "refreshToken": "rotated-refresh"}),
+        ok({"accessToken": "synthetic-app"}),
+        ok({"errcode": 0, "result": {"userid": "employee", "contact_type": 0}}),
+    ]) as post, patch("requests.get", return_value=ok({"unionId": "synthetic-union"})):
+        refreshed = refresh_user_token(ACTOR, "app", "fixture", "synthetic-refresh-1")
+    assert post.call_args_list[0].kwargs["json"] == {
+        "clientId": "app", "clientSecret": "fixture",
+        "refreshToken": "synthetic-refresh-1", "grantType": "refresh_token",
+    }
+    assert refreshed.access_token == "rotated-access"
+    assert refreshed.refresh_token == "rotated-refresh"
+    assert "rotated-refresh" not in repr(refreshed)
+
+    # Wrong org on refresh is rejected before profile lookup
+    with patch("requests.get") as get, patch("requests.post", return_value=ok(
+        {"corpId": "other", "expireIn": 7200, "accessToken": "bad", "refreshToken": "bad-r"},
+    )):
+        with pytest.raises(AuthorizationRejected):
+            refresh_user_token(ACTOR, "app", "fixture", "synthetic-refresh-1")
+    get.assert_not_called()
+
+    # Transient 503 on refresh raises AuthorizationUnavailable
+    with patch("requests.post", return_value=Mock(status_code=503, json=lambda: {})):
+        with pytest.raises(AuthorizationUnavailable):
+            refresh_user_token(ACTOR, "app", "fixture", "synthetic-refresh-1")
 
 
 @pytest.mark.parametrize("metadata", [

@@ -10,9 +10,11 @@ PROFILE_REPLIES = {
     "profile_denied_v1": "本次读取缺少有效的个人授权。请先检查权限或发送 /authorize。",
     "profile_unavailable_v1": "本次未能验证本人资料读取能力。请稍后重试。",
 }
+CALENDAR_VERIFIED_REPLY = "日程已创建，并通过钉钉日历回查确认。"
+TODO_VERIFIED_REPLY = "个人待办已创建，并通过钉钉待办详情回查确认。"
 CALENDAR_OUTCOME_REPLIES = {
-    "calendar_failed_v1": "本次日程未提交创建。请检查个人授权和日程参数后重新发起提议。",
-    "calendar_unknown_v1": "本次日程的创建结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
+    "calendar_failed_v1": "本次日程变更未提交执行。请检查个人授权和日程参数后重新发起。",
+    "calendar_unknown_v1": "本次日程变更的执行结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
 }
 TODO_OUTCOME_REPLIES = {
     "todo_failed_v1": "本次个人待办未提交创建。请检查个人授权和待办标题后重新发起。",
@@ -22,13 +24,22 @@ TODO_OUTCOME_REPLIES = {
 
 class RobotReplies:
     def __init__(self, client_id, client_secret, robot_code, *, authorization_enabled=False,
-                 profile_enabled=False, model_enabled=False):
+                 profile_enabled=False, model_enabled=False,
+                 calendar_read_actor=None, calendar_write_actor=None,
+                 todo_read_actors=(), todo_write_actor=None,
+                 document_actor=None, form_card_enabled=False):
         self.client_id = client_id
         self.client_secret = client_secret
         self.robot_code = robot_code
         self.authorization_enabled = authorization_enabled
         self.profile_enabled = profile_enabled
         self.model_enabled = model_enabled
+        self.calendar_read_actor = calendar_read_actor
+        self.calendar_write_actor = calendar_write_actor
+        self.todo_read_actors = frozenset(a for a in todo_read_actors if isinstance(a, str) and a.strip())
+        self.todo_write_actor = todo_write_actor
+        self.document_actor = document_actor
+        self.form_card_enabled = form_card_enabled
 
     def _token(self):
         try:
@@ -46,15 +57,49 @@ class RobotReplies:
             return None
 
     def send_help(self, kind, destination):
-        lines = ["Eureka 当前可用功能", "/help  查看帮助"]
-        if kind == "private" and self.authorization_enabled:
-            lines.extend(("/authorize  开启个人授权", "/revoke  撤销个人授权"))
+        if kind != "private":
+            lines = ["Eureka 当前可用功能", "/help  查看帮助"]
+            return self._send_text(kind, destination, "\n".join(lines))
+
+        nl_ready = self.authorization_enabled and self.profile_enabled and self.model_enabled
+        capabilities: list[str] = []
+        has_write = False
+        if nl_ready:
+            if destination == self.calendar_read_actor:
+                capabilities.append("• 查日程：如「我今天有什么日程」「下周安排」")
+            if destination == self.calendar_write_actor:
+                has_write = True
+                if self.form_card_enabled:
+                    capabilities.append(
+                        "• 管日程：创建、修改、取消及批量操作（如「明天下午3点建周会」「明天日程延后1小时」）"
+                    )
+                else:
+                    capabilities.append("• 管日程：创建、修改或取消本人日程（如「明天下午3点建周会」）")
+            if destination in self.todo_read_actors or destination == self.todo_write_actor:
+                capabilities.append("• 查待办：如「我有什么未完成待办」「查看已完成待办」")
+            if destination == self.todo_write_actor:
+                has_write = True
+                capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
+        if self.authorization_enabled and destination == self.document_actor:
+            capabilities.append("• 找文档：发送「找文档 <关键词>」")
+
+        commands = ["/help  查看帮助"]
+        if self.authorization_enabled:
+            commands = ["/authorize  开启个人授权", "/revoke  撤销个人授权"]
             if self.profile_enabled:
-                lines.append("/whoami  验证本人钉钉身份")
+                commands.append("/whoami  验证本人钉钉身份")
             if self.model_enabled:
-                lines.append("/ask <问题>  使用办公问答")
-        if kind == "private":
-            if self.authorization_enabled and self.profile_enabled and self.model_enabled:
+                commands.append("/ask <问题>  使用办公问答")
+            commands.append("/help  查看帮助")
+
+        if capabilities:
+            lines = ["Eureka 个人办公助手", "", "【直接说话就能办】", *capabilities]
+            if has_write:
+                lines.append("（所有新增、修改或取消均会先弹确认卡片再执行）")
+            lines.extend(("", "【常用命令】", *commands))
+        else:
+            lines = ["Eureka 当前可用功能", *commands]
+            if nl_ready:
                 lines.extend(("", "也可以直接输入办公问题。"))
             else:
                 lines.extend(("", "请使用上方命令操作。"))
@@ -63,6 +108,9 @@ class RobotReplies:
     def send_authorization(self, employee, url):
         return self._send_text("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}")
 
+    def send_todo_mcp_authorization(self, employee, url):
+        return self._send_text("private", employee, f"请在 5 分钟内完成钉钉个人待办授权，然后返回钉钉。\n{url}")
+
     def send_revocation(self, employee):
         return self._send_text("private", employee, "Eureka 已清除你在本次安装中的个人授权。需要继续时请重新发起授权。")
 
@@ -70,10 +118,10 @@ class RobotReplies:
         return self._send_text("private", employee, PROFILE_REPLIES[template])
 
     def send_calendar_verified(self, employee):
-        return self._send_text("private", employee, "日程已创建，并通过钉钉日历回查确认。")
+        return self._send_text("private", employee, CALENDAR_VERIFIED_REPLY)
 
     def send_todo_verified(self, employee):
-        return self._send_text("private", employee, "个人待办已创建，并通过钉钉待办详情回查确认。")
+        return self._send_text("private", employee, TODO_VERIFIED_REPLY)
 
     def send_todo_confirmation(self, employee, message):
         return self._send_text("private", employee, message)
@@ -95,6 +143,149 @@ class RobotReplies:
 
     def send_todo_outcome(self, employee, template):
         return self._send_text("private", employee, TODO_OUTCOME_REPLIES[template])
+
+    def send_batch_result_text(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_form_card(self, employee, *, out_track_id, template_id, card_param_map):
+        """Create and deliver a DingTalk native form card to a single private-chat user."""
+        if (not employee or not out_track_id or not template_id
+                or not isinstance(card_param_map, dict)):
+            raise ValueError("invalid form card parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED", None
+        body = {
+            "cardTemplateId": template_id,
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": {str(k): str(v) for k, v in card_param_map.items()},
+            },
+            "callbackType": "STREAM",
+            "imRobotOpenSpaceModel": {"supportForward": False},
+            "openSpaceId": f"dtv1.card//IM_ROBOT.{employee}",
+            "userIdType": 1,
+            "imRobotOpenDeliverModel": {
+                "spaceType": "IM_ROBOT",
+                "robotCode": self.robot_code,
+                "extension": {"dynamicSummary": "true"},
+            },
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/card/instances/createAndDeliver",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code in (400, 401, 403):
+                return "FAILED", None
+            if response.status_code != 200:
+                return "UNKNOWN", None
+            data = response.json()
+            if not isinstance(data, dict):
+                return "UNKNOWN", None
+            result = data.get("result")
+            if isinstance(result, dict):
+                deliver_results = result.get("deliverResults")
+                if isinstance(deliver_results, list) and any(
+                    isinstance(entry, dict) and entry.get("success") is False
+                    for entry in deliver_results
+                ):
+                    return "FAILED", None
+            return "ACCEPTED", None
+        except (requests.RequestException, ValueError):
+            pass
+        return "UNKNOWN", None
+
+    def update_form_card(self, *, out_track_id, card_param_map) -> str:
+        """Update an existing DingTalk native form card in place via cardParamMap keys."""
+        if not out_track_id or not isinstance(card_param_map, dict):
+            raise ValueError("invalid form card update parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED"
+        body = {
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": {str(k): str(v) for k, v in card_param_map.items()},
+            },
+            "cardUpdateOptions": {"updateCardDataByKey": True},
+        }
+        try:
+            response = requests.put(
+                ORIGIN + "/v1.0/card/instances",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code == 200:
+                return "ACCEPTED"
+            if response.status_code in (400, 401, 403, 404):
+                return "FAILED"
+        except requests.RequestException:
+            pass
+        return "UNKNOWN"
+
+    def send_confirmation_card(self, employee, *, card_biz_id, card_data, callback_url):
+        """Send a StandardCard interactive confirmation card to a single private-chat user."""
+        if not employee or not card_biz_id or not isinstance(card_data, dict) or not callback_url:
+            raise ValueError("invalid confirmation card parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED", None
+        body = {
+            "cardTemplateId": "StandardCard",
+            "robotCode": self.robot_code,
+            "singleChatReceiver": json.dumps({"userId": employee}, ensure_ascii=False),
+            "cardBizId": card_biz_id,
+            "cardData": json.dumps(card_data, ensure_ascii=False),
+            "callbackUrl": callback_url,
+            "sendOptions": {"atAll": False},
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/im/v1.0/robot/interactiveCards/send",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code in (400, 401, 403):
+                return "FAILED", None
+            if response.status_code != 200:
+                return "UNKNOWN", None
+            data = response.json()
+            if not isinstance(data, dict):
+                return "UNKNOWN", None
+            receipt = data.get("processQueryKey")
+            if isinstance(receipt, str) and receipt.strip():
+                return "ACCEPTED", receipt
+            return "ACCEPTED", None
+        except (requests.RequestException, ValueError):
+            pass
+        return "UNKNOWN", None
+
+    def update_confirmation_card(self, *, card_biz_id, card_data) -> str:
+        """Report whether DingTalk accepted an in-place update of an existing StandardCard."""
+        if not card_biz_id or not isinstance(card_data, dict):
+            raise ValueError("invalid card update parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED"
+        body = {
+            "cardBizId": card_biz_id,
+            "cardData": json.dumps(card_data, ensure_ascii=False),
+        }
+        try:
+            response = requests.put(
+                ORIGIN + "/v1.0/im/robots/interactiveCards",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code == 200:
+                return "ACCEPTED"
+            if response.status_code in (400, 401, 403, 404):
+                return "FAILED"
+        except requests.RequestException:
+            pass  # The platform may already have applied the update.
+        return "UNKNOWN"
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:
