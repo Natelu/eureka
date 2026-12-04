@@ -24,13 +24,22 @@ TODO_OUTCOME_REPLIES = {
 
 class RobotReplies:
     def __init__(self, client_id, client_secret, robot_code, *, authorization_enabled=False,
-                 profile_enabled=False, model_enabled=False):
+                 profile_enabled=False, model_enabled=False,
+                 calendar_read_actor=None, calendar_write_actor=None,
+                 todo_read_actors=(), todo_write_actor=None,
+                 document_actor=None, form_card_enabled=False):
         self.client_id = client_id
         self.client_secret = client_secret
         self.robot_code = robot_code
         self.authorization_enabled = authorization_enabled
         self.profile_enabled = profile_enabled
         self.model_enabled = model_enabled
+        self.calendar_read_actor = calendar_read_actor
+        self.calendar_write_actor = calendar_write_actor
+        self.todo_read_actors = frozenset(a for a in todo_read_actors if isinstance(a, str) and a.strip())
+        self.todo_write_actor = todo_write_actor
+        self.document_actor = document_actor
+        self.form_card_enabled = form_card_enabled
 
     def _token(self):
         try:
@@ -48,15 +57,49 @@ class RobotReplies:
             return None
 
     def send_help(self, kind, destination):
-        lines = ["Eureka 当前可用功能", "/help  查看帮助"]
-        if kind == "private" and self.authorization_enabled:
-            lines.extend(("/authorize  开启个人授权", "/revoke  撤销个人授权"))
+        if kind != "private":
+            lines = ["Eureka 当前可用功能", "/help  查看帮助"]
+            return self._send_text(kind, destination, "\n".join(lines))
+
+        nl_ready = self.authorization_enabled and self.profile_enabled and self.model_enabled
+        capabilities: list[str] = []
+        has_write = False
+        if nl_ready:
+            if destination == self.calendar_read_actor:
+                capabilities.append("• 查日程：如「我今天有什么日程」「下周安排」")
+            if destination == self.calendar_write_actor:
+                has_write = True
+                if self.form_card_enabled:
+                    capabilities.append(
+                        "• 管日程：创建、修改、取消及批量操作（如「明天下午3点建周会」「明天日程延后1小时」）"
+                    )
+                else:
+                    capabilities.append("• 管日程：创建、修改或取消本人日程（如「明天下午3点建周会」）")
+            if destination in self.todo_read_actors or destination == self.todo_write_actor:
+                capabilities.append("• 查待办：如「我有什么未完成待办」「查看已完成待办」")
+            if destination == self.todo_write_actor:
+                has_write = True
+                capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
+        if self.authorization_enabled and destination == self.document_actor:
+            capabilities.append("• 找文档：发送「找文档 <关键词>」")
+
+        commands = ["/help  查看帮助"]
+        if self.authorization_enabled:
+            commands = ["/authorize  开启个人授权", "/revoke  撤销个人授权"]
             if self.profile_enabled:
-                lines.append("/whoami  验证本人钉钉身份")
+                commands.append("/whoami  验证本人钉钉身份")
             if self.model_enabled:
-                lines.append("/ask <问题>  使用办公问答")
-        if kind == "private":
-            if self.authorization_enabled and self.profile_enabled and self.model_enabled:
+                commands.append("/ask <问题>  使用办公问答")
+            commands.append("/help  查看帮助")
+
+        if capabilities:
+            lines = ["Eureka 个人办公助手", "", "【直接说话就能办】", *capabilities]
+            if has_write:
+                lines.append("（所有新增、修改或取消均会先弹确认卡片再执行）")
+            lines.extend(("", "【常用命令】", *commands))
+        else:
+            lines = ["Eureka 当前可用功能", *commands]
+            if nl_ready:
                 lines.extend(("", "也可以直接输入办公问题。"))
             else:
                 lines.extend(("", "请使用上方命令操作。"))

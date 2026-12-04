@@ -47,12 +47,23 @@ def main():
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
+    calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
+    todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
+    if todo_mcp is not None:
+        todo_read_actors.add(todo_mcp.actor)
+    if todo_pilot is not None:
+        todo_read_actors.add(todo_pilot.actor)
     sender = RobotReplies(
         os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
         os.environ["DINGTALK_ROBOT_CODE"], authorization_enabled=oauth is not None,
         profile_enabled=profile_enabled, model_enabled=planner is not None,
+        calendar_read_actor=calendar_read_actor,
+        calendar_write_actor=calendar_pilot.actor if calendar_pilot else None,
+        todo_read_actors=todo_read_actors,
+        todo_write_actor=todo_pilot.actor if todo_pilot else None,
+        document_actor=document_pilot.actor if document_pilot else None,
+        form_card_enabled=form_card_enabled,
     )
-    calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
     invite = partial(send_invitation, settings=oauth, sender=sender,
                      profile_enabled=profile_enabled,
                      calendar_read_actor=calendar_read_actor,

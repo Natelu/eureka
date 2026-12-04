@@ -61,3 +61,30 @@ def test_help_lists_enabled_private_commands_and_uses_footer():
     assert "/ask" not in content
     assert content.endswith("\n\n由 AI 代发")
     assert content.count("由 AI 代发") == 1
+
+
+def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_private_actor():
+    sender = RobotReplies(
+        "app", "fake", "bot",
+        authorization_enabled=True, profile_enabled=True, model_enabled=True,
+        calendar_read_actor="A", calendar_write_actor="A",
+        todo_read_actors={"A"}, todo_write_actor="A",
+        form_card_enabled=True,
+    )
+    with patch("requests.post", side_effect=[
+        response(200, {"accessToken": "fake"}), response(200, {"processQueryKey": "r1"}),
+        response(200, {"accessToken": "fake"}), response(200, {"processQueryKey": "r2"}),
+        response(200, {"accessToken": "fake"}), response(200, {"processQueryKey": "r3"}),
+    ]) as post:
+        assert sender.send_help("private", "A") == ("ACCEPTED", "r1")
+        assert sender.send_help("private", "B") == ("ACCEPTED", "r2")
+        assert sender.send_help("group", "G1") == ("ACCEPTED", "r3")
+
+    msg_a = json.loads(post.call_args_list[1].kwargs["json"]["msgParam"])["content"]
+    msg_b = json.loads(post.call_args_list[3].kwargs["json"]["msgParam"])["content"]
+    msg_g = json.loads(post.call_args_list[5].kwargs["json"]["msgParam"])["content"]
+
+    for expected in ("【直接说话就能办】", "查日程", "管日程", "批量操作", "查待办", "建待办", "确认卡片", "/authorize"):
+        assert expected in msg_a
+    assert "查日程" not in msg_b and "查待办" not in msg_b and "也可以直接输入办公问题" in msg_b
+    assert "/authorize" not in msg_g and "查日程" not in msg_g and "/help" in msg_g
