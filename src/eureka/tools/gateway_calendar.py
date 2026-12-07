@@ -68,7 +68,9 @@ def run_calendar_pilot(conn, oauth, pilot):
 
 
 def run_calendar_batch_pilot(conn, oauth, pilot):
-    """Run one confirmed calendar batch selection job under the configured pilot."""
+    """Run one confirmed calendar batch selection job (including meeting attendee disambiguation)."""
+    from eureka.tools.gateway_meeting import build_confirmed_meeting_request
+
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
 
     def resolve(principal, _plan):
@@ -76,7 +78,15 @@ def run_calendar_batch_pilot(conn, oauth, pilot):
         return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
                           admitted=principal == Principal(tenant, installation, pilot.actor))
 
-    return process_calendar_batch(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
+    def handoff_meeting(db_conn, principal, base_request_json, combined_staff):
+        if principal != Principal(tenant, installation, pilot.actor):
+            return "notice", "当前员工未获得会议邀请试点授权。"
+        return build_confirmed_meeting_request(db_conn, oauth, principal, base_request_json, combined_staff)
+
+    return process_calendar_batch(
+        conn, tenant, installation, pilot.cipher, resolve,
+        pilot_actor=pilot.actor, resolve_meeting_handoff=handoff_meeting,
+    )
 
 
 def _format_event_window(event, zone: ZoneInfo) -> str:

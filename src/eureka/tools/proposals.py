@@ -12,6 +12,7 @@ class ToolProposal:
     start_date: date | None = None
     end_date: date | None = None
     calendar_request: str | None = None
+    calendar_attendee_names: tuple[str, ...] = ()
     calendar_batch_create: tuple[str, ...] | None = None
     calendar_modify: dict | None = None
     todo_subject: str | None = None

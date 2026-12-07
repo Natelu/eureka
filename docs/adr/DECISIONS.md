@@ -172,3 +172,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-07 E-007/C05/V2-006 通讯录找人选用 DWS 通讯录 MCP（`search_user_by_key_word` + `get_user_info_by_user_ids`）而非 OpenAPI `SearchUser`。实测 `alpha-eureka-dev` 员工个人委托调用 `POST /v1.0/contact/users/search` 返回 `HTTP 403 AccessTokenPermissionDenied`；复用既有 `DEFAULT_CONTACT_MCP_URL` 与 E-004 委托续期链路，在 `check_cli_admission` 和 `get_current_user_profile` 核验组织及本人身份后批量拉取受组织可见性控制的同事姓名与部门（上限 10 条，超出显式返回 `partial`，过滤不可见占位对象与手机号/邮箱等 PII），直接接入共享 `EntitySource`/`resolve_entities()` 消歧与迁移 `0033_contact_read_reply` 短期加密私聊回复。远端部署与真实双员工 A/B 可见性隔离待验收，V2-006 保持 Conditional，C05 保持 `UNVERIFIED`。
 
+2026-12-07 E-010/E-011/C12+C13 多人会议邀请复用 C05 通讯录找人（确定本组织可见同事 `staffId`）、通用原生多选表单卡（迁移 `0034_meeting_attendee_selection` 扩展 `batch_selections.kind='meeting_attendees'` 承接重名/多候选二次选择）与通用 `StandardCard` 确认卡。仅对已通过 C05 可见性校验的同事用应用凭证调用实测通过的 `POST /topapi/v2/user/get` 映射 `unionId`（避免模型猜测或越权映射任意 ID）；忙闲调用 `POST /v1.0/calendar/users/{unionId}/querySchedule`，在当前应用缺少 `Calendar.EventSchedule.Read`（实测 403）或单人报错/服务异常时在确认卡如实提示未能核验忙闲，绝不伪造空闲；创建后由 `verify_calendar_write()` 独立 `GET` 严格比对全部受邀参会人 `unionId` 集合（缺任一人保持 `VERIFYING` 不标成功），核验通过后原位刷新确认卡。真机双员工拉会与开通忙闲权限后的实测待完成，C12/C13 保持 `UNVERIFIED`。
+
+

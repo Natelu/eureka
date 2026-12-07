@@ -4,6 +4,7 @@ Domain implementations live in sibling modules (`gateway_delegated`, `gateway_ca
 `gateway_documents`, `gateway_todo`) while this module keeps one stable import surface.
 """
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
+from eureka.integrations.dingtalk.calendar_freebusy import query_freebusy, resolve_staff_union_ids
 from eureka.integrations.dingtalk.calendar_write import fetch_calendar_event_detail
 from eureka.integrations.dingtalk.oauth import resolve_employee_union_id
 from eureka.tasks.leases import profile_subject
@@ -34,6 +35,10 @@ from eureka.tools.gateway_documents import (
     recheck_document_reply,
     search_document_pilot,
 )
+from eureka.tools.gateway_meeting import (
+    build_confirmed_meeting_request,
+    resolve_meeting_proposal,
+)
 from eureka.tools.gateway_todo import (
     TODO_LIST_TOOL,
     read_todo_dws_mcp_pilot,
@@ -52,9 +57,11 @@ __all__ = [
     "SELF_PROFILE_TOOL",
     "TODO_LIST_TOOL",
     "build_calendar_batch_create_spec",
+    "build_confirmed_meeting_request",
     "fetch_calendar_event_detail",
     "invoke",
     "profile_subject",
+    "query_freebusy",
     "read_calendar_pilot",
     "read_calendar_range",
     "read_today_calendar",
@@ -66,7 +73,9 @@ __all__ = [
     "resolve_active_delegated_token",
     "resolve_calendar_modification",
     "resolve_employee_union_id",
+    "resolve_meeting_proposal",
     "resolve_own_calendar",
+    "resolve_staff_union_ids",
     "run_calendar_batch_pilot",
     "run_calendar_pilot",
     "run_todo_pilot",

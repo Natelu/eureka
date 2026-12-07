@@ -32,6 +32,7 @@ from eureka.tools.gateway import (
     read_today_calendar,
     resolve_active_delegated_token,
     resolve_calendar_modification,
+    resolve_meeting_proposal,
     search_org_contacts,
 )
 from eureka.workplace.entities import Resolution
@@ -249,12 +250,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             dws_mcp_enabled = oauth is not None and dws_mcp is not None and dws_mcp.allows(principal)
             todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
             contact_search_enabled = dws_mcp_enabled
+            meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
                 todo_read_enabled=todo_read_enabled,
                 todo_write_enabled=todo_write_enabled,
                 contact_search_enabled=contact_search_enabled,
+                meeting_invite_enabled=meeting_invite_enabled,
                 form_card_enabled=form_card_enabled,
             )
             if proposal is None:
@@ -275,6 +278,19 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if proposal.tool_id == CALENDAR_PROPOSE_TOOL:
                 if not calendar_write_enabled or not proposal.calendar_request:
                     return ReadResult(ProfileCheck("PermissionDenied"))
+                if proposal.calendar_attendee_names:
+                    if not meeting_invite_enabled:
+                        return ReadResult(ProfileCheck("PermissionDenied"))
+                    kind, content = resolve_meeting_proposal(
+                        conn, oauth, lease, proposal.calendar_request, proposal.calendar_attendee_names,
+                        pilot_actor=calendar_pilot.actor, dws_mcp=dws_mcp,
+                        form_card_enabled=form_card_enabled,
+                    )
+                    if kind == "proposal":
+                        return _WriteHandoff("calendar", content, credential_ref, calendar_pilot)
+                    if kind == "batch":
+                        return _BatchHandoff(content, credential_ref, calendar_pilot)
+                    return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice"))
                 return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot)
             if proposal.tool_id == CALENDAR_BATCH_CREATE_TOOL:
                 if not (calendar_write_enabled and form_card_enabled and proposal.calendar_batch_create):

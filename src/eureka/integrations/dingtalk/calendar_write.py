@@ -21,6 +21,7 @@ CALENDAR_TOOLS = (CREATE_TOOL, UPDATE_TOOL, DELETE_TOOL)
 PROVIDER = "dingtalk-open-api"
 MAX_REMINDER_MINUTES = 40320
 MAX_ALL_DAY_SPAN = 14
+MAX_ATTENDEES = 10
 
 
 def _segment(value):
@@ -39,7 +40,8 @@ def _event_resource(source, event_id):
     return f"{_resource(source)}/{_segment(event_id)}"
 
 
-def _validate_optional(*, description=None, location=None, reminder_minutes=None, online_meeting=False):
+def _validate_optional(*, description=None, location=None, reminder_minutes=None, online_meeting=False,
+                       attendees=None):
     extra = {}
     if description is not None:
         if (not isinstance(description, str) or not 1 <= len(description) <= 1000
@@ -59,15 +61,48 @@ def _validate_optional(*, description=None, location=None, reminder_minutes=None
         raise ValueError("invalid online meeting flag")
     if online_meeting:
         extra["online_meeting"] = True
+    if attendees is not None:
+        if not isinstance(attendees, (list, tuple)) or not 1 <= len(attendees) <= MAX_ATTENDEES:
+            raise ValueError("invalid calendar attendees")
+        seen: set[str] = set()
+        normalized: list[dict] = []
+        for item in attendees:
+            if not isinstance(item, dict) or not set(item.keys()).issubset({"union_id", "name", "hint"}):
+                raise ValueError("invalid calendar attendee")
+            uid = item.get("union_id")
+            _segment(uid)
+            if any(ch.isspace() for ch in uid):
+                raise ValueError("invalid calendar attendee union_id")
+            name = item.get("name")
+            if (not isinstance(name, str) or not 1 <= len(name) <= 60
+                    or name.strip() != name or not all(ch.isprintable() for ch in name)):
+                raise ValueError("invalid calendar attendee name")
+            if uid in seen:
+                continue
+            seen.add(uid)
+            entry = {"union_id": uid, "name": name}
+            if item.get("hint") not in (None, ""):
+                hint = item["hint"]
+                if (not isinstance(hint, str) or not 1 <= len(hint) <= 100
+                        or hint.strip() != hint or not all(ch.isprintable() for ch in hint)):
+                    raise ValueError("invalid calendar attendee hint")
+                entry["hint"] = hint
+            normalized.append(entry)
+        if not normalized:
+            raise ValueError("invalid calendar attendees")
+        normalized.sort(key=lambda a: a["union_id"])
+        extra["attendees"] = normalized
     return extra
 
 
 def calendar_write_plan(source, *, summary, start, end, time_zone=None, is_all_day=False,
-                        description=None, location=None, reminder_minutes=None, online_meeting=False):
+                        description=None, location=None, reminder_minutes=None, online_meeting=False,
+                        attendees=None):
     args = _build_event_arguments(
         summary=summary, start=start, end=end, time_zone=time_zone, is_all_day=is_all_day,
         description=description, location=location,
         reminder_minutes=reminder_minutes, online_meeting=online_meeting,
+        attendees=attendees,
     )
     return WritePlan(CREATE_TOOL, PROVIDER, _resource(source), args)
 
@@ -89,12 +124,14 @@ def calendar_delete_plan(source, *, event_id):
 
 
 def _build_event_arguments(*, summary, start, end, time_zone=None, is_all_day=False,
-                           description=None, location=None, reminder_minutes=None, online_meeting=False):
+                           description=None, location=None, reminder_minutes=None, online_meeting=False,
+                           attendees=None):
     if not isinstance(summary, str) or not summary.strip() or type(is_all_day) is not bool:
         raise ValueError("invalid calendar event")
     extra = _validate_optional(
         description=description, location=location,
         reminder_minutes=reminder_minutes, online_meeting=online_meeting,
+        attendees=attendees,
     )
     if is_all_day:
         if (type(start) is not date or type(end) is not date or time_zone is not None
@@ -133,6 +170,7 @@ def _request_body(source, plan):
         "reminder_minutes": args.get("reminder_minutes"),
         "online_meeting": bool(args.get("online_meeting", False)),
     }
+    create_optional = {**optional, "attendees": args.get("attendees")}
     if is_all_day:
         start_day = date.fromisoformat(args["start_date"])
         end_day = date.fromisoformat(args["end_date"])
@@ -143,7 +181,7 @@ def _request_body(source, plan):
             )
         else:
             canonical = calendar_write_plan(
-                source, summary=args["summary"], start=start_day, end=end_day, is_all_day=True, **optional,
+                source, summary=args["summary"], start=start_day, end=end_day, is_all_day=True, **create_optional,
             )
         if canonical != plan:
             raise ValueError("expected the exact confirmed calendar plan")
@@ -161,7 +199,7 @@ def _request_body(source, plan):
             )
         else:
             canonical = calendar_write_plan(
-                source, summary=args["summary"], start=start, end=end, time_zone=args["time_zone"], **optional,
+                source, summary=args["summary"], start=start, end=end, time_zone=args["time_zone"], **create_optional,
             )
         if canonical != plan:
             raise ValueError("expected the exact confirmed calendar plan")
@@ -181,6 +219,8 @@ def _request_body(source, plan):
         body["reminders"] = [{"method": "dingtalk", "minutes": args["reminder_minutes"]}]
     if args.get("online_meeting") is True:
         body["onlineMeetingInfo"] = {"type": "dingtalk"}
+    if "attendees" in args:
+        body["attendees"] = [{"id": a["union_id"]} for a in args["attendees"]]
     return body
 
 
@@ -295,12 +335,25 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
     if not isinstance(body, dict) or body.get("id") != receipt or body.get("isAllDay") is not expected_all_day:
         return False
     attendees = body.get("attendees")
-    if (not isinstance(attendees, list) or any(not isinstance(a, dict) or a.get("self") is not True
-                                               for a in attendees)
+    expected_attendees = plan.arguments.get("attendees")
+    if (not isinstance(attendees, list) or any(not isinstance(a, dict) for a in attendees)
             or body.get("recurrence") or body.get("seriesMasterId")
             or body.get("status") == "cancelled"):
         return False
+    if expected_attendees:
+        expected_ids = {a["union_id"] for a in expected_attendees}
+        actual_invited_ids = {
+            a.get("id")
+            for a in attendees
+            if a.get("self") is not True and a.get("id") != source.calendar_user_id
+        }
+        if not all(isinstance(uid, str) and uid for uid in actual_invited_ids) or actual_invited_ids != expected_ids:
+            return False
+    elif any(a.get("self") is not True for a in attendees):
+        return False
     observed_optional = {}
+    if expected_attendees:
+        observed_optional["attendees"] = expected_attendees
     if "description" in plan.arguments:
         observed_optional["description"] = body.get("description")
     if "location" in plan.arguments:

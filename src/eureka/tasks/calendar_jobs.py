@@ -56,7 +56,7 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source):
                     req = dict(arguments)
                     action = req.pop("action", "create")
                     preview_context = {
-                        k: req.pop(k) for k in ("original_summary", "original_time_text", "original_location")
+                        k: req.pop(k) for k in ("original_summary", "original_time_text", "original_location", "freebusy_note")
                         if k in req
                     }
                     if action == "delete":

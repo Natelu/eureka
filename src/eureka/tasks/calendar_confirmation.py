@@ -82,15 +82,32 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         details.append("提醒：开始时提醒（钉钉提醒）" if minutes == 0 else f"提醒：提前 {minutes} 分钟（钉钉提醒）")
     if "onlineMeetingInfo" in body:
         details.append("视频会议：钉钉视频会议")
+    plan_attendees = plan.arguments.get("attendees") or []
+    if plan_attendees:
+        labels = [
+            f"{a['name']}（{a['hint']}）" if a.get("hint") else a["name"]
+            for a in plan_attendees
+        ]
+        details.append("参会人：" + "、".join(labels))
+        if ctx.get("freebusy_note"):
+            details.append(f"忙闲核验：{ctx['freebusy_note']}")
+    if is_update:
+        card_title = "请确认修改日程"
+        card_notice = "仅修改本人主日历上的该单人日程。请在 5 分钟内确认。"
+    elif plan_attendees:
+        card_title = "请确认创建会议日程"
+        card_notice = "确认后将创建日程并向上述参会人发送钉钉会议邀请。请在 5 分钟内确认。"
+    else:
+        card_title = "请确认创建日程"
+        card_notice = "不会邀请其他人。请在 5 分钟内确认。"
     spec = ConfirmationCardSpec(
         task_command=COMMAND,
         tool=plan.tool,
         provider=PROVIDER,
-        title="请确认修改日程" if is_update else "请确认创建日程",
+        title=card_title,
         subject=title,
         details=tuple(details),
-        notice=("仅修改本人主日历上的该单人日程。请在 5 分钟内确认。"
-                if is_update else "不会邀请其他人。请在 5 分钟内确认。"),
+        notice=card_notice,
         confirm_command=CONFIRM_COMMAND,
     )
     store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)

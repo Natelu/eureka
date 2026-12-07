@@ -24,7 +24,7 @@ FORM_CARD_TEMPLATE_ID = "c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema"
 FORM_FIELD_NAME = "selected_items"
 MAX_BATCH_ITEMS = 10
 AI_SIGNATURE = "由 AI 代发"
-VALID_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete"})
+VALID_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees"})
 
 
 @dataclass(frozen=True)
@@ -415,11 +415,16 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         key = (binding.tenant_id, binding.installation_id, task_id)
         conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
         conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+        processing_desc = (
+            f"已选定 {len(selected)} 位参会人，正在查询忙闲并生成最终确认卡片…"
+            if spec.kind == "meeting_attendees"
+            else f"已确认 {len(selected)} 项，正在逐条执行并回查结果…"
+        )
         return BatchCallbackOutcome(
             "confirmed", callback.batch_id,
             build_form_card_update(
                 card_status="processing",
-                description=f"已确认 {len(selected)} 项，正在逐条执行并回查结果…",
+                description=processing_desc,
                 button_text="处理中",
             ),
         )
@@ -531,10 +536,40 @@ def _batch_action_label(kind: str) -> str:
         "calendar_create": "批量创建日程",
         "calendar_update": "批量修改日程",
         "calendar_delete": "批量取消日程",
+        "meeting_attendees": "选择会议参会人",
     }.get(kind, "批量操作")
 
 
-def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *, pilot_actor=None):
+def _handoff_meeting_confirmation(conn, lease, principal: Principal, batch_id: UUID,
+                                  request_json: str, cipher) -> None:
+    actor, conversation, kind, command = _require_owner(conn, lease)
+    if kind != "private" or command != COMMAND or actor != principal.actor:
+        raise PermissionError("meeting handoff requires the original private batch task")
+    event_key = f"meeting-confirm:{batch_id}"
+    inserted = conn.execute("""
+        INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
+                                 conversation_kind, command)
+        VALUES (%s,%s,%s,%s,%s,'private','calendar_write')
+        ON CONFLICT DO NOTHING RETURNING event_key
+    """, (lease.tenant, lease.installation, event_key, actor, conversation)).fetchone()
+    if inserted is not None:
+        child_task_id = uuid4()
+        conn.execute("""
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
+            VALUES (%s,%s,%s,%s,'QUEUED')
+        """, (lease.tenant, lease.installation, event_key, child_task_id))
+        conn.execute("""
+            INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+        """, (lease.tenant, lease.installation, child_task_id))
+        sealed = cipher.seal_calendar_request(principal, child_task_id, request_json)
+        conn.execute("""
+            INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
+            VALUES (%s,%s,%s,%s)
+        """, (lease.tenant, lease.installation, child_task_id, sealed))
+
+
+def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *,
+                           pilot_actor=None, resolve_meeting_handoff=None):
     """Execute one confirmed batch selection job with single-dispatch fencing and per-item readback."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("batch worker requires its own transactions")
@@ -572,6 +607,43 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
         selected_items = [by_index[idx] for idx in selected_ids if idx in by_index]
         # Commit RUNNING before leaving the DB transaction so crashes never re-dispatch writes.
         conn.execute("UPDATE batch_selections SET status='RUNNING' WHERE batch_id=%s", (batch_id,))
+
+    if kind == "meeting_attendees":
+        if resolve_meeting_handoff is None or not selected_items:
+            with conn.transaction():
+                _finish_batch(conn, lease, principal, batch_id,
+                              "选择参会人失败：服务配置不可用或未选择参会人。", cipher, task_status="FAILED")
+            return lease.task_id
+        try:
+            first_payload = json.loads(selected_items[0].request_json)
+            base_request_json = first_payload["meeting_request"]
+            combined: list[dict] = list(first_payload.get("fixed_attendees") or [])
+            seen_staff = {a["staff_id"] for a in combined if isinstance(a, dict) and isinstance(a.get("staff_id"), str)}
+            for item in selected_items:
+                cand = json.loads(item.request_json)["candidate"]
+                sid = cand["staff_id"]
+                if sid not in seen_staff:
+                    seen_staff.add(sid)
+                    combined.append(cand)
+        except (ValueError, KeyError, TypeError):
+            with conn.transaction():
+                _finish_batch(conn, lease, principal, batch_id,
+                              "选择参会人失败：候选数据无效，请重新发起。", cipher, task_status="FAILED")
+            return lease.task_id
+
+        outcome_kind, payload = resolve_meeting_handoff(conn, principal, base_request_json, combined)
+        with conn.transaction():
+            if outcome_kind == "proposal":
+                _handoff_meeting_confirmation(conn, lease, principal, batch_id, payload, cipher)
+                chosen = "、".join(item.label for item in selected_items)
+                _finish_batch(
+                    conn, lease, principal, batch_id,
+                    f"已选定参会人：{chosen}。请在新收到的确认卡片中核对时间、参会人与忙闲信息并确认创建。",
+                    cipher, task_status="SUCCEEDED",
+                )
+            else:
+                _finish_batch(conn, lease, principal, batch_id, str(payload), cipher, task_status="FAILED")
+        return lease.task_id
 
     source = resolve_source(principal, None)
     if source is None or source.principal != principal:

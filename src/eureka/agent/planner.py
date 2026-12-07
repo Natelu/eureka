@@ -16,6 +16,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_CANCEL_FUNCTION as CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL as CALENDAR_CANCEL_TOOL,
     CALENDAR_FUNCTION,
+    CALENDAR_MEETING_PROPOSE,
     CALENDAR_PROPOSE,
     CALENDAR_PROPOSE_FUNCTION as CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL as CALENDAR_PROPOSE_TOOL,
@@ -81,6 +82,7 @@ class ChatPlanner:
 
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
+                  meeting_invite_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
         current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
         reference_day = today if type(today) is date else current_dt.date()
@@ -96,7 +98,7 @@ class ChatPlanner:
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
-            tools.append(CALENDAR_PROPOSE)
+            tools.append(CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE)
             if form_card_enabled:
                 tools.append(CALENDAR_BATCH_CREATE)
             tools.extend((CALENDAR_UPDATE, CALENDAR_CANCEL))
@@ -115,6 +117,14 @@ class ChatPlanner:
             if (calendar_write_enabled and form_card_enabled)
             else ""
         )
+        invite_rule = (
+            "To schedule a meeting inviting organization colleagues, call propose_my_calendar_event DIRECTLY with "
+            "`attendee_names` (do NOT call search_org_contacts first; the server resolves names, handles homonyms, "
+            "and checks freebusy). Do not call propose_my_todo when assigning other people, and do not create an event/todo "
+            "without required title/time. "
+            if (calendar_write_enabled and meeting_invite_enabled)
+            else "Do not call write tools when inviting/assigning other people, or when creating a new event/todo without required title/time. "
+        )
         write_rule = (
             "You execute ONLY ONE tool call per message (there is no follow-up turn). "
             "Write-proposal tools only generate a confirmation draft and never execute directly; "
@@ -123,7 +133,7 @@ class ChatPlanner:
             "propose_my_calendar_cancel DIRECTLY (never call list_my_calendar_events first, because the server looks up "
             "matching events and shows a selectable card — even when the user says '取消明天的会议', '把明天的日程都延后1小时', "
             "or '把明天的日程地点都改到A会议室' without an exact title). "
-            "Do not call write tools when inviting/assigning other people, or when creating a new event/todo without required title/time. "
+            f"{invite_rule}"
             if (calendar_write_enabled or todo_write_enabled)
             else "For write actions, do not call any tool. "
         )

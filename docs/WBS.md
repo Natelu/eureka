@@ -600,3 +600,21 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 部署与回滚：按 [DEVELOP.md](../DEVELOP.md) 含迁移发布流程，构建并推送新镜像后先依次执行 `scripts/migrate.sh`（升级到 `0033_contact_read_reply`）与 `scripts/migrate.sh --grant-runtime`，再升级应用并在 `alpha` 单聊验收「帮我找<姓名>」；回滚可回退应用镜像（`0033` 新增表与模板约束向后兼容旧版）。C05 在完成真机单聊及 A/B 可见性验收前保持 `UNVERIFIED`。
 - 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 17，提交 `4121275`，不可变镜像 digest `sha256:18a4ad44ee792f1809c85a027319ad3ecec72a93381a2f372cbabcc24f3df703`，`2026-12-07`）：依次完成迁移 Job `alpha-eureka-v2-migrate-18a4ad44ee79`（`0033_contact_read_reply`）与赋权 Job `alpha-eureka-v2-grant-trmsg`（`eureka_alpha_runtime`），Helm 升级至 Revision 17；`api`/`bot`/`worker` 均 `1/1 Running`（0 重启），API `/health/live` 与 `/health/ready` 均返回 200，Worker 无启动报错。部署后在 Worker 内运行只读探针 [scripts/probe-contact-search.py](../scripts/probe-contact-search.py) 返回退出码 `0`（`cli_admission=allowed`、`openapi_search_http=403`、`dws_contact_status=resolved candidate_count=1 has_hint=True`、`dws_contact_empty_status=no_match empty_count=0`），并用真实部署模型验证「帮我找李明」命中 `workplace.people.search`（`query=李明`）。回滚路径：`helm rollback alpha-eureka-v2 16 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（无需降级 `0033`）。真机单聊回复与双员工 A/B 可见性隔离待验收。
 
+### 2026-12-07 E-010/E-011/C12+C13 多人会议邀请、重名选人与忙闲核验
+
+- IN_PROGRESS（`alpha-eureka-dev` 实测接口契约、本地代码、迁移 `0034`、单测与临时 PostgreSQL 端到端集成测试均通过；远端构建部署、迁移 `0034` 与真机双员工拉会验收待执行）。
+- `alpha-eureka-dev` 实测接口证据：
+  - `POST https://oapi.dingtalk.com/topapi/v2/user/get`（应用凭证）成功将 C05 返回的 `staffId` 映射为 `unionId`（HTTP 200、`errcode=0`、与本人 `unionId` 匹配）；
+  - `GET /v1.0/calendar/users/{unionId}/calendars/primary/events` 确认 `attendees[].id` 即参会人 `unionId`（含 `displayName`、`isOptional`、`responseStatus`、`self`）；
+  - `POST /v1.0/calendar/users/{unionId}/querySchedule` 对当前应用返回 `HTTP 403 Forbidden.AccessDenied.AccessTokenPermissionDenied`，明确提示缺少 `Calendar.EventSchedule.Read`。
+- 实现变更：
+  - 新增 C12 忙闲与 `staffId -> unionId` 适配器 [calendar_freebusy.py](../src/eureka/integrations/dingtalk/calendar_freebusy.py)（`query_freebusy()` 支持 `200` 冲突/空闲/单人错误解析与 `403` 如实提示缺少 `Calendar.EventSchedule.Read`，绝不把查不到伪装为空闲）；
+  - 新增迁移 [0034_meeting_attendee_selection.py](../migrations/versions/0034_meeting_attendee_selection.py) 扩展 `batch_selections.kind` 支持 `'meeting_attendees'`，复用通用原生多选表单卡（`MULTI_CHECKBOX_GROUP`）承接重名/多候选参会人二次选择；
+  - 新增 [gateway_meeting.py](../src/eureka/tools/gateway_meeting.py) 串联 C05 `DwsContactMcpSource` 找人消歧、重名多选卡、`resolve_staff_union_ids()` 与 C12 `query_freebusy()`；
+  - 扩展 [calendar_request.py](../src/eureka/tasks/calendar_request.py)、[calendar_write.py](../src/eureka/integrations/dingtalk/calendar_write.py)、[calendar_confirmation.py](../src/eureka/tasks/calendar_confirmation.py)、[calendar_jobs.py](../src/eureka/tasks/calendar_jobs.py)、[batch_selection.py](../src/eureka/tasks/batch_selection.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[calendar_tools.py](../src/eureka/tools/calendar_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[gateway_calendar.py](../src/eureka/tools/gateway_calendar.py)、[gateway.py](../src/eureka/tools/gateway.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)：确认卡展示完整参会人名单（含部门）与忙闲核验结论，点确认后携带 `attendees: [{"id": unionId}]` 创建并发出邀请，独立 `GET` 回查严格核对受邀参会人 `unionId` 集合（缺任一人不标记 `VERIFIED`），通过后原位刷新确认卡。
+- 本地测试结果：
+  - 全量单元测试：`208 passed, 15 skipped`（含新增 [tests/test_meeting_invite.py](../tests/test_meeting_invite.py)）；
+  - 临时 PostgreSQL 16 集成测试：[tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`（覆盖迁移 `0034` 升降级回环、唯一参会人 + 403 忙闲如实提示 + 缺人回查重试 + 完整回查原位刷卡、以及重名多选卡 → 选定参会人 → 忙闲冲突提示 → 确认卡全链路）。
+- 部署与回滚：按 [DEVELOP.md](../DEVELOP.md) 含迁移发布流程，构建推送后先执行 `scripts/migrate.sh`（升级到 `0034_meeting_attendee_selection`），再升级应用（`0034` 仅放宽 `kind` CHECK 约束，向后兼容旧版应用；回滚只需回退应用镜像）。真实拉人建会与忙闲 `Calendar.EventSchedule.Read` 开通后实测待完成，C12/C13 保持 `UNVERIFIED`。
+
+

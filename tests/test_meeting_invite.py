@@ -1,0 +1,211 @@
+"""Unit tests for C12 freebusy query, unionId mapping, and C13 multi-attendee meeting plans."""
+from datetime import datetime, timezone
+from unittest.mock import Mock
+from zoneinfo import ZoneInfo
+
+import pytest
+import requests
+
+from eureka.agent.planner import CALENDAR_PROPOSE_FUNCTION, CALENDAR_PROPOSE_TOOL, ChatPlanner
+from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+from eureka.integrations.dingtalk.calendar_freebusy import (
+    REQUIRED_FREEBUSY_SCOPE, query_freebusy, resolve_staff_union_ids,
+)
+from eureka.integrations.dingtalk.calendar_write import _request_body, calendar_write_plan
+from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _source():
+    return OwnCalendarSource(
+        Principal("T", "I", "A"), "union-self", "primary", "tok-a", lambda: True,
+    )
+
+
+def test_query_freebusy_handles_free_busy_unknown_and_403(monkeypatch):
+    start = datetime(2026, 12, 8, 15, 0, tzinfo=SHANGHAI)
+    end = datetime(2026, 12, 8, 16, 0, tzinfo=SHANGHAI)
+    targets = [("union-self", "本人"), ("u-1", "李明"), ("u-2", "王芳")]
+
+    # 1. All free
+    monkeypatch.setattr(requests, "post", Mock(return_value=Mock(
+        status_code=200,
+        json=lambda: {
+            "scheduleInformation": [
+                {"userId": "union-self", "scheduleItems": []},
+                {"userId": "u-1", "scheduleItems": [{"start": {"dateTime": "2026-12-08T10:00:00+08:00"}, "end": {"dateTime": "2026-12-08T11:00:00+08:00"}, "status": "BUSY"}]},
+                {"userId": "u-2", "scheduleItems": [{"start": {"dateTime": "2026-12-08T15:00:00+08:00"}, "end": {"dateTime": "2026-12-08T16:00:00+08:00"}, "status": "FREE"}]},
+            ],
+        },
+    )))
+    res_free = query_freebusy(
+        requester_union_id="union-self", access_token="tok", targets=targets,
+        start=start, end=end, grant_is_current=lambda: True,
+    )
+    assert res_free.status == "ok"
+    assert res_free.summary_line() == "已查忙闲：所有参会人在该时段均空闲"
+
+    # 2. Mixed busy + error/unknown + free
+    monkeypatch.setattr(requests, "post", Mock(return_value=Mock(
+        status_code=200,
+        json=lambda: {
+            "scheduleInformation": [
+                {"userId": "union-self", "scheduleItems": []},
+                {"userId": "u-1", "scheduleItems": [{"start": {"dateTime": "2026-12-08T15:00:00+08:00"}, "end": {"dateTime": "2026-12-08T15:30:00+08:00"}, "status": "BUSY"}]},
+                {"userId": "u-2", "error": "permission_denied"},
+            ],
+        },
+    )))
+    res_mix = query_freebusy(
+        requester_union_id="union-self", access_token="tok", targets=targets,
+        start=start, end=end, grant_is_current=lambda: True,
+    )
+    assert res_mix.status == "ok"
+    summary = res_mix.summary_line()
+    assert "存在冲突：李明（15:00-15:30 忙碌）" in summary
+    assert "未查到忙闲：王芳" in summary
+    assert "其余 1 人空闲" in summary
+
+    # 3. 403 missing Calendar.EventSchedule.Read -> honest permission_denied
+    monkeypatch.setattr(requests, "post", Mock(return_value=Mock(
+        status_code=403,
+        json=lambda: {
+            "code": "Forbidden.AccessDenied.AccessTokenPermissionDenied",
+            "accessdenieddetail": {"requiredScopes": [REQUIRED_FREEBUSY_SCOPE]},
+        },
+    )))
+    res_403 = query_freebusy(
+        requester_union_id="union-self", access_token="tok", targets=targets,
+        start=start, end=end, grant_is_current=lambda: True,
+    )
+    assert res_403.status == "permission_denied"
+    assert res_403.required_scope == REQUIRED_FREEBUSY_SCOPE
+    assert REQUIRED_FREEBUSY_SCOPE in res_403.summary_line()
+    assert "未能查询参会人忙闲" in res_403.summary_line()
+
+    # 4. Revoked grant -> zero HTTP calls
+    post_mock = Mock()
+    monkeypatch.setattr(requests, "post", post_mock)
+    res_rev = query_freebusy(
+        requester_union_id="union-self", access_token="tok", targets=targets,
+        start=start, end=end, grant_is_current=lambda: False,
+    )
+    assert res_rev.status == "permission_denied"
+    assert post_mock.call_count == 0
+
+
+def test_resolve_staff_union_ids_maps_and_fails_closed(monkeypatch):
+    monkeypatch.setattr(requests, "post", Mock(side_effect=[
+        Mock(status_code=200, json=lambda: {"accessToken": "app-tok"}),
+        Mock(status_code=200, json=lambda: {"errcode": 0, "result": {"unionid": "u-1"}}),
+        Mock(status_code=200, json=lambda: {"errcode": 0, "result": {"unionid": "u-2"}}),
+    ]))
+    assert resolve_staff_union_ids("cid", "csec", ["s-1", "s-2", "s-1"]) == {"s-1": "u-1", "s-2": "u-2"}
+
+    # Non-zero errcode fails closed
+    monkeypatch.setattr(requests, "post", Mock(side_effect=[
+        Mock(status_code=200, json=lambda: {"accessToken": "app-tok"}),
+        Mock(status_code=200, json=lambda: {"errcode": 60121, "errmsg": "not found"}),
+    ]))
+    assert resolve_staff_union_ids("cid", "csec", ["s-bad"]) is None
+
+
+def test_calendar_write_plan_and_request_body_with_attendees():
+    source = _source()
+    start = datetime(2026, 12, 8, 15, 0, tzinfo=SHANGHAI)
+    end = datetime(2026, 12, 8, 16, 0, tzinfo=SHANGHAI)
+    attendees = [
+        {"union_id": "u-2", "name": "王芳", "hint": "产品部"},
+        {"union_id": "u-1", "name": "李明", "hint": "研发一部"},
+    ]
+    plan = calendar_write_plan(
+        source, summary="项目评审会", start=start, end=end,
+        time_zone="Asia/Shanghai", attendees=attendees,
+    )
+    # Canonicalized sorted by union_id
+    assert [a["union_id"] for a in plan.arguments["attendees"]] == ["u-1", "u-2"]
+    body = _request_body(source, plan)
+    assert body["attendees"] == [{"id": "u-1"}, {"id": "u-2"}]
+
+    # Without attendees: key omitted completely
+    solo_plan = calendar_write_plan(
+        source, summary="个人事项", start=start, end=end, time_zone="Asia/Shanghai",
+    )
+    assert "attendees" not in solo_plan.arguments
+    assert "attendees" not in _request_body(source, solo_plan)
+
+    # calendar_request JSON round-trip accepts attendees + freebusy_note on create, rejects on update
+    req_json = serialize_calendar_request({
+        "summary": "项目评审会",
+        "is_all_day": False,
+        "start": "2026-12-08T15:00:00+08:00",
+        "end": "2026-12-08T16:00:00+08:00",
+        "time_zone": "Asia/Shanghai",
+        "attendees": attendees,
+        "freebusy_note": "未能查询参会人忙闲（缺少 Calendar.EventSchedule.Read 权限）",
+    })
+    parsed = parse_calendar_request(req_json)
+    assert [a["union_id"] for a in parsed["attendees"]] == ["u-1", "u-2"]
+    assert "Calendar.EventSchedule.Read" in parsed["freebusy_note"]
+
+    with pytest.raises(ValueError):
+        serialize_calendar_request({
+            "action": "update", "event_id": "ev-1", "summary": "改标题", "is_all_day": False,
+            "start": "2026-12-08T15:00:00+08:00", "end": "2026-12-08T16:00:00+08:00",
+            "time_zone": "Asia/Shanghai", "attendees": attendees,
+        })
+
+
+def test_planner_meeting_invite_schema_gating(monkeypatch):
+    captured = {}
+
+    def fake_post(url, *, headers, allow_redirects, timeout, json):
+        captured["body"] = json
+        return Mock(status_code=200, json=lambda: {
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {
+                            "name": CALENDAR_PROPOSE_FUNCTION,
+                            "arguments": (
+                                '{"summary": "项目评审会", "is_all_day": false, '
+                                '"start_at": "2026-12-08T15:00:00+08:00", '
+                                '"end_at": "2026-12-08T16:00:00+08:00", '
+                                '"attendee_names": ["李明", "王芳", "李明"]}'
+                            ),
+                        },
+                    }],
+                },
+            }],
+        })
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+
+    proposal = planner.plan_tool(
+        "明天下午3点约李明和王芳开项目评审会",
+        calendar_write_enabled=True, contact_search_enabled=True, meeting_invite_enabled=True,
+    )
+    assert proposal is not None
+    assert proposal.tool_id == CALENDAR_PROPOSE_TOOL
+    assert proposal.calendar_attendee_names == ("李明", "王芳")
+    propose_schema = next(
+        t["function"]["parameters"] for t in captured["body"]["tools"]
+        if t["function"]["name"] == CALENDAR_PROPOSE_FUNCTION
+    )
+    assert "attendee_names" in propose_schema["properties"]
+
+    # When meeting_invite_enabled=False, schema does NOT advertise attendee_names
+    planner.plan_tool(
+        "明天下午3点建周会",
+        calendar_write_enabled=True, meeting_invite_enabled=False,
+    )
+    solo_schema = next(
+        t["function"]["parameters"] for t in captured["body"]["tools"]
+        if t["function"]["name"] == CALENDAR_PROPOSE_FUNCTION
+    )
+    assert "attendee_names" not in solo_schema["properties"]
