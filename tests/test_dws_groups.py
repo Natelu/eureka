@@ -13,6 +13,7 @@ from eureka.integrations.dingtalk.dws_groups import (
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings, SERVER_IM
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tools.group_tools import GROUP_SEARCH, is_group_lookup_request
+from eureka.tools.profile_tools import CONTACT_SEARCH
 from eureka.workplace.entities import resolve_entities
 from eureka.workplace.query import parse_query
 
@@ -126,9 +127,33 @@ def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monke
     ("请搜索群聊：部门工作组", True),
     ("帮我找李群", False),
     ("帮我找欧阳群", False),
+    ("帮我找同事：李群", False),
+    ("找联系人 李群", False),
+    ("找群：李群", True),
     ("帮我找测试团队的同事", False),
     ("帮我找示例测试团队的消息", False),
     ("查一下我的日程", False),
 ])
 def test_direct_group_intent_preserves_other_lookup_types(text, expected):
     assert is_group_lookup_request(text) is expected
+
+
+def test_explicit_person_lookup_only_allows_contact_tool_even_if_name_ends_in_group(monkeypatch):
+    def respond(*_, json=None, **kwargs):
+        assert [tool["function"]["name"] for tool in json["tools"]] == [CONTACT_SEARCH.name]
+        return Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [{"type": "function", "function": {
+                "name": CONTACT_SEARCH.name, "arguments": '{"name":"李群"}',
+            }}],
+        }}]})
+
+    post = Mock(side_effect=respond)
+    monkeypatch.setattr(requests, "post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    question = "帮我找同事：李群"
+    assert planner.plan_tool(question, group_search_enabled=True) is None
+    post.assert_not_called()
+
+    proposal = planner.plan_tool(question, group_search_enabled=True, contact_search_enabled=True,
+                                 calendar_enabled=True)
+    assert (proposal.tool_id, proposal.contact_query) == (CONTACT_SEARCH.tool_id, "李群")

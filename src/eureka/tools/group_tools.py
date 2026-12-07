@@ -1,5 +1,6 @@
 """Model-facing tool for the standalone C06 group discovery request."""
 import re
+from typing import Literal
 
 from eureka.integrations.dingtalk.dws_groups import MAX_GROUP_NAME
 from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL
@@ -7,21 +8,31 @@ from eureka.tools.proposals import ModelTool, ToolProposal
 
 
 _LOOKUP = re.compile(r"(?:请\s*)?(?:帮我\s*)?(?:查找|搜索|找(?:一下|下)?|搜(?:一下|下)?)\s*(.+)")
+_PERSON_LABEL = re.compile(r"(?:同事|联系人|人名|员工|人员|人)[\s：:]+")
+_GROUP_LABEL = re.compile(r"群(?:聊|组)?[\s：:]+")
+
+
+def direct_lookup_kind(question: str) -> Literal["person", "group"] | None:
+    """Resolve explicit lookup types before applying group-name hints."""
+    match = _LOOKUP.fullmatch(question.strip().rstrip("。？?！!").strip())
+    if match is None:
+        return None
+    target = match[1].strip()
+    if _PERSON_LABEL.match(target):
+        return "person"
+    if _GROUP_LABEL.match(target):
+        return "group"
+
+    target = target.strip("「」『』“”\"《》")
+    if target.endswith(("的消息", "聊天记录", "历史记录", "负责人", "的同事", "的成员", "群主", "群成员")):
+        return None
+    if target.endswith(("群聊", "群组", "团队")) or (len(target) >= 4 and target.endswith("群")):
+        return "group"
+    return None
 
 
 def is_group_lookup_request(question: str) -> bool:
-    """Recognize direct group lookups without treating short personal names ending in 群 as groups."""
-    match = _LOOKUP.fullmatch(question.strip().rstrip("。？?！!").strip())
-    if match is None:
-        return False
-    target = match[1].strip().strip("「」『』“”\"《》")
-    if target.endswith(("的消息", "聊天记录", "历史记录", "负责人", "的同事", "的成员", "群主", "群成员")):
-        return False
-    return (
-        re.match(r"群(?:聊)?[\s：:]", target) is not None
-        or target.endswith(("群聊", "群组", "团队"))
-        or (len(target) >= 4 and target.endswith("群"))
-    )
+    return direct_lookup_kind(question) == "group"
 
 
 def _parse_group_search_args(arguments) -> ToolProposal:
