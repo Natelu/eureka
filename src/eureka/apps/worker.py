@@ -21,6 +21,9 @@ from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 from eureka.integrations.dingtalk.oauth import send_invitation
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings, send_todo_mcp_invitation
+from eureka.tasks.ai_card_stream import (
+    DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID,
+)
 from eureka.tasks.batch_selection import discard_expired_batch_selections
 from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
@@ -39,7 +42,9 @@ def main():
     oauth = OAuthSettings.from_env()
     card_callback = CardCallbackSettings.from_env()
     form_card_enabled = os.getenv("EUREKA_FORM_CARD_ENABLED") == "1"
-    progress_card_enabled = os.getenv("EUREKA_PROGRESS_CARD_ENABLED", "1") != "0"
+    ai_card_enabled = os.getenv("EUREKA_AI_CARD_ENABLED") == "1"
+    ai_card_template_id = os.getenv("EUREKA_AI_CARD_TEMPLATE_ID") or DEFAULT_AI_CARD_TEMPLATE_ID
+    ai_card_content_key = os.getenv("EUREKA_AI_CARD_CONTENT_KEY") or DEFAULT_AI_CARD_CONTENT_KEY
     calendar_pilot = WritePilot.from_env("CALENDAR")
     todo_pilot = WritePilot.from_env("TODO")
     todo_mcp = TodoMcpSettings.from_env()
@@ -106,12 +111,14 @@ def main():
                         oauth=oauth, calendar_actor=calendar_read_actor,
                         calendar_pilot=calendar_pilot, todo_pilot=todo_pilot, todo_mcp=todo_mcp,
                         dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
-                        progress_sender=sender if progress_card_enabled else None,
+                        ai_card_sender=sender if ai_card_enabled else None,
+                        ai_card_template_id=ai_card_template_id,
+                        ai_card_content_key=ai_card_content_key,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(
                         conn, oauth, calendar_pilot, dws_mcp=dws_mcp,
-                        sender=sender if (progress_card_enabled and form_card_enabled) else None,
+                        sender=sender if form_card_enabled else None,
                     )
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)
                     document_task = document_pilot and process_document_search(conn, oauth, document_pilot)

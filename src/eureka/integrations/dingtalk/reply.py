@@ -1,5 +1,6 @@
 """Send the fixed public help reply using the bound robot's application grant."""
 import json
+from uuid import uuid4
 
 import requests
 
@@ -310,56 +311,79 @@ class RobotReplies:
             pass  # The platform may already have applied the update.
         return "UNKNOWN"
 
-    def send_progress_card(self, employee, *, card_biz_id, card_data):
-        """Send a button-free StandardCard progress indicator to a single private-chat user."""
-        if not employee or not card_biz_id or not isinstance(card_data, dict):
-            raise ValueError("invalid progress card parameters")
-        token = self._token()
-        if token is None:
-            return "FAILED", None
-        body = {
-            "cardTemplateId": "StandardCard",
-            "robotCode": self.robot_code,
-            "singleChatReceiver": json.dumps({"userId": employee}, ensure_ascii=False),
-            "cardBizId": card_biz_id,
-            "cardData": json.dumps(card_data, ensure_ascii=False),
-            "sendOptions": {"atAll": False},
-        }
-        try:
-            response = requests.post(
-                ORIGIN + "/v1.0/im/v1.0/robot/interactiveCards/send",
-                json=body, headers={"x-acs-dingtalk-access-token": token},
-                allow_redirects=False, timeout=(2, 4),
-            )
-            if response.status_code in (400, 401, 403):
-                return "FAILED", None
-            if response.status_code != 200:
-                return "UNKNOWN", None
-            data = response.json()
-            if not isinstance(data, dict):
-                return "UNKNOWN", None
-            receipt = data.get("processQueryKey")
-            if isinstance(receipt, str) and receipt.strip():
-                return "ACCEPTED", receipt
-            return "ACCEPTED", None
-        except (requests.RequestException, ValueError):
-            pass
-        return "UNKNOWN", None
-
-    def update_progress_card(self, *, card_biz_id, card_data) -> str:
-        """Update an existing StandardCard progress indicator in place with short timeout."""
-        if not card_biz_id or not isinstance(card_data, dict):
-            raise ValueError("invalid progress card update parameters")
+    def start_ai_card(self, employee, *, out_track_id, template_id, content_key, initial_content) -> str:
+        """Create and deliver a DingTalk official AI streaming card in PROCESSING state."""
+        if not all(isinstance(v, str) and v.strip() for v in (employee, out_track_id, template_id, content_key)):
+            raise ValueError("invalid AI card parameters")
         token = self._token()
         if token is None:
             return "FAILED"
         body = {
-            "cardBizId": card_biz_id,
-            "cardData": json.dumps(card_data, ensure_ascii=False),
+            "cardTemplateId": template_id,
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": {
+                    "config": json.dumps({"autoLayout": True}),
+                    "flowStatus": "1",
+                    content_key: str(initial_content),
+                },
+            },
+            "callbackType": "STREAM",
+            "imRobotOpenSpaceModel": {"supportForward": False},
+            "openSpaceId": f"dtv1.card//IM_ROBOT.{employee}",
+            "userIdType": 1,
+            "imRobotOpenDeliverModel": {
+                "spaceType": "IM_ROBOT",
+                "robotCode": self.robot_code,
+                "extension": {"dynamicSummary": "true"},
+            },
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/card/instances/createAndDeliver",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(2, 4),
+            )
+            if response.status_code in (400, 401, 403):
+                return "FAILED"
+            if response.status_code != 200:
+                return "UNKNOWN"
+            data = response.json()
+            if not isinstance(data, dict):
+                return "UNKNOWN"
+            result = data.get("result")
+            if isinstance(result, dict):
+                deliver_results = result.get("deliverResults")
+                if isinstance(deliver_results, list) and any(
+                    isinstance(entry, dict) and entry.get("success") is False
+                    for entry in deliver_results
+                ):
+                    return "FAILED"
+            return "ACCEPTED"
+        except (requests.RequestException, ValueError):
+            pass
+        return "UNKNOWN"
+
+    def stream_ai_card(self, *, out_track_id, content_key, content,
+                       is_finalize: bool = False, is_error: bool = False) -> str:
+        """Push a full Markdown streaming frame to an official DingTalk AI card."""
+        if not all(isinstance(v, str) and v.strip() for v in (out_track_id, content_key)):
+            raise ValueError("invalid AI card streaming parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED"
+        body = {
+            "outTrackId": out_track_id,
+            "guid": str(uuid4()),
+            "key": content_key,
+            "content": str(content),
+            "isFull": True,
+            "isFinalize": bool(is_finalize),
+            "isError": bool(is_error),
         }
         try:
             response = requests.put(
-                ORIGIN + "/v1.0/im/robots/interactiveCards",
+                ORIGIN + "/v1.0/card/streaming",
                 json=body, headers={"x-acs-dingtalk-access-token": token},
                 allow_redirects=False, timeout=(2, 4),
             )
@@ -370,6 +394,24 @@ class RobotReplies:
         except requests.RequestException:
             pass
         return "UNKNOWN"
+
+    def finish_ai_card(self, *, out_track_id, content_key, content, failed: bool = False) -> str:
+        """Finalize an official DingTalk AI streaming card and transition flowStatus to FINISHED/FAILED."""
+        stream_status = self.stream_ai_card(
+            out_track_id=out_track_id,
+            content_key=content_key,
+            content=content,
+            is_finalize=True,
+            is_error=failed,
+        )
+        update_status = self.update_form_card(
+            out_track_id=out_track_id,
+            card_param_map={
+                "flowStatus": "5" if failed else "3",
+                content_key: str(content),
+            },
+        )
+        return "ACCEPTED" if "ACCEPTED" in (stream_status, update_status) else stream_status
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

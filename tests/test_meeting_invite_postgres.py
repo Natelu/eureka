@@ -245,16 +245,11 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
 
     sent_cards = []
     updated_cards = []
-    progress_sent = []
-    progress_updated = []
+    ai_card_events = []
     sender = SimpleNamespace(
-        send_progress_card=lambda emp, *, card_biz_id, card_data: (
-            progress_sent.append({"emp": emp, "card_biz_id": card_biz_id, "card_data": card_data})
-            or ("ACCEPTED", "rcpt-prog-1")
-        ),
-        update_progress_card=lambda *, card_biz_id, card_data: (
-            progress_updated.append({"card_biz_id": card_biz_id, "card_data": card_data}) or "ACCEPTED"
-        ),
+        start_ai_card=lambda emp, **kw: ai_card_events.append(("start", emp, kw)) or "ACCEPTED",
+        stream_ai_card=lambda **kw: ai_card_events.append(("stream", kw)) or "ACCEPTED",
+        finish_ai_card=lambda **kw: ai_card_events.append(("finish", kw)) or "ACCEPTED",
         send_confirmation_card=lambda emp, *, card_biz_id, card_data, callback_url: (
             sent_cards.append({"emp": emp, "card_biz_id": card_biz_id, "card_data": card_data, "callback_url": callback_url})
             or ("ACCEPTED", "rcpt-card-1")
@@ -266,25 +261,25 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
         send_calendar_verified=lambda emp: ("ACCEPTED", "v"),
     )
 
-    # 1. Receive natural language meeting request -> emits live percentage progress -> hands off calendar_write
+    # 1. Receive natural language meeting request -> streams official AI card live steps -> hands off calendar_write
     task_id = receive(conn, InboundEvent("T", "I", "m-1", "A", "dm-A", "private", "model_query"),
                       question="明天下午3点约李明和王芳开项目评审会", cipher=q_cipher)
     assert process_model_query(
         conn, "T", "I", oauth_cipher, planner, q_cipher,
         oauth=oauth, calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
-        progress_sender=sender,
+        ai_card_sender=sender,
     ) == task_id
-    assert len(progress_sent) == 1
-    assert progress_sent[0]["card_biz_id"] == f"prog-{task_id}"
-    assert "15%" in progress_sent[0]["card_data"]["header"]["title"]["text"]
-    prog_headers = [u["card_data"]["header"]["title"]["text"] for u in progress_updated]
-    assert prog_headers == [
-        "⏳ 正在处理 · 30%",
-        "⏳ 正在处理 · 55%",
-        "⏳ 正在处理 · 75%",
-        "⏳ 正在处理 · 92%",
-        "✅ 处理完成 · 100%",
-    ]
+    assert ai_card_events[0][0] == "start"
+    assert ai_card_events[0][2]["out_track_id"] == f"ai-{task_id}"
+    assert "理解需求" in ai_card_events[0][2]["initial_content"]
+    stream_contents = [ev[1]["content"] for ev in ai_card_events if ev[0] == "stream"]
+    assert any("通讯录查找参会人（1/2）：李明" in c for c in stream_contents)
+    assert any("通讯录查找参会人（2/2）：王芳" in c for c in stream_contents)
+    assert any("核验参会人身份（2 人）" in c for c in stream_contents)
+    assert any("查询参会人忙闲（本人、李明、王芳）" in c for c in stream_contents)
+    assert ai_card_events[-1][0] == "finish"
+    assert ai_card_events[-1][1]["failed"] is False
+    assert "所有参会人均空闲" in ai_card_events[-1][1]["content"]
 
     # 2. Calendar pilot prepares confirmation card with attendees + honest 403 freebusy warning
     assert run_calendar_pilot(conn, oauth, pilot) is not None
@@ -460,10 +455,10 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         oauth=oauth, card_callback=card_cb, form_card_enabled=True,
     ):
         pass
-    assert len(updated_form_cards) == 4  # 55% -> 75% -> 92% progress updates + final 已完成 update
-    assert "55%" in updated_form_cards[0]["params"]["question_desc"]
-    assert "75%" in updated_form_cards[1]["params"]["question_desc"]
-    assert "92%" in updated_form_cards[2]["params"]["question_desc"]
+    assert len(updated_form_cards) == 4  # 3 real step updates + final 已完成 update
+    assert "核验参会人身份（1 人）" in updated_form_cards[0]["params"]["question_desc"]
+    assert "查询参会人忙闲（本人、李明）" in updated_form_cards[1]["params"]["question_desc"]
+    assert "生成会议确认卡片" in updated_form_cards[2]["params"]["question_desc"]
     assert updated_form_cards[3]["params"]["form_btn_text"] == "已完成"
     assert len(sent_confirm_cards) == 1
     confirm_md = json.dumps(sent_confirm_cards[0]["card_data"], ensure_ascii=False)

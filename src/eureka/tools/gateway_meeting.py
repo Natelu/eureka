@@ -38,18 +38,30 @@ def _format_request_summary(req: dict) -> str:
     return f"{s_loc.strftime('%m-%d %H:%M')} 至 {e_loc.strftime('%m-%d %H:%M')} {req['summary']}"
 
 
-def _notify(on_progress, percent: int, step_label: str, completed_label: str | None = None) -> None:
-    if on_progress is None:
+def _emit_step(on_step, label: str, previous_outcome: str | None = None) -> None:
+    if on_step is None:
         return
     try:
-        on_progress(percent, step_label, completed_label)
+        on_step(label, previous_outcome)
     except Exception:
         pass
 
 
+def _freebusy_step_outcome(fb_result: FreebusyResult) -> str:
+    if fb_result.status != "ok" or not fb_result.attendees:
+        return "未能核验忙闲"
+    busy = sum(1 for item in fb_result.attendees if item.status == "busy")
+    unknown = sum(1 for item in fb_result.attendees if item.status == "unknown")
+    if busy:
+        return f"发现 {busy} 人时段冲突"
+    if unknown:
+        return f"{unknown} 人未查到忙闲"
+    return "所有参会人均空闲"
+
+
 def build_confirmed_meeting_request(
     conn, oauth, principal: Principal, base_request_json: str, resolved_staff: list[dict],
-    *, dws_mcp=None, on_progress=None,
+    *, dws_mcp=None, on_step=None, previous_outcome: str | None = None,
 ) -> tuple[str, str]:
     """Map resolved staff entries to unionIds, run C12 freebusy, and build canonical calendar_request JSON.
 
@@ -65,8 +77,8 @@ def build_confirmed_meeting_request(
     if source is None:
         return "notice", "未能绑定本人主日历或个人授权已失效，请检查授权后重试。"
 
-    _notify(on_progress, 55, "正在核验参会人钉钉身份…", "已定位参会人")
     staff_ids = [item["staff_id"] for item in resolved_staff if isinstance(item.get("staff_id"), str)]
+    _emit_step(on_step, f"核验参会人身份（{len(staff_ids)} 人）", previous_outcome)
     union_map_fn = gateway_dep("resolve_staff_union_ids", resolve_staff_union_ids)
     union_map = union_map_fn(oauth.client_id, oauth.client_secret, staff_ids)
     if union_map is None:
@@ -92,7 +104,9 @@ def build_confirmed_meeting_request(
     if not attendees:
         return "notice", "未能匹配到除本人以外的其他参会人，如需创建本人单人日程请直接说明，无需指定参会人。"
 
-    _notify(on_progress, 75, "正在查询参会人忙闲状态…", "已核验参会人身份")
+    shown_names = ["本人", *(a["name"] for a in attendees[:3])]
+    suffix = f" 等 {len(attendees) + 1} 人" if len(attendees) > 3 else ""
+    _emit_step(on_step, f"查询参会人忙闲（{'、'.join(shown_names)}{suffix}）", f"已核验 {len(attendees)} 人")
     start_dt, end_dt, tz_name = _meeting_window(req)
     if dws_mcp is not None and dws_mcp.allows(principal):
         fb_mcp_fn = gateway_dep("query_freebusy_dws_mcp", query_freebusy_dws_mcp)
@@ -109,7 +123,7 @@ def build_confirmed_meeting_request(
     else:
         fb_result = FreebusyResult("permission_denied")
     freebusy_note = fb_result.summary_line(time_zone=tz_name)
-    _notify(on_progress, 92, "正在生成会议确认卡片…", "已完成参会人忙闲核验")
+    _emit_step(on_step, "生成会议确认卡片", _freebusy_step_outcome(fb_result))
 
     payload: dict = {"summary": req["summary"], "is_all_day": bool(req.get("is_all_day", False))}
     if payload["is_all_day"]:
@@ -134,7 +148,7 @@ def build_confirmed_meeting_request(
 
 def resolve_meeting_proposal(
     conn, oauth, lease, base_request_json: str, attendee_names: tuple[str, ...],
-    *, pilot_actor: str, dws_mcp, form_card_enabled: bool = False, on_progress=None,
+    *, pilot_actor: str, dws_mcp, form_card_enabled: bool = False, on_step=None,
 ) -> tuple[str, object]:
     """Resolve meeting attendee names via C05, returning ('proposal'|'batch'|'notice', payload).
 
@@ -165,14 +179,17 @@ def resolve_meeting_proposal(
         with conn.transaction():
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
-    _notify(on_progress, 30, "正在本组织通讯录中查找参会人…", "已理解需求（创建会议日程）")
     fixed_attendees: list[dict] = []
     seen_fixed: set[str] = set()
     ambiguous_groups: list[tuple[str, tuple]] = []
     missing_names: list[str] = []
     partial_names: list[str] = []
+    total_names = len(attendee_names)
+    prev_outcome: str | None = f"识别为创建会议「{req['summary'][:20]}」"
 
-    for raw_name in attendee_names:
+    for idx, raw_name in enumerate(attendee_names, start=1):
+        prefix = f"通讯录查找参会人（{idx}/{total_names}）：{raw_name}" if total_names > 1 else f"通讯录查找参会人：{raw_name}"
+        _emit_step(on_step, prefix, prev_outcome)
         source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
         res = resolve_contact_search(source, principal, raw_name)
         if res.status == "denied":
@@ -181,20 +198,24 @@ def resolve_meeting_proposal(
             return "error", "暂时无法查询本组织通讯录来确认参会人，请稍后重试。"
         if res.status == "no_match":
             missing_names.append(raw_name)
+            prev_outcome = "未找到匹配同事"
             continue
         if res.status == "resolved" and len(res.candidates) == 1:
             cand = res.candidates[0]
             if cand.ref not in seen_fixed:
                 seen_fixed.add(cand.ref)
                 fixed_attendees.append({"staff_id": cand.ref, "name": cand.label, "hint": cand.hint})
+            prev_outcome = f"命中 1 人（{cand.hint}）" if cand.hint else "命中 1 人"
             continue
         # clarify or partial -> user must disambiguate explicitly
         if res.status == "partial":
             partial_names.append(raw_name)
         if res.candidates:
             ambiguous_groups.append((raw_name, res.candidates))
+            prev_outcome = f"命中 {len(res.candidates)} 位候选"
         else:
             missing_names.append(raw_name)
+            prev_outcome = "未找到匹配同事"
 
     if missing_names:
         joined = "、".join(missing_names)
@@ -254,5 +275,5 @@ def resolve_meeting_proposal(
     # All attendees uniquely resolved -> map to unionIds, check C12 freebusy, hand off to confirmation card.
     return build_confirmed_meeting_request(
         conn, oauth, principal, base_request_json, fixed_attendees,
-        dws_mcp=dws_mcp, on_progress=on_progress,
+        dws_mcp=dws_mcp, on_step=on_step, previous_outcome=prev_outcome,
     )

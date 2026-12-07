@@ -623,10 +623,11 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 本地验证：单元测试 `209 passed, 15 skipped`（含新增 DWS 日历 MCP 全天/待定/占位/撤权用例），临时 PostgreSQL 16 集成测试 [tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`，`helm lint deploy/helm/eureka` `0 failed`（无需新增数据库迁移）。
   - 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 19，提交 `4d7379f`，不可变镜像 digest `sha256:c92d4edbd90cacc2900c72f7e33a142fc03e852ea3b8fb4a922e59f348f0235c`，`2026-12-07`）：无新增迁移，Helm `--reuse-values` 升级至 Revision 19；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 200，Bot Stream 正常、Worker 无报错；在 Worker 内运行只读 `query_freebusy_dws_mcp()` 实测：`2026-12-08 15:20-15:50` 命中真实冲突返回 `status=ok`（`存在冲突：本人（15:00-15:30 忙碌）`），空闲时段返回 `status=ok`（`已查忙闲：所有参会人在该时段均空闲`）。回滚路径：`helm rollback alpha-eureka-v2 18 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
   - 清理残留（`2026-12-07`）：按负责人确认移除原 OpenAPI `querySchedule` / `Calendar.EventSchedule.Read` 兜底残留（`calendar_freebusy.py`、`gateway_meeting.py`、`gateway.py` 及对应单测），C12 统一收口为单一 DWS 日历 MCP `query_busy_status` 通道。
-- `2026-12-07` 通用百分比进度卡片（等待反馈体验增强）：
-  - 新增 [progress_card.py](../src/eureka/tasks/progress_card.py)（`render_progress_bar`、`build_progress_card`、`TaskProgressReporter`）与 [reply.py](../src/eureka/integrations/dingtalk/reply.py) 的 `send_progress_card` / `update_progress_card`（复用 `StandardCard` 零新增权限，无 `callbackUrl`，短超时尽力而为，仅输出非敏感阶段标签与百分比）。
-  - 接入 [profile_check.py](../src/eureka/tasks/profile_check.py)、[gateway_meeting.py](../src/eureka/tools/gateway_meeting.py)、[batch_selection.py](../src/eureka/tasks/batch_selection.py)、[gateway_calendar.py](../src/eureka/tools/gateway_calendar.py) 与 [worker.py](../src/eureka/apps/worker.py)（支持 `EUREKA_PROGRESS_CARD_ENABLED` 开关，默认开启）：多人约会实时推进 `15% → 30% → 55% → 75% → 92% → 100%`；重名 `FormCard` 提交后与批量日程执行期间也在原表单卡片内实时刷新百分比进度。
-  - 本地验证：全量单元测试 `212 passed, 15 skipped`（含新增 [tests/test_progress_card.py](../tests/test_progress_card.py) 4 项），临时 PostgreSQL 16 集成测试 [tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`（验证直接约会 `15%→30%→55%→75%→92%→100%` 进度卡原位更新与重名表单卡 `55%→75%→92%→已完成` 进度更新），`helm lint deploy/helm/eureka` `0 failed`（无新增数据库迁移）。
+- `2026-12-07` 官方钉钉 AI 流式进度卡片（实时工具执行轨迹，无假百分比）：
+  - 移除早期 `StandardCard` 假百分比废稿（删除 `progress_card.py`、`test_progress_card.py` 及 `StandardCard` 进度方法），统一采用钉钉官方 AI 流式卡片方案：[ai_card_stream.py](../src/eureka/tasks/ai_card_stream.py)（`AICardStreamReporter` + `render_activity_markdown`）与 [reply.py](../src/eureka/integrations/dingtalk/reply.py) 的 `start_ai_card` / `stream_ai_card` / `finish_ai_card`（`POST /v1.0/card/instances/createAndDeliver`、`PUT /v1.0/card/streaming`、`flowStatus` `1 -> 3/5`，默认模板 `382e4302-551d-4880-bf29-a30acfab2e71.schema`，`EUREKA_AI_CARD_ENABLED=1` 开关控制）。
+  - 接入 [profile_check.py](../src/eureka/tasks/profile_check.py)、[gateway_meeting.py](../src/eureka/tools/gateway_meeting.py)、[batch_selection.py](../src/eureka/tasks/batch_selection.py)、[gateway_calendar.py](../src/eureka/tools/gateway_calendar.py) 与 [worker.py](../src/eureka/apps/worker.py)：实时展示当前实际执行的工具步骤、查找对象、阶段结果与实测耗时（仅多参会人查找 `i/N` 与批量日程执行 `i/N` 展示真实计数）。
+  - `alpha-eureka-dev` 实测证据：开通 `Card.Streaming.Write` 后复测官方预置 AI 卡片模板 `382e4302-551d-4880-bf29-a30acfab2e71.schema`：`POST /v1.0/card/instances` 返回 `HTTP 200`，`PUT /v1.0/card/streaming` 以 `key="msgContent"` 返回 `HTTP 200`（`key="content"` 返回 500），`PUT /v1.0/card/instances`（`flowStatus="3"`）返回 `HTTP 200`。已将默认流式变量键设为 `msgContent`。
+  - 本地验证：全量单元测试通过（含新增 [tests/test_ai_card_stream.py](../tests/test_ai_card_stream.py) 3 项），临时 PostgreSQL 16 集成测试 [tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`（验证多人约会 AI 卡片流式事件轨迹与重名表单卡真实步骤刷新）。
 
 ### 2026-12-07 E-007/C06 钉钉单聊找群
 
@@ -635,4 +636,5 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 定向回归 55 项通过，含临时 PostgreSQL 迁移回环、真实 Planner 接线下的合成 DWS 请求、A/B 私聊隔离和待发结果撤权。Helm lint 与模板渲染通过，开关默认关闭且仅注入 Worker。可复现命令及用例见脱敏证据。
 - Windows 全量回归 376 项通过、17 项跳过。3 项健康探针使用 Windows 不支持的 `pass_fds`，另 1 项备份恢复夹具按无扩展名查找 `pg_dump` 失败。四项均在 C06 前的 Git 快照复现。
 - 试点在迁移到 `0035_group_read_reply` 后通过 `dwsMcp.groupSearchEnabled` 启用。关闭开关可停止该入口和待发群结果投递。真机单聊和真实 A/B 非成员、机器人未入群用例待验，C06 保持 `UNVERIFIED`。提交可用 `git log -1 -- src/eureka/tools/gateway_groups.py` 定位。
+
 

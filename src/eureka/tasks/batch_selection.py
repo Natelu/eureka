@@ -631,16 +631,16 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
                               "选择参会人失败：候选数据无效，请重新发起。", cipher, task_status="FAILED")
             return lease.task_id
 
-        def _meeting_progress(percent: int, label: str, _done=None):
+        def _meeting_step(label: str, _prev=None):
             if on_batch_progress is not None:
                 try:
-                    on_batch_progress(batch_id, percent, label)
+                    on_batch_progress(batch_id, f"● 正在{label}…", "处理中")
                 except Exception:
                     pass
 
         try:
             outcome_kind, payload = resolve_meeting_handoff(
-                conn, principal, base_request_json, combined, on_progress=_meeting_progress,
+                conn, principal, base_request_json, combined, on_step=_meeting_step,
             )
         except TypeError:
             outcome_kind, payload = resolve_meeting_handoff(conn, principal, base_request_json, combined)
@@ -671,8 +671,7 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
     for idx, item in enumerate(selected_items, start=1):
         if on_batch_progress is not None and total_items > 1:
             try:
-                pct = max(10, min(95, int(((idx - 1) / total_items) * 100)))
-                on_batch_progress(batch_id, pct, f"正在执行第 {idx}/{total_items} 项并回查结果…")
+                on_batch_progress(batch_id, f"● 正在执行第 {idx}/{total_items} 项：{item.label}…", f"执行中 {idx}/{total_items}")
             except Exception:
                 pass
         code, detail = _execute_single_calendar_item(source, item)
