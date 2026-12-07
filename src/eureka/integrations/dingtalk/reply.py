@@ -311,22 +311,28 @@ class RobotReplies:
             pass  # The platform may already have applied the update.
         return "UNKNOWN"
 
-    def start_ai_card(self, employee, *, out_track_id, template_id, content_key, initial_content) -> str:
-        """Create and deliver a DingTalk official AI streaming card in PROCESSING state."""
+    def start_ai_card(self, employee, *, out_track_id, template_id, content_key, initial_content,
+                      title: str = "Eureka") -> str:
+        """Create and deliver a DingTalk official AI streaming card in INPUTING state."""
         if not all(isinstance(v, str) and v.strip() for v in (employee, out_track_id, template_id, content_key)):
             raise ValueError("invalid AI card parameters")
         token = self._token()
         if token is None:
             return "FAILED"
+        order = ["msgTitle", content_key] if title else [content_key]
+        card_params = {
+            "config": json.dumps({"autoLayout": True}),
+            "flowStatus": "2",
+            content_key: str(initial_content),
+            "sys_full_json_obj": json.dumps({"order": order}, ensure_ascii=False),
+        }
+        if title:
+            card_params["msgTitle"] = title
         body = {
             "cardTemplateId": template_id,
             "outTrackId": out_track_id,
             "cardData": {
-                "cardParamMap": {
-                    "config": json.dumps({"autoLayout": True}),
-                    "flowStatus": "1",
-                    content_key: str(initial_content),
-                },
+                "cardParamMap": card_params,
             },
             "callbackType": "STREAM",
             "imRobotOpenSpaceModel": {"supportForward": False},
@@ -395,7 +401,8 @@ class RobotReplies:
             pass
         return "UNKNOWN"
 
-    def finish_ai_card(self, *, out_track_id, content_key, content, failed: bool = False) -> str:
+    def finish_ai_card(self, *, out_track_id, content_key, content, failed: bool = False,
+                       title: str = "Eureka") -> str:
         """Finalize an official DingTalk AI streaming card and transition flowStatus to FINISHED/FAILED."""
         stream_status = self.stream_ai_card(
             out_track_id=out_track_id,
@@ -404,12 +411,17 @@ class RobotReplies:
             is_finalize=True,
             is_error=failed,
         )
+        order = ["msgTitle", content_key] if title else [content_key]
+        card_params = {
+            "flowStatus": "5" if failed else "3",
+            content_key: str(content),
+            "sys_full_json_obj": json.dumps({"order": order}, ensure_ascii=False),
+        }
+        if title:
+            card_params["msgTitle"] = title
         update_status = self.update_form_card(
             out_track_id=out_track_id,
-            card_param_map={
-                "flowStatus": "5" if failed else "3",
-                content_key: str(content),
-            },
+            card_param_map=card_params,
         )
         return "ACCEPTED" if "ACCEPTED" in (stream_status, update_status) else stream_status
 

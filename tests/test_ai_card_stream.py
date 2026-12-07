@@ -119,8 +119,11 @@ def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
 
     assert calls[0][0] == "POST" and calls[0][1].endswith("/v1.0/card/instances/createAndDeliver")
     assert calls[0][2]["cardTemplateId"] == DEFAULT_AI_CARD_TEMPLATE_ID
-    assert calls[0][2]["cardData"]["cardParamMap"]["flowStatus"] == "1"
-    assert json.loads(calls[0][2]["cardData"]["cardParamMap"]["config"]) == {"autoLayout": True}
+    init_map = calls[0][2]["cardData"]["cardParamMap"]
+    assert init_map["flowStatus"] == "2"
+    assert init_map["msgTitle"] == "Eureka"
+    assert json.loads(init_map["sys_full_json_obj"]) == {"order": ["msgTitle", "msgContent"]}
+    assert json.loads(init_map["config"]) == {"autoLayout": True}
     assert calls[0][2]["openSpaceId"] == "dtv1.card//IM_ROBOT.emp-1"
 
     assert calls[1][0] == "PUT" and calls[1][1].endswith("/v1.0/card/streaming")
@@ -130,4 +133,7 @@ def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
     assert calls[2][0] == "PUT" and calls[2][1].endswith("/v1.0/card/streaming")
     assert calls[2][2]["isFinalize"] is True and calls[2][2]["isError"] is False
     assert calls[3][0] == "PUT" and calls[3][1].endswith("/v1.0/card/instances")
-    assert calls[3][2]["cardData"]["cardParamMap"]["flowStatus"] == "3"
+    finish_map = calls[3][2]["cardData"]["cardParamMap"]
+    assert finish_map["flowStatus"] == "3"
+    assert finish_map["msgTitle"] == "Eureka"
+    assert json.loads(finish_map["sys_full_json_obj"]) == {"order": ["msgTitle", "msgContent"]}
