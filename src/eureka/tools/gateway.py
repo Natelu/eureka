@@ -5,7 +5,7 @@ Domain implementations live in sibling modules (`gateway_delegated`, `gateway_ca
 """
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_freebusy import (
-    query_freebusy, query_freebusy_dws_mcp, resolve_staff_union_ids,
+    query_freebusy_dws_mcp, resolve_staff_union_ids,
 )
 from eureka.integrations.dingtalk.calendar_write import fetch_calendar_event_detail
 from eureka.integrations.dingtalk.oauth import resolve_employee_union_id
@@ -63,7 +63,6 @@ __all__ = [
     "fetch_calendar_event_detail",
     "invoke",
     "profile_subject",
-    "query_freebusy",
     "query_freebusy_dws_mcp",
     "read_calendar_pilot",
     "read_calendar_range",

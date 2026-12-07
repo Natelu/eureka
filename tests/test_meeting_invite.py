@@ -11,7 +11,7 @@ from eureka.agent.planner import CALENDAR_PROPOSE_FUNCTION, CALENDAR_PROPOSE_TOO
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.calendar_freebusy import (
-    REQUIRED_FREEBUSY_SCOPE, query_freebusy, query_freebusy_dws_mcp, resolve_staff_union_ids,
+    query_freebusy_dws_mcp, resolve_staff_union_ids,
 )
 from eureka.integrations.dingtalk.calendar_write import _request_body, calendar_write_plan
 from eureka.integrations.dingtalk.dws_mcp import (
@@ -27,78 +27,6 @@ def _source():
     return OwnCalendarSource(
         Principal("T", "I", "A"), "union-self", "primary", "tok-a", lambda: True,
     )
-
-
-def test_query_freebusy_handles_free_busy_unknown_and_403(monkeypatch):
-    start = datetime(2026, 12, 8, 15, 0, tzinfo=SHANGHAI)
-    end = datetime(2026, 12, 8, 16, 0, tzinfo=SHANGHAI)
-    targets = [("union-self", "本人"), ("u-1", "李明"), ("u-2", "王芳")]
-
-    # 1. All free
-    monkeypatch.setattr(requests, "post", Mock(return_value=Mock(
-        status_code=200,
-        json=lambda: {
-            "scheduleInformation": [
-                {"userId": "union-self", "scheduleItems": []},
-                {"userId": "u-1", "scheduleItems": [{"start": {"dateTime": "2026-12-08T10:00:00+08:00"}, "end": {"dateTime": "2026-12-08T11:00:00+08:00"}, "status": "BUSY"}]},
-                {"userId": "u-2", "scheduleItems": [{"start": {"dateTime": "2026-12-08T15:00:00+08:00"}, "end": {"dateTime": "2026-12-08T16:00:00+08:00"}, "status": "FREE"}]},
-            ],
-        },
-    )))
-    res_free = query_freebusy(
-        requester_union_id="union-self", access_token="tok", targets=targets,
-        start=start, end=end, grant_is_current=lambda: True,
-    )
-    assert res_free.status == "ok"
-    assert res_free.summary_line() == "已查忙闲：所有参会人在该时段均空闲"
-
-    # 2. Mixed busy + error/unknown + free
-    monkeypatch.setattr(requests, "post", Mock(return_value=Mock(
-        status_code=200,
-        json=lambda: {
-            "scheduleInformation": [
-                {"userId": "union-self", "scheduleItems": []},
-                {"userId": "u-1", "scheduleItems": [{"start": {"dateTime": "2026-12-08T15:00:00+08:00"}, "end": {"dateTime": "2026-12-08T15:30:00+08:00"}, "status": "BUSY"}]},
-                {"userId": "u-2", "error": "permission_denied"},
-            ],
-        },
-    )))
-    res_mix = query_freebusy(
-        requester_union_id="union-self", access_token="tok", targets=targets,
-        start=start, end=end, grant_is_current=lambda: True,
-    )
-    assert res_mix.status == "ok"
-    summary = res_mix.summary_line()
-    assert "存在冲突：李明（15:00-15:30 忙碌）" in summary
-    assert "未查到忙闲：王芳" in summary
-    assert "其余 1 人空闲" in summary
-
-    # 3. 403 missing Calendar.EventSchedule.Read -> honest permission_denied
-    monkeypatch.setattr(requests, "post", Mock(return_value=Mock(
-        status_code=403,
-        json=lambda: {
-            "code": "Forbidden.AccessDenied.AccessTokenPermissionDenied",
-            "accessdenieddetail": {"requiredScopes": [REQUIRED_FREEBUSY_SCOPE]},
-        },
-    )))
-    res_403 = query_freebusy(
-        requester_union_id="union-self", access_token="tok", targets=targets,
-        start=start, end=end, grant_is_current=lambda: True,
-    )
-    assert res_403.status == "permission_denied"
-    assert res_403.required_scope == REQUIRED_FREEBUSY_SCOPE
-    assert REQUIRED_FREEBUSY_SCOPE in res_403.summary_line()
-    assert "未能查询参会人忙闲" in res_403.summary_line()
-
-    # 4. Revoked grant -> zero HTTP calls
-    post_mock = Mock()
-    monkeypatch.setattr(requests, "post", post_mock)
-    res_rev = query_freebusy(
-        requester_union_id="union-self", access_token="tok", targets=targets,
-        start=start, end=end, grant_is_current=lambda: False,
-    )
-    assert res_rev.status == "permission_denied"
-    assert post_mock.call_count == 0
 
 
 def _mcp_json(payload, *, status=200):
@@ -121,20 +49,50 @@ def _mcp_rpc(req_id, inner):
     })
 
 
-def test_query_freebusy_dws_mcp_handles_all_day_tentative_stub_and_revocation(monkeypatch):
+def test_query_freebusy_dws_mcp_handles_free_busy_all_day_tentative_stub_and_revocation(monkeypatch):
     principal = Principal("T", "I", "A")
     settings = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}))
     start = datetime(2026, 12, 8, 15, 20, tzinfo=SHANGHAI)
     end = datetime(2026, 12, 8, 15, 50, tzinfo=SHANGHAI)
     targets = [("A", "本人"), ("s-1", "李明"), ("s-2", "王芳"), ("s-3", "赵敏")]
 
-    captured_args = {}
-
     def fake_get(url, **kwargs):
         assert url == DEFAULT_ADMISSION_URL
         return _mcp_json({"success": True, "result": {"cliAuthEnabled": True}})
 
-    def fake_post(url, *, json=None, **kwargs):
+    # 1. All free (non-overlapping BUSY + explicit FREE ignored)
+    def fake_post_free(url, *, json=None, **kwargs):
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_rpc(json["id"], {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        if url == DEFAULT_CALENDAR_MCP_URL:
+            return _mcp_rpc(json["id"], {
+                "success": True,
+                "result": [
+                    {"userId": "A", "roomId": None, "error": None, "scheduleItems": []},
+                    {"userId": "s-1", "roomId": None, "error": None, "scheduleItems": [
+                        {"start": {"dateTime": "2026-12-08T10:00:00+08:00"}, "end": {"dateTime": "2026-12-08T11:00:00+08:00"}, "status": "BUSY"},
+                    ]},
+                    {"userId": "s-2", "roomId": None, "error": None, "scheduleItems": [
+                        {"start": {"dateTime": "2026-12-08T15:20:00+08:00"}, "end": {"dateTime": "2026-12-08T15:50:00+08:00"}, "status": "FREE"},
+                    ]},
+                    {"userId": "s-3", "roomId": None, "error": None, "scheduleItems": []},
+                ],
+            })
+        raise AssertionError(f"unexpected POST {url}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post_free)
+    res_free = query_freebusy_dws_mcp(
+        principal=principal, settings=settings, access_token="tok-a",
+        targets=targets, start=start, end=end, grant_is_current=lambda: True,
+    )
+    assert res_free.status == "ok"
+    assert res_free.summary_line() == "已查忙闲：所有参会人在该时段均空闲"
+
+    # 2. Mixed all-day BUSY + timed TENTATIVE + invalid stub unknown + free
+    captured_args = {}
+
+    def fake_post_mixed(url, *, json=None, **kwargs):
         if url == DEFAULT_CONTACT_MCP_URL:
             return _mcp_rpc(json["id"], {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
         if url == DEFAULT_CALENDAR_MCP_URL:
@@ -171,9 +129,7 @@ def test_query_freebusy_dws_mcp_handles_all_day_tentative_stub_and_revocation(mo
             })
         raise AssertionError(f"unexpected POST {url}")
 
-    monkeypatch.setattr(requests, "get", fake_get)
-    monkeypatch.setattr(requests, "post", fake_post)
-
+    monkeypatch.setattr(requests, "post", fake_post_mixed)
     res = query_freebusy_dws_mcp(
         principal=principal, settings=settings, access_token="tok-a",
         targets=targets, start=start, end=end, grant_is_current=lambda: True,
@@ -190,7 +146,7 @@ def test_query_freebusy_dws_mcp_handles_all_day_tentative_stub_and_revocation(mo
     assert "未查到忙闲：王芳" in summary
     assert "其余 1 人空闲" in summary
 
-    # CLI admission denied -> honest permission_denied without blaming OpenAPI scope
+    # 3. CLI admission denied -> honest permission_denied, zero busy calls
     monkeypatch.setattr(requests, "get", Mock(return_value=_mcp_json({"success": True, "result": {"cliAuthEnabled": False}})))
     post_mock = Mock()
     monkeypatch.setattr(requests, "post", post_mock)
@@ -199,11 +155,10 @@ def test_query_freebusy_dws_mcp_handles_all_day_tentative_stub_and_revocation(mo
         targets=targets, start=start, end=end, grant_is_current=lambda: True,
     )
     assert denied.status == "permission_denied"
-    assert denied.required_scope is None
     assert "未开通忙闲查询权限" in denied.summary_line()
     assert post_mock.call_count == 0
 
-    # Revoked grant -> zero HTTP calls
+    # 4. Revoked grant -> zero HTTP calls
     get_mock = Mock()
     monkeypatch.setattr(requests, "get", get_mock)
     revoked = query_freebusy_dws_mcp(
@@ -262,11 +217,11 @@ def test_calendar_write_plan_and_request_body_with_attendees():
         "end": "2026-12-08T16:00:00+08:00",
         "time_zone": "Asia/Shanghai",
         "attendees": attendees,
-        "freebusy_note": "未能查询参会人忙闲（缺少 Calendar.EventSchedule.Read 权限）",
+        "freebusy_note": "已查忙闲：所有参会人在该时段均空闲",
     })
     parsed = parse_calendar_request(req_json)
     assert [a["union_id"] for a in parsed["attendees"]] == ["u-1", "u-2"]
-    assert "Calendar.EventSchedule.Read" in parsed["freebusy_note"]
+    assert parsed["freebusy_note"] == "已查忙闲：所有参会人在该时段均空闲"
 
     with pytest.raises(ValueError):
         serialize_calendar_request({

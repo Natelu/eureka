@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_freebusy import (
-    query_freebusy, query_freebusy_dws_mcp, resolve_staff_union_ids,
+    FreebusyResult, query_freebusy_dws_mcp, resolve_staff_union_ids,
 )
 from eureka.integrations.dingtalk.dws_contacts import DwsContactMcpSource, resolve_contact_search
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
@@ -96,17 +96,7 @@ def build_confirmed_meeting_request(
             time_zone=tz_name,
         )
     else:
-        fb_targets = [(source.calendar_user_id, "本人"), *((a["union_id"], a["name"]) for a in attendees)]
-        fb_fn = gateway_dep("query_freebusy", query_freebusy)
-        fb_result = fb_fn(
-            requester_union_id=source.calendar_user_id,
-            access_token=source.access_token,
-            targets=fb_targets,
-            start=start_dt,
-            end=end_dt,
-            grant_is_current=source.grant_is_current,
-            time_zone=tz_name,
-        )
+        fb_result = FreebusyResult("permission_denied")
     freebusy_note = fb_result.summary_line(time_zone=tz_name)
 
     payload: dict = {"summary": req["summary"], "is_all_day": bool(req.get("is_all_day", False))}

@@ -18,7 +18,6 @@ from eureka.apps.write_pilot import WritePilot
 from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
-from eureka.integrations.dingtalk.calendar_freebusy import REQUIRED_FREEBUSY_SCOPE
 from eureka.integrations.dingtalk.dws_mcp import (
     DEFAULT_ADMISSION_URL, DEFAULT_CALENDAR_MCP_URL, DEFAULT_CONTACT_MCP_URL, DwsMcpSettings,
 )

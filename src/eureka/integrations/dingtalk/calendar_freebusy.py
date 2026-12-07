@@ -1,7 +1,6 @@
-"""C12 DingTalk calendar freebusy query (DWS Calendar MCP + OpenAPI) and staffId-to-unionId mapping."""
+"""C12 DingTalk calendar freebusy query (DWS Calendar MCP) and staffId-to-unionId mapping."""
 from dataclasses import dataclass
 from datetime import date, datetime, time
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
@@ -13,7 +12,6 @@ from eureka.integrations.dingtalk.dws_mcp import (
 from eureka.integrations.dingtalk.reply import ORIGIN
 
 USER_GET_URL = "https://oapi.dingtalk.com/topapi/v2/user/get"
-REQUIRED_FREEBUSY_SCOPE = "Calendar.EventSchedule.Read"
 MCP_TOOL_QUERY_BUSY = "query_busy_status"
 MAX_FREEBUSY_USERS = 20
 
@@ -28,7 +26,7 @@ class BusyInterval:
 
 @dataclass(frozen=True)
 class AttendeeFreebusy:
-    union_id: str
+    staff_id: str
     name: str
     status: str  # "free", "busy", "unknown"
     busy_intervals: tuple[BusyInterval, ...] = ()
@@ -63,13 +61,11 @@ def _format_busy_slots(slots: tuple[BusyInterval, ...], zone: ZoneInfo) -> str:
 class FreebusyResult:
     status: str  # "ok", "permission_denied", "unavailable"
     attendees: tuple[AttendeeFreebusy, ...] = ()
-    required_scope: str | None = None
 
     def summary_line(self, *, time_zone: str = "Asia/Shanghai") -> str:
         """Render a concise, honest Chinese freebusy summary for the confirmation card."""
         if self.status == "permission_denied":
-            scope_hint = f"（缺少 {self.required_scope} 权限）" if self.required_scope else "（未开通忙闲查询权限）"
-            return f"未能查询参会人忙闲{scope_hint}，请注意自行确认参会人时间"
+            return "未能查询参会人忙闲（未开通忙闲查询权限），请注意自行确认参会人时间"
         if self.status != "ok" or not self.attendees:
             return "忙闲查询服务暂不可用，未能核验参会人忙闲，请注意自行确认"
 
@@ -257,8 +253,8 @@ def query_freebusy_dws_mcp(
 ) -> FreebusyResult:
     """Query DingTalk calendar freebusy via DWS Calendar MCP `query_busy_status`.
 
-    Expects targets=[(staff_id, display_name), ...] and reuses the E-004 delegated token
-    without requiring the OpenAPI Calendar.EventSchedule.Read app scope.
+    Expects targets=[(staff_id, display_name), ...] and reuses the E-004 delegated token.
+    Never fabricates free status when permission is missing, upstream fails, or an entry has an error.
     """
     if (not settings.allows(principal) or not isinstance(access_token, str) or not access_token.strip()
             or not targets or len(targets) > MAX_FREEBUSY_USERS
@@ -301,67 +297,3 @@ def query_freebusy_dws_mcp(
     if not isinstance(raw_rows, list):
         return FreebusyResult("unavailable")
     return _parse_schedule_rows(raw_rows, targets, start, end, time_zone=time_zone)
-
-
-def query_freebusy(
-    *,
-    requester_union_id: str,
-    access_token: str,
-    targets: list[tuple[str, str]],
-    start: datetime,
-    end: datetime,
-    grant_is_current,
-    time_zone: str = "Asia/Shanghai",
-) -> FreebusyResult:
-    """Query DingTalk calendar freebusy via OpenAPI querySchedule for targets=[(union_id, display_name), ...].
-
-    Never fabricates free status when permission is missing, upstream fails, or an entry has an error.
-    """
-    if (not requester_union_id or not access_token or not targets
-            or len(targets) > MAX_FREEBUSY_USERS
-            or start.utcoffset() is None or end.utcoffset() is None or start >= end):
-        return FreebusyResult("unavailable")
-    if grant_is_current() is not True:
-        return FreebusyResult("permission_denied")
-
-    path = f"/v1.0/calendar/users/{quote(requester_union_id, safe='')}/querySchedule"
-    user_ids = [uid for uid, _ in targets]
-    try:
-        resp = requests.post(
-            ORIGIN + path,
-            headers={"x-acs-dingtalk-access-token": access_token, "Content-Type": "application/json"},
-            json={
-                "userIds": user_ids,
-                "startTime": start.isoformat(),
-                "endTime": end.isoformat(),
-            },
-            timeout=(3, 10), allow_redirects=False,
-        )
-    except requests.RequestException:
-        return FreebusyResult("unavailable")
-
-    if grant_is_current() is not True:
-        return FreebusyResult("permission_denied")
-
-    try:
-        body = resp.json()
-    except ValueError:
-        body = None
-
-    if resp.status_code in (401, 403):
-        required_scope = REQUIRED_FREEBUSY_SCOPE
-        if isinstance(body, dict):
-            detail = body.get("accessdenieddetail")
-            if isinstance(detail, dict) and isinstance(detail.get("requiredScopes"), list) and detail["requiredScopes"]:
-                first = detail["requiredScopes"][0]
-                if isinstance(first, str) and first.strip():
-                    required_scope = first.strip()
-        return FreebusyResult("permission_denied", required_scope=required_scope)
-
-    if resp.status_code != 200 or not isinstance(body, dict):
-        return FreebusyResult("unavailable")
-
-    raw_info = body.get("scheduleInformation")
-    if not isinstance(raw_info, list):
-        return FreebusyResult("unavailable")
-    return _parse_schedule_rows(raw_info, targets, start, end, time_zone=time_zone)
