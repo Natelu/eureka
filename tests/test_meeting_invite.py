@@ -1,4 +1,5 @@
 """Unit tests for C12 freebusy query, unionId mapping, and C13 multi-attendee meeting plans."""
+import json
 from datetime import datetime, timezone
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
@@ -10,9 +11,13 @@ from eureka.agent.planner import CALENDAR_PROPOSE_FUNCTION, CALENDAR_PROPOSE_TOO
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.calendar_freebusy import (
-    REQUIRED_FREEBUSY_SCOPE, query_freebusy, resolve_staff_union_ids,
+    REQUIRED_FREEBUSY_SCOPE, query_freebusy, query_freebusy_dws_mcp, resolve_staff_union_ids,
 )
 from eureka.integrations.dingtalk.calendar_write import _request_body, calendar_write_plan
+from eureka.integrations.dingtalk.dws_mcp import (
+    DEFAULT_ADMISSION_URL, DEFAULT_CALENDAR_MCP_URL, DEFAULT_CONTACT_MCP_URL, DwsMcpSettings,
+)
+from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -94,6 +99,119 @@ def test_query_freebusy_handles_free_busy_unknown_and_403(monkeypatch):
     )
     assert res_rev.status == "permission_denied"
     assert post_mock.call_count == 0
+
+
+def _mcp_json(payload, *, status=200):
+    text = json.dumps(payload, ensure_ascii=False)
+    return Mock(
+        status_code=status,
+        headers={"content-type": "application/json"},
+        text=text,
+        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        json=Mock(return_value=payload),
+        close=Mock(),
+    )
+
+
+def _mcp_rpc(req_id, inner):
+    return _mcp_json({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {"isError": False, "content": [{"type": "text", "text": json.dumps(inner, ensure_ascii=False)}]},
+    })
+
+
+def test_query_freebusy_dws_mcp_handles_all_day_tentative_stub_and_revocation(monkeypatch):
+    principal = Principal("T", "I", "A")
+    settings = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}))
+    start = datetime(2026, 12, 8, 15, 20, tzinfo=SHANGHAI)
+    end = datetime(2026, 12, 8, 15, 50, tzinfo=SHANGHAI)
+    targets = [("A", "本人"), ("s-1", "李明"), ("s-2", "王芳"), ("s-3", "赵敏")]
+
+    captured_args = {}
+
+    def fake_get(url, **kwargs):
+        assert url == DEFAULT_ADMISSION_URL
+        return _mcp_json({"success": True, "result": {"cliAuthEnabled": True}})
+
+    def fake_post(url, *, json=None, **kwargs):
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_rpc(json["id"], {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        if url == DEFAULT_CALENDAR_MCP_URL:
+            assert json["params"]["name"] == "query_busy_status"
+            captured_args.update(json["params"]["arguments"])
+            return _mcp_rpc(json["id"], {
+                "success": True,
+                "result": [
+                    {
+                        "userId": "A", "roomId": None, "error": None,
+                        "scheduleItems": [
+                            {"start": {"date": "2026-12-08", "dateTime": None}, "end": {"date": "2026-12-09", "dateTime": None}, "status": "BUSY"},
+                            {"start": {"date": "2026-12-07", "dateTime": None}, "end": {"date": "2026-12-08", "dateTime": None}, "status": "BUSY"},
+                        ],
+                    },
+                    {
+                        "userId": "s-1", "roomId": None, "error": None,
+                        "scheduleItems": [
+                            {"start": {"date": None, "dateTime": "2026-12-08T15:00:00+08:00"}, "end": {"date": None, "dateTime": "2026-12-08T15:30:00+08:00"}, "status": "TENTATIVE"},
+                        ],
+                    },
+                    {
+                        # Real DingTalk stub row for inaccessible / nonexistent staffId
+                        "userId": None, "roomId": None, "error": None,
+                        "scheduleItems": [
+                            {"start": {"date": None, "dateTime": None}, "end": {"date": None, "dateTime": None}, "status": None},
+                        ],
+                    },
+                    {
+                        "userId": "s-3", "roomId": None, "error": None,
+                        "scheduleItems": [],
+                    },
+                ],
+            })
+        raise AssertionError(f"unexpected POST {url}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    res = query_freebusy_dws_mcp(
+        principal=principal, settings=settings, access_token="tok-a",
+        targets=targets, start=start, end=end, grant_is_current=lambda: True,
+    )
+    assert res.status == "ok"
+    assert captured_args == {
+        "userIds": ["A", "s-1", "s-2", "s-3"],
+        "startTime": int(start.timestamp() * 1000),
+        "endTime": int(end.timestamp() * 1000),
+    }
+    summary = res.summary_line()
+    assert "本人（全天 忙碌）" in summary
+    assert "李明（15:00-15:30 待定）" in summary
+    assert "未查到忙闲：王芳" in summary
+    assert "其余 1 人空闲" in summary
+
+    # CLI admission denied -> honest permission_denied without blaming OpenAPI scope
+    monkeypatch.setattr(requests, "get", Mock(return_value=_mcp_json({"success": True, "result": {"cliAuthEnabled": False}})))
+    post_mock = Mock()
+    monkeypatch.setattr(requests, "post", post_mock)
+    denied = query_freebusy_dws_mcp(
+        principal=principal, settings=settings, access_token="tok-a",
+        targets=targets, start=start, end=end, grant_is_current=lambda: True,
+    )
+    assert denied.status == "permission_denied"
+    assert denied.required_scope is None
+    assert "未开通忙闲查询权限" in denied.summary_line()
+    assert post_mock.call_count == 0
+
+    # Revoked grant -> zero HTTP calls
+    get_mock = Mock()
+    monkeypatch.setattr(requests, "get", get_mock)
+    revoked = query_freebusy_dws_mcp(
+        principal=principal, settings=settings, access_token="tok-a",
+        targets=targets, start=start, end=end, grant_is_current=lambda: False,
+    )
+    assert revoked.status == "permission_denied"
+    assert get_mock.call_count == 0
 
 
 def test_resolve_staff_union_ids_maps_and_fails_closed(monkeypatch):

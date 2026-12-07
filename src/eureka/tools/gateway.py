@@ -4,7 +4,9 @@ Domain implementations live in sibling modules (`gateway_delegated`, `gateway_ca
 `gateway_documents`, `gateway_todo`) while this module keeps one stable import surface.
 """
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
-from eureka.integrations.dingtalk.calendar_freebusy import query_freebusy, resolve_staff_union_ids
+from eureka.integrations.dingtalk.calendar_freebusy import (
+    query_freebusy, query_freebusy_dws_mcp, resolve_staff_union_ids,
+)
 from eureka.integrations.dingtalk.calendar_write import fetch_calendar_event_detail
 from eureka.integrations.dingtalk.oauth import resolve_employee_union_id
 from eureka.tasks.leases import profile_subject
@@ -62,6 +64,7 @@ __all__ = [
     "invoke",
     "profile_subject",
     "query_freebusy",
+    "query_freebusy_dws_mcp",
     "read_calendar_pilot",
     "read_calendar_range",
     "read_today_calendar",

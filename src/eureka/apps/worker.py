@@ -105,7 +105,9 @@ def main():
                         dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
-                    calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(conn, oauth, calendar_pilot)
+                    calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(
+                        conn, oauth, calendar_pilot, dws_mcp=dws_mcp,
+                    )
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)
                     document_task = document_pilot and process_document_search(conn, oauth, document_pilot)
                     sent = deliver_one(conn, tenant, installation, sender, invite=invite,

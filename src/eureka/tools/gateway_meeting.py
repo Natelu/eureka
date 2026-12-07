@@ -5,7 +5,9 @@ from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
-from eureka.integrations.dingtalk.calendar_freebusy import query_freebusy, resolve_staff_union_ids
+from eureka.integrations.dingtalk.calendar_freebusy import (
+    query_freebusy, query_freebusy_dws_mcp, resolve_staff_union_ids,
+)
 from eureka.integrations.dingtalk.dws_contacts import DwsContactMcpSource, resolve_contact_search
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.batch_selection import BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS
@@ -38,6 +40,7 @@ def _format_request_summary(req: dict) -> str:
 
 def build_confirmed_meeting_request(
     conn, oauth, principal: Principal, base_request_json: str, resolved_staff: list[dict],
+    *, dws_mcp=None,
 ) -> tuple[str, str]:
     """Map resolved staff entries to unionIds, run C12 freebusy, and build canonical calendar_request JSON.
 
@@ -60,9 +63,11 @@ def build_confirmed_meeting_request(
         return "notice", "暂时无法解析参会人的钉钉身份标识，未创建日程，请稍后重试。"
 
     attendees: list[dict] = []
+    attendee_staff_pairs: list[tuple[str, str]] = []
     seen_uids: set[str] = set()
     for item in resolved_staff:
-        uid = union_map.get(item["staff_id"])
+        staff_id = item["staff_id"]
+        uid = union_map.get(staff_id)
         if not uid or uid == source.calendar_user_id or uid in seen_uids:
             continue
         seen_uids.add(uid)
@@ -70,6 +75,7 @@ def build_confirmed_meeting_request(
         if item.get("hint"):
             entry["hint"] = item["hint"]
         attendees.append(entry)
+        attendee_staff_pairs.append((staff_id, item["name"]))
         if len(attendees) >= MAX_ATTENDEES:
             break
 
@@ -77,16 +83,30 @@ def build_confirmed_meeting_request(
         return "notice", "未能匹配到除本人以外的其他参会人，如需创建本人单人日程请直接说明，无需指定参会人。"
 
     start_dt, end_dt, tz_name = _meeting_window(req)
-    fb_targets = [(source.calendar_user_id, "本人"), *((a["union_id"], a["name"]) for a in attendees)]
-    fb_fn = gateway_dep("query_freebusy", query_freebusy)
-    fb_result = fb_fn(
-        requester_union_id=source.calendar_user_id,
-        access_token=source.access_token,
-        targets=fb_targets,
-        start=start_dt,
-        end=end_dt,
-        grant_is_current=source.grant_is_current,
-    )
+    if dws_mcp is not None and dws_mcp.allows(principal):
+        fb_mcp_fn = gateway_dep("query_freebusy_dws_mcp", query_freebusy_dws_mcp)
+        fb_result = fb_mcp_fn(
+            principal=principal,
+            settings=dws_mcp,
+            access_token=source.access_token,
+            targets=[(principal.actor, "本人"), *attendee_staff_pairs],
+            start=start_dt,
+            end=end_dt,
+            grant_is_current=source.grant_is_current,
+            time_zone=tz_name,
+        )
+    else:
+        fb_targets = [(source.calendar_user_id, "本人"), *((a["union_id"], a["name"]) for a in attendees)]
+        fb_fn = gateway_dep("query_freebusy", query_freebusy)
+        fb_result = fb_fn(
+            requester_union_id=source.calendar_user_id,
+            access_token=source.access_token,
+            targets=fb_targets,
+            start=start_dt,
+            end=end_dt,
+            grant_is_current=source.grant_is_current,
+            time_zone=tz_name,
+        )
     freebusy_note = fb_result.summary_line(time_zone=tz_name)
 
     payload: dict = {"summary": req["summary"], "is_all_day": bool(req.get("is_all_day", False))}
@@ -229,4 +249,6 @@ def resolve_meeting_proposal(
         return "batch", spec
 
     # All attendees uniquely resolved -> map to unionIds, check C12 freebusy, hand off to confirmation card.
-    return build_confirmed_meeting_request(conn, oauth, principal, base_request_json, fixed_attendees)
+    return build_confirmed_meeting_request(
+        conn, oauth, principal, base_request_json, fixed_attendees, dws_mcp=dws_mcp,
+    )

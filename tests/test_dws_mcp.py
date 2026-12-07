@@ -9,12 +9,14 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_mcp import (
     COVERAGE_PERSONAL_ORG_DELEGATED,
     DEFAULT_ADMISSION_URL,
+    DEFAULT_CALENDAR_MCP_URL,
     DEFAULT_CONTACT_MCP_URL,
     DEFAULT_TODO_MCP_URL,
     DwsMcpClient,
     DwsMcpSettings,
     DwsTodoMcpSource,
     MAX_RESPONSE_BYTES,
+    SERVER_CALENDAR,
     SERVER_CONTACT,
     SERVER_TODO,
 )
@@ -90,6 +92,7 @@ def test_dws_mcp_settings_validation_and_extensibility(monkeypatch):
     assert s.allows(Principal("T", "OTHER", "A")) is False
     assert s.server_url(SERVER_CONTACT) == DEFAULT_CONTACT_MCP_URL
     assert s.server_url(SERVER_TODO) == DEFAULT_TODO_MCP_URL
+    assert s.server_url(SERVER_CALENDAR) == DEFAULT_CALENDAR_MCP_URL
     assert s.server_url("chat") == "https://mcp-gw.dingtalk.com/server/chat123"
     assert s.server_url("unknown") is None
 
@@ -100,7 +103,9 @@ def test_dws_mcp_settings_validation_and_extensibility(monkeypatch):
         {"admission_url": "https://evil.example/cli/cliAuthEnabled"},
         {"contact_url": "https://mcp-gw.dingtalk.com/server/x?key=secret"},
         {"todo_url": "https://user:pass@mcp-gw.dingtalk.com/server/x"},
+        {"calendar_url": "https://attacker.invalid/server/cal"},
         {"extra_servers": (("todo", "https://mcp-gw.dingtalk.com/server/dup"),)},
+        {"extra_servers": (("calendar", "https://mcp-gw.dingtalk.com/server/dup"),)},
         {"extra_servers": (("chat", "https://attacker.invalid/server/x"),)},
     ):
         with pytest.raises(ValueError):

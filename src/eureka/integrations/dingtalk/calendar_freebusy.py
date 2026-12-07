@@ -1,15 +1,20 @@
-"""C12 DingTalk calendar freebusy query and verified staffId-to-unionId mapping."""
+"""C12 DingTalk calendar freebusy query (DWS Calendar MCP + OpenAPI) and staffId-to-unionId mapping."""
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import requests
 
+from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.dws_mcp import (
+    DwsMcpClient, DwsMcpSettings, SERVER_CALENDAR,
+)
 from eureka.integrations.dingtalk.reply import ORIGIN
 
 USER_GET_URL = "https://oapi.dingtalk.com/topapi/v2/user/get"
 REQUIRED_FREEBUSY_SCOPE = "Calendar.EventSchedule.Read"
+MCP_TOOL_QUERY_BUSY = "query_busy_status"
 MAX_FREEBUSY_USERS = 20
 
 
@@ -18,6 +23,7 @@ class BusyInterval:
     start: datetime
     end: datetime
     status: str = "BUSY"
+    is_all_day: bool = False
 
 
 @dataclass(frozen=True)
@@ -26,6 +32,31 @@ class AttendeeFreebusy:
     name: str
     status: str  # "free", "busy", "unknown"
     busy_intervals: tuple[BusyInterval, ...] = ()
+
+
+def _status_label(status: str) -> str:
+    return "待定" if status == "TENTATIVE" else "忙碌"
+
+
+def _format_busy_slots(slots: tuple[BusyInterval, ...], zone: ZoneInfo) -> str:
+    if not slots:
+        return "时段冲突"
+    shown = slots[:2]
+    labels = [_status_label(slot.status) for slot in shown]
+    windows: list[str] = []
+    for slot in shown:
+        if slot.is_all_day:
+            windows.append("全天")
+            continue
+        s_loc = slot.start.astimezone(zone)
+        e_loc = slot.end.astimezone(zone)
+        if s_loc.date() == e_loc.date():
+            windows.append(f"{s_loc.strftime('%H:%M')}-{e_loc.strftime('%H:%M')}")
+        else:
+            windows.append(f"{s_loc.strftime('%m-%d %H:%M')}-{e_loc.strftime('%m-%d %H:%M')}")
+    if len(set(labels)) == 1:
+        return f"{'、'.join(windows)} {labels[0]}"
+    return "、".join(f"{win} {lbl}" for win, lbl in zip(windows, labels))
 
 
 @dataclass(frozen=True)
@@ -50,16 +81,8 @@ class FreebusyResult:
             if item.status == "free":
                 free_count += 1
             elif item.status == "busy":
-                windows = []
-                for slot in item.busy_intervals[:2]:
-                    s_loc = slot.start.astimezone(zone)
-                    e_loc = slot.end.astimezone(zone)
-                    if s_loc.date() == e_loc.date():
-                        windows.append(f"{s_loc.strftime('%H:%M')}-{e_loc.strftime('%H:%M')}")
-                    else:
-                        windows.append(f"{s_loc.strftime('%m-%d %H:%M')}-{e_loc.strftime('%m-%d %H:%M')}")
-                detail = "、".join(windows) if windows else "时段冲突"
-                busy_parts.append(f"{item.name}（{detail} 忙碌）")
+                detail = _format_busy_slots(item.busy_intervals, zone)
+                busy_parts.append(f"{item.name}（{detail}）")
             else:
                 unknown_names.append(item.name)
 
@@ -134,8 +157,150 @@ def _parse_iso_dt(value: object) -> datetime | None:
     return dt if dt.utcoffset() is not None else None
 
 
+def _parse_iso_date(value: object) -> date | None:
+    if not isinstance(value, str) or len(value.strip()) != 10:
+        return None
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError:
+        return None
+
+
 def _overlaps(slot_start: datetime, slot_end: datetime, win_start: datetime, win_end: datetime) -> bool:
     return slot_start < win_end and slot_end > win_start
+
+
+def _parse_schedule_rows(
+    raw_info: list,
+    targets: list[tuple[str, str]],
+    start: datetime,
+    end: datetime,
+    *,
+    time_zone: str = "Asia/Shanghai",
+) -> FreebusyResult:
+    zone = ZoneInfo(time_zone)
+    by_uid: dict[str, dict] = {}
+    for entry in raw_info:
+        if isinstance(entry, dict) and isinstance(entry.get("userId"), str) and entry["userId"].strip():
+            by_uid[entry["userId"]] = entry
+
+    results: list[AttendeeFreebusy] = []
+    for uid, name in targets:
+        entry = by_uid.get(uid)
+        if entry is None or entry.get("error"):
+            results.append(AttendeeFreebusy(uid, name, "unknown"))
+            continue
+        items = entry.get("scheduleItems")
+        if items is None:
+            items = []
+        if not isinstance(items, list):
+            results.append(AttendeeFreebusy(uid, name, "unknown"))
+            continue
+        busy_slots: list[BusyInterval] = []
+        malformed = False
+        for item in items:
+            if not isinstance(item, dict):
+                malformed = True
+                break
+            raw_status = item.get("status")
+            if raw_status is None:
+                malformed = True
+                break
+            status = str(raw_status).strip().upper()
+            if not status:
+                malformed = True
+                break
+            if status == "FREE":
+                continue
+            s_obj = item.get("start")
+            e_obj = item.get("end")
+            if not isinstance(s_obj, dict) or not isinstance(e_obj, dict):
+                malformed = True
+                break
+            s_dt = _parse_iso_dt(s_obj.get("dateTime"))
+            e_dt = _parse_iso_dt(e_obj.get("dateTime"))
+            is_all_day = False
+            if s_dt is None and e_dt is None:
+                s_day = _parse_iso_date(s_obj.get("date"))
+                e_day = _parse_iso_date(e_obj.get("date"))
+                if s_day is None or e_day is None or s_day >= e_day:
+                    malformed = True
+                    break
+                s_dt = datetime.combine(s_day, time.min, zone)
+                e_dt = datetime.combine(e_day, time.min, zone)
+                is_all_day = True
+            if s_dt is None or e_dt is None or s_dt >= e_dt:
+                malformed = True
+                break
+            if _overlaps(s_dt, e_dt, start, end):
+                busy_slots.append(BusyInterval(s_dt, e_dt, status, is_all_day=is_all_day))
+        if malformed:
+            results.append(AttendeeFreebusy(uid, name, "unknown"))
+        elif busy_slots:
+            results.append(AttendeeFreebusy(uid, name, "busy", tuple(busy_slots)))
+        else:
+            results.append(AttendeeFreebusy(uid, name, "free"))
+
+    return FreebusyResult("ok", tuple(results))
+
+
+def query_freebusy_dws_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    targets: list[tuple[str, str]],
+    start: datetime,
+    end: datetime,
+    grant_is_current,
+    time_zone: str = "Asia/Shanghai",
+) -> FreebusyResult:
+    """Query DingTalk calendar freebusy via DWS Calendar MCP `query_busy_status`.
+
+    Expects targets=[(staff_id, display_name), ...] and reuses the E-004 delegated token
+    without requiring the OpenAPI Calendar.EventSchedule.Read app scope.
+    """
+    if (not settings.allows(principal) or not isinstance(access_token, str) or not access_token.strip()
+            or not targets or len(targets) > MAX_FREEBUSY_USERS
+            or start.utcoffset() is None or end.utcoffset() is None or start >= end):
+        return FreebusyResult("unavailable")
+    if grant_is_current() is not True:
+        return FreebusyResult("permission_denied")
+
+    client = DwsMcpClient(settings)
+    admission = client.check_cli_admission(access_token)
+    if admission != "allowed":
+        return FreebusyResult("permission_denied" if admission == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return FreebusyResult("permission_denied")
+
+    identity = client.verify_self_identity(principal, access_token)
+    if identity != "verified":
+        return FreebusyResult("permission_denied" if identity == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return FreebusyResult("permission_denied")
+
+    staff_ids = [sid for sid, _ in targets]
+    arguments = {
+        "userIds": staff_ids,
+        "startTime": int(start.timestamp() * 1000),
+        "endTime": int(end.timestamp() * 1000),
+    }
+    call_status, payloads = client.call_tool(
+        SERVER_CALENDAR, MCP_TOOL_QUERY_BUSY, arguments, access_token, request_id=2,
+    )
+    if call_status != "ok" or not payloads:
+        return FreebusyResult("permission_denied" if call_status == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return FreebusyResult("permission_denied")
+
+    raw_rows = next(
+        (obj.get("result") for obj in payloads if isinstance(obj.get("result"), list)),
+        None,
+    )
+    if not isinstance(raw_rows, list):
+        return FreebusyResult("unavailable")
+    return _parse_schedule_rows(raw_rows, targets, start, end, time_zone=time_zone)
 
 
 def query_freebusy(
@@ -146,8 +311,9 @@ def query_freebusy(
     start: datetime,
     end: datetime,
     grant_is_current,
+    time_zone: str = "Asia/Shanghai",
 ) -> FreebusyResult:
-    """Query DingTalk calendar freebusy for targets=[(union_id, display_name), ...].
+    """Query DingTalk calendar freebusy via OpenAPI querySchedule for targets=[(union_id, display_name), ...].
 
     Never fabricates free status when permission is missing, upstream fails, or an entry has an error.
     """
@@ -198,47 +364,4 @@ def query_freebusy(
     raw_info = body.get("scheduleInformation")
     if not isinstance(raw_info, list):
         return FreebusyResult("unavailable")
-
-    by_uid: dict[str, dict] = {}
-    for entry in raw_info:
-        if isinstance(entry, dict) and isinstance(entry.get("userId"), str):
-            by_uid[entry["userId"]] = entry
-
-    results: list[AttendeeFreebusy] = []
-    for uid, name in targets:
-        entry = by_uid.get(uid)
-        if entry is None or entry.get("error"):
-            results.append(AttendeeFreebusy(uid, name, "unknown"))
-            continue
-        items = entry.get("scheduleItems")
-        if items is None:
-            items = []
-        if not isinstance(items, list):
-            results.append(AttendeeFreebusy(uid, name, "unknown"))
-            continue
-        busy_slots: list[BusyInterval] = []
-        malformed = False
-        for item in items:
-            if not isinstance(item, dict):
-                malformed = True
-                break
-            status = str(item.get("status") or "BUSY").upper()
-            if status == "FREE":
-                continue
-            s_obj = item.get("start")
-            e_obj = item.get("end")
-            s_dt = _parse_iso_dt(s_obj.get("dateTime") if isinstance(s_obj, dict) else None)
-            e_dt = _parse_iso_dt(e_obj.get("dateTime") if isinstance(e_obj, dict) else None)
-            if s_dt is None or e_dt is None or s_dt >= e_dt:
-                malformed = True
-                break
-            if _overlaps(s_dt, e_dt, start, end):
-                busy_slots.append(BusyInterval(s_dt, e_dt, status))
-        if malformed:
-            results.append(AttendeeFreebusy(uid, name, "unknown"))
-        elif busy_slots:
-            results.append(AttendeeFreebusy(uid, name, "busy", tuple(busy_slots)))
-        else:
-            results.append(AttendeeFreebusy(uid, name, "free"))
-
-    return FreebusyResult("ok", tuple(results))
+    return _parse_schedule_rows(raw_info, targets, start, end, time_zone=time_zone)

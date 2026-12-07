@@ -20,7 +20,7 @@ from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.calendar_freebusy import REQUIRED_FREEBUSY_SCOPE
 from eureka.integrations.dingtalk.dws_mcp import (
-    DEFAULT_ADMISSION_URL, DEFAULT_CONTACT_MCP_URL, DwsMcpSettings,
+    DEFAULT_ADMISSION_URL, DEFAULT_CALENDAR_MCP_URL, DEFAULT_CONTACT_MCP_URL, DwsMcpSettings,
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.batch_selection import ParsedFormCallback, handle_batch_form_callback
@@ -132,7 +132,7 @@ def _confirm_card_via_callback(database, binding, card_cb, sent_cards):
     assert updated_cards
 
 
-def test_meeting_invite_unique_attendees_403_freebusy_card_and_attendee_readback(conn, database, monkeypatch):
+def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback(conn, database, monkeypatch):
     import requests
 
     binding = StreamBinding("T", "I", "bot")
@@ -215,12 +215,17 @@ def test_meeting_invite_unique_attendees_403_freebusy_card_and_attendee_readback
         if url == "https://oapi.dingtalk.com/topapi/v2/user/get":
             sid = json["userid"]
             return _json_resp({"errcode": 0, "result": {"unionid": "u-liming" if sid == "s-liming" else "u-wangfang"}})
-        if url.endswith("/querySchedule"):
-            # Simulate alpha missing Calendar.EventSchedule.Read
-            return _json_resp({
-                "code": "Forbidden.AccessDenied.AccessTokenPermissionDenied",
-                "accessdenieddetail": {"requiredScopes": [REQUIRED_FREEBUSY_SCOPE]},
-            }, status=403)
+        if url == DEFAULT_CALENDAR_MCP_URL:
+            assert json["params"]["name"] == "query_busy_status"
+            assert json["params"]["arguments"]["userIds"] == ["A", "s-liming", "s-wangfang"]
+            return _mcp_resp(json["id"], {
+                "success": True,
+                "result": [
+                    {"userId": "A", "roomId": None, "error": None, "scheduleItems": []},
+                    {"userId": "s-liming", "roomId": None, "error": None, "scheduleItems": []},
+                    {"userId": "s-wangfang", "roomId": None, "error": None, "scheduleItems": []},
+                ],
+            })
         if url.endswith("/calendars/primary/events"):
             posted_events.append(json)
             return _json_resp({"id": "ev-meeting-1"})
@@ -273,8 +278,7 @@ def test_meeting_invite_unique_attendees_403_freebusy_card_and_attendee_readback
     assert "请确认创建会议日程" in card_md
     assert "李明（研发一部）" in card_md
     assert "王芳（产品部）" in card_md
-    assert REQUIRED_FREEBUSY_SCOPE in card_md
-    assert "未能查询参会人忙闲" in card_md
+    assert "已查忙闲：所有参会人在该时段均空闲" in card_md
     assert len(posted_events) == 0  # ZERO write before confirmation!
 
     # 3. User confirms on StandardCard -> Worker creates event with attendees -> 1st readback misses 王芳 -> retries -> 2nd readback verifies full attendee list!
@@ -350,14 +354,20 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
             return _json_resp({"accessToken": "app-tok"})
         if url == "https://oapi.dingtalk.com/topapi/v2/user/get":
             return _json_resp({"errcode": 0, "result": {"unionid": "u-lm-rd"}})
-        if url.endswith("/querySchedule"):
+        if url == DEFAULT_CALENDAR_MCP_URL:
+            assert json["params"]["name"] == "query_busy_status"
+            assert json["params"]["arguments"]["userIds"] == ["A", "s-lm-rd"]
             # Return 200 showing 研发一部李明 has a 15:00-15:30 conflict!
-            return _json_resp({
-                "scheduleInformation": [
-                    {"userId": "union-self", "scheduleItems": []},
-                    {"userId": "u-lm-rd", "scheduleItems": [
-                        {"start": {"dateTime": "2026-12-08T15:00:00+08:00"}, "end": {"dateTime": "2026-12-08T15:30:00+08:00"}, "status": "BUSY"},
-                    ]},
+            return _mcp_resp(json["id"], {
+                "success": True,
+                "result": [
+                    {"userId": "A", "roomId": None, "error": None, "scheduleItems": []},
+                    {
+                        "userId": "s-lm-rd", "roomId": None, "error": None,
+                        "scheduleItems": [
+                            {"start": {"date": None, "dateTime": "2026-12-08T15:00:00+08:00"}, "end": {"date": None, "dateTime": "2026-12-08T15:30:00+08:00"}, "status": "BUSY"},
+                        ],
+                    },
                 ],
             })
         raise AssertionError(f"unexpected POST {url}")
@@ -420,8 +430,8 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     assert cb_outcome.status == "confirmed"
     assert "查询忙闲并生成最终确认卡片" in cb_outcome.card_params["question_desc"]
 
-    # 3. Worker runs meeting_attendees batch -> checks freebusy (finds 15:00-15:30 conflict!) -> hands off calendar_write
-    assert run_calendar_batch_pilot(conn, oauth, pilot) is not None
+    # 3. Worker runs meeting_attendees batch -> checks DWS MCP freebusy (finds 15:00-15:30 conflict!) -> hands off calendar_write
+    assert run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws) is not None
     # 4. Worker prepares final StandardCard confirmation showing selected attendee + busy conflict!
     assert run_calendar_pilot(conn, oauth, pilot) is not None
     while deliver_one(

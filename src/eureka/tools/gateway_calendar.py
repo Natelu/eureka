@@ -67,7 +67,7 @@ def run_calendar_pilot(conn, oauth, pilot):
     return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
 
 
-def run_calendar_batch_pilot(conn, oauth, pilot):
+def run_calendar_batch_pilot(conn, oauth, pilot, *, dws_mcp=None):
     """Run one confirmed calendar batch selection job (including meeting attendee disambiguation)."""
     from eureka.tools.gateway_meeting import build_confirmed_meeting_request
 
@@ -81,7 +81,9 @@ def run_calendar_batch_pilot(conn, oauth, pilot):
     def handoff_meeting(db_conn, principal, base_request_json, combined_staff):
         if principal != Principal(tenant, installation, pilot.actor):
             return "notice", "当前员工未获得会议邀请试点授权。"
-        return build_confirmed_meeting_request(db_conn, oauth, principal, base_request_json, combined_staff)
+        return build_confirmed_meeting_request(
+            db_conn, oauth, principal, base_request_json, combined_staff, dws_mcp=dws_mcp,
+        )
 
     return process_calendar_batch(
         conn, tenant, installation, pilot.cipher, resolve,

@@ -22,9 +22,14 @@ DEFAULT_TODO_MCP_URL = (
     "https://mcp-gw.dingtalk.com/server/"
     "0f51140eddcd913106c5821a4d0cd577b2d1a0b6cb452dd0e51ab41facf3a83c"
 )
+DEFAULT_CALENDAR_MCP_URL = (
+    "https://mcp-gw.dingtalk.com/server/"
+    "3cb83d4ac411227c44c1abde4e4bfbae0ea2c172b83a78a33ffc3821d0d1be47"
+)
 
 SERVER_CONTACT = "contact"
 SERVER_TODO = "todo"
+SERVER_CALENDAR = "calendar"
 MCP_TOOL_SELF_PROFILE = "get_current_user_profile"
 COVERAGE_PERSONAL_ORG_DELEGATED = "personal_org_delegated"
 MAX_RESPONSE_BYTES = 512 * 1024
@@ -84,6 +89,7 @@ class DwsMcpSettings:
     admission_url: str = DEFAULT_ADMISSION_URL
     contact_url: str = DEFAULT_CONTACT_MCP_URL
     todo_url: str = DEFAULT_TODO_MCP_URL
+    calendar_url: str = DEFAULT_CALENDAR_MCP_URL
     extra_servers: tuple[tuple[str, str], ...] = ()
 
     @classmethod
@@ -106,6 +112,7 @@ class DwsMcpSettings:
             admission_url=os.getenv("EUREKA_DWS_MCP_ADMISSION_URL") or DEFAULT_ADMISSION_URL,
             contact_url=os.getenv("EUREKA_DWS_MCP_CONTACT_URL") or DEFAULT_CONTACT_MCP_URL,
             todo_url=os.getenv("EUREKA_DWS_MCP_TODO_URL") or DEFAULT_TODO_MCP_URL,
+            calendar_url=os.getenv("EUREKA_DWS_MCP_CALENDAR_URL") or DEFAULT_CALENDAR_MCP_URL,
         )
 
     def __post_init__(self):
@@ -117,7 +124,8 @@ class DwsMcpSettings:
         _validate_dingtalk_https_url(self.admission_url, "DWS MCP admission_url")
         _validate_dingtalk_https_url(self.contact_url, "DWS MCP contact_url")
         _validate_dingtalk_https_url(self.todo_url, "DWS MCP todo_url")
-        seen = {SERVER_CONTACT, SERVER_TODO}
+        _validate_dingtalk_https_url(self.calendar_url, "DWS MCP calendar_url")
+        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR}
         for name, url in self.extra_servers:
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ValueError("invalid DWS MCP extra server name")
@@ -136,6 +144,8 @@ class DwsMcpSettings:
             return self.contact_url
         if server_key == SERVER_TODO:
             return self.todo_url
+        if server_key == SERVER_CALENDAR:
+            return self.calendar_url
         for name, url in self.extra_servers:
             if name == server_key:
                 return url
