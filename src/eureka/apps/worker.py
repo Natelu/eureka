@@ -50,6 +50,7 @@ def main():
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
     calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
     todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
+    group_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_search_enabled else ()
     if todo_mcp is not None:
         todo_read_actors.add(todo_mcp.actor)
     if todo_pilot is not None:
@@ -63,6 +64,7 @@ def main():
         todo_read_actors=todo_read_actors,
         todo_write_actor=todo_pilot.actor if todo_pilot else None,
         contact_search_actors=dws_mcp.actors if dws_mcp else (),
+        group_search_actors=group_search_actors,
         document_actor=document_pilot.actor if document_pilot else None,
         form_card_enabled=form_card_enabled,
     )
@@ -122,6 +124,7 @@ def main():
                                        todo_pilot_actor=todo_pilot.actor if todo_pilot else None,
                                        todo_mcp_actor=todo_mcp.actor if todo_mcp else None,
                                        dws_mcp_actors=dws_mcp.actors if dws_mcp else None,
+                                       group_search_actors=group_search_actors,
                                        document_pilot=document_pilot, oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,

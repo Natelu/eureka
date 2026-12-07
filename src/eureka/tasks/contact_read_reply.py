@@ -52,13 +52,19 @@ def stage_contact_reply(conn, lease, principal, result, credential_ref, cipher, 
     else:
         lines = ["暂时无法查询本组织通讯录，请稍后重试。"]
 
-    sealed = cipher.seal_contact_reply(principal, lease.task_id, "\n".join(lines))
+    stage_lookup_reply(conn, lease, principal, "\n".join(lines), credential_ref if authorized else None,
+                       cipher, template=TEMPLATE)
+
+
+def stage_lookup_reply(conn, lease, principal, message, credential_ref, cipher, *, template):
+    # The original contact-reply storage also binds group lookup replies to the private task and grant.
+    sealed = cipher.seal_contact_reply(principal, lease.task_id, message)
     conn.execute("""
         INSERT INTO eureka_secrets.contact_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
         VALUES (%s,%s,%s,%s,%s)
-    """, (*lease.key, credential_ref if authorized else None, sealed))
-    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
+    """, (*lease.key, credential_ref, sealed))
+    finish_with_reply(conn, lease, template=template, status="SUCCEEDED" if credential_ref is not None else "FAILED")
 
 
 def take_contact_reply(conn, principal, task_id, cipher):

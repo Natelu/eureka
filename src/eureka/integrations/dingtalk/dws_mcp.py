@@ -30,6 +30,11 @@ DEFAULT_CALENDAR_MCP_URL = (
 SERVER_CONTACT = "contact"
 SERVER_TODO = "todo"
 SERVER_CALENDAR = "calendar"
+SERVER_IM = "im"
+IM_MCP_URL = (
+    "https://mcp-gw.dingtalk.com/server/"
+    "450eede6b54d83e030140e66ec77c98a2e89a0869ef4db481f8217a98a42f821"
+)
 MCP_TOOL_SELF_PROFILE = "get_current_user_profile"
 COVERAGE_PERSONAL_ORG_DELEGATED = "personal_org_delegated"
 MAX_RESPONSE_BYTES = 512 * 1024
@@ -91,6 +96,7 @@ class DwsMcpSettings:
     todo_url: str = DEFAULT_TODO_MCP_URL
     calendar_url: str = DEFAULT_CALENDAR_MCP_URL
     extra_servers: tuple[tuple[str, str], ...] = ()
+    group_search_enabled: bool = False
 
     @classmethod
     def from_env(cls):
@@ -113,6 +119,7 @@ class DwsMcpSettings:
             contact_url=os.getenv("EUREKA_DWS_MCP_CONTACT_URL") or DEFAULT_CONTACT_MCP_URL,
             todo_url=os.getenv("EUREKA_DWS_MCP_TODO_URL") or DEFAULT_TODO_MCP_URL,
             calendar_url=os.getenv("EUREKA_DWS_MCP_CALENDAR_URL") or DEFAULT_CALENDAR_MCP_URL,
+            group_search_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_SEARCH_ENABLED") == "1",
         )
 
     def __post_init__(self):
@@ -125,7 +132,7 @@ class DwsMcpSettings:
         _validate_dingtalk_https_url(self.contact_url, "DWS MCP contact_url")
         _validate_dingtalk_https_url(self.todo_url, "DWS MCP todo_url")
         _validate_dingtalk_https_url(self.calendar_url, "DWS MCP calendar_url")
-        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR}
+        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM}
         for name, url in self.extra_servers:
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ValueError("invalid DWS MCP extra server name")
@@ -146,10 +153,15 @@ class DwsMcpSettings:
             return self.todo_url
         if server_key == SERVER_CALENDAR:
             return self.calendar_url
+        if server_key == SERVER_IM:
+            return IM_MCP_URL if self.group_search_enabled else None
         for name, url in self.extra_servers:
             if name == server_key:
                 return url
         return None
+
+    def allows_group_search(self, principal: Principal) -> bool:
+        return self.group_search_enabled and self.allows(principal)
 
 
 def _error_code(obj: dict) -> str | None:

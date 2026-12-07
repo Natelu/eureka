@@ -1,4 +1,4 @@
-"""PostgreSQL integration tests for C05 contact search via DWS MCP and encrypted replies."""
+"""PostgreSQL integration tests for C05/C06 and encrypted private lookup replies."""
 from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 import json
@@ -11,7 +11,7 @@ from alembic.config import Config
 import psycopg
 import pytest
 
-from eureka.agent.planner import ToolProposal
+from eureka.agent.planner import ChatPlanner, ToolProposal
 from eureka.apps.grant_runtime import grant_runtime
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import (
@@ -22,12 +22,14 @@ from eureka.integrations.dingtalk.dws_mcp import (
     DEFAULT_ADMISSION_URL,
     DEFAULT_CONTACT_MCP_URL,
     DwsMcpSettings,
+    IM_MCP_URL,
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.profile_check import process_model_query
 from eureka.tools.gateway import CONTACT_SEARCH_TOOL
+from eureka.tools.group_tools import GROUP_SEARCH
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
 ACTOR_A = Principal("T", "I", "A")
@@ -218,3 +220,77 @@ def test_contact_search_end_to_end_disambiguation_ab_isolation_and_revoke(conn, 
     while deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors):
         pass
     assert len(delivered) == before_count
+
+
+def test_group_search_private_delivery_isolated_by_org_employee_and_revocation(conn, database, monkeypatch):
+    import requests
+
+    cipher = _cipher(b"1")
+    question_cipher = _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A", "B"}), group_search_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    search_tokens = []
+    delivered = []
+
+    for principal in (ACTOR_A, ACTOR_B):
+        _grant_employee(conn, principal, cipher, access=f"token-{principal.actor}")
+
+    def fake_get(url, **kwargs):
+        assert url == DEFAULT_ADMISSION_URL
+        return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+
+    def fake_post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            assert GROUP_SEARCH.name in {tool["function"]["name"] for tool in json["tools"]}
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": GROUP_SEARCH.name, "arguments": '{"name":"测试评审"}'},
+            }]}}]})
+        token = headers["x-user-access-token"]
+        if url == DEFAULT_CONTACT_MCP_URL:
+            assert json["params"]["name"] == "get_current_user_profile"
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {
+                "corpId": "T", "orgUserId": token.removeprefix("token-"),
+            }}]})
+        assert url == IM_MCP_URL
+        assert json["params"]["name"] == "search_groups"
+        assert json["params"]["arguments"]["groupType"] == "INTERNAL"
+        search_tokens.append(token)
+        rows = [
+            {"corpId": "T", "openConversationId": "cid-shared", "title": "测试评审群", "memberCount": 3},
+            {"corpId": "foreign", "openConversationId": "cid-foreign", "title": "测试评审外部群"},
+        ]
+        if token == "token-A":
+            rows.append({"corpId": "T", "openConversationId": "cid-only-a", "title": "测试评审群", "memberCount": 8})
+        return _mcp_resp(json["id"], {"result": {"groups": rows, "hasMore": False}})
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+    sender = SimpleNamespace(
+        send_group_read_result=lambda actor, message: (delivered.append((actor, message)) or ("ACCEPTED", "receipt")),
+        send_revocation=lambda actor: ("ACCEPTED", "revoke-receipt"),
+    )
+
+    def enqueue(actor, message_id):
+        task_id = receive(conn, InboundEvent("T", "I", message_id, actor, "dm-" + actor, "private", "model_query"),
+                          question="帮我找测试评审群", cipher=question_cipher)
+        assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws) == task_id
+        return task_id
+
+    for actor in ("A", "B"):
+        enqueue(actor, "search-" + actor)
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_search_actors=dws.actors)
+
+    assert search_tokens == ["token-A", "token-B"]
+    assert [actor for actor, _ in delivered] == ["A", "B"]
+    assert "8 人" in delivered[0][1] and "8 人" not in delivered[1][1]
+    assert all("3 人" in message and "外部群" not in message and "cid-" not in message for _, message in delivered)
+
+    revoked_task = enqueue("A", "revoked-search")
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.contact_read_replies WHERE task_id=%s",
+                        (revoked_task,)).fetchone()[0] == 1
+    receive(conn, InboundEvent("T", "I", "revoke-A", "A", "dm-A", "private", "revoke"))
+    assert process_revocation(conn, "T", "I") is not None
+    while deliver_one(conn, "T", "I", sender, oauth=oauth, group_search_actors=dws.actors):
+        pass
+    assert len(delivered) == 2

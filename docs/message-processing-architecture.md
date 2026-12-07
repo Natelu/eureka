@@ -162,6 +162,7 @@ sequenceDiagram
 | `/authorize-todo`、`待办授权` | `mcp_authorization.issue_next_mcp_authorization()` → `todo_mcp.send_todo_mcp_invitation()`。OAuth 2.1 PKCE 回调由 API 的 `mcp_oauth_callback.todo_mcp_oauth_router()` 处理（仅启用备选 `todoMcp` 时开放） |
 | `/whoami` | `profile_check.process_profile_check()` → `gateway_delegated.invoke()` |
 | 「查我的待办」 | `ChatPlanner.plan_tool()` → `gateway_todo.read_todo_list()`（DWS MCP 优先 / OAuth 2.1 MCP / OpenAPI 降级）→ `todo_read_reply.stage_todo_reply()`，详见 [Eureka DWS MCP 通道架构](dws-mcp-architecture.md) |
+| 「帮我找某某群」 | `ChatPlanner.plan_tool()` → `gateway_groups.search_visible_groups()` → DWS IM MCP 与 `EntitySource` → `group_read_reply.stage_group_reply()` → 加密私聊 Outbox。按员工与 `dwsMcp.groupSearchEnabled` 准入 |
 | `/find-doc 关键词` | `document_jobs.process_document_search()` → `gateway_documents.search_document_pilot()` |
 | `/propose-calendar`、`/propose-todo` | 直接创建对应待确认子任务，进入第 4 节通用确认分支 |
 | 卡片回调（HTTP 确认卡 / Stream 表单卡） | `card_callback.card_callback_router()`（`POST /callbacks/dingtalk/card/{token}`）、`bot.FormCardCallbackHandler`（Stream `/v1.0/card/instances/callback`） |

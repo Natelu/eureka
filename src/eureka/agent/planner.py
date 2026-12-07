@@ -27,6 +27,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
+from eureka.tools.group_tools import GROUP_SEARCH
 from eureka.tools.profile_tools import (
     CONTACT_SEARCH,
     CONTACT_SEARCH_FUNCTION as CONTACT_SEARCH_FUNCTION,
@@ -48,7 +49,7 @@ WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CONTACT_SEARCH, CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE,
+        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE,
         CALENDAR_UPDATE, CALENDAR_CANCEL, TODO_LIST, TODO_PROPOSE,
     )
 }
@@ -82,7 +83,7 @@ class ChatPlanner:
 
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
-                  meeting_invite_enabled=False,
+                  meeting_invite_enabled=False, group_search_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
         current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
         reference_day = today if type(today) is date else current_dt.date()
@@ -95,6 +96,8 @@ class ChatPlanner:
         tools = [SELF_PROFILE]
         if contact_search_enabled:
             tools.append(CONTACT_SEARCH)
+        if group_search_enabled:
+            tools.append(GROUP_SEARCH)
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
@@ -141,13 +144,19 @@ class ChatPlanner:
             "You may call search_org_contacts to look up a colleague in the current organization directory by name; "
             "for calendar, todo, or self-profile requests about another person, do not call any tool. "
             if contact_search_enabled
-            else "For requests about another person or other resources, do not call any tool. "
+            else "For requests about another person, do not call any tool. "
+        )
+        group_rule = (
+            "Use search_visible_groups if the user asks to find a group by name. "
+            "For requests to read, search, or summarize chat messages, do not call any tool. "
+            if group_search_enabled else ""
         )
         system_prompt = (
             "Select an available tool for the requester's own DingTalk data. "
             f"{time_note}. "
             f"{write_rule}"
             f"{other_person_rule}"
+            f"{group_rule}"
             "Do not answer with personal information."
         )
         try:

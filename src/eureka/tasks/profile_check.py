@@ -16,6 +16,7 @@ from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selecti
 from eureka.tasks.calendar_read_reply import stage_calendar_notice, stage_calendar_reply
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.contact_read_reply import stage_contact_reply
+from eureka.tasks.group_read_reply import stage_group_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.progress_card import TaskProgressReporter
 from eureka.tasks.todo_read_reply import stage_todo_reply
@@ -23,6 +24,7 @@ from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
     CALENDAR_TODAY_TOOL,
     CONTACT_SEARCH_TOOL,
+    GROUP_SEARCH_TOOL,
     SELF_PROFILE_TOOL,
     TODO_LIST_TOOL,
     ReadResult,
@@ -35,6 +37,7 @@ from eureka.tools.gateway import (
     resolve_calendar_modification,
     resolve_meeting_proposal,
     search_org_contacts,
+    search_visible_groups,
 )
 from eureka.workplace.entities import Resolution
 
@@ -73,6 +76,12 @@ class _ContactReadOutcome:
     result: ContactSearchResult
     credential_ref: UUID = field(repr=False)
     query_name: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _GroupReadOutcome:
+    result: Resolution = field(repr=False)
+    credential_ref: UUID = field(repr=False)
 
 
 def process_profile_check(conn, tenant, installation, cipher):
@@ -182,6 +191,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 """, lease.key)
                 return lease.task_id
+            if isinstance(result, _GroupReadOutcome):
+                stage_group_reply(conn, lease, principal, result.result, result.credential_ref, cipher)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, tuple):
                 calendar, credential_ref, date_range = result
                 stage_calendar_reply(conn, lease, principal, calendar, credential_ref, cipher,
@@ -254,6 +270,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             dws_mcp_enabled = oauth is not None and dws_mcp is not None and dws_mcp.allows(principal)
             todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
             contact_search_enabled = dws_mcp_enabled
+            group_search_enabled = dws_mcp_enabled and dws_mcp.allows_group_search(principal)
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
             progress.advance(15, "正在理解你的需求…")
             proposal = planner.plan_tool(
@@ -262,6 +279,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 todo_read_enabled=todo_read_enabled,
                 todo_write_enabled=todo_write_enabled,
                 contact_search_enabled=contact_search_enabled,
+                group_search_enabled=group_search_enabled,
                 meeting_invite_enabled=meeting_invite_enabled,
                 form_card_enabled=form_card_enabled,
             )
@@ -387,6 +405,18 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 else:
                     progress.fail("未能完成通讯录查找，详情请查看下方提示。")
                 return _ContactReadOutcome(contact_res, credential_ref, query_name)
+            if proposal.tool_id == GROUP_SEARCH_TOOL:
+                if not group_search_enabled or not proposal.group_query:
+                    progress.fail("缺少找群权限，详情请查看下方提示。")
+                    return ReadResult(ProfileCheck("PermissionDenied"))
+                progress.advance(50, "正在查询本组织内部群…", completed_label="已理解需求（查找群聊）")
+                groups = search_visible_groups(conn, oauth, lease, proposal.group_query,
+                                               dws_mcp=dws_mcp, credential_ref=credential_ref)
+                if groups.status in {"denied", "unavailable"}:
+                    progress.fail("未能完成群聊查找，详情请查看下方提示。")
+                else:
+                    progress.complete("群聊查找完成，结果见下方回复。")
+                return _GroupReadOutcome(groups, credential_ref)
             tool = proposal.tool_id
             progress.advance(50, "正在核验个人授权状态…", completed_label="已理解需求（核验授权）")
         except PlanningFailed:

@@ -174,4 +174,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-07 E-010/E-011/C12+C13 多人会议邀请复用 C05 通讯录找人（确定本组织可见同事 `staffId`）、通用原生多选表单卡（迁移 `0034_meeting_attendee_selection` 扩展 `batch_selections.kind='meeting_attendees'` 承接重名/多候选二次选择）与通用 `StandardCard` 确认卡。仅对已通过 C05 可见性校验的同事用应用凭证调用实测通过的 `POST /topapi/v2/user/get` 映射 `unionId`（避免模型猜测或越权映射任意 ID）；忙闲调用 `POST /v1.0/calendar/users/{unionId}/querySchedule`，在当前应用缺少 `Calendar.EventSchedule.Read`（实测 403）或单人报错/服务异常时在确认卡如实提示未能核验忙闲，绝不伪造空闲；创建后由 `verify_calendar_write()` 独立 `GET` 严格比对全部受邀参会人 `unionId` 集合（缺任一人保持 `VERIFYING` 不标成功），核验通过后原位刷新确认卡。真机双员工拉会与开通忙闲权限后的实测待完成，C12/C13 保持 `UNVERIFIED`。
 
+2026-12-07 E-007/C06/V2-006 增加默认关闭的 DWS IM 群搜索试点。`search_groups` 采用已验证的 `groupType=INTERNAL` 与 E-004 个人委托，前置检查组织 CLI 准入和钉钉返回的员工身份，分页前后校验委托。群结果还须有与当前租户匹配的 `corpId`。Gateway 保留 `openConversationId` 作为内部候选标识，单聊只展示群名与人数。响应不完整时标记 `partial`。OpenAPI 候选仍待个人委托和成员可见性验证。V2-006 保持 Conditional，C06 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-007/c06-group-search.md)
+
 

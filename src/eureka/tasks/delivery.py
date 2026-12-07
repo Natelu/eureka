@@ -18,6 +18,7 @@ from eureka.tasks.confirmation_card import (
 )
 from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
+from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 from eureka.tasks.todo_read_reply import TEMPLATE as TODO_READ_REPLY, take_todo_reply
@@ -55,7 +56,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
                 dws_mcp_actors=None, document_pilot=None, oauth=None, calendar_read_actor=None,
-                card_callback=None, form_card_enabled=False):
+                card_callback=None, form_card_enabled=False, group_search_actors=()):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -137,6 +138,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 message = None
             if message is not None:
                 status, receipt = sender.send_contact_read_result(destination, message)
+        elif active and kind == "private" and template == GROUP_READ_REPLY and oauth is not None:
+            if destination in group_search_actors:
+                try:
+                    message = take_contact_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
+                except PermissionError:
+                    message = None
+                if message is not None:
+                    status, receipt = sender.send_group_read_result(destination, message)
         elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:
             if destination == document_pilot.actor:
                 try:

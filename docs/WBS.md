@@ -628,4 +628,11 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 接入 [profile_check.py](../src/eureka/tasks/profile_check.py)、[gateway_meeting.py](../src/eureka/tools/gateway_meeting.py)、[batch_selection.py](../src/eureka/tasks/batch_selection.py)、[gateway_calendar.py](../src/eureka/tools/gateway_calendar.py) 与 [worker.py](../src/eureka/apps/worker.py)（支持 `EUREKA_PROGRESS_CARD_ENABLED` 开关，默认开启）：多人约会实时推进 `15% → 30% → 55% → 75% → 92% → 100%`；重名 `FormCard` 提交后与批量日程执行期间也在原表单卡片内实时刷新百分比进度。
   - 本地验证：全量单元测试 `212 passed, 15 skipped`（含新增 [tests/test_progress_card.py](../tests/test_progress_card.py) 4 项），临时 PostgreSQL 16 集成测试 [tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`（验证直接约会 `15%→30%→55%→75%→92%→100%` 进度卡原位更新与重名表单卡 `55%→75%→92%→已完成` 进度更新），`helm lint deploy/helm/eureka` `0 failed`（无新增数据库迁移）。
 
+### 2026-12-07 E-007/C06 钉钉单聊找群
+
+- IN_PROGRESS。新增 `workplace.groups.search`、DWS IM 群适配器和 Gateway 接线，复用 `EntitySource`、个人委托与加密私聊 Outbox。`0035_group_read_reply` 扩展 Outbox 私聊模板约束，沿用查找结果密文表及其撤权清理。
+- alpha 现有 Worker 只读使用单员工有效 E-004 委托验证 `tools/list` 和 `im/search_groups`。获准测试群精确命中一条，`corpId` 匹配测试组织。合成空查询返回空 `groups` 与 `hasMore=false`。未修改测试集群。[脱敏证据及复测步骤](evidence/E-007/c06-group-search.md)
+- 定向回归 55 项通过，含临时 PostgreSQL 迁移回环、真实 Planner 接线下的合成 DWS 请求、A/B 私聊隔离和待发结果撤权。Helm lint 与模板渲染通过，开关默认关闭且仅注入 Worker。可复现命令及用例见脱敏证据。
+- Windows 全量回归 376 项通过、17 项跳过。3 项健康探针使用 Windows 不支持的 `pass_fds`，另 1 项备份恢复夹具按无扩展名查找 `pg_dump` 失败。四项均在 C06 前的 Git 快照复现。
+- 试点在迁移到 `0035_group_read_reply` 后通过 `dwsMcp.groupSearchEnabled` 启用。关闭开关可停止该入口和待发群结果投递。真机单聊和真实 A/B 非成员、机器人未入群用例待验，C06 保持 `UNVERIFIED`。提交可用 `git log -1 -- src/eureka/tools/gateway_groups.py` 定位。
 
