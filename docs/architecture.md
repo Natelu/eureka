@@ -166,6 +166,8 @@ RuntimePort: run(task_id, context), resume(task_id, event), cancel(task_id)。�
 
 ## 7. Tool Gateway 与 Provider 准入
 
+当前直调 DWS MCP 与 OAuth 2.1 MCP 通道的实现及泳道图见 [Eureka DWS MCP 通道架构](dws-mcp-architecture.md)。
+
 ```text
 ToolRequest = {task_id, step_id, tool_id, schema_version,
                arguments, operation_id, confirmation_ref?}

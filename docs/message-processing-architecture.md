@@ -1,6 +1,6 @@
 # Eureka 消息处理架构
 
-以当前仓库实现为准。主线使用「我今天有什么日程？」说明收件、工具执行和回复投递，再说明创建日程与待办的确认流程。
+以当前仓库实现为准。主线使用「我今天有什么日程？」说明收件、工具执行和回复投递，再说明通用互动卡片确认与二次选择分支，以及其余入站路由。外部直调 MCP 通道细节见 [Eureka DWS MCP 通道架构](dws-mcp-architecture.md)。
 
 图中 `类名.方法()` 表示类上的方法，`模块名.函数()` 表示模块级函数。Worker 的入口是模块级函数 `worker.main()`，模型开启时使用类方法 `ChatPlanner.from_env()` 初始化 Planner。其他带类名前缀的调用是实例方法。
 
@@ -34,8 +34,8 @@ sequenceDiagram
     end
 ```
 
-- `InboxHandler.process()` 是 Stream SDK 调用的异步入口。群消息要求 @机器人，私聊受可选成员名单限制。Bot 主动忽略的事件也返回 `STATUS_OK`。正常入队时，这个回执表示收件事务已提交。 [bot.py](../src/eureka/apps/bot.py#L34) · [inbound.py](../src/eureka/integrations/dingtalk/inbound.py#L27)
-- `inbox.receive()` 用租户、安装和消息 ID 去重。入站元数据一致时复用已有任务，发送人、会话或命令等元数据冲突时拒绝。模型问题正文存入独立的 `eureka_secrets.model_questions`。 [inbox.py](../src/eureka/tasks/inbox.py#L50)
+- `InboxHandler.process()` 是 Stream SDK 处理机器人消息的异步入口；群消息要求 @机器人，私聊受可选成员名单限制。开启多选表单卡片时，Bot 同时注册 `FormCardCallbackHandler` 处理 Stream 卡片提交回调（`/v1.0/card/instances/callback`）。Bot 主动忽略的事件也返回 `STATUS_OK`。正常入队时，这个回执表示收件事务已提交。 [bot.py](../src/eureka/apps/bot.py#L51) · [bot.py](../src/eureka/apps/bot.py#L64) · [inbound.py](../src/eureka/integrations/dingtalk/inbound.py#L27)
+- `inbox.receive()` 用租户、安装和消息 ID 去重。入站元数据一致时复用已有任务，发送人、会话或命令等元数据冲突时拒绝。模型问题正文存入独立的 `eureka_secrets.model_questions`。 [inbox.py](../src/eureka/tasks/inbox.py#L25)
 
 ## 2. 领任务、选工具与执行查询
 
@@ -45,20 +45,20 @@ sequenceDiagram
     participant W as Worker / profile_check
     participant A as ChatPlanner
     participant L as 大模型
-    participant G as Tool Gateway / 日历适配器
-    participant D as 钉钉 OpenAPI
+    participant G as Tool Gateway / 业务适配器
+    participant D as 钉钉 OpenAPI / MCP
 
     W->>P: leases.claim(command=model_query, seconds=120)
     P-->>W: LeasedJob，任务进入 RUNNING
-    W->>W: profile_check._read() 检查授权并读取问题
+    W->>W: profile_check._read() 核验/续期委托并读取问题
     W->>A: ChatPlanner.plan_tool(question, 试点开关)
     A->>L: POST /chat/completions，传入问题、北京时间和工具 Schema
     L-->>A: 模型响应
     A->>A: planner.parse_tool_proposal() 校验工具名、调用数量和参数
     A-->>W: ToolProposal 或 None
-    opt 选中日历查询工具
-        W->>G: gateway.read_calendar_range(start_date, end_date)
-        G->>G: gateway.read_calendar_pilot() 校验试点身份
+    opt 选中日历查询工具（示例主线）
+        W->>G: gateway_calendar.read_calendar_range(start_date, end_date)
+        G->>G: gateway_calendar.read_calendar_pilot() 校验试点身份
         G->>D: calendar_binding.resolve_own_calendar() 定位本人主日历
         D-->>G: 主日历信息
         G->>D: OwnCalendarSource.list_events() 分页查询
@@ -67,9 +67,9 @@ sequenceDiagram
     end
 ```
 
-- `profile_check.process_model_query()` 经 `_process()` 领任务。进入 `_read()` 后，`CredentialCipher.active_credential()` 核对本人授权，`CredentialCipher.take_question()` 读取问题。工具是否提供给模型由服务端试点配置决定。 [worker.py](../src/eureka/apps/worker.py#L28) · [profile_check.py](../src/eureka/tasks/profile_check.py#L158) · [leases.py](../src/eureka/tasks/leases.py#L36)
-- `ChatPlanner.plan_tool()` 调用模型，每次处理尝试接受最多一条工具调用。模型没选工具时生成帮助回复，模型不可用或提议非法时生成暂不可用回复。 [planner.py](../src/eureka/agent/planner.py#L66) · [profile_check.py](../src/eureka/tasks/profile_check.py#L144)
-- Gateway 从原私聊任务中确定请求人，使用本人的委托凭证，将北京时间日期范围转成 UTC 查询区间。`OwnCalendarSource.list_events()` 分页时复核授权，返回 `ok`、`no_match`、`partial`、`denied` 或 `unavailable`。 [gateway.py](../src/eureka/tools/gateway.py#L57) · [calendar_binding.py](../src/eureka/integrations/dingtalk/calendar_binding.py#L34) · [calendar.py](../src/eureka/integrations/dingtalk/calendar.py#L43)
+- `profile_check.process_model_query()` 经 `_process()` 领任务。进入 `_read()` 后，开启 OAuth 时调用 `gateway_delegated.resolve_active_delegated_token()` 核对本人委托（距过期 ≤ 5 分钟且有 `refresh_token` 时，自动调用 `oauth.refresh_user_token()` 并在安装行锁内经 `authorization.refresh_personal_grant()` 原子轮换，拒绝复活已撤销凭证）；随后 `CredentialCipher.take_question()` 原子标记并读取问题。工具是否提供给模型由服务端试点配置决定。 [worker.py](../src/eureka/apps/worker.py#L100) · [profile_check.py](../src/eureka/tasks/profile_check.py#L197) · [gateway_delegated.py](../src/eureka/tools/gateway_delegated.py#L48) · [leases.py](../src/eureka/tasks/leases.py#L36)
+- `ChatPlanner.plan_tool()` 调用模型，每次处理尝试接受最多一条工具调用。模型没选工具时生成帮助回复，模型不可用或提议非法时生成暂不可用回复。 [planner.py](../src/eureka/agent/planner.py#L78) · [profile_check.py](../src/eureka/tasks/profile_check.py#L187)
+- Gateway 门面（`gateway.py`）按业务域拆分为 `gateway_delegated.py`、`gateway_calendar.py`、`gateway_todo.py`、`gateway_documents.py`。日历查询使用本人委托凭证将北京时间日期范围转成 UTC 区间，`OwnCalendarSource.list_events()` 分页时复核授权；待办查询优先走直调 DWS MCP 通道，详见 [Eureka DWS MCP 通道架构](dws-mcp-architecture.md)。 [gateway_calendar.py](../src/eureka/tools/gateway_calendar.py#L29) · [calendar_binding.py](../src/eureka/integrations/dingtalk/calendar_binding.py#L34) · [calendar.py](../src/eureka/integrations/dingtalk/calendar.py#L43)
 
 ## 3. 生成回复、发送与回查
 
@@ -102,48 +102,69 @@ sequenceDiagram
     end
 ```
 
-`stage_calendar_reply()` 用 Python 格式化 `CalendarResult`，按北京时间最多展示 10 条，空列表生成无日程提示，部分结果附说明。模型调用结束于选工具阶段。 [profile_check.py](../src/eureka/tasks/profile_check.py#L123) · [calendar_read_reply.py](../src/eureka/tasks/calendar_read_reply.py#L29)
+`stage_calendar_reply()` 用 Python 格式化 `CalendarResult`，按北京时间最多展示 10 条，空列表生成无日程提示，部分结果附说明。模型调用结束于选工具阶段。 [profile_check.py](../src/eureka/tasks/profile_check.py#L162) · [calendar_read_reply.py](../src/eureka/tasks/calendar_read_reply.py#L29)
 
-`tasks.SUCCEEDED` 表示业务结果已处理并入队。`reply_outbox.ACCEPTED` 表示发送接口返回回执，`DELIVERED` 表示回查到已读证据。回查最多三次，发送结果不确定时记为 `UNKNOWN`，避免重复发送。 [leases.py](../src/eureka/tasks/leases.py#L89) · [delivery.py](../src/eureka/tasks/delivery.py#L20) · [reply.py](../src/eureka/integrations/dingtalk/reply.py#L103)
+`tasks.SUCCEEDED` 表示业务结果已处理并入队。`reply_outbox.ACCEPTED` 表示发送接口返回回执，`DELIVERED` 表示回查到已读证据。回查最多三次，发送结果不确定时记为 `UNKNOWN`，避免重复发送。 [leases.py](../src/eureka/tasks/leases.py#L89) · [delivery.py](../src/eureka/tasks/delivery.py#L50) · [reply.py](../src/eureka/integrations/dingtalk/reply.py#L335)
 
-## 4. 写入确认分支
+## 4. 通用交互确认与二次选择分支
+
+**复用边界**：所有涉及用户显式确认（外部写入、高风险动作）或二次选择（多候选勾选、消歧、批量操作）的业务环节，均统一复用以下两套通用卡片交互机制，而非按业务域各自实现。当前日程单条/批量操作与个人待办创建为首批接入业务，后续新增能力直接复用同一契约与账本。
 
 ```mermaid
 sequenceDiagram
     participant U as 钉钉用户
-    participant B as Bot / 入站
-    participant W as Worker / 写入
+    participant I as API / Bot 回调入口
+    participant W as Worker / 任务与投递
     participant P as PostgreSQL
     participant D as 钉钉 OpenAPI
 
-    W->>P: profile_check._handoff_write_proposal() 创建 calendar_write 子任务
-    W->>W: gateway.run_calendar_pilot() 调用 calendar_jobs.process_calendar_write()
-    W->>P: calendar_confirmation.prepare_calendar_confirmation()<br/>write_operations.offer_write() 将任务置为 WAITING_CONFIRMATION
-    W-->>U: Outbox 投递确认草稿
-    U->>B: 原私聊发送 /confirm-calendar
-    B->>B: InboxHandler.process() → inbound.accept_callback()
-    B->>P: calendar_confirmation.accept_calendar_confirmation()<br/>private_confirmation.accept_confirmation() → write_operations.confirm_write()
-    P-->>B: 确认通过，原写入任务回到 QUEUED
-    W->>P: 重新领取任务，读取已确认计划
-    W->>W: calendar_write.submit_calendar_write()
-    W->>P: write_operations.reserve_write() 复核授权并登记 DISPATCHED
-    W->>D: 提交创建日程
-    W->>D: calendar_write.verify_calendar_write() 回查结果
-    W->>P: 记录核验结果并写入对应回复
-    W-->>U: Outbox 投递执行结果
+    alt 分支 A：单次动作确认（StandardCard + ConfirmationCardSpec，适用所有单笔确认）
+        W->>P: profile_check._handoff_write_proposal() 创建写入子任务并 offer_write() 置为 WAITING_CONFIRMATION
+        alt 开启互动卡片 (confirmationCard.enabled)
+            W->>P: confirmation_card.register_confirmation_card() 持久化随机回调令牌与密文
+            W->>D: RobotReplies.send_confirmation_card() 发送 StandardCard（确认执行 / 取消）
+            U->>I: 点击按钮 -> API POST /callbacks/dingtalk/card/{token}
+            I->>P: card_callback 核验令牌、主体、计划哈希与授权 -> 推进 CONFIRMED 或 CANCELLED
+            I->>D: RobotReplies.update_confirmation_card() 原地刷新卡片状态
+        else 关闭卡片或发送失败（自动降级文本确认）
+            W-->>U: Outbox 投递文本确认草稿
+            U->>I: 原私聊发送确认命令 -> private_confirmation.accept_confirmation() -> CONFIRMED
+        end
+        opt 用户确认执行（任务回到 QUEUED）
+            W->>P: write_operations.reserve_write() 复核授权并先提交 DISPATCHED
+            W->>D: 业务适配器提交写入并执行独立 GET 回查（最多 3 次）
+            W->>P: 记录 VERIFIED / FAILED / UNKNOWN 并写入终态 Outbox
+            W->>D: delivery._deliver_write_result() 优先原位刷新确认卡片（失败降级文本）
+        end
+    else 分支 B：多选 / 二次选择（FormCard + BatchSelectionSpec，适用所有勾选与二次选择）
+        W->>P: batch_selection.stage_batch_selection() 加密保存候选项并写 Outbox
+        W->>D: RobotReplies.send_form_card() 发送多选表单卡片（关闭或失败降级文本清单）
+        U->>I: 勾选后提交 -> Bot FormCardCallbackHandler (Stream /v1.0/card/instances/callback)
+        I->>P: batch_selection.handle_batch_form_callback() 校验主体与授权 -> 推进 CONFIRMED 或 CANCELLED
+        I->>D: RobotReplies.update_form_card() 原地刷新为处理中或已取消
+        opt 用户确认提交
+            W->>P: 单次派发围栏 (CONFIRMED -> RUNNING) 逐条执行并做独立 GET 回查
+            W->>D: delivery.deliver_one() 原位刷新表单卡片展示汇总终态（失败降级文本）
+        end
+    end
 ```
 
-确认绑定原用户、原私聊、操作 ID、确认码和计划哈希，并检查有效期与个人授权。原 `model_query` 成功表示已交接草稿，实际写入由子任务执行并回查。待办写入对应 `todo_jobs.process_todo_write()`、`todo.submit_personal_todo()` 和 `todo.verify_personal_todo()`。 [profile_check.py](../src/eureka/tasks/profile_check.py#L53) · [private_confirmation.py](../src/eureka/tasks/private_confirmation.py#L44) · [calendar_jobs.py](../src/eureka/tasks/calendar_jobs.py#L61) · [todo_jobs.py](../src/eureka/tasks/todo_jobs.py#L54)
+- **单次动作确认（`ConfirmationCardSpec`）**：绑定原用户、原私聊、操作 ID、256 位随机回调令牌（或一次性文本确认码）和计划哈希，禁止卡片转发（`enableForward=false`）；回调与终态投递共用卡片行锁，避免迟到回调覆盖终态。首批接入单条日程创建/修改/取消（`calendar_jobs.process_calendar_write()`）与个人待办创建（`gateway_todo.run_todo_pilot()` → `todo_jobs.process_todo_write()` → `todo.submit_personal_todo()` / `verify_personal_todo()`）。 [profile_check.py](../src/eureka/tasks/profile_check.py#L77) · [confirmation_card.py](../src/eureka/tasks/confirmation_card.py#L34) · [card_callback.py](../src/eureka/apps/card_callback.py#L104) · [private_confirmation.py](../src/eureka/tasks/private_confirmation.py#L51) · [delivery.py](../src/eureka/tasks/delivery.py#L32) · [calendar_jobs.py](../src/eureka/tasks/calendar_jobs.py#L76) · [todo_jobs.py](../src/eureka/tasks/todo_jobs.py#L54) · [gateway_todo.py](../src/eureka/tools/gateway_todo.py#L134) · [todo.py](../src/eureka/integrations/dingtalk/todo.py#L329)
+- **多选 / 二次选择（`BatchSelectionSpec`）**：基于钉钉新版互动卡片（`MULTI_CHECKBOX_GROUP`）与 Stream 回调，禁止转发（`supportForward=false`），客户端本地勾选、单次提交并校验主体与当前委托；执行前先落 `CONFIRMED -> RUNNING` 围栏防崩溃重发，每条独立回查并原位刷新终态。首批接入日程批量创建/修改/取消（上限 10 条），后续所有批量操作或多候选二次选择均可直接复用同一状态机与卡片模板。 [batch_selection.py](../src/eureka/tasks/batch_selection.py#L50) · [batch_selection.py](../src/eureka/tasks/batch_selection.py#L235) · [batch_selection.py](../src/eureka/tasks/batch_selection.py#L322) · [delivery.py](../src/eureka/tasks/delivery.py#L158) · [gateway_calendar.py](../src/eureka/tools/gateway_calendar.py#L70)
 
 ## 5. 其他入站路由
 
-| 消息 | 处理入口与下游 |
+| 消息 / 事件 | 处理入口与下游 |
 |---|---|
-| `/help`、`帮助`、通过入站校验的非文本消息 | `help_reply.process_help()` → `RobotReplies.send_help()` |
-| `/authorize`、`/revoke` | `authorization.issue_next_authorization()`、`authorization.process_revocation()`。授权链接回调由 API 的 `oauth_callback()` 处理 |
-| `/whoami` | `profile_check.process_profile_check()` → `gateway.invoke()` |
-| 「查我的待办」 | `ChatPlanner.plan_tool()` → `gateway.read_todo_list()` → `OwnTodoSource.list_org_tasks()` → `todo_read_reply.stage_todo_reply()` |
-| `/find-doc 关键词` | `document_jobs.process_document_search()` → `gateway.search_document_pilot()` |
-| `/propose-calendar`、`/propose-todo` | 直接创建对应写入草稿任务，进入确认分支 |
+| `/help`、`帮助`、通过入站校验的非文本消息 | `help_reply.process_help()` → `RobotReplies.send_help()`（按当前准入能力动态展示用法） |
+| `/authorize`、`/revoke` | `authorization.issue_next_authorization()`、`authorization.process_revocation()`（撤权联动清除 `personal_grants`、`mcp_grants`、待发密文与卡片上下文）。授权回调由 API 的 `oauth_callback()` 处理 |
+| `/authorize-todo`、`待办授权` | `mcp_authorization.issue_next_mcp_authorization()` → `todo_mcp.send_todo_mcp_invitation()`。OAuth 2.1 PKCE 回调由 API 的 `mcp_oauth_callback.todo_mcp_oauth_router()` 处理（仅启用备选 `todoMcp` 时开放） |
+| `/whoami` | `profile_check.process_profile_check()` → `gateway_delegated.invoke()` |
+| 「查我的待办」 | `ChatPlanner.plan_tool()` → `gateway_todo.read_todo_list()`（DWS MCP 优先 / OAuth 2.1 MCP / OpenAPI 降级）→ `todo_read_reply.stage_todo_reply()`，详见 [Eureka DWS MCP 通道架构](dws-mcp-architecture.md) |
+| `/find-doc 关键词` | `document_jobs.process_document_search()` → `gateway_documents.search_document_pilot()` |
+| `/propose-calendar`、`/propose-todo` | 直接创建对应待确认子任务，进入第 4 节通用确认分支 |
+| 卡片回调（HTTP 确认卡 / Stream 表单卡） | `card_callback.card_callback_router()`（`POST /callbacks/dingtalk/card/{token}`）、`bot.FormCardCallbackHandler`（Stream `/v1.0/card/instances/callback`） |
 
-命令识别及启用条件见 [inbound.py](../src/eureka/integrations/dingtalk/inbound.py#L59)。Worker 各任务入口见 [worker.py](../src/eureka/apps/worker.py#L65)。
+命令识别及启用条件见 [inbound.py](../src/eureka/integrations/dingtalk/inbound.py#L59)。Worker 各任务入口见 [worker.py](../src/eureka/apps/worker.py#L90)。
+
+
