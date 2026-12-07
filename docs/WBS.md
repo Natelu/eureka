@@ -616,5 +616,6 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 全量单元测试：`208 passed, 15 skipped`（含新增 [tests/test_meeting_invite.py](../tests/test_meeting_invite.py)）；
   - 临时 PostgreSQL 16 集成测试：[tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`（覆盖迁移 `0034` 升降级回环、唯一参会人 + 403 忙闲如实提示 + 缺人回查重试 + 完整回查原位刷卡、以及重名多选卡 → 选定参会人 → 忙闲冲突提示 → 确认卡全链路）。
 - 部署与回滚：按 [DEVELOP.md](../DEVELOP.md) 含迁移发布流程，构建推送后先执行 `scripts/migrate.sh`（升级到 `0034_meeting_attendee_selection`），再升级应用（`0034` 仅放宽 `kind` CHECK 约束，向后兼容旧版应用；回滚只需回退应用镜像）。真实拉人建会与忙闲 `Calendar.EventSchedule.Read` 开通后实测待完成，C12/C13 保持 `UNVERIFIED`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 18，提交 `75b40f4`，不可变镜像 digest `sha256:e0e714bff21261e03171e8a4b927a5f20f19474777e5b2c5a9825acfd2e773d0`，`2026-12-07`）：依次完成迁移 Job `alpha-eureka-v2-migrate-e0e714bff212`（`0034_meeting_attendee_selection`）与赋权 Job `alpha-eureka-v2-grant-7kf59`（`eureka_alpha_runtime`），Helm 升级至 Revision 18；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 200，Worker 无启动异常、Bot Stream 正常连接；部署后在 Worker 内用真实模型验证「明天下午3点约李明和王芳开项目评审会」直接命中 `workplace.calendar.propose_event`（`attendees=('李明', '王芳')`）。回滚路径：`helm rollback alpha-eureka-v2 17 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（无需降级 `0034`）。真机单聊约同事建会与受邀人端推送实测待完成。
 
 
