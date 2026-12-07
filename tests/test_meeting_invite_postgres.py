@@ -245,7 +245,16 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
 
     sent_cards = []
     updated_cards = []
+    progress_sent = []
+    progress_updated = []
     sender = SimpleNamespace(
+        send_progress_card=lambda emp, *, card_biz_id, card_data: (
+            progress_sent.append({"emp": emp, "card_biz_id": card_biz_id, "card_data": card_data})
+            or ("ACCEPTED", "rcpt-prog-1")
+        ),
+        update_progress_card=lambda *, card_biz_id, card_data: (
+            progress_updated.append({"card_biz_id": card_biz_id, "card_data": card_data}) or "ACCEPTED"
+        ),
         send_confirmation_card=lambda emp, *, card_biz_id, card_data, callback_url: (
             sent_cards.append({"emp": emp, "card_biz_id": card_biz_id, "card_data": card_data, "callback_url": callback_url})
             or ("ACCEPTED", "rcpt-card-1")
@@ -257,13 +266,25 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
         send_calendar_verified=lambda emp: ("ACCEPTED", "v"),
     )
 
-    # 1. Receive natural language meeting request -> resolves attendees & freebusy -> hands off calendar_write
+    # 1. Receive natural language meeting request -> emits live percentage progress -> hands off calendar_write
     task_id = receive(conn, InboundEvent("T", "I", "m-1", "A", "dm-A", "private", "model_query"),
                       question="明天下午3点约李明和王芳开项目评审会", cipher=q_cipher)
     assert process_model_query(
         conn, "T", "I", oauth_cipher, planner, q_cipher,
         oauth=oauth, calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
+        progress_sender=sender,
     ) == task_id
+    assert len(progress_sent) == 1
+    assert progress_sent[0]["card_biz_id"] == f"prog-{task_id}"
+    assert "15%" in progress_sent[0]["card_data"]["header"]["title"]["text"]
+    prog_headers = [u["card_data"]["header"]["title"]["text"] for u in progress_updated]
+    assert prog_headers == [
+        "⏳ 正在处理 · 30%",
+        "⏳ 正在处理 · 55%",
+        "⏳ 正在处理 · 75%",
+        "⏳ 正在处理 · 92%",
+        "✅ 处理完成 · 100%",
+    ]
 
     # 2. Calendar pilot prepares confirmation card with attendees + honest 403 freebusy warning
     assert run_calendar_pilot(conn, oauth, pilot) is not None
@@ -429,8 +450,8 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     assert cb_outcome.status == "confirmed"
     assert "查询忙闲并生成最终确认卡片" in cb_outcome.card_params["question_desc"]
 
-    # 3. Worker runs meeting_attendees batch -> checks DWS MCP freebusy (finds 15:00-15:30 conflict!) -> hands off calendar_write
-    assert run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws) is not None
+    # 3. Worker runs meeting_attendees batch -> streams FormCard % progress + checks DWS MCP freebusy -> hands off calendar_write
+    assert run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws, sender=sender) is not None
     # 4. Worker prepares final StandardCard confirmation showing selected attendee + busy conflict!
     assert run_calendar_pilot(conn, oauth, pilot) is not None
     while deliver_one(
@@ -439,7 +460,11 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         oauth=oauth, card_callback=card_cb, form_card_enabled=True,
     ):
         pass
-    assert len(updated_form_cards) == 1
+    assert len(updated_form_cards) == 4  # 55% -> 75% -> 92% progress updates + final 已完成 update
+    assert "55%" in updated_form_cards[0]["params"]["question_desc"]
+    assert "75%" in updated_form_cards[1]["params"]["question_desc"]
+    assert "92%" in updated_form_cards[2]["params"]["question_desc"]
+    assert updated_form_cards[3]["params"]["form_btn_text"] == "已完成"
     assert len(sent_confirm_cards) == 1
     confirm_md = json.dumps(sent_confirm_cards[0]["card_data"], ensure_ascii=False)
     assert "李明（研发一部）" in confirm_md

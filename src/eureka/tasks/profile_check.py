@@ -17,6 +17,7 @@ from eureka.tasks.calendar_read_reply import stage_calendar_notice, stage_calend
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.contact_read_reply import stage_contact_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
+from eureka.tasks.progress_card import TaskProgressReporter
 from eureka.tasks.todo_read_reply import stage_todo_reply
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
@@ -80,11 +81,12 @@ def process_profile_check(conn, tenant, installation, cipher):
 
 def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
-                        todo_mcp=None, dws_mcp=None, form_card_enabled=False):
+                        todo_mcp=None, dws_mcp=None, form_card_enabled=False, progress_sender=None):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
-                    todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled)
+                    todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
+                    progress_sender=progress_sender)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -135,7 +137,7 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
 
 def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None,
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
-             dws_mcp=None, form_card_enabled=False):
+             dws_mcp=None, form_card_enabled=False, progress_sender=None):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
@@ -143,7 +145,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     try:
         result = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                        calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
-                       form_card_enabled=form_card_enabled)
+                       form_card_enabled=form_card_enabled, progress_sender=progress_sender)
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
@@ -216,7 +218,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
 
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-          calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None, form_card_enabled=False):
+          calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
+          form_card_enabled=False, progress_sender=None):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         with conn.transaction():
@@ -241,6 +244,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return ReadResult(ProfileCheck("InvalidArgument"))
         if question is None:
             return ReadResult(ProfileCheck("InvalidArgument"))
+        progress = TaskProgressReporter(progress_sender, actor, lease.task_id)
         try:
             calendar_enabled = oauth is not None and actor == calendar_actor
             calendar_write_enabled = (oauth is not None and calendar_pilot is not None
@@ -251,6 +255,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
             contact_search_enabled = dws_mcp_enabled
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
+            progress.advance(15, "正在理解你的需求…")
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
@@ -261,84 +266,139 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 form_card_enabled=form_card_enabled,
             )
             if proposal is None:
+                progress.fail("未能匹配可执行操作，详情请查看下方帮助说明。")
                 return ReadResult(ProfileCheck("Unsupported"))
             if proposal.tool_id == CALENDAR_TODAY_TOOL:
                 if not calendar_enabled:
+                    progress.fail("缺少日程读取权限，详情请查看下方提示。")
                     return CalendarResult("denied"), credential_ref, None
-                return read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor), credential_ref, None
+                progress.advance(50, "正在读取本人主日历…", completed_label="已理解需求（查询日程）")
+                cal_res = read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor)
+                if cal_res.status in ("ok", "no_match"):
+                    progress.complete("日程查询完成，结果见下方回复。")
+                else:
+                    progress.fail("未能完成日程查询，详情请查看下方提示。")
+                return cal_res, credential_ref, None
             if proposal.tool_id == CALENDAR_RANGE_TOOL:
                 date_range = (proposal.start_date, proposal.end_date)
                 if not calendar_enabled:
+                    progress.fail("缺少日程读取权限，详情请查看下方提示。")
                     return CalendarResult("denied"), credential_ref, date_range
-                return (
-                    read_calendar_range(conn, oauth, lease, proposal.start_date, proposal.end_date,
-                                        pilot_actor=calendar_actor),
-                    credential_ref, date_range,
+                progress.advance(50, "正在读取本人主日历…", completed_label="已理解需求（查询日程）")
+                cal_res = read_calendar_range(
+                    conn, oauth, lease, proposal.start_date, proposal.end_date,
+                    pilot_actor=calendar_actor,
                 )
+                if cal_res.status in ("ok", "no_match"):
+                    progress.complete("日程查询完成，结果见下方回复。")
+                else:
+                    progress.fail("未能完成日程查询，详情请查看下方提示。")
+                return cal_res, credential_ref, date_range
             if proposal.tool_id == CALENDAR_PROPOSE_TOOL:
                 if not calendar_write_enabled or not proposal.calendar_request:
+                    progress.fail("缺少日程创建权限，详情请查看下方提示。")
                     return ReadResult(ProfileCheck("PermissionDenied"))
                 if proposal.calendar_attendee_names:
                     if not meeting_invite_enabled:
+                        progress.fail("缺少会议邀请权限，详情请查看下方提示。")
                         return ReadResult(ProfileCheck("PermissionDenied"))
                     kind, content = resolve_meeting_proposal(
                         conn, oauth, lease, proposal.calendar_request, proposal.calendar_attendee_names,
                         pilot_actor=calendar_pilot.actor, dws_mcp=dws_mcp,
                         form_card_enabled=form_card_enabled,
+                        on_progress=lambda pct, step, done=None: progress.advance(
+                            pct, step, completed_label=done,
+                        ),
                     )
                     if kind == "proposal":
+                        progress.complete("会议信息与忙闲核验已就绪，请在下方卡片确认创建。")
                         return _WriteHandoff("calendar", content, credential_ref, calendar_pilot)
                     if kind == "batch":
+                        progress.complete(
+                            "已定位到多位候选同事，请在下方表单卡片勾选要邀请的参会人。",
+                            completed_label="已完成通讯录检索",
+                        )
                         return _BatchHandoff(content, credential_ref, calendar_pilot)
+                    progress.fail("未能生成会议确认卡，详情请查看下方提示。")
                     return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice"))
+                progress.advance(60, "正在生成日程确认卡片…", completed_label="已理解需求（创建日程）")
+                progress.complete("日程草稿已就绪，请在下方卡片确认创建。")
                 return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot)
             if proposal.tool_id == CALENDAR_BATCH_CREATE_TOOL:
                 if not (calendar_write_enabled and form_card_enabled and proposal.calendar_batch_create):
+                    progress.fail("缺少批量创建日程权限，详情请查看下方提示。")
                     return ReadResult(ProfileCheck("PermissionDenied"))
+                progress.advance(60, "正在生成批量日程选择卡片…", completed_label="已理解需求（批量创建日程）")
                 spec = build_calendar_batch_create_spec(proposal.calendar_batch_create)
+                progress.complete("批量日程选项已就绪，请在下方表单勾选确认。")
                 return _BatchHandoff(spec, credential_ref, calendar_pilot)
             if proposal.tool_id in (CALENDAR_UPDATE_TOOL, CALENDAR_CANCEL_TOOL):
                 if not calendar_write_enabled or not proposal.calendar_modify:
+                    progress.fail("缺少日程调整权限，详情请查看下方提示。")
                     return ReadResult(ProfileCheck("PermissionDenied"))
+                progress.advance(45, "正在检索本人主日历中匹配的日程…", completed_label="已理解需求（调整日程）")
                 kind, content = resolve_calendar_modification(
                     conn, oauth, lease, proposal.calendar_modify,
                     pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled,
                 )
                 if kind == "proposal":
+                    progress.complete("已匹配到待调整日程，请在下方卡片确认。")
                     return _WriteHandoff("calendar", content, credential_ref, calendar_pilot)
                 if kind == "batch":
+                    progress.complete("已匹配到多条日程，请在下方表单勾选确认。")
                     return _BatchHandoff(content, credential_ref, calendar_pilot)
+                progress.fail("未能匹配可调整日程，详情请查看下方提示。")
                 return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice"))
             if proposal.tool_id == TODO_LIST_TOOL:
                 if not todo_read_enabled:
+                    progress.fail("缺少待办读取权限，详情请查看下方提示。")
                     return _TodoReadOutcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done)
-                return _TodoReadOutcome(
-                    read_todo_list(
-                        conn, oauth, lease, is_done=proposal.todo_is_done,
-                        pilot_actor=todo_pilot.actor if todo_pilot else None,
-                        todo_mcp=todo_mcp if todo_mcp_enabled else None,
-                        dws_mcp=dws_mcp if dws_mcp_enabled else None,
-                    ),
-                    credential_ref, proposal.todo_is_done,
+                progress.advance(50, "正在查询本组织及个人待办…", completed_label="已理解需求（查询待办）")
+                todo_res = read_todo_list(
+                    conn, oauth, lease, is_done=proposal.todo_is_done,
+                    pilot_actor=todo_pilot.actor if todo_pilot else None,
+                    todo_mcp=todo_mcp if todo_mcp_enabled else None,
+                    dws_mcp=dws_mcp if dws_mcp_enabled else None,
                 )
+                if todo_res.status in ("ok", "no_match", "partial"):
+                    progress.complete("待办查询完成，结果见下方回复。")
+                else:
+                    progress.fail("未能完成待办查询，详情请查看下方提示。")
+                return _TodoReadOutcome(todo_res, credential_ref, proposal.todo_is_done)
             if proposal.tool_id == TODO_PROPOSE_TOOL:
                 if not todo_write_enabled or not proposal.todo_subject:
+                    progress.fail("缺少待办创建权限，详情请查看下方提示。")
                     return ReadResult(ProfileCheck("PermissionDenied"))
+                progress.advance(60, "正在生成待办确认卡片…", completed_label="已理解需求（创建待办）")
+                progress.complete("待办草稿已就绪，请在下方卡片确认创建。")
                 return _WriteHandoff("todo", proposal.todo_subject, credential_ref, todo_pilot)
             if proposal.tool_id == CONTACT_SEARCH_TOOL:
                 query_name = proposal.contact_query or ""
                 if not contact_search_enabled or not query_name:
+                    progress.fail("缺少通讯录查询权限，详情请查看下方提示。")
                     return _ContactReadOutcome(ContactSearchResult(Resolution("denied")), credential_ref, query_name)
-                return _ContactReadOutcome(
-                    search_org_contacts(
-                        conn, oauth, lease, query_name,
-                        dws_mcp=dws_mcp if dws_mcp_enabled else None,
-                    ),
-                    credential_ref, query_name,
+                progress.advance(50, "正在查询本组织通讯录…", completed_label="已理解需求（查找同事）")
+                contact_res = search_org_contacts(
+                    conn, oauth, lease, query_name,
+                    dws_mcp=dws_mcp if dws_mcp_enabled else None,
                 )
+                if contact_res.status in ("resolved", "clarify", "partial", "no_match"):
+                    progress.complete("通讯录查找完成，结果见下方回复。")
+                else:
+                    progress.fail("未能完成通讯录查找，详情请查看下方提示。")
+                return _ContactReadOutcome(contact_res, credential_ref, query_name)
             tool = proposal.tool_id
+            progress.advance(50, "正在核验个人授权状态…", completed_label="已理解需求（核验授权）")
         except PlanningFailed:
+            progress.fail("理解请求时出现异常，请稍后重试。")
             return ReadResult(ProfileCheck("Transient"))
+        profile_res = invoke(conn, lease, tool, {}, version=1,
+                             admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher)
+        if profile_res.check.status == "OK":
+            progress.complete("授权状态核验完成，结果见下方回复。")
+        else:
+            progress.fail("授权核验未通过，详情请查看下方提示。")
+        return profile_res
     return invoke(conn, lease, tool, {}, version=1,
                   admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher)
 
