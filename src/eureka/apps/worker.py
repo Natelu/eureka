@@ -61,6 +61,7 @@ def main():
         calendar_write_actor=calendar_pilot.actor if calendar_pilot else None,
         todo_read_actors=todo_read_actors,
         todo_write_actor=todo_pilot.actor if todo_pilot else None,
+        contact_search_actors=dws_mcp.actors if dws_mcp else (),
         document_actor=document_pilot.actor if document_pilot else None,
         form_card_enabled=form_card_enabled,
     )

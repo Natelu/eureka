@@ -16,6 +16,7 @@ class ToolProposal:
     calendar_modify: dict | None = None
     todo_subject: str | None = None
     todo_is_done: bool | None = None
+    contact_query: str | None = None
 
 
 @dataclass(frozen=True)

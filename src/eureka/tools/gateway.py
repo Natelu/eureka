@@ -19,6 +19,11 @@ from eureka.tools.gateway_calendar import (
     run_calendar_batch_pilot,
     run_calendar_pilot,
 )
+from eureka.tools.gateway_contacts import (
+    CONTACT_SEARCH_TOOL,
+    search_org_contacts,
+    search_org_contacts_dws_mcp_pilot,
+)
 from eureka.tools.gateway_delegated import (
     SELF_PROFILE_TOOL,
     ReadResult,
@@ -41,6 +46,7 @@ from eureka.tools.gateway_todo import (
 __all__ = [
     "CALENDAR_RANGE_TOOL",
     "CALENDAR_TODAY_TOOL",
+    "CONTACT_SEARCH_TOOL",
     "MAX_CALENDAR_DAYS",
     "ReadResult",
     "SELF_PROFILE_TOOL",
@@ -65,4 +71,6 @@ __all__ = [
     "run_calendar_pilot",
     "run_todo_pilot",
     "search_document_pilot",
+    "search_org_contacts",
+    "search_org_contacts_dws_mcp_pilot",
 ]

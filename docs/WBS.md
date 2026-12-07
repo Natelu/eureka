@@ -584,3 +584,18 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 变更文件为 DEVELOP.md、WBS、能力矩阵和 ADR，仅更新记录与发布步骤。回滚应用前核对与当前表结构的兼容性，保留前向迁移与已入库记录。本次发布继续使用现有镜像，文档变更未提交。
 
 - E-003 IN_PROGRESS. Unsupported Stream messages use the existing help Inbox and Outbox path. Help replies include text-message guidance for private chats and text-command guidance for group mentions. Changed `inbound.py`, `reply.py`, and `test_inbox_postgres.py`. Ran `.venv/bin/python -m pytest -q tests/test_inbox_postgres.py tests/test_robot_replies.py -k 'unsupported_stream or stream_callback_contract or recipient_and_receipt or help_outbox_atomic'` with 5 passed. Coverage includes routing, replay, and admission checks. Live DingTalk and Kubernetes remain unverified for this change. No deployment, migration, or commit. Rollback is a code revert.
+
+### 2026-12-07 E-007/C05 通讯录找人（DWS 通讯录 MCP + EntitySource 消歧）
+
+- IN_PROGRESS（`alpha-eureka-dev` 只读接口探测、本地代码、迁移 `0033`、单测与临时 PostgreSQL 集成测试均通过；远端构建部署、迁移及真机单聊/双员工验收待执行）。
+- 接口实测结论（[E-007 候选记录](evidence/E-007/provider-candidates.md)）：在 `alpha-eureka-dev` Worker 内使用 E-004 委托凭证（同时触发自动续期通过）探测，`OpenAPI POST /v1.0/contact/users/search` 返回 `HTTP 403 Forbidden.AccessDenied.AccessTokenPermissionDenied`；同凭证直调 `DEFAULT_CONTACT_MCP_URL` 成功通过 `cliAuthEnabled` 与 `tools/list`，实测 `search_user_by_key_word` 返回 `{"userId": [...]}`（无匹配为 `[]`），`get_user_info_by_user_ids` 返回受组织可见性控制的 `orgEmployeeModel`（含 `orgUserId`、`orgUserName`、`depts[].deptName`、`orgTitle`，不可见/无效 ID 返回空占位对象）。
+- 实现变更：
+  - 新增只读探针 [scripts/probe-contact-search.py](../scripts/probe-contact-search.py)（脱敏输出，零 PII）；
+  - 新增 [dws_contacts.py](../src/eureka/integrations/dingtalk/dws_contacts.py) 实现 `DwsContactMcpSource`（遵循 [entities.py](../src/eureka/workplace/entities.py) `EntitySource` 协议，复用 `resolve_entities()`：唯一精确命中 `resolved`、同名或模糊命中 `clarify`、超过 `MAX_CONTACT_CANDIDATES=10` 截断返回 `partial`、不可见占位过滤为 `no_match`、跨租户或途中撤权立即 `denied`，仅提取姓名/部门/职位，过滤手机号邮箱工号等 PII）；
+  - 新增 [gateway_contacts.py](../src/eureka/tools/gateway_contacts.py) 并经 [gateway.py](../src/eureka/tools/gateway.py) 导出；扩展 [profile_tools.py](../src/eureka/tools/profile_tools.py)（`search_org_contacts`）、[proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)（`contact_search_enabled` 门控）；
+  - 新增迁移 [0033_contact_read_reply.py](../migrations/versions/0033_contact_read_reply.py)（`eureka_secrets.contact_read_replies` 与 Outbox 模板 `contact_read_v1`）、[contact_read_reply.py](../src/eureka/tasks/contact_read_reply.py)、并更新 [grant_runtime.py](../src/eureka/apps/grant_runtime.py)、[vault.py](../src/eureka/identity/vault.py)、[authorization.py](../src/eureka/identity/authorization.py)（`/revoke` 联动清理）、[profile_check.py](../src/eureka/tasks/profile_check.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[reply.py](../src/eureka/integrations/dingtalk/reply.py)（动态 `/help` 补充「找同事」）及 [worker.py](../src/eureka/apps/worker.py)。
+- 本地验证（合成 HTTP + 临时 PostgreSQL 16）：
+  - 单元测试：`204 passed, 15 skipped`（含新增 [tests/test_dws_contacts.py](../tests/test_dws_contacts.py) 7 项与更新后的 [tests/test_robot_replies.py](../tests/test_robot_replies.py)）；
+  - PostgreSQL 集成测试：[tests/test_dws_contacts_postgres.py](../tests/test_dws_contacts_postgres.py) + [tests/test_dws_mcp_postgres.py](../tests/test_dws_mcp_postgres.py) 共 `4 passed`（覆盖 `0033` 升降级回环、`grant_runtime` 最小权限、端到端 `model_query` 同名部门消歧、A 可见/B 不可见同进程隔离与 `/revoke` 阻断投递）；[tests/test_inbox_postgres.py](../tests/test_inbox_postgres.py) 关键回归 `7 passed`。
+- 部署与回滚：按 [DEVELOP.md](../DEVELOP.md) 含迁移发布流程，构建并推送新镜像后先依次执行 `scripts/migrate.sh`（升级到 `0033_contact_read_reply`）与 `scripts/migrate.sh --grant-runtime`，再升级应用并在 `alpha` 单聊验收「帮我找<姓名>」；回滚可回退应用镜像（`0033` 新增表与模板约束向后兼容旧版）。C05 在完成真机单聊及 A/B 可见性验收前保持 `UNVERIFIED`。
+

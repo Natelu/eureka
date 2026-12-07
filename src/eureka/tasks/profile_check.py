@@ -8,17 +8,20 @@ from eureka.agent.planner import (
 )
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
+from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
 from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selection
 from eureka.tasks.calendar_read_reply import stage_calendar_notice, stage_calendar_reply
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
+from eureka.tasks.contact_read_reply import stage_contact_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.todo_read_reply import stage_todo_reply
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
     CALENDAR_TODAY_TOOL,
+    CONTACT_SEARCH_TOOL,
     SELF_PROFILE_TOOL,
     TODO_LIST_TOOL,
     ReadResult,
@@ -29,7 +32,9 @@ from eureka.tools.gateway import (
     read_today_calendar,
     resolve_active_delegated_token,
     resolve_calendar_modification,
+    search_org_contacts,
 )
+from eureka.workplace.entities import Resolution
 
 
 @dataclass(frozen=True)
@@ -59,6 +64,13 @@ class _TodoReadOutcome:
     result: TodoListResult
     credential_ref: UUID = field(repr=False)
     is_done: bool | None = False
+
+
+@dataclass(frozen=True)
+class _ContactReadOutcome:
+    result: ContactSearchResult
+    credential_ref: UUID = field(repr=False)
+    query_name: str = field(repr=False)
 
 
 def process_profile_check(conn, tenant, installation, cipher):
@@ -159,6 +171,14 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 """, lease.key)
                 return lease.task_id
+            if isinstance(result, _ContactReadOutcome):
+                stage_contact_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
+                                    query_name=result.query_name)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, tuple):
                 calendar, credential_ref, date_range = result
                 stage_calendar_reply(conn, lease, principal, calendar, credential_ref, cipher,
@@ -228,11 +248,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             todo_mcp_enabled = oauth is not None and todo_mcp is not None and actor == todo_mcp.actor
             dws_mcp_enabled = oauth is not None and dws_mcp is not None and dws_mcp.allows(principal)
             todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
+            contact_search_enabled = dws_mcp_enabled
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
                 todo_read_enabled=todo_read_enabled,
                 todo_write_enabled=todo_write_enabled,
+                contact_search_enabled=contact_search_enabled,
                 form_card_enabled=form_card_enabled,
             )
             if proposal is None:
@@ -287,6 +309,17 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if not todo_write_enabled or not proposal.todo_subject:
                     return ReadResult(ProfileCheck("PermissionDenied"))
                 return _WriteHandoff("todo", proposal.todo_subject, credential_ref, todo_pilot)
+            if proposal.tool_id == CONTACT_SEARCH_TOOL:
+                query_name = proposal.contact_query or ""
+                if not contact_search_enabled or not query_name:
+                    return _ContactReadOutcome(ContactSearchResult(Resolution("denied")), credential_ref, query_name)
+                return _ContactReadOutcome(
+                    search_org_contacts(
+                        conn, oauth, lease, query_name,
+                        dws_mcp=dws_mcp if dws_mcp_enabled else None,
+                    ),
+                    credential_ref, query_name,
+                )
             tool = proposal.tool_id
         except PlanningFailed:
             return ReadResult(ProfileCheck("Transient"))
@@ -306,5 +339,9 @@ def discard_expired_questions(conn, tenant, installation):
         """, (tenant, installation))
         conn.execute("""
             DELETE FROM eureka_secrets.todo_read_replies
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
+        conn.execute("""
+            DELETE FROM eureka_secrets.contact_read_replies
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
         """, (tenant, installation))

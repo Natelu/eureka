@@ -26,7 +26,11 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
-from eureka.tools.profile_tools import SELF_PROFILE
+from eureka.tools.profile_tools import (
+    CONTACT_SEARCH,
+    CONTACT_SEARCH_FUNCTION as CONTACT_SEARCH_FUNCTION,
+    SELF_PROFILE,
+)
 from eureka.tools.proposals import ToolProposal as ToolProposal
 from eureka.tools.todo_tools import (
     TODO_LIST,
@@ -43,7 +47,7 @@ WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE,
+        SELF_PROFILE, CONTACT_SEARCH, CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE,
         CALENDAR_UPDATE, CALENDAR_CANCEL, TODO_LIST, TODO_PROPOSE,
     )
 }
@@ -76,8 +80,8 @@ class ChatPlanner:
         return proposal.tool_id if proposal is not None else None
 
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
-                  todo_read_enabled=False, todo_write_enabled=False, form_card_enabled=False,
-                  today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
+                  todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
+                  form_card_enabled=False, today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
         current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
         reference_day = today if type(today) is date else current_dt.date()
         time_note = (
@@ -87,6 +91,8 @@ class ChatPlanner:
                  f"({WEEKDAYS[reference_day.weekday()]})"
         )
         tools = [SELF_PROFILE]
+        if contact_search_enabled:
+            tools.append(CONTACT_SEARCH)
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
@@ -121,11 +127,17 @@ class ChatPlanner:
             if (calendar_write_enabled or todo_write_enabled)
             else "For write actions, do not call any tool. "
         )
+        other_person_rule = (
+            "You may call search_org_contacts to look up a colleague in the current organization directory by name; "
+            "for calendar, todo, or self-profile requests about another person, do not call any tool. "
+            if contact_search_enabled
+            else "For requests about another person or other resources, do not call any tool. "
+        )
         system_prompt = (
             "Select an available tool for the requester's own DingTalk data. "
             f"{time_note}. "
             f"{write_rule}"
-            "For requests about another person or other resources, do not call any tool. "
+            f"{other_person_rule}"
             "Do not answer with personal information."
         )
         try:

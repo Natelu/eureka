@@ -27,6 +27,7 @@ class RobotReplies:
                  profile_enabled=False, model_enabled=False,
                  calendar_read_actor=None, calendar_write_actor=None,
                  todo_read_actors=(), todo_write_actor=None,
+                 contact_search_actors=(),
                  document_actor=None, form_card_enabled=False):
         self.client_id = client_id
         self.client_secret = client_secret
@@ -38,6 +39,7 @@ class RobotReplies:
         self.calendar_write_actor = calendar_write_actor
         self.todo_read_actors = frozenset(a for a in todo_read_actors if isinstance(a, str) and a.strip())
         self.todo_write_actor = todo_write_actor
+        self.contact_search_actors = frozenset(a for a in contact_search_actors if isinstance(a, str) and a.strip())
         self.document_actor = document_actor
         self.form_card_enabled = form_card_enabled
 
@@ -82,6 +84,8 @@ class RobotReplies:
             if destination == self.todo_write_actor:
                 has_write = True
                 capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
+            if destination in self.contact_search_actors:
+                capabilities.append("• 找同事：如「帮我找李明」「查一下王芳在哪个部门」")
         if self.authorization_enabled and destination == self.document_actor:
             capabilities.append("• 找文档：发送「找文档 <关键词>」")
 
@@ -133,6 +137,9 @@ class RobotReplies:
         return self._send_text("private", employee, message)
 
     def send_todo_read_result(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_contact_read_result(self, employee, message):
         return self._send_text("private", employee, message)
 
     def send_document_reply(self, employee, message):

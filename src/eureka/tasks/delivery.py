@@ -16,6 +16,7 @@ from eureka.tasks.confirmation_card import (
     VERIFIED_CARD_LABELS, ConfirmationMessage, build_pending_card, build_resolved_card,
     delete_confirmation_card, lock_result_card, register_confirmation_card,
 )
+from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
 from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
@@ -124,6 +125,15 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 message = None
             if message is not None:
                 status, receipt = sender.send_todo_read_result(destination, message)
+        elif (active and kind == "private" and template == CONTACT_READ_REPLY
+              and oauth is not None
+              and dws_mcp_actors is not None and destination in dws_mcp_actors):
+            try:
+                message = take_contact_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
+            except PermissionError:
+                message = None
+            if message is not None:
+                status, receipt = sender.send_contact_read_result(destination, message)
         elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:
             if destination == document_pilot.actor:
                 try:

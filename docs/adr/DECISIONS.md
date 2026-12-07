@@ -169,3 +169,6 @@ E-011/C03 通用互动卡片确认选用钉钉 `StandardCard`（`POST /v1.0/im/v
 E-011/C03 由原有终态 Outbox 用操作 ID 更新确认卡片。回调和终态投递共用卡片行锁，回调遇到已结束的写任务时跳过进度刷新。原卡片不可用或更新明确被拒绝时沿用文本回执，更新结果不明时记录 Outbox `UNKNOWN`，避免重复通知。钉钉接受更新表示投递已受理。
 
 E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instance.Write` 权限时选用钉钉新版互动卡片（`POST /v1.0/card/instances/createAndDeliver` + `PUT /v1.0/card/instances`）配合公有内置表单模板 `c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema` 的 `MULTI_CHECKBOX_GROUP` 原生复选框与 Stream 卡片回调（`/v1.0/card/instances/callback`），替代在旧版 `StandardCard` 上模拟每次勾选一次网络往返的按钮方案。卡片禁用转发（`supportForward=false`），服务端按 `corpId`、`userId`、`outTrackId` 与当前个人委托核验身份，持久化单次派发围栏（`CONFIRMED -> RUNNING` 提交先于外部写入，崩溃恢复转 `UNKNOWN` 不盲目重试），每条执行独立做 `GET` 回查并原地刷新卡片汇总；批量创建默认全选、批量修改/取消默认不选，单次有界上限 10 条，开关 `formCard.enabled` 默认关闭并在失败时降级为文本清单。
+
+2026-12-07 E-007/C05/V2-006 通讯录找人选用 DWS 通讯录 MCP（`search_user_by_key_word` + `get_user_info_by_user_ids`）而非 OpenAPI `SearchUser`。实测 `alpha-eureka-dev` 员工个人委托调用 `POST /v1.0/contact/users/search` 返回 `HTTP 403 AccessTokenPermissionDenied`；复用既有 `DEFAULT_CONTACT_MCP_URL` 与 E-004 委托续期链路，在 `check_cli_admission` 和 `get_current_user_profile` 核验组织及本人身份后批量拉取受组织可见性控制的同事姓名与部门（上限 10 条，超出显式返回 `partial`，过滤不可见占位对象与手机号/邮箱等 PII），直接接入共享 `EntitySource`/`resolve_entities()` 消歧与迁移 `0033_contact_read_reply` 短期加密私聊回复。远端部署与真实双员工 A/B 可见性隔离待验收，V2-006 保持 Conditional，C05 保持 `UNVERIFIED`。
+
