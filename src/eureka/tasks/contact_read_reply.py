@@ -67,17 +67,17 @@ def stage_lookup_reply(conn, lease, principal, message, credential_ref, cipher, 
     finish_with_reply(conn, lease, template=template, status="SUCCEEDED" if credential_ref is not None else "FAILED")
 
 
-def take_contact_reply(conn, principal, task_id, cipher):
+def take_contact_reply(conn, principal, task_id, cipher, *, include_authorized=True):
     row = conn.execute("""
         DELETE FROM eureka_secrets.contact_read_replies p USING tasks t, event_inbox e
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
           AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
           AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s AND p.task_id=%s
           AND e.command='model_query' AND e.conversation_kind='private' AND p.expires_at>clock_timestamp()
-          AND ((t.status='SUCCEEDED' AND p.credential_ref IS NOT NULL)
+          AND ((%s AND t.status='SUCCEEDED' AND p.credential_ref IS NOT NULL)
             OR (t.status='FAILED' AND p.credential_ref IS NULL))
         RETURNING p.credential_ref, p.ciphertext
-    """, (*principal.scope, task_id)).fetchone()
+    """, (*principal.scope, task_id, include_authorized)).fetchone()
     if row is None or (row[0] is not None and not cipher.credential_is_current(conn, principal, row[0])):
         return None
     return cipher.open_contact_reply(principal, task_id, row[1])

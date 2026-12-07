@@ -41,6 +41,7 @@ from eureka.tools.gateway import (
     search_org_contacts,
     search_visible_groups,
 )
+from eureka.tools.group_tools import is_group_lookup_request
 from eureka.workplace.entities import Resolution
 
 
@@ -84,6 +85,7 @@ class _ContactReadOutcome:
 class _GroupReadOutcome:
     result: Resolution = field(repr=False)
     credential_ref: UUID = field(repr=False)
+    enabled: bool = True
 
 
 def process_profile_check(conn, tenant, installation, cipher):
@@ -201,7 +203,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 """, lease.key)
                 return lease.task_id
             if isinstance(result, _GroupReadOutcome):
-                stage_group_reply(conn, lease, principal, result.result, result.credential_ref, cipher)
+                stage_group_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
+                                  enabled=result.enabled)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -285,6 +288,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
             contact_search_enabled = dws_mcp_enabled
             group_search_enabled = dws_mcp_enabled and dws_mcp.allows_group_search(principal)
+            if not group_search_enabled and is_group_lookup_request(question):
+                return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False)
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
             stream.start_step("理解需求")
             proposal = planner.plan_tool(

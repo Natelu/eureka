@@ -286,6 +286,10 @@ def test_group_search_private_delivery_isolated_by_org_employee_and_revocation(c
     assert "8 人" in delivered[0][1] and "8 人" not in delivered[1][1]
     assert all("3 人" in message and "外部群" not in message and "cid-" not in message for _, message in delivered)
 
+    enqueue("B", "queued-before-disable")
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+    assert len(delivered) == 2
+
     revoked_task = enqueue("A", "revoked-search")
     assert conn.execute("SELECT count(*) FROM eureka_secrets.contact_read_replies WHERE task_id=%s",
                         (revoked_task,)).fetchone()[0] == 1
@@ -294,3 +298,21 @@ def test_group_search_private_delivery_isolated_by_org_employee_and_revocation(c
     while deliver_one(conn, "T", "I", sender, oauth=oauth, group_search_actors=dws.actors):
         pass
     assert len(delivered) == 2
+
+
+def test_direct_group_lookup_when_disabled_replies_without_contact_or_model_call(conn, database):
+    cipher = _cipher(b"1")
+    question_cipher = _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), group_search_enabled=False)
+    planner = Mock(spec=ChatPlanner)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    task_id = receive(conn, InboundEvent("T", "I", "disabled-group", "A", "dm-A", "private", "model_query"),
+                      question="帮我找 示例测试团队", cipher=question_cipher)
+    assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws) == task_id
+    planner.plan_tool.assert_not_called()
+    sender = Mock()
+    sender.send_group_read_result.return_value = "ACCEPTED", "receipt"
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    sender.send_group_read_result.assert_called_once_with("A", "当前账号暂未开通找群功能。你可以发送 /help 查看可用功能。")
+    sender.send_contact_read_result.assert_not_called()

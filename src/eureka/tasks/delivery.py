@@ -139,13 +139,15 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             if message is not None:
                 status, receipt = sender.send_contact_read_result(destination, message)
         elif active and kind == "private" and template == GROUP_READ_REPLY and oauth is not None:
-            if destination in group_search_actors:
-                try:
-                    message = take_contact_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
-                except PermissionError:
-                    message = None
-                if message is not None:
-                    status, receipt = sender.send_group_read_result(destination, message)
+            try:
+                message = take_contact_reply(
+                    conn, Principal(tenant, installation, destination), row[0], oauth.cipher,
+                    include_authorized=destination in group_search_actors,
+                )
+            except PermissionError:
+                message = None
+            if message is not None:
+                status, receipt = sender.send_group_read_result(destination, message)
         elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:
             if destination == document_pilot.actor:
                 try:

@@ -12,7 +12,7 @@ from eureka.integrations.dingtalk.dws_groups import (
 )
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings, SERVER_IM
 from eureka.integrations.dingtalk.inbound import StreamBinding
-from eureka.tools.group_tools import GROUP_SEARCH
+from eureka.tools.group_tools import GROUP_SEARCH, is_group_lookup_request
 from eureka.workplace.entities import resolve_entities
 from eureka.workplace.query import parse_query
 
@@ -94,7 +94,10 @@ def test_group_search_denies_wrong_installation_user_disabled_or_midflight_revoc
 
 def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monkeypatch):
     def respond(*_, json=None, **kwargs):
-        assert (GROUP_SEARCH.name in {tool["function"]["name"] for tool in json["tools"]}) == enabled
+        names = {tool["function"]["name"] for tool in json["tools"]}
+        assert (GROUP_SEARCH.name in names) == enabled
+        if enabled:
+            assert names == {GROUP_SEARCH.name}
         return Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": GROUP_SEARCH.name, "arguments": args},
         }]}}]})
@@ -103,11 +106,29 @@ def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monke
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
     args = json.dumps({"name": QUERY.name})
     enabled = False
+    assert planner.plan_tool("帮我找 示例测试团队", contact_search_enabled=True) is None
     with pytest.raises(PlanningFailed):
-        planner.plan_tool("帮我找测试评审群")
+        planner.plan_tool("帮我找李群", contact_search_enabled=True)
     enabled = True
-    proposal = planner.plan_tool("帮我找测试评审群", group_search_enabled=True)
+    proposal = planner.plan_tool("帮我找 示例测试团队", group_search_enabled=True,
+                                 contact_search_enabled=True, calendar_enabled=True)
     assert (proposal.tool_id, proposal.group_query) == (GROUP_SEARCH.tool_id, QUERY.name)
     args = json.dumps({"name": QUERY.name, "corpId": "foreign"})
     with pytest.raises(PlanningFailed):
         planner.plan_tool("帮我找测试评审群", group_search_enabled=True)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("帮我找 示例测试团队", True),
+    ("帮我找「示例测试团队」？", True),
+    ("帮我找项目评审群", True),
+    ("找群 研发群", True),
+    ("请搜索群聊：部门工作组", True),
+    ("帮我找李群", False),
+    ("帮我找欧阳群", False),
+    ("帮我找测试团队的同事", False),
+    ("帮我找示例测试团队的消息", False),
+    ("查一下我的日程", False),
+])
+def test_direct_group_intent_preserves_other_lookup_types(text, expected):
+    assert is_group_lookup_request(text) is expected

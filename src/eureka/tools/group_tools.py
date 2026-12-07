@@ -1,7 +1,27 @@
 """Model-facing tool for the standalone C06 group discovery request."""
+import re
+
 from eureka.integrations.dingtalk.dws_groups import MAX_GROUP_NAME
 from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL
 from eureka.tools.proposals import ModelTool, ToolProposal
+
+
+_LOOKUP = re.compile(r"(?:请\s*)?(?:帮我\s*)?(?:查找|搜索|找(?:一下|下)?|搜(?:一下|下)?)\s*(.+)")
+
+
+def is_group_lookup_request(question: str) -> bool:
+    """Recognize direct group lookups without treating short personal names ending in 群 as groups."""
+    match = _LOOKUP.fullmatch(question.strip().rstrip("。？?！!").strip())
+    if match is None:
+        return False
+    target = match[1].strip().strip("「」『』“”\"《》")
+    if target.endswith(("的消息", "聊天记录", "历史记录", "负责人", "的同事", "的成员", "群主", "群成员")):
+        return False
+    return (
+        re.match(r"群(?:聊)?[\s：:]", target) is not None
+        or target.endswith(("群聊", "群组", "团队"))
+        or (len(target) >= 4 and target.endswith("群"))
+    )
 
 
 def _parse_group_search_args(arguments) -> ToolProposal:
@@ -16,7 +36,7 @@ def _parse_group_search_args(arguments) -> ToolProposal:
 GROUP_SEARCH = ModelTool(
     "search_visible_groups",
     GROUP_SEARCH_TOOL,
-    "Find an internal DingTalk group by name for the current requester, e.g. '帮我找项目评审群'. "
+    "Find an internal DingTalk group by name for the current requester, e.g. '帮我找项目评审群' or '找群：测试团队'. "
     "Use only the group name or name keyword, not message content. For requests about messages or history, "
     "this tool does not fulfill the request.",
     {

@@ -632,6 +632,8 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 
 ### 2026-12-07 E-007/C06 钉钉单聊找群
 
+- 路由修复。alpha 只读核对确认 C06 代码已部署，`groupSearchEnabled` 仍关闭。明确找群时，开启后模型仅获得找群工具，关闭时私聊提示未开通。短人名和找同事请求沿用原路由。定向回归 66 项通过，覆盖了关闭时跳过模型和通讯录、关闭后拦截已排队的群结果。本次交付本地修复。
+
 - IN_PROGRESS。新增 `workplace.groups.search`、DWS IM 群适配器和 Gateway 接线，复用 `EntitySource`、个人委托与加密私聊 Outbox。`0035_group_read_reply` 扩展 Outbox 私聊模板约束，沿用查找结果密文表及其撤权清理。
 - alpha 现有 Worker 只读使用单员工有效 E-004 委托验证 `tools/list` 和 `im/search_groups`。获准测试群精确命中一条，`corpId` 匹配测试组织。合成空查询返回空 `groups` 与 `hasMore=false`。未修改测试集群。[脱敏证据及复测步骤](evidence/E-007/c06-group-search.md)
 - 定向回归 55 项通过，含临时 PostgreSQL 迁移回环、真实 Planner 接线下的合成 DWS 请求、A/B 私聊隔离和待发结果撤权。Helm lint 与模板渲染通过，开关默认关闭且仅注入 Worker。可复现命令及用例见脱敏证据。

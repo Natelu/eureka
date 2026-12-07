@@ -27,7 +27,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
-from eureka.tools.group_tools import GROUP_SEARCH
+from eureka.tools.group_tools import GROUP_SEARCH, is_group_lookup_request
 from eureka.tools.profile_tools import (
     CONTACT_SEARCH,
     CONTACT_SEARCH_FUNCTION as CONTACT_SEARCH_FUNCTION,
@@ -85,6 +85,9 @@ class ChatPlanner:
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
                   meeting_invite_enabled=False, group_search_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
+        direct_group_lookup = is_group_lookup_request(question)
+        if direct_group_lookup and not group_search_enabled:
+            return None
         current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
         reference_day = today if type(today) is date else current_dt.date()
         time_note = (
@@ -109,9 +112,11 @@ class ChatPlanner:
             tools.append(TODO_LIST)
         if todo_write_enabled:
             tools.append(TODO_PROPOSE)
+        if direct_group_lookup:
+            tools = [GROUP_SEARCH]
 
         allowed_tools = {tool.name: tool.tool_id for tool in tools}
-        if calendar_enabled:
+        if calendar_enabled and not direct_group_lookup:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
         batch_create_hint = (
@@ -137,13 +142,13 @@ class ChatPlanner:
             "matching events and shows a selectable card — even when the user says '取消明天的会议', '把明天的日程都延后1小时', "
             "or '把明天的日程地点都改到A会议室' without an exact title). "
             f"{invite_rule}"
-            if (calendar_write_enabled or todo_write_enabled)
+            if (calendar_write_enabled or todo_write_enabled) and not direct_group_lookup
             else "For write actions, do not call any tool. "
         )
         other_person_rule = (
             "You may call search_org_contacts to look up a colleague in the current organization directory by name; "
             "for calendar, todo, or self-profile requests about another person, do not call any tool. "
-            if contact_search_enabled
+            if contact_search_enabled and not direct_group_lookup
             else "For requests about another person, do not call any tool. "
         )
         group_rule = (

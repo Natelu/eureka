@@ -5,11 +5,12 @@ TEMPLATE = "group_read_v1"
 MAX_DISPLAYED_GROUPS = 10
 
 
-def stage_group_reply(conn, lease, principal, result, credential_ref, cipher):
-    authorized = result.status in {"resolved", "clarify", "no_match", "partial"} and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
-    if not authorized:
+def stage_group_reply(conn, lease, principal, result, credential_ref, cipher, *, enabled=True):
+    authorized = (enabled and result.status in {"resolved", "clarify", "no_match", "partial"}
+                  and cipher.credential_is_current(conn, principal, credential_ref))
+    if not enabled:
+        message = "当前账号暂未开通找群功能。你可以发送 /help 查看可用功能。"
+    elif not authorized:
         message = ("找群需要有效的个人授权，请检查权限或发送 /authorize。"
                    if result.status != "unavailable" else "暂时无法查询群聊，请稍后重试。")
     elif result.status == "no_match":
