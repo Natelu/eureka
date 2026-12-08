@@ -1,17 +1,27 @@
 """Format and stage C09 document search and C10 document content replies for the private requester."""
 from datetime import datetime
+import re
 from zoneinfo import ZoneInfo
 
 from eureka.tasks.contact_read_reply import stage_lookup_reply
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_TEMPLATE
 
 MAX_DISPLAYED_DOCS = 10
+MAX_DISPLAYED_KEYWORD_MATCHES = 3
 MAX_CARD_DOC_EXCERPT_CHARS = 1500
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+_EXCERPT_BREAKS = re.compile(
+    r"\n[ \t]*\n+|(?<=[。！？])\s*(?=[^\s。！？…」』”’）】])|(?<=[.!?])\s+(?=[A-Z])"
+)
 
 
 def _escape_md_label(text: str) -> str:
     return text.replace("[", "［").replace("]", "］")
+
+
+def _format_keyword_excerpt(text: str) -> str:
+    parts = (" ".join(part.split()) for part in _EXCERPT_BREAKS.split(text))
+    return "\n\n".join(f"“{part}”" for part in parts if part)
 
 
 def _format_doc_line(item) -> str:
@@ -151,10 +161,13 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
         if not matches:
             note = "（注意：文档较长，仅在扫描范围内检索。）" if outcome.truncated else ""
             return f"{header}\n\n在文档正文中未找到包含「{content_kw}」的片段。{note}"
-        blocks = [header, f"关键词「{content_kw}」 · 展示 {len(matches)} 条匹配片段"]
-        for idx, match in enumerate(matches, 1):
+        shown = matches[:MAX_DISPLAYED_KEYWORD_MATCHES]
+        blocks = [header, f"关键词「{content_kw}」 · 展示 {len(shown)} 条匹配片段"]
+        for idx, match in enumerate(shown, 1):
             page = f" · PDF 第 {match.page_number} 页" if match.page_number is not None else ""
-            blocks.extend((f"【片段 {idx}{page}】", f"“{match.snippet}”"))
+            blocks.extend((f"【片段 {idx}{page}】", _format_keyword_excerpt(match.snippet)))
+        if len(matches) > len(shown):
+            blocks.append("另有匹配片段未展示。")
         if outcome.truncated:
             end_tip = "点击上方链接查看原文档" if doc_url else "在钉钉中打开原文件查看"
             blocks.append(f"（文档较长，仅在扫描范围内检索，完整内容请{end_tip}。）")

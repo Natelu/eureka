@@ -746,6 +746,7 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 实测 `SERVER_DOC / download_file` 返回 `status=ok`（含 `resourceUrl`、`headers`、`fileSize`），新增纯 Python 轻量依赖 `pypdf>=5,<7`（`pyproject.toml` + `uv.lock`，零系统 C 依赖、兼容 K8s `readOnlyRootFilesystem: true`）并复用标准库 `zipfile` + XML，扩展 C10 支持 **PDF / Word（`.docx`）/ TXT / Markdown** 纯内存流式解析（硬上限 `8 MB`、`80` 页 PDF、`.docx` XML `8 MB` 防 Zip Bomb、文档内关键词扫描上限 `150,000` 字、PDF 片段附 `[第 N 页]`、超大/扫描版分别诚实返回 `file_too_large` / `empty_text`）；同步修复无 `docUrl` 时误提示「点击链接」与非正文结果 AI 卡片标题文案。
   - 本地验证：全量单元测试 `271 passed, 15 skipped`，[tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) `3 passed`（含 PDF 关键词端到端检索）。
   - C10 文档内检索展示修正（IN_PROGRESS）。关键词、展示条数及每条编号和原文分块展示，PDF 页码从解析结果随片段传递，并在同一页内截取上下文。普通文本回退复用相同布局。定向 PostgreSQL 测试 `3 passed`，覆盖合成 PDF、AI 卡片和加密 Outbox 回退。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 的本地回归为 `271 passed, 15 skipped`。未部署，真机展示待验，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tasks/doc_read_reply.py` 定位。
+  - C10 检索预览精简（IN_PROGRESS）。单次最多展示前 3 条命中，关键词两侧各保留至多 40 字符，片段内保留段落并按句断行。有未展示的片段时单独提示。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 为 `272 passed, 15 skipped`，`tests/test_dws_docs_postgres.py` 为 `3 passed`，覆盖 AI 卡片和普通文本回退。未部署，真机展示待验，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tasks/doc_read_reply.py` 定位。
 
 
 

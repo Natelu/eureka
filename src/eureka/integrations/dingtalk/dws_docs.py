@@ -259,7 +259,7 @@ def extract_doc_keyword_matches(
     *,
     pdf_pages: tuple[DwsPdfPageSpan, ...] = (),
     max_matches: int = MAX_KEYWORD_MATCHES,
-    context_chars: int = 72,
+    context_chars: int = 40,
 ) -> tuple[DocKeywordMatch, ...]:
     """Collect literal keyword matches and keep PDF excerpts within their source page."""
     if (not isinstance(markdown, str) or not markdown.strip() or not isinstance(keyword, str)
@@ -280,7 +280,7 @@ def extract_doc_keyword_matches(
                 continue
             start = max(0, match.start() - context_chars)
             end = min(len(text), match.end() + context_chars)
-            snippet = " ".join(text[start:end].split())
+            snippet = text[start:end].strip()
             prefix = "…" if start else ""
             suffix = "…" if end < len(text) else ""
             excerpts.append(DocKeywordMatch(f"{prefix}{snippet}{suffix}", page_number))

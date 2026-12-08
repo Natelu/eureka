@@ -472,7 +472,7 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
         NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)}),
     })
     stream = DecodedStreamObject()
-    stream.set_data(b"BT /F1 12 Tf 40 350 Td (Adaptive Drift FeatureEngineering Score 0.96) Tj ET")
+    stream.set_data(b"BT /F1 12 Tf 40 350 Td (Adaptive Drift FeatureEngineering Score 0.96. Verify in staging.) Tj ET")
     page[NameObject("/Contents")] = writer._add_object(stream)
     pdf_buf = io.BytesIO()
     writer.write(pdf_buf)
@@ -529,7 +529,8 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
     ) == t1
     card = ai_cards.updates[-1][1]
     assert "已在文档中完成检索" in card and "关键词「FeatureEngineering」 · 展示 1 条匹配片段" in card
-    assert "【片段 1 · PDF 第 1 页】\n\n“Adaptive Drift FeatureEngineering Score 0.96”" in card
+    expected_excerpt = "【片段 1 · PDF 第 1 页】\n\n“Adaptive Drift FeatureEngineering Score 0.96.”\n\n“Verify in staging.”"
+    assert expected_excerpt in card
     assert "点击链接" not in card
 
     fallback = receive(conn, InboundEvent("T", "I", "pdf-kw-fallback", "A", "dm-A", "private", "model_query"),
@@ -540,4 +541,4 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
     sender = SimpleNamespace(send_group_read_result=Mock(return_value=("ACCEPTED", "rcpt")))
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors) is True
     actor, text = sender.send_group_read_result.call_args.args
-    assert actor == "A" and "【片段 1 · PDF 第 1 页】\n\n“Adaptive Drift FeatureEngineering Score 0.96”" in text
+    assert actor == "A" and expected_excerpt in text

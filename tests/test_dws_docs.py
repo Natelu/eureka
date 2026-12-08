@@ -352,6 +352,24 @@ def test_doc_reply_formatting_never_leaks_unauthorized_data_and_bounds_excerpts(
     assert "未找到包含「不存在」的片段" in r_kw_miss
 
 
+def test_keyword_preview_keeps_three_short_readable_excerpts():
+    long_text = "甲" * 80 + "验收" + "乙" * 80
+    match, = extract_doc_keyword_matches(long_text, "验收")
+    assert match.snippet == "…" + "甲" * 40 + "验收" + "乙" * 40 + "…"
+
+    source = "确认验收范围。然后核对附件。\n\n项目组负责签字。"
+    first, = extract_doc_keyword_matches(source, "验收")
+    result = DocReadOutcome(
+        "ok", "测试文档", content=source, content_keyword="验收",
+        keyword_matches=(first, DocKeywordMatch("第二个片段", 2), DocKeywordMatch("第三个片段", 3),
+                         DocKeywordMatch("第四个片段", 4)),
+    )
+    reply = format_doc_read_reply(result, authorized=True)
+    assert "展示 3 条匹配片段" in reply and "另有匹配片段未展示" in reply
+    assert "“确认验收范围。”\n\n“然后核对附件。”\n\n“项目组负责签字。”" in reply
+    assert "【片段 3 · PDF 第 3 页】" in reply and "第四个片段" not in reply
+
+
 def test_c10_url_direct_read_scoped_jsonml_outline_section_and_keyword_extract(monkeypatch):
     s = _settings()
     monkeypatch.setattr("requests.get", Mock(return_value=_admission_ok()))
