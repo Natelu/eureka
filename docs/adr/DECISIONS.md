@@ -184,4 +184,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-08 E-012/C16 将私聊「@ 我的消息」注册为独立只读工具 `list_my_mentions`，沿用 C07 目录曾发现的 DWS IM Messages MCP `search_at_me_message`，首游标 `"0"`。平台按经 E-004 复核的委托身份匹配提及，模型只可给群名与日期。复用 `dwsMcp.groupMessagesEnabled` 及 C08 的分页、加密私聊 Outbox、AI 卡片和撤权检查。官方 DWS `+at-me` 提供接口参考，Eureka 的查询逻辑由 Worker 内部实现。C16 的未读维度和真机正例仍待验，状态为 `UNVERIFIED`。 [DWS 源码](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/at_me.go)
 
+2026-12-08 E-012/C16 补齐私聊「未读会话」只读工具 `list_unread_chats`（`workplace.messages.list_unread_chats`），直调 `SERVER_IM_MESSAGES` 的 `unread_message_conversation_list`（支持可选 `count` 上限 50 与 `excludeMuted` 排除免打扰），全程纯只读不标记已读/未读。实测 `alpha-eureka-dev` 返回 `conversations` 行含 `openConversationId`、`title`、`singleChat`、`unreadPoint`（红点标记 `0/1`）、`notificationOff` 与 `lastMsgCreateAt`；为保证如实呈现，仅在接口明确提供未读计数键时展示逐会话条数，绝不将 `unreadPoint` 伪造为未读条数，且不在回复中暴露 `openConversationId`。复用 `dwsMcp.groupMessagesEnabled`、单卡 AI 原位回复与 `group_read_v1` 加密 Outbox，零新迁移；真机与双员工 A/B 隔离验收前 C16 保持 `UNVERIFIED`。[DWS 源码](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/unread_chats.go)
+
 

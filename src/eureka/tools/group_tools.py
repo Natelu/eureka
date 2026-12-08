@@ -10,15 +10,23 @@ from eureka.integrations.dingtalk.dws_messages import (
     MAX_SEARCH_DAYS,
     MAX_SEARCH_KEYWORD,
     MAX_SENDER_CHARS,
+    MAX_UNREAD_CHAT_COUNT,
 )
 from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL
-from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL, MESSAGE_SEARCH_TOOL, MY_MENTIONS_TOOL
+from eureka.tools.gateway_messages import (
+    GROUP_MESSAGES_TOOL,
+    MESSAGE_SEARCH_TOOL,
+    MY_MENTIONS_TOOL,
+    UNREAD_CHATS_TOOL,
+)
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 _DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 GROUP_MESSAGES_FUNCTION = "read_group_messages"
 MESSAGE_SEARCH_FUNCTION = "search_group_messages"
 MY_MENTIONS_FUNCTION = "list_my_mentions"
+UNREAD_CHATS_FUNCTION = "list_unread_chats"
+_ALLOWED_UNREAD_CHATS_KEYS = frozenset({"count", "exclude_muted"})
 _MESSAGE_SCOPE_PROPERTIES = {
     "group_name": {
         "type": "string",
@@ -49,6 +57,8 @@ def direct_lookup_kind(question: str) -> Literal["person", "group"] | None:
         return "group"
 
     target = target.strip("「」『』“”\"《》")
+    if "未读" in target:
+        return None
     if target.endswith(("的消息", "聊天记录", "历史记录", "负责人", "的同事", "的成员", "群主", "群成员")):
         return None
     if target.endswith(("群聊", "群组", "团队")) or (len(target) >= 4 and target.endswith("群")):
@@ -150,6 +160,24 @@ def _parse_mentions_args(arguments) -> ToolProposal:
     return _parse_message_search_args(arguments, mentions_only=True)
 
 
+def _parse_unread_chats_args(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or not arguments.keys() <= _ALLOWED_UNREAD_CHATS_KEYS:
+        raise ValueError("unexpected unread chats arguments")
+    count = arguments.get("count")
+    if count is not None and (type(count) is not int or not 1 <= count <= MAX_UNREAD_CHAT_COUNT):
+        raise ValueError("invalid unread chats count")
+    exclude_muted = arguments.get("exclude_muted", False)
+    if exclude_muted is None:
+        exclude_muted = False
+    if type(exclude_muted) is not bool:
+        raise ValueError("invalid unread chats exclude_muted")
+    return ToolProposal(
+        UNREAD_CHATS_TOOL,
+        unread_count=count,
+        unread_exclude_muted=exclude_muted,
+    )
+
+
 GROUP_SEARCH = ModelTool(
     "search_visible_groups",
     GROUP_SEARCH_TOOL,
@@ -236,4 +264,30 @@ MY_MENTIONS = ModelTool(
     {"type": "object", "properties": _MESSAGE_SCOPE_PROPERTIES, "additionalProperties": False},
     strict=False,
     parse_arguments=_parse_mentions_args,
+)
+
+
+UNREAD_CHATS = ModelTool(
+    UNREAD_CHATS_FUNCTION,
+    UNREAD_CHATS_TOOL,
+    "List the current requester's DingTalk conversations (groups and direct chats) that currently have unread "
+    "messages, e.g. '我有哪些未读消息', '看看未读会话', '排除免打扰，有哪些未读群聊'. "
+    "Read-only: never marks any conversation read or unread. Returns unread conversation list (not message bodies "
+    "or @me mentions; use list_my_mentions for @mentions and search_group_messages for keyword search).",
+    {
+        "type": "object",
+        "properties": {
+            "count": {
+                "type": "integer",
+                "description": f"OPTIONAL. Maximum number of unread conversations to return (1-{MAX_UNREAD_CHAT_COUNT}). Omit for server default.",
+            },
+            "exclude_muted": {
+                "type": "boolean",
+                "description": "OPTIONAL. Set true ONLY when the user explicitly asks to exclude muted/do-not-disturb chats.",
+            },
+        },
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_unread_chats_args,
 )

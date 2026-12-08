@@ -40,6 +40,8 @@ from eureka.tools.group_tools import (
     MESSAGE_SEARCH,
     MESSAGE_SEARCH_FUNCTION as MESSAGE_SEARCH_FUNCTION,
     MY_MENTIONS,
+    UNREAD_CHATS,
+    UNREAD_CHATS_FUNCTION as UNREAD_CHATS_FUNCTION,
     direct_lookup_kind,
 )
 from eureka.tools.profile_tools import (
@@ -64,7 +66,7 @@ _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
         SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, MY_MENTIONS,
-        DOC_SEARCH, DOC_READ,
+        UNREAD_CHATS, DOC_SEARCH, DOC_READ,
         CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
         TODO_LIST, TODO_PROPOSE,
     )
@@ -120,8 +122,9 @@ class ChatPlanner:
         if group_search_enabled:
             tools.append(GROUP_SEARCH)
         if group_messages_enabled:
-            # Expose cohesive C08 keyword message search; keep C07 raw history internal for future summarization/loop.
-            tools.extend((MESSAGE_SEARCH, MY_MENTIONS))
+            # Expose cohesive C08 keyword message search, C16 @me mentions, and C16 unread chats;
+            # keep C07 raw history internal for future summarization/loop.
+            tools.extend((MESSAGE_SEARCH, MY_MENTIONS, UNREAD_CHATS))
         if doc_search_enabled:
             tools.extend((DOC_SEARCH, DOC_READ))
         if calendar_enabled:
@@ -179,7 +182,9 @@ class ChatPlanner:
         if group_messages_enabled and lookup_kind is None:
             search_hint = (
                 "For actual DingTalk @mentions of the requester (e.g. '今天谁@了我'), use list_my_mentions DIRECTLY. "
-                "Do not use message tools to infer unread state or structured @mentions of other people. "
+                "For listing conversations that currently have unread messages (e.g. '我有哪些未读消息', '看看未读会话', "
+                "'排除免打扰查未读群聊'), use list_unread_chats DIRECTLY. "
+                "Do not use message tools to infer structured @mentions of other people. "
                 "For a literal search for text containing '@', use keyword search. "
                 "Otherwise use search_group_messages DIRECTLY to find specific chat/group "
                 "messages by keyword, topic, sender, group, or date (NEVER call search_visible_groups or search_org_contacts "

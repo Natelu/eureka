@@ -32,8 +32,10 @@ from eureka.tasks.doc_read_reply import (
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply,
     format_message_search_reply,
+    format_unread_chats_reply,
     stage_group_messages_reply,
     stage_message_search_reply,
+    stage_unread_chats_reply,
 )
 from eureka.tasks.group_read_reply import format_group_reply, stage_group_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
@@ -50,13 +52,16 @@ from eureka.tools.gateway import (
     MY_MENTIONS_TOOL,
     SELF_PROFILE_TOOL,
     TODO_LIST_TOOL,
+    UNREAD_CHATS_TOOL,
     DocReadOutcome,
     DocSearchOutcome,
     GroupMessagesOutcome,
     MessageSearchOutcome,
     ReadResult,
+    UnreadChatsOutcome,
     build_calendar_batch_create_spec,
     invoke,
+    list_unread_chats,
     read_calendar_range,
     read_group_messages,
     read_my_doc_by_query,
@@ -126,6 +131,12 @@ class _GroupMessagesOutcome:
 @dataclass(frozen=True)
 class _MessageSearchOutcome:
     outcome: MessageSearchOutcome = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _UnreadChatsOutcome:
+    outcome: UnreadChatsOutcome = field(repr=False)
     credential_ref: UUID = field(repr=False)
 
 
@@ -288,6 +299,18 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
+    if isinstance(result, _UnreadChatsOutcome):
+        with conn.transaction():
+            authorized = (result.outcome.status in {"ok", "no_match"}
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_unread_chats_reply(result.outcome, authorized=authorized)
+        summary = "已查询未读会话" if authorized else "未读会话查询未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
     if isinstance(result, _DocSearchOutcome):
         with conn.transaction():
             authorized = (result.outcome.status in {"ok", "no_match", "partial"}
@@ -424,6 +447,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 return lease.task_id
             if isinstance(result, _MessageSearchOutcome):
                 stage_message_search_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
+            if isinstance(result, _UnreadChatsOutcome):
+                stage_unread_chats_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -661,6 +691,22 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     dws_mcp=dws_mcp, credential_ref=credential_ref,
                 )
                 return _MessageSearchOutcome(outcome, credential_ref), stream
+            if proposal.tool_id == UNREAD_CHATS_TOOL:
+                if not group_messages_enabled:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                step_label = (
+                    "查询未读会话（排除免打扰）"
+                    if proposal.unread_exclude_muted
+                    else "查询未读会话"
+                )
+                stream.start_step(step_label)
+                outcome = list_unread_chats(
+                    conn, oauth, lease,
+                    count=proposal.unread_count,
+                    exclude_muted=proposal.unread_exclude_muted,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                return _UnreadChatsOutcome(outcome, credential_ref), stream
             if proposal.tool_id == DOC_SEARCH_TOOL:
                 if not doc_search_enabled:
                     return ReadResult(ProfileCheck("PermissionDenied")), None

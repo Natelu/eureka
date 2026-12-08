@@ -14,8 +14,11 @@ from eureka.integrations.dingtalk.dws_messages import (
     MAX_SEARCH_DAYS,
     MAX_SEARCH_KEYWORD,
     MAX_SENDER_CHARS,
+    MAX_UNREAD_CHAT_COUNT,
     MESSAGE_PAGE_BUDGET,
     MessageSearchHit,
+    UnreadConversation,
+    list_unread_chats_mcp,
     query_message_hits_mcp,
 )
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
@@ -28,6 +31,7 @@ from eureka.workplace.retrieval import Evidence, SearchRequest, SearchScope, ret
 GROUP_MESSAGES_TOOL = "workplace.groups.read_messages"
 MESSAGE_SEARCH_TOOL = "workplace.messages.search"
 MY_MENTIONS_TOOL = "workplace.messages.list_my_mentions"
+UNREAD_CHATS_TOOL = "workplace.messages.list_unread_chats"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 GroupMessagesStatus = Literal[
@@ -60,6 +64,13 @@ class MessageSearchOutcome:
     group_candidates: tuple[Candidate, ...] = field(default=(), repr=False)
     hits: tuple[MessageSearchHit, ...] = field(default=(), repr=False)
     date_range: tuple[date, date] | None = None
+
+
+@dataclass(frozen=True)
+class UnreadChatsOutcome:
+    status: Literal["ok", "no_match", "denied", "unavailable"]
+    conversations: tuple[UnreadConversation, ...] = field(default=(), repr=False)
+    exclude_muted: bool = False
 
 
 def read_group_messages(
@@ -272,3 +283,51 @@ def search_messages(
         res.status, cleaned_kw, resolved_group_label or raw_group_label, cleaned_sender,
         hits=res.hits, date_range=span,
     )
+
+
+def list_unread_chats(
+    conn,
+    oauth,
+    lease,
+    *,
+    count: int | None = None,
+    exclude_muted: bool = False,
+    dws_mcp,
+    credential_ref,
+) -> UnreadChatsOutcome:
+    """List the requester's conversations that currently have unread messages (read-only)."""
+    if count is not None and (type(count) is not int or not 1 <= count <= MAX_UNREAD_CHAT_COUNT):
+        raise ValueError("invalid unread chats count")
+    if type(exclude_muted) is not bool:
+        raise ValueError("invalid unread chats exclude_muted flag")
+
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+    if oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
+        return UnreadChatsOutcome("denied", exclude_muted=exclude_muted)
+    try:
+        ref, token = resolve_active_delegated_token(conn, oauth, principal)
+    except PermissionError:
+        return UnreadChatsOutcome("denied", exclude_muted=exclude_muted)
+    except AuthorizationUnavailable:
+        return UnreadChatsOutcome("unavailable", exclude_muted=exclude_muted)
+    if ref != credential_ref:
+        return UnreadChatsOutcome("denied", exclude_muted=exclude_muted)
+
+    def current():
+        with conn.transaction():
+            return oauth.cipher.credential_is_current(conn, principal, ref)
+
+    res = list_unread_chats_mcp(
+        principal=principal,
+        settings=dws_mcp,
+        access_token=token,
+        grant_is_current=current,
+        count=count,
+        exclude_muted=exclude_muted,
+    )
+    if not current() or res.status == "denied":
+        return UnreadChatsOutcome("denied", exclude_muted=exclude_muted)
+    if res.status == "unavailable":
+        return UnreadChatsOutcome("unavailable", exclude_muted=exclude_muted)
+    return UnreadChatsOutcome(res.status, conversations=res.conversations, exclude_muted=exclude_muted)

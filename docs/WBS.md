@@ -706,5 +706,16 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 本地 `.venv/Scripts/python.exe -m pytest -q --basetemp <独立临时目录> --ignore-glob='*_postgres.py' --ignore=tests/test_health.py` 结果为 `264 passed, 15 skipped`。同一入口定向执行 `tests/test_dws_messages_postgres.py`，使用临时 PostgreSQL 和合成模型、钉钉响应，`3 passed`。覆盖双员工委托、非成员、卡片展示、撤权及 C07/C08 回归。
 - 无数据库迁移、无新增依赖、未发布。复用已有 `dwsMcp.groupMessagesEnabled`。部署须经批准，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tools/group_tools.py` 定位。
 
+### 2026-12-08 E-012/C16 私聊查询未读会话（`+unread-chats`）
+
+- IN_PROGRESS。补齐 C16 未读会话查询 `list_unread_chats`（`workplace.messages.list_unread_chats`），复用 `SERVER_IM_MESSAGES`、既有 `dwsMcp.groupMessagesEnabled`、单卡 AI 原位回复与 `group_read_v1` 加密 Outbox（零新权限、零新迁移）。[工具定义](../src/eureka/tools/group_tools.py) · [消息 Gateway](../src/eureka/tools/gateway_messages.py) · [Worker 路由](../src/eureka/tasks/profile_check.py)
+- 服务端只读探测（`alpha-eureka-dev` 试点员工 E-004 委托）：在 `SERVER_IM_MESSAGES` 核实 `unread_message_conversation_list` 契约（可选 `count` 与 `excludeMuted`），真实返回 `success=true, result.conversations=[...]`，单条含 `openConversationId`、`title`、`singleChat`、`unreadPoint`（红点指示 `0/1`，非精确条数）、`notificationOff`（免打扰标识 `0/1`）与 `lastMsgCreateAt`（13 位毫秒时间戳）；纯只读，绝不标记已读或未读。[官方实现](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/unread_chats.go) · [Eureka 适配器](../src/eureka/integrations/dingtalk/dws_messages.py)
+- 实现要点：仅当上游明确返回 `unreadCount`/`unread`/`unReadCount`/`unreadNum` 正整数时才展示逐会话未读条数，绝不将 `unreadPoint` 伪造为具体未读条数；不向用户泄露 `openConversationId`；`direct_lookup_kind` 避让含「未读」的群查询避免误路由到纯找群；动态 `/help` 同步展示未读会话示例。
+- 本地验证：
+  - 全量单元测试：`266 passed, 15 skipped`（含 [tests/test_dws_messages.py](../tests/test_dws_messages.py) 未读契约/免打扰过滤/红点不伪造计数/空响应/畸形行失败关闭/撤权/格式化测试）；
+  - 临时 PostgreSQL 16 集成测试：[tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `4 passed`（覆盖单卡 AI 原位覆写 0 Outbox、`excludeMuted`、A/B 跨员工隔离与 `/revoke` 撤权清理）；
+  - 真实 `deepseek-flash` 模型路由实测：`8/8` 准确路由（覆盖未读消息、排除免打扰未读、找未读群聊、@我、关键词搜消息、找群、搜/读文档）。
+- 即将连同 `f26ef8b`（`@我的消息`）一并部署到 `alpha-eureka-dev` 进行真机单聊验收；真实双员工 A/B 隔离与真机正例完成前 C16 保持 `UNVERIFIED`。
+
 
 

@@ -14,8 +14,10 @@ from eureka.workplace.retrieval import Evidence, Page, SearchRequest, SearchScop
 MCP_TOOL_LIST_MESSAGES = "list_conversation_message_v2"
 MCP_TOOL_SEARCH_MESSAGES = "search_messages_by_keyword"
 MCP_TOOL_SEARCH_MENTIONS = "search_at_me_message"
+MCP_TOOL_UNREAD_CHATS = "unread_message_conversation_list"
 MESSAGE_PAGE_SIZE = 20
 MESSAGE_PAGE_BUDGET = 3
+MAX_UNREAD_CHAT_COUNT = 50
 MAX_MESSAGE_HISTORY_DAYS = 14
 MAX_SEARCH_DAYS = 30
 DEFAULT_SEARCH_DAYS = 14
@@ -468,3 +470,174 @@ def query_message_hits_mcp(
     if not collected:
         return MessageSearchResult("no_match" if complete else "partial")
     return MessageSearchResult("ok" if complete else "partial", tuple(collected))
+
+
+@dataclass(frozen=True)
+class UnreadConversation:
+    open_conversation_id: str
+    title: str
+    single_chat: bool = False
+    unread_count: int | None = None
+    muted: bool = False
+    last_message_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class UnreadChatsResult:
+    status: str  # "ok", "no_match", "denied", "unavailable"
+    conversations: tuple[UnreadConversation, ...] = ()
+
+
+def _valid_conversation_id(raw: object) -> str | None:
+    if (not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 256
+            or any(ch.isspace() or not ch.isprintable() for ch in raw.strip())):
+        return None
+    return raw.strip()
+
+
+def _extract_unread_count(row: dict) -> int | None:
+    # Only surface an explicit unread message count when the upstream provides one.
+    # DingTalk's unreadPoint is a red-dot indicator (0/1), not a reliable per-chat count.
+    for key in ("unreadCount", "unread", "unReadCount", "unreadNum"):
+        val = row.get(key)
+        if type(val) is int and val > 0:
+            return val
+    return None
+
+
+def _parse_unread_chats(payloads) -> tuple[str, list[UnreadConversation]]:
+    raw_rows = None
+    saw_empty_success = False
+    for part in (payloads or ()):
+        if not isinstance(part, dict):
+            continue
+        for key in ("conversations", "list", "conversationList", "unreadConversations"):
+            if key in part:
+                if isinstance(part[key], list):
+                    raw_rows = part[key]
+                    break
+                if part[key] is None:
+                    saw_empty_success = True
+        if raw_rows is not None:
+            break
+        inner = part.get("result")
+        if isinstance(inner, dict):
+            for key in ("conversations", "list", "conversationList", "unreadConversations"):
+                if key in inner:
+                    if isinstance(inner[key], list):
+                        raw_rows = inner[key]
+                        break
+                    if inner[key] is None:
+                        saw_empty_success = True
+            if raw_rows is not None:
+                break
+            if part.get("success") is True and not inner:
+                saw_empty_success = True
+        elif part.get("success") is True and inner is None:
+            saw_empty_success = True
+
+    if raw_rows is None:
+        return ("ok", []) if saw_empty_success else ("unavailable", [])
+
+    items: list[UnreadConversation] = []
+    seen_ids: set[str] = set()
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            return "unavailable", []
+        cid = None
+        for key in ("openConversationId", "conversationId", "conversation_id", "cid", "openCid"):
+            cid = _valid_conversation_id(row.get(key))
+            if cid is not None:
+                break
+        if cid is None:
+            return "unavailable", []
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+
+        single_chat = bool(row.get("singleChat", False))
+        title = ""
+        for key in ("title", "conversationTitle", "conversationName", "groupName", "chatTitle", "name", "showName"):
+            raw_t = row.get(key)
+            if isinstance(raw_t, str) and raw_t.strip():
+                title = _clean_text(raw_t, max_len=MAX_CONV_TITLE_CHARS)
+                break
+        if not title:
+            title = "单聊" if single_chat else "群聊"
+
+        muted = bool(row.get("notificationOff"))
+        last_at = _parse_create_time_utc(row.get("lastMsgCreateAt"))
+        items.append(UnreadConversation(
+            open_conversation_id=cid,
+            title=title,
+            single_chat=single_chat,
+            unread_count=_extract_unread_count(row),
+            muted=muted,
+            last_message_at=last_at,
+        ))
+    return "ok", items
+
+
+def list_unread_chats_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    grant_is_current: Callable[[], bool],
+    count: int | None = None,
+    exclude_muted: bool = False,
+) -> UnreadChatsResult:
+    """List the verified employee's conversations that currently have unread messages (read-only)."""
+    if count is not None and (type(count) is not int or not 1 <= count <= MAX_UNREAD_CHAT_COUNT):
+        return UnreadChatsResult("unavailable")
+    if type(exclude_muted) is not bool:
+        return UnreadChatsResult("unavailable")
+    if not settings.allows_group_messages(principal) or not isinstance(access_token, str) or not access_token.strip():
+        return UnreadChatsResult("denied")
+    if grant_is_current() is not True:
+        return UnreadChatsResult("denied")
+
+    client = DwsMcpClient(settings)
+    admission = client.check_cli_admission(access_token)
+    if admission != "allowed":
+        return UnreadChatsResult("denied" if admission == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return UnreadChatsResult("denied")
+
+    identity = client.verify_self_identity(principal, access_token)
+    if identity != "verified":
+        return UnreadChatsResult("denied" if identity == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return UnreadChatsResult("denied")
+
+    arguments: dict[str, object] = {}
+    if count is not None:
+        arguments["count"] = count
+    if exclude_muted:
+        arguments["excludeMuted"] = True
+
+    call_status, payloads = client.call_tool(
+        SERVER_IM_MESSAGES,
+        MCP_TOOL_UNREAD_CHATS,
+        arguments,
+        access_token,
+        request_id=2,
+    )
+    if grant_is_current() is not True:
+        return UnreadChatsResult("denied")
+    if call_status != "ok":
+        return UnreadChatsResult("denied" if call_status == "denied" else "unavailable")
+
+    parse_status, conversations = _parse_unread_chats(payloads)
+    if parse_status != "ok":
+        return UnreadChatsResult("unavailable")
+
+    if exclude_muted:
+        conversations = [conv for conv in conversations if not conv.muted]
+    cap = count if count is not None else MAX_UNREAD_CHAT_COUNT
+    conversations = conversations[:cap]
+    if grant_is_current() is not True:
+        return UnreadChatsResult("denied")
+    if not conversations:
+        return UnreadChatsResult("no_match")
+    return UnreadChatsResult("ok", tuple(conversations))

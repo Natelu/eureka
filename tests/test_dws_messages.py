@@ -21,6 +21,8 @@ from eureka.integrations.dingtalk.dws_messages import (
     MESSAGE_PAGE_BUDGET,
     MESSAGE_PAGE_SIZE,
     MessageSearchHit,
+    UnreadConversation,
+    list_unread_chats_mcp,
     query_message_hits_mcp,
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
@@ -29,18 +31,22 @@ from eureka.tasks.group_messages_reply import (
     MAX_DISPLAYED_MESSAGES,
     format_group_messages_reply,
     format_message_search_reply,
+    format_unread_chats_reply,
 )
 from eureka.tools.gateway_messages import (
     GROUP_MESSAGES_TOOL,
     MESSAGE_SEARCH_TOOL,
     MY_MENTIONS_TOOL,
+    UNREAD_CHATS_TOOL,
     GroupMessagesOutcome,
     MessageSearchOutcome,
+    UnreadChatsOutcome,
 )
 from eureka.tools.group_tools import (
     GROUP_MESSAGES,
     MESSAGE_SEARCH,
     MY_MENTIONS,
+    UNREAD_CHATS,
     direct_lookup_kind,
     is_group_lookup_request,
 )
@@ -728,3 +734,162 @@ def test_mentions_dws_contract_pagination_and_authorization(monkeypatch, failure
     assert ("请核对验收" in text) is (failure in (None, "stalled"))
     if failure == "stalled":
         assert "部分搜索结果" in text
+
+
+def test_c16_unread_chats_contract_honesty_filtering_and_revocation(monkeypatch):
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    post_mock = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({
+            "success": True,
+            "result": {
+                "conversations": [
+                    {
+                        "openConversationId": "cid-1",
+                        "title": "项目评审群",
+                        "singleChat": False,
+                        "unreadPoint": 1,  # red-dot flag, MUST NOT fabricate "1 条未读"
+                        "notificationOff": 0,
+                        "lastMsgCreateAt": 1796712000000,
+                    },
+                    {
+                        "openConversationId": "cid-2",
+                        "title": "产品通知群",
+                        "singleChat": False,
+                        "unreadCount": 5,
+                        "notificationOff": 1,
+                        "lastMsgCreateAt": 1796710000000,
+                    },
+                    {
+                        "openConversationId": "cid-1",  # duplicate deduped
+                        "title": "项目评审群",
+                        "singleChat": False,
+                    },
+                ],
+            },
+        }, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", post_mock)
+
+    res = list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+    )
+    assert res.status == "ok" and len(res.conversations) == 2
+    assert res.conversations[0].open_conversation_id == "cid-1"
+    assert res.conversations[0].unread_count is None and res.conversations[0].muted is False
+    assert res.conversations[1].open_conversation_id == "cid-2"
+    assert res.conversations[1].unread_count == 5 and res.conversations[1].muted is True
+    assert post_mock.call_args_list[1].kwargs["json"]["params"]["name"] == "unread_message_conversation_list"
+    assert post_mock.call_args_list[1].kwargs["json"]["params"]["arguments"] == {}
+
+    # exclude_muted passes excludeMuted=True and defensively filters muted entries
+    post_muted = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({
+            "success": True,
+            "result": {
+                "conversations": [
+                    {"openConversationId": "cid-1", "title": "项目评审群", "singleChat": False, "notificationOff": 0},
+                    {"openConversationId": "cid-2", "title": "静音群", "singleChat": False, "notificationOff": 1},
+                ],
+            },
+        }, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", post_muted)
+    filtered = list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, count=10, exclude_muted=True,
+    )
+    assert filtered.status == "ok" and [c.title for c in filtered.conversations] == ["项目评审群"]
+    assert post_muted.call_args_list[1].kwargs["json"]["params"]["arguments"] == {"count": 10, "excludeMuted": True}
+
+    # Empty list -> no_match
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"conversations": []}}, req_id=2),
+    ]))
+    assert list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+    ).status == "no_match"
+
+    # Malformed row missing openConversationId -> fails closed as unavailable
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"conversations": [{"title": "坏数据"}]}}, req_id=2),
+    ]))
+    bad = list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+    )
+    assert bad.status == "unavailable" and bad.conversations == ()
+
+    # Disabled makes zero network calls; revoked mid-call returns denied
+    noop_get, noop_post = Mock(), Mock()
+    monkeypatch.setattr("requests.get", noop_get)
+    monkeypatch.setattr("requests.post", noop_post)
+    assert list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(group_messages_enabled=False),
+        access_token="tok-a", grant_is_current=lambda: True,
+    ).status == "denied"
+    noop_get.assert_not_called()
+    noop_post.assert_not_called()
+
+    checks = iter([True, True, True, False])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"conversations": [{"openConversationId": "cid-1", "title": "机密群"}]}}, req_id=2),
+    ]))
+    rev = list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: next(checks),
+    )
+    assert rev.status == "denied" and rev.conversations == ()
+
+
+def test_c16_unread_chats_tool_parser_planner_gating_and_reply_formatting(monkeypatch):
+    # direct_lookup_kind never hijacks unread group queries as pure group-name lookup
+    for q in ("帮我找一下未读群聊", "查一下未读消息的群", "我有哪些未读会话"):
+        assert direct_lookup_kind(q) is None
+
+    # Argument parser validation
+    p0 = UNREAD_CHATS.parse_arguments({})
+    assert (p0.tool_id, p0.unread_count, p0.unread_exclude_muted) == (UNREAD_CHATS_TOOL, None, False)
+    p1 = UNREAD_CHATS.parse_arguments({"count": 10, "exclude_muted": True})
+    assert (p1.tool_id, p1.unread_count, p1.unread_exclude_muted) == (UNREAD_CHATS_TOOL, 10, True)
+    for bad in ({"count": 0}, {"count": True}, {"count": 51}, {"exclude_muted": "yes"}, {"extra": 1}):
+        with pytest.raises(ValueError):
+            UNREAD_CHATS.parse_arguments(bad)
+
+    # Planner gating
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    seen_tools: list[set[str]] = []
+
+    def fake_post(url, *, json, **kwargs):
+        seen_tools.append({t["function"]["name"] for t in json["tools"]})
+        return _resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function",
+            "function": {"name": UNREAD_CHATS.name, "arguments": '{"exclude_muted":true}'},
+        }]}}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    prop = planner.plan_tool("排除免打扰，我有哪些未读会话？", group_messages_enabled=True)
+    assert prop is not None and prop.tool_id == UNREAD_CHATS_TOOL and prop.unread_exclude_muted is True
+    assert UNREAD_CHATS.name in seen_tools[-1]
+
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("我有哪些未读会话？", group_messages_enabled=False)
+    assert UNREAD_CHATS.name not in seen_tools[-1]
+
+    # Reply formatting: honest unread count, no cid leak, zero leak when unauthorized
+    c1 = UnreadConversation("cid-secret-1", "研发讨论群", single_chat=False, unread_count=None, muted=False,
+                            last_message_at=datetime(2026, 12, 8, 6, 30, tzinfo=timezone.utc))
+    c2 = UnreadConversation("cid-secret-2", "李明", single_chat=True, unread_count=3, muted=True)
+    ok_text = format_unread_chats_reply(UnreadChatsOutcome("ok", (c1, c2)), authorized=True, today=date(2026, 12, 8))
+    assert "[群聊] 研发讨论群" in ok_text and "条未读" not in ok_text.splitlines()[1]
+    assert "[单聊] 李明（3 条未读 · 免打扰）" in ok_text
+    assert "cid-secret" not in ok_text and "不会将消息标记为已读" in ok_text
+
+    denied_text = format_unread_chats_reply(UnreadChatsOutcome("ok", (c1,)), authorized=False)
+    assert "研发讨论群" not in denied_text and "cid-secret" not in denied_text and "/authorize" in denied_text
+
+    empty_muted = format_unread_chats_reply(UnreadChatsOutcome("no_match", exclude_muted=True), authorized=True)
+    assert "已排除免打扰" in empty_muted

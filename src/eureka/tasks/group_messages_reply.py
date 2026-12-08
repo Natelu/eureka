@@ -7,6 +7,7 @@ from eureka.tasks.group_read_reply import MAX_DISPLAYED_GROUPS, TEMPLATE as GROU
 
 MAX_DISPLAYED_MESSAGES = 15
 MAX_DISPLAYED_HITS = 12
+MAX_DISPLAYED_UNREAD_CHATS = 15
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
@@ -154,6 +155,54 @@ def stage_message_search_reply(conn, lease, principal, outcome, credential_ref, 
         conn, principal, credential_ref,
     )
     message = format_message_search_reply(outcome, authorized=authorized)
+    stage_lookup_reply(
+        conn, lease, principal, message, credential_ref if authorized else None,
+        cipher, template=GROUP_READ_TEMPLATE,
+    )
+
+
+def format_unread_chats_reply(outcome, *, authorized: bool, today: date | None = None) -> str:
+    if not authorized:
+        if outcome.status == "unavailable":
+            return "暂时无法查询未读会话，请稍后重试。"
+        return "查询未读会话需要有效的个人授权，请检查权限或发送 /authorize。"
+
+    if outcome.status == "no_match" or not outcome.conversations:
+        if outcome.exclude_muted:
+            return "当前没有未读会话（已排除免打扰会话）。"
+        return "当前没有未读会话。"
+
+    ref_year = today.year if type(today) is date else datetime.now(SHANGHAI).year
+    shown = outcome.conversations[:MAX_DISPLAYED_UNREAD_CHATS]
+    total = len(outcome.conversations)
+    muted_note = "（已排除免打扰）" if outcome.exclude_muted else ""
+    lines = [f"当前有 {total} 个未读会话{muted_note}："]
+    for conv in shown:
+        kind = "单聊" if conv.single_chat else "群聊"
+        meta: list[str] = []
+        if conv.unread_count is not None:
+            meta.append(f"{conv.unread_count} 条未读")
+        if conv.muted:
+            meta.append("免打扰")
+        if isinstance(conv.last_message_at, datetime):
+            local = conv.last_message_at.astimezone(SHANGHAI)
+            fmt = "%m-%d %H:%M" if local.year == ref_year else "%Y-%m-%d %H:%M"
+            meta.append(f"最近消息 {local.strftime(fmt)}")
+        suffix = f"（{' · '.join(meta)}）" if meta else ""
+        lines.append(f"• [{kind}] {conv.title}{suffix}")
+
+    if total > MAX_DISPLAYED_UNREAD_CHATS:
+        lines.append(f"仅展示前 {MAX_DISPLAYED_UNREAD_CHATS} 个未读会话。")
+    lines.append("仅展示有未读消息的会话列表，不会将消息标记为已读。")
+    return "\n".join(lines)
+
+
+def stage_unread_chats_reply(conn, lease, principal, outcome, credential_ref, cipher):
+    authorized = (
+        outcome.status in {"ok", "no_match"}
+        and cipher.credential_is_current(conn, principal, credential_ref)
+    )
+    message = format_unread_chats_reply(outcome, authorized=authorized)
     stage_lookup_reply(
         conn, lease, principal, message, credential_ref if authorized else None,
         cipher, template=GROUP_READ_TEMPLATE,
