@@ -38,7 +38,16 @@
 - Helm 校验：`helm lint deploy/helm/eureka` `0 failed`；`helm template` 确认 `EUREKA_DWS_MCP_DOC_SEARCH_ENABLED` 与 `EUREKA_DWS_MCP_DOC_URL` 仅注入 `alpha-eureka-v2-worker`。
 - 真实模型（`deepseek-flash`）路由实测：`8/8` 准确路由（含找文档、查最近文档、按多维表类型筛选、读《北辰方案》正文、看周报模板内容、搜群消息、找群、查今日日程）。
 
-## 5. 待完成项（保持 UNVERIFIED）
+## 5. 补充探测：高阶只读能力与内部通道（2026-12-08）
+
+1. **实测接口契约（`SERVER_DOC` 同一端点，零新增权限）**：
+   - `get_recent_list`：`operateTypes=[0]`（最近访问）与 `[1]`（最近编辑）均返回 `HTTP 200 ok`，列表键 `recentItems`，时间戳为 ISO-8601 字符串，分页游标 `nextCursor` → `nextToken`。
+   - `get_document_info` / `get_document_content`：原生支持直接传入 `https://alidocs.dingtalk.com/i/nodes/...` URL 并解析为规范 `nodeId`（`id_match=true`）。
+   - `get_document_content` 分层 `scope`（`outline`/`section`/`range`）：仅在 `format="jsonml"` 时生效（`format="markdown"` 传 `scope` 返回不可用），返回 `jsonml` 字符串 `["fragment", ...]`。
+   - `list_nodes`（`nodes` + `hasChildren`）、`list_doc_versions`（`versions`）与 `list_permission`（`permissions` + `totalCount`/`truncated`）均返回 `HTTP 200 ok`。
+2. **本地验证**：单元测试 `270 passed, 15 skipped`；[tests/test_dws_docs_postgres.py](../../../tests/test_dws_docs_postgres.py) `2 passed`；真实 `deepseek-flash` `6/6` 路由准确（含最近编辑、最近访问、URL 直读、文档内关键词片段提取与未读/@我回归）。
+
+## 6. 待完成项（保持 UNVERIFIED）
 
 - 远端测试集群 `alpha-eureka-dev` 发布后的真机钉钉单聊 C09 + C10 验收；
 - 真实双员工 A/B 文档可见性隔离实测；

@@ -9,6 +9,11 @@ from eureka.agent.planner import ChatPlanner, PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_docs import (
     DwsDocItem,
+    extract_doc_keyword_matches,
+    list_doc_nodes_dws_mcp,
+    list_doc_permissions_dws_mcp,
+    list_doc_versions_dws_mcp,
+    list_recent_docs_dws_mcp,
     read_doc_content_dws_mcp,
     search_docs_dws_mcp,
 )
@@ -320,3 +325,190 @@ def test_doc_reply_formatting_never_leaks_unauthorized_data_and_bounds_excerpts(
     )
     assert f"前 {MAX_CARD_DOC_EXCERPT_CHARS} 字" in r_long
     assert "A" * (MAX_CARD_DOC_EXCERPT_CHARS + 1) not in r_long
+
+    # Recent edited / visited headers and in-doc keyword match formatting
+    s_edited = format_doc_search_reply(
+        DocSearchOutcome("ok", "", items=(item_adoc,), recent_mode="edited"), authorized=True,
+    )
+    assert "最近编辑过" in s_edited
+    s_edited_empty = format_doc_search_reply(
+        DocSearchOutcome("no_match", "", recent_mode="edited"), authorized=True,
+    )
+    assert "暂未查到你最近编辑过" in s_edited_empty
+
+    r_kw = format_doc_read_reply(
+        DocReadOutcome(
+            "ok", "周报", doc=item_adoc, content="正文",
+            content_keyword="回滚", keyword_matches=("…演练回滚步骤如下…",),
+        ),
+        authorized=True,
+    )
+    assert "找到 1 处与「回滚」相关的片段" in r_kw and "演练回滚步骤如下" in r_kw
+    r_kw_miss = format_doc_read_reply(
+        DocReadOutcome("ok", "周报", doc=item_adoc, content="正文", content_keyword="不存在", keyword_matches=()),
+        authorized=True,
+    )
+    assert "未找到包含「不存在」的片段" in r_kw_miss
+
+
+def test_c10_url_direct_read_scoped_jsonml_outline_section_and_keyword_extract(monkeypatch):
+    s = _settings()
+    monkeypatch.setattr("requests.get", Mock(return_value=_admission_ok()))
+    doc_url = "https://alidocs.dingtalk.com/i/nodes/node-url-1"
+
+    # 1. Direct URL read -> resolves canonical nodeId via get_document_info & reads outline via format="jsonml"
+    outline_jsonml = json.dumps([
+        "fragment", {"source": "outline"},
+        ["h1", {"id": "blk-1"}, "一、系统架构"],
+        ["h2", {"id": "blk-2"}, "1.1 回滚方案"],
+    ], ensure_ascii=False)
+    post_outline = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {
+            "success": True, "nodeId": "node-url-1", "name": "北辰设计",
+            "docUrl": doc_url, "extension": "adoc", "nodeType": "file",
+        }),
+        _mcp_resp(3, {
+            "success": True, "nodeId": "node-url-1", "title": "北辰设计",
+            "docUrl": doc_url, "jsonml": outline_jsonml,
+        }),
+    ])
+    monkeypatch.setattr("requests.post", post_outline)
+    out = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id=doc_url, grant_is_current=lambda: True, scope="outline", max_depth=3,
+    )
+    assert out.status == "ok" and out.node_id == "node-url-1" and out.scope == "outline"
+    assert len(out.outline) == 2
+    assert (out.outline[0].block_id, out.outline[0].level, out.outline[0].text) == ("blk-1", 1, "一、系统架构")
+    assert (out.outline[1].block_id, out.outline[1].level, out.outline[1].text) == ("blk-2", 2, "1.1 回滚方案")
+    assert "blockId=blk-2" in out.content
+    assert post_outline.call_args_list[2].kwargs["json"]["params"]["arguments"] == {
+        "nodeId": "node-url-1", "format": "jsonml", "scope": "outline", "maxDepth": 3,
+    }
+
+    # 2. Section read by blockId via format="jsonml" renders Markdown cleanly
+    section_jsonml = json.dumps([
+        "fragment", {},
+        ["h2", {"id": "blk-2"}, "1.1 回滚方案"],
+        ["p", {}, "执行 helm rollback alpha-eureka-v2 即可快速恢复。"],
+        ["ul", {}, ["li", {}, "无需数据库降级"], ["li", {}, "验证探针返回 200"]],
+    ], ensure_ascii=False)
+    post_sec = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "node-url-1", "name": "北辰设计", "docUrl": doc_url, "extension": "adoc", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "nodeId": "node-url-1", "title": "北辰设计", "docUrl": doc_url, "jsonml": section_jsonml}),
+    ])
+    monkeypatch.setattr("requests.post", post_sec)
+    sec = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="node-url-1", grant_is_current=lambda: True, scope="section", start_block_id="blk-2",
+    )
+    assert sec.status == "ok" and "## 1.1 回滚方案" in sec.content and "- 无需数据库降级" in sec.content
+    assert post_sec.call_args_list[2].kwargs["json"]["params"]["arguments"]["startBlockId"] == "blk-2"
+
+    # section without start_block_id rejected without network
+    assert read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="node-url-1", grant_is_current=lambda: True, scope="section",
+    ).status == "unavailable"
+
+    # 3. Deterministic keyword extraction (supports OR terms and bounds context)
+    md = "开头段落。这里提到灰度发布与回滚策略，确保 5 分钟内恢复。末尾段落提到验收标准。"
+    hits = extract_doc_keyword_matches(md, "回滚|验收", context_chars=15)
+    assert len(hits) == 2 and "回滚" in hits[0] and "验收" in hits[1]
+
+    # 4. Tool parser accepts URL & optional keyword / recent_mode, and planner exposes ONLY 2 doc tools (+0 bloat)
+    r_url = DOC_READ.parse_arguments({"query": doc_url, "keyword": "《回滚》"})
+    assert r_url.doc_query == doc_url and r_url.doc_content_keyword == "回滚"
+    s_rec = DOC_SEARCH.parse_arguments({"recent_mode": "edited"})
+    assert s_rec.doc_query is None and s_rec.doc_recent_mode == "edited"
+    with pytest.raises(ValueError):
+        DOC_SEARCH.parse_arguments({"recent_mode": "deleted"})
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    advertised: list[set[str]] = []
+    monkeypatch.setattr("requests.post", lambda url, *, json, **kw: (
+        advertised.append({t["function"]["name"] for t in json["tools"]})
+        or _resp({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]})
+    ))
+    planner.plan_tool("看看我的文档", doc_search_enabled=True)
+    doc_tools = {n for n in advertised[-1] if "doc" in n}
+    assert doc_tools == {DOC_SEARCH.name, DOC_READ.name}
+
+
+def test_doc_recent_nodes_versions_and_permissions_internal_channels(monkeypatch):
+    s = _settings()
+    monkeypatch.setattr("requests.get", Mock(return_value=_admission_ok()))
+
+    # 1. get_recent_list (edited mode, ISO string timestamp)
+    post_rec = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {
+            "success": True, "hasMore": False,
+            "recentItems": [{
+                "nodeId": "n-rec-1", "name": "我改过的周报",
+                "docUrl": "https://alidocs.dingtalk.com/i/nodes/n-rec-1",
+                "extension": "adoc", "nodeType": "file",
+                "accessTime": "2026-12-08T14:20:00+08:00",
+            }],
+        }),
+    ])
+    monkeypatch.setattr("requests.post", post_rec)
+    rec = list_recent_docs_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        grant_is_current=lambda: True, operate_mode="edited",
+    )
+    assert rec.status == "ok" and len(rec.items) == 1 and rec.items[0].updated_at is not None
+    assert post_rec.call_args_list[1].kwargs["json"]["params"] == {
+        "name": "get_recent_list", "arguments": {"maxResults": 15, "operateTypes": [1]},
+    }
+
+    # 2. list_nodes (folder children + hasChildren)
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {
+            "success": True, "hasMore": False,
+            "nodes": [{
+                "nodeId": "n-child-1", "name": "子目录",
+                "docUrl": "https://alidocs.dingtalk.com/i/nodes/n-child-1",
+                "extension": "", "nodeType": "folder", "hasChildren": True, "workspaceId": "ws-1",
+            }],
+        }),
+    ]))
+    nodes = list_doc_nodes_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        grant_is_current=lambda: True, folder_id="f-1",
+    )
+    assert nodes.status == "ok" and len(nodes.items) == 1 and nodes.items[0].has_children is True
+
+    # 3. list_doc_versions
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {
+            "success": True, "hasMore": False,
+            "versions": [{"version": 3, "type": "manual", "userId": "u1", "createTime": "2026-12-08T10:00:00+08:00"}],
+        }),
+    ]))
+    vers = list_doc_versions_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-rec-1", grant_is_current=lambda: True,
+    )
+    assert vers.status == "ok" and len(vers.versions) == 1 and vers.versions[0].version == 3
+
+    # 4. list_permission (respects role_filter, hides member names from repr)
+    post_perm = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {
+            "success": True, "hasMore": False, "truncated": False, "totalCount": 1,
+            "permissions": [{"id": "u1", "name": "张三", "type": "USER", "role": "EDITOR", "outer": False}],
+        }),
+    ])
+    monkeypatch.setattr("requests.post", post_perm)
+    perms = list_doc_permissions_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-rec-1", grant_is_current=lambda: True, role_filter=("editor",),
+    )
+    assert perms.status == "ok" and len(perms.permissions) == 1 and perms.permissions[0].role == "EDITOR"
+    assert "张三" not in repr(perms)
+    assert post_perm.call_args_list[1].kwargs["json"]["params"]["arguments"]["filterRoleIds"] == ["EDITOR"]

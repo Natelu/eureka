@@ -25,6 +25,8 @@ class ToolProposal:
     unread_exclude_muted: bool = False
     doc_query: str | None = None
     doc_extensions: tuple[str, ...] = ()
+    doc_recent_mode: str | None = None
+    doc_content_keyword: str | None = None
 
 
 @dataclass(frozen=True)

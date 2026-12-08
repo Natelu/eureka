@@ -710,24 +710,30 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if proposal.tool_id == DOC_SEARCH_TOOL:
                 if not doc_search_enabled:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
-                step_label = (
-                    f"搜索可见文档：「{proposal.doc_query}」"
-                    if proposal.doc_query
-                    else "查询最近可见文档"
-                )
+                if proposal.doc_query:
+                    step_label = f"搜索可见文档：「{proposal.doc_query}」"
+                elif proposal.doc_recent_mode == "edited":
+                    step_label = "查询最近编辑的文档"
+                else:
+                    step_label = "查询最近访问的文档"
                 stream.start_step(step_label)
                 outcome = search_my_docs(
                     conn, oauth, lease, proposal.doc_query,
                     extensions=proposal.doc_extensions or None,
+                    recent_mode=proposal.doc_recent_mode,
                     dws_mcp=dws_mcp, credential_ref=credential_ref,
                 )
                 return _DocSearchOutcome(outcome, credential_ref), stream
             if proposal.tool_id == DOC_READ_TOOL:
                 if not doc_search_enabled or not proposal.doc_query:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
-                stream.start_step(f"读取文档内容：「{proposal.doc_query}」")
+                if proposal.doc_content_keyword:
+                    stream.start_step(f"在文档中检索：「{proposal.doc_content_keyword}」")
+                else:
+                    stream.start_step("读取文档内容")
                 outcome = read_my_doc_by_query(
                     conn, oauth, lease, proposal.doc_query,
+                    content_keyword=proposal.doc_content_keyword,
                     dws_mcp=dws_mcp, credential_ref=credential_ref,
                 )
                 return _DocReadOutcome(outcome, credential_ref), stream

@@ -33,9 +33,14 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
         return "搜索钉钉文档需要有效的个人授权，请检查权限或发送 /authorize。"
 
     keyword = (outcome.keyword or "").strip()
+    recent_mode = getattr(outcome, "recent_mode", "") or ""
     if outcome.status == "no_match" or (outcome.status == "ok" and not outcome.items):
         if keyword:
             return f"在你可见的钉钉文档中没有找到与「{keyword}」匹配的文档。"
+        if recent_mode == "edited":
+            return "暂未查到你最近编辑过的钉钉文档。"
+        if recent_mode == "visited":
+            return "暂未查到你最近访问过的钉钉文档。"
         return "在你可见的钉钉文档中暂未查到文档记录。"
     if outcome.status == "partial" and not outcome.items:
         return "文档搜索暂未返回完整结果，请补充更精确的关键词重试。"
@@ -45,6 +50,10 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
     count_hint = f"共 {total} 篇" if outcome.status == "ok" else f"已拉取 {total} 篇（部分结果）"
     if keyword:
         header = f"找到与「{keyword}」相关的可见文档（{count_hint}）："
+    elif recent_mode == "edited":
+        header = f"你最近编辑过的钉钉文档（{count_hint}）："
+    elif recent_mode == "visited":
+        header = f"你最近访问过的钉钉文档（{count_hint}）："
     else:
         header = f"你最近可见的钉钉文档（{count_hint}）："
 
@@ -115,6 +124,19 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
     content = (outcome.content or "").strip()
     if not content:
         return f"{header}\n\n当前文档正文为空。"
+
+    content_kw = (getattr(outcome, "content_keyword", "") or "").strip()
+    if content_kw:
+        matches = getattr(outcome, "keyword_matches", ()) or ()
+        if not matches:
+            note = "（注意：文档较长，仅在前 8000 字内检索。）" if outcome.truncated else ""
+            return f"{header}\n\n在文档正文中未找到包含「{content_kw}」的片段。{note}"
+        lines = [f"{header}", f"在文档中找到 {len(matches)} 处与「{content_kw}」相关的片段：", ""]
+        for idx, snippet in enumerate(matches, 1):
+            lines.append(f"{idx}. {snippet}")
+        if outcome.truncated:
+            lines.extend(("", "（文档较长，仅在前 8000 字内检索，完整内容请点击上方链接查看原文档。）"))
+        return "\n".join(lines)
 
     display_truncated = outcome.truncated or len(content) > MAX_CARD_DOC_EXCERPT_CHARS
     excerpt = content[:MAX_CARD_DOC_EXCERPT_CHARS].rstrip() if len(content) > MAX_CARD_DOC_EXCERPT_CHARS else content

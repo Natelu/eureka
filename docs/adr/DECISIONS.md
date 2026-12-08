@@ -188,4 +188,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-08 E-008/E-009 补齐消息批量取详情（`workplace.messages.mget` → `SERVER_IM/list_messages_by_ids`）与话题回复读取（`workplace.messages.thread_replies` → `SERVER_IM_MESSAGES/list_topic_replies`，支持由主消息 ID 自动解析 `threadId`）两条内部只读通道。两者与 C07 历史拉取一致，**不直接暴露为单步模型工具**，仅由受控 Agent Loop 在已定位消息或上下文后按需调用，用于补全 2,000 字完整正文、引用关系与话题最终结论，避免首轮路由噪声与模型猜测 ID。复用 `dwsMcp.groupMessagesEnabled`、CLI 准入、本人身份与每步撤权检查，跨会话行与非请求 ID 均失败关闭或丢弃，零新数据库迁移。[mget 参考](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/chat/messages_mget.go) · [thread-replies 参考](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/thread_replies.go)
 
+2026-12-08 E-008/C09+C10 文档侧沿用「对外工具零膨胀 + 对内补齐通道」策略：在现有 `SERVER_DOC` 上实测通过 `get_recent_list`、URL 直传 `get_document_info`/`get_document_content`、`format="jsonml"` 分层 `scope`（`outline`/`section`/`range`）、`list_nodes`、`list_doc_versions` 与 `list_permission`。模型侧仍只保持 `search_my_docs`（无词查询自动切至 `get_recent_list` 区分 `visited`/`edited`）与 `read_my_doc_content`（支持 `https://*.dingtalk.com` 链接直读跳过搜索 + 可选文档内确定性 `keyword` 片段提取）；`outline`/`section` 分层读与目录/版本/权限仅作为内部 Tool Gateway 通道留给后续受控 Agent Loop，零新权限、零新迁移。C09/C10 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md)
+
 

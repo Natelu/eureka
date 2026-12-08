@@ -206,9 +206,10 @@ class ChatPlanner:
         if doc_search_enabled and lookup_kind is None:
             doc_rule = (
                 "Use search_my_docs when the user wants to find or list their visible DingTalk documents/files "
-                "(omit keyword for recent docs). "
-                "Use read_my_doc_content DIRECTLY when the user explicitly asks to read or view the content of "
-                "a specific DingTalk document by title/name (do NOT call search_my_docs first). "
+                "(omit keyword for recently visited/edited docs, setting recent_mode='edited' when asking for edited docs). "
+                "Use read_my_doc_content DIRECTLY when the user asks to read, view, or search inside a specific "
+                "DingTalk document by title OR pasted alidocs.dingtalk.com URL (do NOT call search_my_docs first; "
+                "pass optional `keyword` to locate passages inside that document). "
             )
         else:
             doc_rule = ""

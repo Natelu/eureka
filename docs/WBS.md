@@ -729,5 +729,18 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - [gateway_messages.py](../src/eureka/tools/gateway_messages.py) 与 [gateway.py](../src/eureka/tools/gateway.py)：暴露内部 Gateway 函数 `fetch_messages_by_ids`（`workplace.messages.mget`）与 `read_thread_replies`（`workplace.messages.thread_replies`），复用 `dwsMcp.groupMessagesEnabled`、租约主体与凭证一致校验；`planner.py` 不暴露这两个原始工具。
 - 本地验证：全量单元测试 `268 passed, 15 skipped`（含 [tests/test_dws_messages.py](../tests/test_dws_messages.py) 批读/越界/超限/话题根解析/非话题/游标停滞/撤权及 Planner 隐藏校验）；临时 PostgreSQL 16 集成测试 [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `5 passed`（覆盖真实租约下的 A/B 隔离、跨凭证拒绝与 `/revoke` 即刻拒绝）。无数据库迁移，待与后续受控 Agent Loop 一并发布联调。
 
+### 2026-12-08 E-008/C09+C10 文档高阶只读增强与内部通道（对外工具数 +0）
+
+- IN_PROGRESS。基于 `alpha-eureka-dev` 对现有 `SERVER_DOC`（40 个工具）的只读实测，在不增加任何单步模型工具数量的前提下，补齐对标 DWS `doc +fetch` / `drive +recent` / `doc +list` / `doc +inspect` 的高阶只读能力与内部通道（零新增权限、零新迁移）。
+- 服务端只读实测结论（[C09/C10 脱敏证据](evidence/E-008/c09-c10-dws-docs.md)）：
+  - `get_document_info` 与 `get_document_content` 原生支持传入 `https://alidocs.dingtalk.com/i/nodes/...` 链接自动解析为规范 `nodeId`；
+  - `get_document_content` 的 `scope`（`outline`/`section`/`range`）**仅在 `format="jsonml"` 下生效**，返回 `["fragment", ...]` 字符串 JSONML（`format="markdown"` 传 `scope` 返回不可用）；
+  - `get_recent_list` 实测通过（`operateTypes=[0]` 最近访问 / `[1]` 最近编辑，`recentItems` 返回 ISO 字符串时间 + `hasMore`/`nextCursor`）；
+  - `list_nodes`（`nodes` + `hasChildren`）、`list_doc_versions`（`versions`）与 `list_permission`（`permissions` + `totalCount`/`truncated`）均实测返回 `HTTP 200 ok`。
+- 实现变更：
+  - **对外工具数 +0（升级现有 2 个工具）**：`search_my_docs` 在无 `keyword`/`extensions` 时改走真实 `get_recent_list` 并支持 `recent_mode="visited"|"edited"`；`read_my_doc_content` 支持直接粘贴 `https://*.dingtalk.com` 文档链接跳过标题搜索，并支持可选 `keyword` 在文档正文内做确定性上下文片段提取（支持 `词A|词B`）；同步更新 [doc_tools.py](../src/eureka/tools/doc_tools.py)、[proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)、[doc_read_reply.py](../src/eureka/tasks/doc_read_reply.py) 与 [profile_check.py](../src/eureka/tasks/profile_check.py)；
+  - **对内基础通道（不裸露为首轮模型工具）**：[dws_docs.py](../src/eureka/integrations/dingtalk/dws_docs.py) 与 [gateway_documents.py](../src/eureka/tools/gateway_documents.py) 新增 `read_my_doc(scope="outline"|"section"|"range", max_depth, start_block_id, end_block_id, history_version)`（内置 JSONML 大纲/Markdown 投影）以及 `list_my_doc_nodes`、`list_my_doc_versions`、`list_my_doc_permissions` 供后续受控 Agent Loop 分层读长文档与核查版本/权限使用。
+- 本地验证：全量单元测试 `270 passed, 15 skipped`（含 [tests/test_dws_docs.py](../tests/test_dws_docs.py) URL 直读、JSONML 大纲/章节、关键词提取、最近访问/编辑、目录/版本/权限及 Planner 仅暴露 2 个文档工具断言）；临时 PostgreSQL 16 集成测试 [tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) `2 passed`；真实 `deepseek-flash` 模型路由实测 `6/6` 准确。待部署到 `alpha-eureka-dev` 验证单聊 URL 直读与最近编辑文档，C09/C10 保持 `UNVERIFIED`。
+
 
 

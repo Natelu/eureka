@@ -1,8 +1,10 @@
-"""C09 document search and C10 document content reading over employee-scoped DWS Doc MCP."""
+"""C09 document search, C10 scoped/full reading, and internal doc channels over DWS Doc MCP."""
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import json
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_mcp import (
@@ -12,14 +14,29 @@ from eureka.integrations.dingtalk.dws_mcp import (
 )
 
 MCP_TOOL_SEARCH_DOCS = "search_documents"
+MCP_TOOL_RECENT_DOCS = "get_recent_list"
 MCP_TOOL_DOC_INFO = "get_document_info"
 MCP_TOOL_DOC_CONTENT = "get_document_content"
+MCP_TOOL_LIST_NODES = "list_nodes"
+MCP_TOOL_LIST_VERSIONS = "list_doc_versions"
+MCP_TOOL_LIST_PERMISSIONS = "list_permission"
 DOC_PAGE_SIZE = 10
 DOC_PAGE_BUDGET = 3
+RECENT_PAGE_SIZE = 15
+RECENT_PAGE_BUDGET = 2
+NODES_PAGE_SIZE = 20
+VERSIONS_PAGE_SIZE = 20
+PERMISSIONS_PAGE_SIZE = 30
 MAX_DOC_KEYWORD = 64
+MAX_DOC_QUERY_URL = 512
 MAX_DOC_TITLE_CHARS = 120
 MAX_DOC_CONTENT_CHARS = 8000
+MAX_KEYWORD_MATCHES = 8
+VALID_DOC_SCOPES = frozenset({"full", "outline", "section", "range"})
+VALID_RECENT_MODES = frozenset({"visited", "edited"})
+VALID_PERMISSION_ROLES = frozenset({"OWNER", "MANAGER", "EDITOR", "DOWNLOADER", "READER"})
 READABLE_DOC_EXTENSIONS = frozenset({"adoc"})
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 DOC_TYPE_LABELS = {
     "adoc": "在线文档",
@@ -69,17 +86,56 @@ def _safe_dingtalk_doc_url(raw: object) -> str:
     return candidate
 
 
-def _parse_ms_timestamp(raw: object) -> datetime | None:
+def is_dingtalk_doc_url(raw: object) -> bool:
+    return bool(_safe_dingtalk_doc_url(raw))
+
+
+def _parse_timestamp(raw: object) -> datetime | None:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
         seconds = raw / 1000.0 if raw > 10_000_000_000 else float(raw)
         try:
             return datetime.fromtimestamp(seconds, tz=timezone.utc)
         except (OverflowError, OSError, ValueError):
             return None
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.isdigit():
+            return _parse_timestamp(int(text))
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+            try:
+                return datetime.strptime(text, fmt).replace(tzinfo=SHANGHAI).astimezone(timezone.utc)
+            except ValueError:
+                continue
+        try:
+            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+            dt = datetime.fromisoformat(iso)
+            if dt.utcoffset() is None:
+                dt = dt.replace(tzinfo=SHANGHAI)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            return None
     return None
 
 
+_parse_ms_timestamp = _parse_timestamp
+
+
 def _valid_node_id(raw: object) -> str | None:
+    if (not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 128
+            or any(ch.isspace() or not ch.isprintable() for ch in raw.strip())):
+        return None
+    return raw.strip()
+
+
+def _valid_doc_target(raw: object) -> str | None:
+    """Accept either a canonical nodeId (dentryUuid) or a verified https://*.dingtalk.com doc URL."""
+    url = _safe_dingtalk_doc_url(raw)
+    if url:
+        return url
+    return _valid_node_id(raw)
+
+
+def _valid_block_id(raw: object) -> str | None:
     if (not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 128
             or any(ch.isspace() or not ch.isprintable() for ch in raw.strip())):
         return None
@@ -94,6 +150,8 @@ class DwsDocItem:
     extension: str = ""
     node_type: str = "file"
     updated_at: datetime | None = None
+    has_children: bool = False
+    workspace_id: str = ""
 
     @property
     def type_label(self) -> str:
@@ -116,14 +174,191 @@ class DwsDocSearchResult:
 
 
 @dataclass(frozen=True)
+class DwsDocHeading:
+    block_id: str
+    level: int
+    text: str
+
+
+@dataclass(frozen=True)
 class DwsDocContentResult:
     status: str  # "ok", "unsupported_type", "not_found", "denied", "unavailable"
     node_id: str = ""
     title: str = ""
     doc_url: str = ""
     extension: str = ""
-    content: str = ""
+    content: str = field(default="", repr=False)
     truncated: bool = False
+    scope: str = "full"
+    outline: tuple[DwsDocHeading, ...] = field(default=(), repr=False)
+
+
+@dataclass(frozen=True)
+class DwsDocVersion:
+    version: int
+    version_type: str = ""
+    user_id: str = ""
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class DwsDocVersionsResult:
+    status: str  # "ok", "no_match", "partial", "denied", "unavailable"
+    node_id: str = ""
+    versions: tuple[DwsDocVersion, ...] = field(default=(), repr=False)
+
+
+@dataclass(frozen=True)
+class DwsDocPermission:
+    member_id: str
+    name: str
+    member_type: str
+    role: str
+    outer: bool = False
+
+
+@dataclass(frozen=True)
+class DwsDocPermissionsResult:
+    status: str  # "ok", "no_match", "partial", "denied", "unavailable"
+    node_id: str = ""
+    permissions: tuple[DwsDocPermission, ...] = field(default=(), repr=False)
+    total_count: int | None = None
+
+
+def extract_doc_keyword_matches(
+    markdown: str,
+    keyword: str,
+    *,
+    max_matches: int = MAX_KEYWORD_MATCHES,
+    context_chars: int = 120,
+) -> tuple[str, ...]:
+    """Deterministically extract bounded contextual excerpts matching keyword (supports 'a|b' OR terms)."""
+    if not isinstance(markdown, str) or not markdown.strip() or not isinstance(keyword, str) or not keyword.strip():
+        return ()
+    terms = [part.strip() for part in keyword.split("|") if part.strip()]
+    if not terms:
+        return ()
+    text = markdown.strip()
+    lower = text.casefold()
+    terms_cf = [t.casefold() for t in terms]
+
+    hits: list[tuple[int, int]] = []
+    pos = 0
+    while pos < len(lower) and len(hits) < max_matches * 3:
+        best_idx = -1
+        best_len = 0
+        for term in terms_cf:
+            found = lower.find(term, pos)
+            if found != -1 and (best_idx == -1 or found < best_idx):
+                best_idx = found
+                best_len = len(term)
+        if best_idx == -1:
+            break
+        hits.append((best_idx, best_idx + best_len))
+        pos = best_idx + max(1, best_len)
+
+    if not hits:
+        return ()
+    excerpts: list[str] = []
+    last_end = -1
+    for start, end in hits:
+        if start < last_end:
+            continue
+        win_start = max(0, start - context_chars)
+        win_end = min(len(text), end + context_chars)
+        snippet = " ".join(text[win_start:win_end].split())
+        prefix = "…" if win_start > 0 else ""
+        suffix = "…" if win_end < len(text) else ""
+        excerpts.append(f"{prefix}{snippet}{suffix}")
+        last_end = win_end
+        if len(excerpts) >= max_matches:
+            break
+    return tuple(excerpts)
+
+
+def _jsonml_plain_text(node) -> str:
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        start = 2 if len(node) > 1 and isinstance(node[1], dict) else 1
+        return "".join(_jsonml_plain_text(child) for child in node[start:])
+    return ""
+
+
+def _parse_jsonml_outline(raw_jsonml) -> tuple[tuple[DwsDocHeading, ...], str]:
+    parsed = json.loads(raw_jsonml) if isinstance(raw_jsonml, str) else raw_jsonml
+    if not isinstance(parsed, list):
+        return (), ""
+    headings: list[DwsDocHeading] = []
+
+    def walk(node):
+        if not isinstance(node, list) or not node:
+            return
+        tag = str(node[0]).lower()
+        attrs = node[1] if len(node) > 1 and isinstance(node[1], dict) else {}
+        start = 2 if len(node) > 1 and isinstance(node[1], dict) else 1
+        if len(tag) == 2 and tag[0] == "h" and tag[1] in "123456":
+            text = _clean_single_line(_jsonml_plain_text(node), max_len=MAX_DOC_TITLE_CHARS)
+            if text:
+                bid = ""
+                for key in ("id", "uuid", "blockId", "block_id"):
+                    val = attrs.get(key)
+                    if isinstance(val, str) and val.strip():
+                        bid = val.strip()
+                        break
+                headings.append(DwsDocHeading(block_id=bid, level=int(tag[1]), text=text))
+            return
+        for child in node[start:]:
+            walk(child)
+
+    walk(parsed)
+    lines = [
+        f"{'  ' * (h.level - 1)}- [H{h.level}] {h.text}" + (f" (blockId={h.block_id})" if h.block_id else "")
+        for h in headings
+    ]
+    return tuple(headings), "\n".join(lines)
+
+
+def _render_jsonml_markdown(raw_jsonml, *, max_chars: int) -> tuple[str, bool]:
+    parsed = json.loads(raw_jsonml) if isinstance(raw_jsonml, str) else raw_jsonml
+    if not isinstance(parsed, list):
+        return "", False
+    blocks: list[str] = []
+
+    def walk(node):
+        if not isinstance(node, list) or not node:
+            return
+        tag = str(node[0]).lower()
+        start = 2 if len(node) > 1 and isinstance(node[1], dict) else 1
+        if tag in ("fragment", "root", "doc", "body", "section", "div", "ul", "ol", "tbody", "thead"):
+            for child in node[start:]:
+                walk(child)
+            return
+        if len(tag) == 2 and tag[0] == "h" and tag[1] in "123456":
+            txt = _clean_single_line(_jsonml_plain_text(node), max_len=MAX_DOC_TITLE_CHARS)
+            if txt:
+                blocks.append(f"{'#' * int(tag[1])} {txt}")
+            return
+        if tag == "li":
+            txt = _clean_single_line(_jsonml_plain_text(node), max_len=500)
+            if txt:
+                blocks.append(f"- {txt}")
+            return
+        if tag == "tr":
+            cells = []
+            for child in node[start:]:
+                if isinstance(child, list):
+                    cells.append(_clean_single_line(_jsonml_plain_text(child), max_len=200))
+            if any(cells):
+                blocks.append("| " + " | ".join(cells) + " |")
+            return
+        txt = _jsonml_plain_text(node).strip()
+        if txt:
+            blocks.append(txt)
+
+    walk(parsed)
+    return _clean_markdown("\n\n".join(blocks), max_chars=max_chars)
 
 
 def _verify_principal(
@@ -288,10 +523,27 @@ def read_doc_content_dws_mcp(
     node_id: str,
     grant_is_current: Callable[[], bool],
     max_chars: int = MAX_DOC_CONTENT_CHARS,
+    scope: str = "full",
+    max_depth: int | None = None,
+    start_block_id: str | None = None,
+    end_block_id: str | None = None,
+    history_version: int | None = None,
 ) -> DwsDocContentResult:
-    """C10 document content reader over employee-scoped DWS Doc MCP (`get_document_info` + `get_document_content`)."""
-    clean_id = _valid_node_id(node_id)
-    if clean_id is None or max_chars < 1:
+    """C10 document content reader over employee-scoped DWS Doc MCP (full Markdown or scoped JSONML)."""
+    clean_target = _valid_doc_target(node_id)
+    if clean_target is None or max_chars < 1 or scope not in VALID_DOC_SCOPES:
+        return DwsDocContentResult("unavailable")
+    if max_depth is not None and (type(max_depth) is not int or not 1 <= max_depth <= 6):
+        return DwsDocContentResult("unavailable")
+    if history_version is not None and (type(history_version) is not int or history_version < 0):
+        return DwsDocContentResult("unavailable")
+    clean_start_bid = _valid_block_id(start_block_id) if start_block_id is not None else None
+    clean_end_bid = _valid_block_id(end_block_id) if end_block_id is not None else None
+    if start_block_id is not None and clean_start_bid is None:
+        return DwsDocContentResult("unavailable")
+    if end_block_id is not None and clean_end_bid is None:
+        return DwsDocContentResult("unavailable")
+    if scope in ("section", "range") and clean_start_bid is None:
         return DwsDocContentResult("unavailable")
     if not settings.allows_doc_search(principal) or not isinstance(access_token, str) or not access_token.strip():
         return DwsDocContentResult("denied")
@@ -301,49 +553,69 @@ def read_doc_content_dws_mcp(
     if verified != "ok":
         return DwsDocContentResult(verified)
 
-    # 1. Check metadata first so non-adoc files & folders report unsupported_type honestly.
+    # 1. Resolve canonical nodeId and metadata first (supports both dentryUuid and alidocs URL).
+    target_is_url = is_dingtalk_doc_url(clean_target)
     info_status, info_payloads = client.call_tool(
         SERVER_DOC,
         MCP_TOOL_DOC_INFO,
-        {"nodeId": clean_id},
+        {"nodeId": clean_target},
         access_token,
         request_id=2,
     )
     if grant_is_current() is not True:
         return DwsDocContentResult("denied")
     if info_status != "ok":
-        return DwsDocContentResult("denied" if info_status == "denied" else "unavailable", node_id=clean_id)
+        return DwsDocContentResult("denied" if info_status == "denied" else "unavailable", node_id="" if target_is_url else clean_target)
 
     info_obj = next(
         (part for part in (info_payloads or ()) if isinstance(part.get("nodeId"), str)),
         None,
     )
-    if not isinstance(info_obj, dict) or _valid_node_id(info_obj.get("nodeId")) != clean_id:
-        return DwsDocContentResult("not_found", node_id=clean_id)
+    resolved_id = _valid_node_id(info_obj.get("nodeId")) if isinstance(info_obj, dict) else None
+    if resolved_id is None or (not target_is_url and resolved_id != clean_target):
+        return DwsDocContentResult("not_found", node_id="" if target_is_url else clean_target)
 
     info_title = (
         _clean_single_line(info_obj["name"], max_len=MAX_DOC_TITLE_CHARS)
         if isinstance(info_obj.get("name"), str) and info_obj["name"].strip()
         else ""
     )
-    info_url = _safe_dingtalk_doc_url(info_obj.get("docUrl"))
+    info_url = _safe_dingtalk_doc_url(info_obj.get("docUrl")) or (clean_target if target_is_url else "")
     info_ext = info_obj.get("extension").strip().lower() if isinstance(info_obj.get("extension"), str) else ""
     info_ntype = info_obj.get("nodeType").strip().lower() if isinstance(info_obj.get("nodeType"), str) else "file"
 
     if info_ntype == "folder" or (info_ext and info_ext not in READABLE_DOC_EXTENSIONS):
         return DwsDocContentResult(
             "unsupported_type",
-            node_id=clean_id,
+            node_id=resolved_id,
             title=info_title,
             doc_url=info_url,
             extension=info_ext or info_ntype,
+            scope=scope,
         )
 
-    # 2. Fetch Markdown body under the still-valid personal grant.
+    # 2. Fetch body under the still-valid personal grant.
+    # DingTalk requires format="jsonml" whenever scope != "full".
+    use_jsonml = scope != "full"
+    content_args: dict[str, object] = {
+        "nodeId": resolved_id,
+        "format": "jsonml" if use_jsonml else "markdown",
+    }
+    if use_jsonml:
+        content_args["scope"] = scope
+        if max_depth is not None:
+            content_args["maxDepth"] = max_depth
+        if clean_start_bid is not None:
+            content_args["startBlockId"] = clean_start_bid
+        if clean_end_bid is not None and scope == "range":
+            content_args["endBlockId"] = clean_end_bid
+    if history_version is not None:
+        content_args["historyVersion"] = history_version
+
     content_status, content_payloads = client.call_tool(
         SERVER_DOC,
         MCP_TOOL_DOC_CONTENT,
-        {"nodeId": clean_id, "format": "markdown"},
+        content_args,
         access_token,
         request_id=3,
     )
@@ -352,21 +624,23 @@ def read_doc_content_dws_mcp(
     if content_status != "ok":
         return DwsDocContentResult(
             "denied" if content_status == "denied" else "unavailable",
-            node_id=clean_id,
+            node_id=resolved_id,
             title=info_title,
             doc_url=info_url,
             extension=info_ext,
+            scope=scope,
         )
 
+    expected_field = "jsonml" if use_jsonml else "markdown"
     body_obj = next(
-        (part for part in (content_payloads or ()) if isinstance(part.get("markdown"), str)),
+        (part for part in (content_payloads or ()) if expected_field in part and part.get(expected_field) is not None),
         None,
     )
     if not isinstance(body_obj, dict):
-        return DwsDocContentResult("unavailable", node_id=clean_id, title=info_title, doc_url=info_url, extension=info_ext)
+        return DwsDocContentResult("unavailable", node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope)
     returned_id = body_obj.get("nodeId")
-    if isinstance(returned_id, str) and returned_id.strip() and returned_id.strip() != clean_id:
-        return DwsDocContentResult("unavailable", node_id=clean_id)
+    if isinstance(returned_id, str) and returned_id.strip() and returned_id.strip() != resolved_id:
+        return DwsDocContentResult("unavailable", node_id=resolved_id, scope=scope)
 
     final_title = (
         _clean_single_line(body_obj["title"], max_len=MAX_DOC_TITLE_CHARS)
@@ -374,15 +648,474 @@ def read_doc_content_dws_mcp(
         else info_title
     )
     final_url = _safe_dingtalk_doc_url(body_obj.get("docUrl")) or info_url
-    cleaned_md, truncated = _clean_markdown(body_obj["markdown"], max_chars=max_chars)
+
+    outline: tuple[DwsDocHeading, ...] = ()
+    if use_jsonml:
+        try:
+            if scope == "outline":
+                outline, raw_text = _parse_jsonml_outline(body_obj["jsonml"])
+                cleaned_md, truncated = _clean_markdown(raw_text, max_chars=max_chars)
+            else:
+                cleaned_md, truncated = _render_jsonml_markdown(body_obj["jsonml"], max_chars=max_chars)
+        except (TypeError, ValueError):
+            return DwsDocContentResult("unavailable", node_id=resolved_id, title=final_title, doc_url=final_url, extension=info_ext, scope=scope)
+    else:
+        if not isinstance(body_obj.get("markdown"), str):
+            return DwsDocContentResult("unavailable", node_id=resolved_id, title=final_title, doc_url=final_url, extension=info_ext, scope=scope)
+        cleaned_md, truncated = _clean_markdown(body_obj["markdown"], max_chars=max_chars)
+
     if grant_is_current() is not True:
         return DwsDocContentResult("denied")
     return DwsDocContentResult(
         "ok",
-        node_id=clean_id,
+        node_id=resolved_id,
         title=final_title,
         doc_url=final_url,
         extension=info_ext or "adoc",
         content=cleaned_md,
         truncated=truncated,
+        scope=scope,
+        outline=outline,
+    )
+
+
+def _parse_doc_item_row(row: dict) -> DwsDocItem | None:
+    node_id = _valid_node_id(row.get("nodeId"))
+    if node_id is None:
+        return None
+    raw_name = row.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    ext_raw = row.get("extension")
+    extension = ext_raw.strip().lower() if isinstance(ext_raw, str) and ext_raw.strip() else ""
+    ntype_raw = row.get("nodeType")
+    node_type = ntype_raw.strip().lower() if isinstance(ntype_raw, str) and ntype_raw.strip() else "file"
+    ts = (
+        _parse_timestamp(row.get("accessTime"))
+        or _parse_timestamp(row.get("lastEditTime"))
+        or _parse_timestamp(row.get("updateTime"))
+        or _parse_timestamp(row.get("createTime"))
+    )
+    ws_raw = row.get("workspaceId")
+    workspace_id = ws_raw.strip() if isinstance(ws_raw, str) and ws_raw.strip() else ""
+    return DwsDocItem(
+        node_id=node_id,
+        name=_clean_single_line(raw_name, max_len=MAX_DOC_TITLE_CHARS),
+        doc_url=_safe_dingtalk_doc_url(row.get("docUrl")),
+        extension=extension,
+        node_type=node_type,
+        updated_at=ts,
+        has_children=bool(row.get("hasChildren", False)),
+        workspace_id=workspace_id,
+    )
+
+
+def list_recent_docs_dws_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    grant_is_current: Callable[[], bool],
+    operate_mode: str = "visited",
+    max_results: int = RECENT_PAGE_SIZE,
+    page_budget: int = RECENT_PAGE_BUDGET,
+) -> DwsDocSearchResult:
+    """List the requester's recently visited or edited DingTalk documents via `get_recent_list`."""
+    if operate_mode not in VALID_RECENT_MODES:
+        return DwsDocSearchResult("unavailable")
+    if type(max_results) is not int or not 1 <= max_results <= 20:
+        return DwsDocSearchResult("unavailable")
+    if type(page_budget) is not int or not 1 <= page_budget <= 3:
+        return DwsDocSearchResult("unavailable")
+    if not settings.allows_doc_search(principal) or not isinstance(access_token, str) or not access_token.strip():
+        return DwsDocSearchResult("denied")
+
+    client = DwsMcpClient(settings)
+    verified = _verify_principal(client, principal, access_token, grant_is_current)
+    if verified != "ok":
+        return DwsDocSearchResult(verified)
+
+    op_code = 1 if operate_mode == "edited" else 0
+    seen_ids: set[str] = set()
+    seen_tokens: set[str] = set()
+    collected: list[DwsDocItem] = []
+    next_token: str | None = None
+    complete = False
+
+    for page_num in range(page_budget):
+        if grant_is_current() is not True:
+            return DwsDocSearchResult("denied")
+        args: dict[str, object] = {"maxResults": max_results, "operateTypes": [op_code]}
+        if next_token is not None:
+            args["nextToken"] = next_token
+        call_status, payloads = client.call_tool(
+            SERVER_DOC,
+            MCP_TOOL_RECENT_DOCS,
+            args,
+            access_token,
+            request_id=2 + page_num,
+        )
+        if grant_is_current() is not True:
+            return DwsDocSearchResult("denied")
+        if call_status != "ok":
+            if call_status == "denied":
+                return DwsDocSearchResult("denied")
+            if collected:
+                complete = False
+                break
+            return DwsDocSearchResult("unavailable")
+
+        pages = [part for part in (payloads or ()) if isinstance(part.get("recentItems"), list)]
+        if not pages:
+            return DwsDocSearchResult("unavailable")
+        page = pages[-1]
+        rows = page["recentItems"]
+        if len(rows) > 50:
+            return DwsDocSearchResult("unavailable")
+
+        added = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                return DwsDocSearchResult("unavailable")
+            if _valid_node_id(row.get("nodeId")) is None:
+                return DwsDocSearchResult("unavailable")
+            item = _parse_doc_item_row(row)
+            if item is not None and item.node_id not in seen_ids:
+                seen_ids.add(item.node_id)
+                collected.append(item)
+                added += 1
+
+        has_more = page.get("hasMore")
+        if has_more is False:
+            complete = True
+            break
+        raw_cursor = page.get("nextCursor")
+        cursor = raw_cursor.strip() if isinstance(raw_cursor, str) and raw_cursor.strip() else None
+        if has_more is not True or not cursor or cursor in seen_tokens or added == 0:
+            complete = False
+            break
+        seen_tokens.add(cursor)
+        next_token = cursor
+
+    if grant_is_current() is not True:
+        return DwsDocSearchResult("denied")
+    if not collected:
+        return DwsDocSearchResult("no_match" if complete else "partial")
+    return DwsDocSearchResult("ok" if complete else "partial", tuple(collected))
+
+
+def list_doc_nodes_dws_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    grant_is_current: Callable[[], bool],
+    folder_id: str | None = None,
+    workspace_id: str | None = None,
+    page_budget: int = DOC_PAGE_BUDGET,
+) -> DwsDocSearchResult:
+    """Internal channel (`list_nodes`): list direct children of a folder, workspace, or My Docs root."""
+    clean_folder = _valid_doc_target(folder_id) if folder_id is not None else None
+    clean_ws = _valid_node_id(workspace_id) if workspace_id is not None else None
+    if folder_id is not None and clean_folder is None:
+        return DwsDocSearchResult("unavailable")
+    if workspace_id is not None and clean_ws is None:
+        return DwsDocSearchResult("unavailable")
+    if type(page_budget) is not int or not 1 <= page_budget <= 5:
+        return DwsDocSearchResult("unavailable")
+    if not settings.allows_doc_search(principal) or not isinstance(access_token, str) or not access_token.strip():
+        return DwsDocSearchResult("denied")
+
+    client = DwsMcpClient(settings)
+    verified = _verify_principal(client, principal, access_token, grant_is_current)
+    if verified != "ok":
+        return DwsDocSearchResult(verified)
+
+    seen_ids: set[str] = set()
+    seen_tokens: set[str] = set()
+    collected: list[DwsDocItem] = []
+    page_token: str | None = None
+    complete = False
+
+    for page_num in range(page_budget):
+        if grant_is_current() is not True:
+            return DwsDocSearchResult("denied")
+        args: dict[str, object] = {"pageSize": NODES_PAGE_SIZE}
+        if clean_folder is not None:
+            args["folderId"] = clean_folder
+        elif clean_ws is not None:
+            args["workspaceId"] = clean_ws
+        if page_token is not None:
+            args["pageToken"] = page_token
+
+        call_status, payloads = client.call_tool(
+            SERVER_DOC,
+            MCP_TOOL_LIST_NODES,
+            args,
+            access_token,
+            request_id=2 + page_num,
+        )
+        if grant_is_current() is not True:
+            return DwsDocSearchResult("denied")
+        if call_status != "ok":
+            if call_status == "denied":
+                return DwsDocSearchResult("denied")
+            if collected:
+                complete = False
+                break
+            return DwsDocSearchResult("unavailable")
+
+        pages = [part for part in (payloads or ()) if isinstance(part.get("nodes"), list)]
+        if not pages:
+            return DwsDocSearchResult("unavailable")
+        page = pages[-1]
+        rows = page["nodes"]
+        if len(rows) > 50:
+            return DwsDocSearchResult("unavailable")
+
+        added = 0
+        for row in rows:
+            if not isinstance(row, dict) or _valid_node_id(row.get("nodeId")) is None:
+                return DwsDocSearchResult("unavailable")
+            item = _parse_doc_item_row(row)
+            if item is not None and item.node_id not in seen_ids:
+                seen_ids.add(item.node_id)
+                collected.append(item)
+                added += 1
+
+        has_more = page.get("hasMore")
+        if has_more is False:
+            complete = True
+            break
+        raw_next = page.get("nextPageToken")
+        next_tok = raw_next.strip() if isinstance(raw_next, str) and raw_next.strip() else None
+        if has_more is not True or not next_tok or next_tok in seen_tokens or added == 0:
+            complete = False
+            break
+        seen_tokens.add(next_tok)
+        page_token = next_tok
+
+    if grant_is_current() is not True:
+        return DwsDocSearchResult("denied")
+    if not collected:
+        return DwsDocSearchResult("no_match" if complete else "partial")
+    return DwsDocSearchResult("ok" if complete else "partial", tuple(collected))
+
+
+def list_doc_versions_dws_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    node_id: str,
+    grant_is_current: Callable[[], bool],
+    page_budget: int = 2,
+) -> DwsDocVersionsResult:
+    """Internal channel (`list_doc_versions`): list version history for one verified document."""
+    clean_target = _valid_doc_target(node_id)
+    if clean_target is None or type(page_budget) is not int or not 1 <= page_budget <= 5:
+        return DwsDocVersionsResult("unavailable")
+    if not settings.allows_doc_search(principal) or not isinstance(access_token, str) or not access_token.strip():
+        return DwsDocVersionsResult("denied")
+
+    client = DwsMcpClient(settings)
+    verified = _verify_principal(client, principal, access_token, grant_is_current)
+    if verified != "ok":
+        return DwsDocVersionsResult(verified)
+
+    seen_versions: set[int] = set()
+    seen_cursors: set[str] = set()
+    collected: list[DwsDocVersion] = []
+    cursor: str | None = None
+    complete = False
+
+    for page_num in range(page_budget):
+        if grant_is_current() is not True:
+            return DwsDocVersionsResult("denied")
+        args: dict[str, object] = {"nodeId": clean_target, "maxResults": VERSIONS_PAGE_SIZE}
+        if cursor is not None:
+            args["nextCursor"] = cursor
+        call_status, payloads = client.call_tool(
+            SERVER_DOC,
+            MCP_TOOL_LIST_VERSIONS,
+            args,
+            access_token,
+            request_id=2 + page_num,
+        )
+        if grant_is_current() is not True:
+            return DwsDocVersionsResult("denied")
+        if call_status != "ok":
+            if call_status == "denied":
+                return DwsDocVersionsResult("denied")
+            if collected:
+                complete = False
+                break
+            return DwsDocVersionsResult("unavailable", node_id=clean_target)
+
+        pages = [part for part in (payloads or ()) if isinstance(part.get("versions"), list)]
+        if not pages:
+            return DwsDocVersionsResult("unavailable", node_id=clean_target)
+        page = pages[-1]
+        rows = page["versions"]
+        if len(rows) > 50:
+            return DwsDocVersionsResult("unavailable", node_id=clean_target)
+
+        added = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                return DwsDocVersionsResult("unavailable", node_id=clean_target)
+            ver = row.get("version")
+            if type(ver) is not int or ver < 0:
+                return DwsDocVersionsResult("unavailable", node_id=clean_target)
+            if ver in seen_versions:
+                continue
+            seen_versions.add(ver)
+            vtype = row.get("type").strip() if isinstance(row.get("type"), str) else ""
+            uid = row.get("userId").strip() if isinstance(row.get("userId"), str) else ""
+            collected.append(DwsDocVersion(
+                version=ver,
+                version_type=vtype,
+                user_id=uid,
+                created_at=_parse_timestamp(row.get("createTime")),
+                updated_at=_parse_timestamp(row.get("updateTime")),
+            ))
+            added += 1
+
+        has_more = page.get("hasMore")
+        if has_more is False:
+            complete = True
+            break
+        raw_next = page.get("nextCursor")
+        next_c = raw_next.strip() if isinstance(raw_next, str) and raw_next.strip() else None
+        if has_more is not True or not next_c or next_c in seen_cursors or added == 0:
+            complete = False
+            break
+        seen_cursors.add(next_c)
+        cursor = next_c
+
+    if grant_is_current() is not True:
+        return DwsDocVersionsResult("denied")
+    if not collected:
+        return DwsDocVersionsResult("no_match" if complete else "partial", node_id=clean_target)
+    return DwsDocVersionsResult("ok" if complete else "partial", node_id=clean_target, versions=tuple(collected))
+
+
+def list_doc_permissions_dws_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    node_id: str,
+    grant_is_current: Callable[[], bool],
+    role_filter: tuple[str, ...] | None = None,
+    page_budget: int = 2,
+) -> DwsDocPermissionsResult:
+    """Internal channel (`list_permission`): inspect collaborator roles on a visible document."""
+    clean_target = _valid_doc_target(node_id)
+    if clean_target is None or type(page_budget) is not int or not 1 <= page_budget <= 5:
+        return DwsDocPermissionsResult("unavailable")
+    norm_roles: list[str] = []
+    if role_filter:
+        for r in role_filter:
+            if not isinstance(r, str) or r.strip().upper() not in VALID_PERMISSION_ROLES:
+                return DwsDocPermissionsResult("unavailable")
+            norm_roles.append(r.strip().upper())
+    if not settings.allows_doc_search(principal) or not isinstance(access_token, str) or not access_token.strip():
+        return DwsDocPermissionsResult("denied")
+
+    client = DwsMcpClient(settings)
+    verified = _verify_principal(client, principal, access_token, grant_is_current)
+    if verified != "ok":
+        return DwsDocPermissionsResult(verified)
+
+    seen_keys: set[tuple[str, str, str]] = set()
+    seen_tokens: set[str] = set()
+    collected: list[DwsDocPermission] = []
+    next_token: str | None = None
+    total_count: int | None = None
+    complete = False
+
+    for page_num in range(page_budget):
+        if grant_is_current() is not True:
+            return DwsDocPermissionsResult("denied")
+        args: dict[str, object] = {"nodeId": clean_target, "pageSize": PERMISSIONS_PAGE_SIZE}
+        if norm_roles:
+            args["filterRoleIds"] = norm_roles
+        if next_token is not None:
+            args["nextToken"] = next_token
+        call_status, payloads = client.call_tool(
+            SERVER_DOC,
+            MCP_TOOL_LIST_PERMISSIONS,
+            args,
+            access_token,
+            request_id=2 + page_num,
+        )
+        if grant_is_current() is not True:
+            return DwsDocPermissionsResult("denied")
+        if call_status != "ok":
+            if call_status == "denied":
+                return DwsDocPermissionsResult("denied")
+            if collected:
+                complete = False
+                break
+            return DwsDocPermissionsResult("unavailable", node_id=clean_target)
+
+        pages = [part for part in (payloads or ()) if isinstance(part.get("permissions"), list)]
+        if not pages:
+            return DwsDocPermissionsResult("unavailable", node_id=clean_target)
+        page = pages[-1]
+        rows = page["permissions"]
+        if len(rows) > 50:
+            return DwsDocPermissionsResult("unavailable", node_id=clean_target)
+        if type(page.get("totalCount")) is int and page["totalCount"] >= 0:
+            total_count = page["totalCount"]
+
+        added = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                return DwsDocPermissionsResult("unavailable", node_id=clean_target)
+            member_id = _valid_node_id(row.get("id"))
+            role = row.get("role").strip().upper() if isinstance(row.get("role"), str) and row.get("role").strip() else ""
+            mtype = row.get("type").strip().upper() if isinstance(row.get("type"), str) and row.get("type").strip() else ""
+            if member_id is None or not role:
+                continue
+            key = (mtype, member_id, role)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            name = (
+                _clean_single_line(row["name"], max_len=60)
+                if isinstance(row.get("name"), str) and row["name"].strip()
+                else member_id
+            )
+            collected.append(DwsDocPermission(
+                member_id=member_id,
+                name=name,
+                member_type=mtype or "UNKNOWN",
+                role=role,
+                outer=bool(row.get("outer", False)),
+            ))
+            added += 1
+
+        has_more = page.get("hasMore")
+        if has_more is False and page.get("truncated") is not True:
+            complete = True
+            break
+        raw_next = page.get("nextToken")
+        tok = raw_next.strip() if isinstance(raw_next, str) and raw_next.strip() else None
+        if has_more is not True or not tok or tok in seen_tokens or added == 0:
+            complete = False
+            break
+        seen_tokens.add(tok)
+        next_token = tok
+
+    if grant_is_current() is not True:
+        return DwsDocPermissionsResult("denied")
+    if not collected:
+        return DwsDocPermissionsResult("no_match" if complete else "partial", node_id=clean_target, total_count=total_count)
+    return DwsDocPermissionsResult(
+        "ok" if complete else "partial",
+        node_id=clean_target,
+        permissions=tuple(collected),
+        total_count=total_count,
     )

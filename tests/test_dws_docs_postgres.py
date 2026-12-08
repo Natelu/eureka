@@ -26,8 +26,15 @@ from eureka.integrations.dingtalk.dws_mcp import (
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
+from eureka.tasks.leases import claim
 from eureka.tasks.profile_check import process_model_query
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH
+from eureka.tools.gateway_documents import (
+    list_my_doc_nodes,
+    list_my_doc_permissions,
+    list_my_doc_versions,
+    read_my_doc,
+)
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
 ACTOR_A = Principal("T", "I", "A")
@@ -311,3 +318,137 @@ def test_c09_c10_docs_ai_card_clarify_unsupported_isolation_outbox_and_revocatio
     while deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors):
         pass
     assert len(delivered) == 1
+
+
+def test_doc_advanced_recent_url_direct_keyword_and_internal_gateway_channels(
+    conn, database, monkeypatch,
+):
+    import requests
+
+    cipher = _cipher(b"5")
+    question_cipher = _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A", "B"}), doc_search_enabled=True)
+    ref_a = _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    ref_b = _grant_employee(conn, ACTOR_B, cipher, access="token-B")
+
+    doc_url = "https://alidocs.dingtalk.com/i/nodes/n-beichen"
+    search_calls = 0
+    recent_calls: list[tuple[str, dict]] = []
+    next_tool_call = {"name": DOC_SEARCH.name, "args": {"recent_mode": "edited"}}
+
+    def fake_get(url, **kwargs):
+        return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+
+    def fake_post(url, *, headers, json, **kwargs):
+        nonlocal search_calls
+        if url == "https://model.invalid/v1/chat/completions":
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": next_tool_call["name"],
+                    "arguments": __import__("json").dumps(next_tool_call["args"], ensure_ascii=False),
+                },
+            }]}}]})
+        token = headers["x-user-access-token"]
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {
+                "corpId": "T", "orgUserId": token.removeprefix("token-"),
+            }}]})
+        assert url == DEFAULT_DOC_MCP_URL
+        mcp_name = json["params"]["name"]
+        args = json["params"]["arguments"]
+        if mcp_name == "search_documents":
+            search_calls += 1
+            return _mcp_resp(json["id"], {"success": True, "documents": [], "hasMore": False})
+        if mcp_name == "get_recent_list":
+            recent_calls.append((token, args))
+            items = [{
+                "nodeId": "n-beichen", "name": "北辰方案", "docUrl": doc_url,
+                "extension": "adoc", "nodeType": "file", "accessTime": "2026-12-08T15:00:00+08:00",
+            }] if token == "token-A" else []
+            return _mcp_resp(json["id"], {"success": True, "hasMore": False, "recentItems": items})
+        if mcp_name == "get_document_info":
+            if token == "token-B":
+                return _mcp_resp(json["id"], {"success": False, "errorCode": "NO_AUTH"})
+            return _mcp_resp(json["id"], {
+                "success": True, "nodeId": "n-beichen", "name": "北辰方案",
+                "docUrl": doc_url, "extension": "adoc", "nodeType": "file",
+            })
+        if mcp_name == "get_document_content":
+            if args.get("format") == "jsonml" and args.get("scope") == "outline":
+                return _mcp_resp(json["id"], {
+                    "success": True, "nodeId": "n-beichen", "title": "北辰方案", "docUrl": doc_url,
+                    "jsonml": __import__("json").dumps(["fragment", {}, ["h1", {"id": "b1"}, "回滚策略"]], ensure_ascii=False),
+                })
+            return _mcp_resp(json["id"], {
+                "success": True, "nodeId": "n-beichen", "title": "北辰方案", "docUrl": doc_url,
+                "markdown": "# 北辰方案\n\n灰度异常时执行 helm rollback 即可在 3 分钟内回滚。",
+            })
+        if mcp_name == "list_nodes":
+            return _mcp_resp(json["id"], {"success": True, "hasMore": False, "nodes": [{
+                "nodeId": "n-beichen", "name": "北辰方案", "docUrl": doc_url,
+                "extension": "adoc", "nodeType": "file", "hasChildren": False,
+            }]})
+        if mcp_name == "list_doc_versions":
+            return _mcp_resp(json["id"], {"success": True, "hasMore": False, "versions": [
+                {"version": 2, "type": "manual", "userId": "A", "createTime": "2026-12-08T12:00:00+08:00"},
+            ]})
+        if mcp_name == "list_permission":
+            return _mcp_resp(json["id"], {"success": True, "hasMore": False, "truncated": False, "totalCount": 1, "permissions": [
+                {"id": "A", "name": "测试甲", "type": "USER", "role": "OWNER", "outer": False},
+            ]})
+        raise AssertionError(f"unexpected MCP tool {mcp_name}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    ai_cards = _FakeAICardSender()
+
+    # 1. Recent edited docs -> uses get_recent_list (operateTypes=[1]), ZERO search_documents calls
+    t1 = receive(conn, InboundEvent("T", "I", "doc-rec-a", "A", "dm-A", "private", "model_query"),
+                 question="我最近编辑过哪些文档？", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == t1
+    assert recent_calls[-1] == ("token-A", {"maxResults": 15, "operateTypes": [1]})
+    assert search_calls == 0 and "最近编辑过" in ai_cards.updates[-1][1] and "北辰方案" in ai_cards.updates[-1][1]
+
+    # 2. Direct alidocs URL + in-doc keyword search -> ZERO search_documents calls, returns contextual match
+    next_tool_call = {"name": DOC_READ.name, "args": {"query": doc_url, "keyword": "回滚"}}
+    t2 = receive(conn, InboundEvent("T", "I", "doc-url-a", "A", "dm-A", "private", "model_query"),
+                 question=f"在这个文档里找回滚 {doc_url}", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == t2
+    assert search_calls == 0
+    card2 = ai_cards.updates[-1][1]
+    assert "找到 1 处与「回滚」相关的片段" in card2 and "helm rollback" in card2
+
+    # 3. Internal Gateway channels (outline, list_nodes, versions, permissions) + A/B isolation & /revoke
+    receive(conn, InboundEvent("T", "I", "doc-int-a", "A", "dm-A", "private", "model_query"),
+            question="内部通道", cipher=question_cipher)
+    with conn.transaction():
+        lease_a = claim(conn, "T", "I", command="model_query", seconds=60)
+    receive(conn, InboundEvent("T", "I", "doc-int-b", "B", "dm-B", "private", "model_query"),
+            question="内部通道", cipher=question_cipher)
+    with conn.transaction():
+        lease_b = claim(conn, "T", "I", command="model_query", seconds=60)
+
+    out_a = read_my_doc(conn, oauth, lease_a, doc_url, scope="outline", dws_mcp=dws, credential_ref=ref_a)
+    assert out_a.status == "ok" and len(out_a.outline) == 1 and out_a.outline[0].block_id == "b1"
+    assert list_my_doc_nodes(conn, oauth, lease_a, dws_mcp=dws, credential_ref=ref_a).status == "ok"
+    assert list_my_doc_versions(conn, oauth, lease_a, doc_url, dws_mcp=dws, credential_ref=ref_a).versions[0].version == 2
+    assert list_my_doc_permissions(conn, oauth, lease_a, doc_url, dws_mcp=dws, credential_ref=ref_a).permissions[0].role == "OWNER"
+
+    # Actor B cannot read Actor A's doc (denied) or use Actor A's credential_ref
+    assert read_my_doc(conn, oauth, lease_b, doc_url, dws_mcp=dws, credential_ref=ref_b).status == "denied"
+    assert list_my_doc_versions(conn, oauth, lease_b, doc_url, dws_mcp=dws, credential_ref=ref_a).status == "denied"
+
+    # /revoke Actor A -> all internal channels immediately denied
+    receive(conn, InboundEvent("T", "I", "revoke-a-doc-adv", "A", "dm-A", "private", "revoke"))
+    assert process_revocation(conn, "T", "I") is not None
+    assert read_my_doc(conn, oauth, lease_a, doc_url, scope="outline", dws_mcp=dws, credential_ref=ref_a).status == "denied"
+    assert list_my_doc_nodes(conn, oauth, lease_a, dws_mcp=dws, credential_ref=ref_a).status == "denied"
+    assert list_my_doc_versions(conn, oauth, lease_a, doc_url, dws_mcp=dws, credential_ref=ref_a).status == "denied"
+    assert list_my_doc_permissions(conn, oauth, lease_a, doc_url, dws_mcp=dws, credential_ref=ref_a).status == "denied"

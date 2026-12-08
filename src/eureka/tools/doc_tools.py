@@ -1,15 +1,19 @@
 """Model-facing tools for C09 document search and C10 document Markdown reading."""
 import re
 
-from eureka.integrations.dingtalk.dws_docs import MAX_DOC_KEYWORD
+from eureka.integrations.dingtalk.dws_docs import (
+    MAX_DOC_KEYWORD,
+    VALID_RECENT_MODES,
+    is_dingtalk_doc_url,
+)
 from eureka.tools.gateway_documents import DOC_READ_TOOL, DOC_SEARCH_TOOL
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 DOC_SEARCH_FUNCTION = "search_my_docs"
 DOC_READ_FUNCTION = "read_my_doc_content"
 
-_ALLOWED_DOC_SEARCH_KEYS = frozenset({"keyword", "extensions"})
-_ALLOWED_DOC_READ_KEYS = frozenset({"query"})
+_ALLOWED_DOC_SEARCH_KEYS = frozenset({"keyword", "extensions", "recent_mode"})
+_ALLOWED_DOC_READ_KEYS = frozenset({"query", "keyword"})
 _EXT_PATTERN = re.compile(r"[a-zA-Z0-9]{1,12}")
 _MAX_EXTENSIONS = 5
 _TITLE_QUOTES = "《》「」『』“”\"'‘’"
@@ -49,29 +53,54 @@ def _parse_doc_search_args(arguments) -> ToolProposal:
                 seen.add(norm)
                 extensions.append(norm)
 
-    return ToolProposal(DOC_SEARCH_TOOL, doc_query=keyword, doc_extensions=tuple(extensions))
+    recent_mode: str | None = None
+    raw_mode = arguments.get("recent_mode")
+    if raw_mode not in (None, ""):
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in VALID_RECENT_MODES:
+            raise ValueError("invalid document recent_mode")
+        recent_mode = raw_mode.strip().lower()
+
+    return ToolProposal(
+        DOC_SEARCH_TOOL,
+        doc_query=keyword,
+        doc_extensions=tuple(extensions),
+        doc_recent_mode=recent_mode,
+    )
 
 
 def _parse_doc_read_args(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or set(arguments.keys()) != _ALLOWED_DOC_READ_KEYS:
+    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(_ALLOWED_DOC_READ_KEYS) or "query" not in arguments:
         raise ValueError("unexpected document read arguments")
     raw_q = arguments.get("query")
     if not isinstance(raw_q, str):
         raise ValueError("invalid document read query")
     cleaned = _strip_doc_quotes(raw_q)
-    if not cleaned or len(cleaned) > MAX_DOC_KEYWORD or not all(ch.isprintable() for ch in cleaned):
+    direct_url = is_dingtalk_doc_url(cleaned)
+    if not cleaned or not all(ch.isprintable() for ch in cleaned) or (not direct_url and len(cleaned) > MAX_DOC_KEYWORD):
         raise ValueError("invalid document read query")
-    return ToolProposal(DOC_READ_TOOL, doc_query=cleaned)
+
+    content_kw: str | None = None
+    raw_ckw = arguments.get("keyword")
+    if raw_ckw not in (None, ""):
+        if not isinstance(raw_ckw, str):
+            raise ValueError("invalid document content keyword")
+        cleaned_ckw = _strip_doc_quotes(raw_ckw)
+        if not cleaned_ckw or len(cleaned_ckw) > MAX_DOC_KEYWORD or not all(ch.isprintable() for ch in cleaned_ckw):
+            raise ValueError("invalid document content keyword")
+        content_kw = cleaned_ckw
+
+    return ToolProposal(DOC_READ_TOOL, doc_query=cleaned, doc_content_keyword=content_kw)
 
 
 DOC_SEARCH = ModelTool(
     DOC_SEARCH_FUNCTION,
     DOC_SEARCH_TOOL,
     "Search or list DingTalk documents and files visible to the current requester (C09), e.g. "
-    "'帮我找一下算力方案文档', '搜一下周报模板', '我最近看过哪些文档', '查一下我可见的多维表'. "
-    "Omit `keyword` when the user asks to list recent or all accessible documents without a specific topic. "
+    "'帮我找一下算力方案文档', '搜一下周报模板', '我最近看过哪些文档', '我最近编辑过哪些文档', '查一下我可见的多维表'. "
+    "Omit `keyword` when the user asks to list recently visited or recently edited documents without a specific topic "
+    "(set `recent_mode='edited'` for recently edited, or `'visited'` for recently viewed). "
     "Use this when the user wants to FIND or LIST documents; if the user explicitly asks to READ or VIEW "
-    "the content of a specific document, call read_my_doc_content instead.",
+    "the content of a specific document (by title OR pasted alidocs.dingtalk.com URL), call read_my_doc_content instead.",
     {
         "type": "object",
         "properties": {
@@ -79,7 +108,7 @@ DOC_SEARCH = ModelTool(
                 "type": "string",
                 "description": (
                     f"OPTIONAL. Concise document title or content keyword (1-{MAX_DOC_KEYWORD} chars, "
-                    "without surrounding quotes like 《》). Omit to list recent accessible documents."
+                    "without surrounding quotes like 《》). Omit to list recent visited/edited documents."
                 ),
             },
             "extensions": {
@@ -88,6 +117,14 @@ DOC_SEARCH = ModelTool(
                 "description": (
                     "OPTIONAL. File extension filter (e.g. ['adoc'] for online docs, ['able'] for AI tables, "
                     "['pdf'] for PDFs). ONLY set when the user explicitly requests a specific file type."
+                ),
+            },
+            "recent_mode": {
+                "type": "string",
+                "enum": ["visited", "edited"],
+                "description": (
+                    "OPTIONAL. Only when `keyword` is omitted: 'visited' for recently viewed docs (default), "
+                    "'edited' for recently edited/modified docs."
                 ),
             },
         },
@@ -102,18 +139,27 @@ DOC_SEARCH = ModelTool(
 DOC_READ = ModelTool(
     DOC_READ_FUNCTION,
     DOC_READ_TOOL,
-    "Locate a specific DingTalk online document by title or keyword and read its Markdown body (C10), e.g. "
-    "'读一下《北辰方案》的内容', '帮我看看周报文档里写了什么', '打开项目评审纪要看正文'. "
-    "Call this DIRECTLY (do NOT call search_my_docs first — the server searches, asks for clarification if "
-    "multiple documents match, reports unsupported file types honestly, and reads the Markdown body).",
+    "Read a specific DingTalk online document's Markdown body — or extract contextual passages matching an in-doc "
+    "`keyword` — by document title OR a pasted https://alidocs.dingtalk.com/... URL (C10), e.g. "
+    "'读一下《北辰方案》的内容', '帮我看看这个文档 https://alidocs.dingtalk.com/i/nodes/...', "
+    "'在《北辰方案》里找一下关于回滚的内容'. "
+    "Call this DIRECTLY (do NOT call search_my_docs first — the server resolves URLs directly, searches titles, "
+    "asks for clarification if multiple docs match, and reports unsupported file types honestly).",
     {
         "type": "object",
         "properties": {
             "query": {
                 "type": "string",
                 "description": (
-                    f"Required document title or distinctive keyword (1-{MAX_DOC_KEYWORD} chars, "
-                    "without surrounding quotes like 《》)."
+                    f"Required document title/keyword (1-{MAX_DOC_KEYWORD} chars, without 《》) "
+                    "OR a full https://alidocs.dingtalk.com/... document URL."
+                ),
+            },
+            "keyword": {
+                "type": "string",
+                "description": (
+                    f"OPTIONAL. In-document search term (1-{MAX_DOC_KEYWORD} chars, supports '词A|词B') "
+                    "ONLY when the user asks to find specific passages/terms inside that document."
                 ),
             },
         },
