@@ -16,6 +16,7 @@ from eureka.apps.card_callback import CardCallbackSettings, card_callback_router
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.apps.write_pilot import WritePilot
 from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+from eureka.tools.gateway import CONTACT_SEARCH_TOOL
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.dws_mcp import (
@@ -261,7 +262,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
         send_calendar_verified=lambda emp: ("ACCEPTED", "v"),
     )
 
-    # 1. Receive natural language meeting request -> streams official AI card live steps -> hands off calendar_write
+    # 1. Receive natural language meeting request -> NO extra top AI card above confirmation card!
     task_id = receive(conn, InboundEvent("T", "I", "m-1", "A", "dm-A", "private", "model_query"),
                       question="明天下午3点约李明和王芳开项目评审会", cipher=q_cipher)
     assert process_model_query(
@@ -269,17 +270,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
         oauth=oauth, calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
         ai_card_sender=sender,
     ) == task_id
-    assert ai_card_events[0][0] == "start"
-    assert ai_card_events[0][2]["out_track_id"] == f"ai-{task_id}"
-    assert "理解需求" in ai_card_events[0][2]["initial_content"]
-    stream_contents = [ev[1]["content"] for ev in ai_card_events if ev[0] == "stream"]
-    assert any("通讯录查找参会人（1/2）：李明" in c for c in stream_contents)
-    assert any("通讯录查找参会人（2/2）：王芳" in c for c in stream_contents)
-    assert any("核验参会人身份（2 人）" in c for c in stream_contents)
-    assert any("查询参会人忙闲（本人、李明、王芳）" in c for c in stream_contents)
-    assert ai_card_events[-1][0] == "finish"
-    assert ai_card_events[-1][1]["failed"] is False
-    assert "所有参会人均空闲" in ai_card_events[-1][1]["content"]
+    assert ai_card_events == []  # Write flows skip top AI progress card to avoid card clutter!
 
     # 2. Calendar pilot prepares confirmation card with attendees + honest 403 freebusy warning
     assert run_calendar_pilot(conn, oauth, pilot) is not None
@@ -465,3 +456,113 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     assert "李明（研发一部）" in confirm_md
     assert "运营部" not in confirm_md
     assert "存在冲突：李明（15:00-15:30 忙碌）" in confirm_md
+
+
+def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, database, monkeypatch):
+    import requests
+
+    binding = StreamBinding("T", "I", "bot")
+    oauth_cipher = _cipher(b"7")
+    q_cipher = _cipher(b"8")
+    oauth = OAuthSettings(binding, REDIRECT, "app-id", "app-sec", database, oauth_cipher)
+    dws = DwsMcpSettings(binding, frozenset({"A"}))
+    _grant_actor(conn, ACTOR_A, oauth_cipher)
+
+    def fake_get(url, *, headers=None, **kwargs):
+        if url == DEFAULT_ADMISSION_URL:
+            return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+        raise AssertionError(f"unexpected GET {url}")
+
+    def fake_post(url, *, headers=None, json=None, params=None, **kwargs):
+        if url == DEFAULT_CONTACT_MCP_URL:
+            req_id = json["id"]
+            tool = json["params"]["name"]
+            if tool == "get_current_user_profile":
+                return _mcp_resp(req_id, {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+            if tool == "search_user_by_key_word":
+                return _mcp_resp(req_id, {"userId": ["s-liming"]})
+            if tool == "get_user_info_by_user_ids":
+                return _mcp_resp(req_id, {"success": True, "result": [
+                    {"orgEmployeeModel": {"orgUserId": "s-liming", "orgUserName": "李明", "depts": [{"deptName": "研发一部"}]}},
+                ]})
+        raise AssertionError(f"unexpected POST {url}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+
+    planner = SimpleNamespace(
+        plan_tool=lambda q, **kw: ToolProposal(CONTACT_SEARCH_TOOL, contact_query="李明"),
+    )
+    ai_events = []
+    text_replies = []
+    sender = SimpleNamespace(
+        start_ai_card=lambda emp, **kw: ai_events.append(("start", emp, kw)) or "ACCEPTED",
+        stream_ai_card=lambda **kw: ai_events.append(("stream", kw)) or "ACCEPTED",
+        finish_ai_card=lambda **kw: ai_events.append(("finish", kw)) or "ACCEPTED",
+        send_contact_read_result=lambda emp, msg: text_replies.append(msg) or ("ACCEPTED", "rcpt-txt"),
+    )
+
+    # 1. Normal read query -> AI card shows loading then overwrites in place with 1-line summary + result; ZERO Outbox duplicate!
+    task_id = receive(conn, InboundEvent("T", "I", "m-read-1", "A", "dm-A", "private", "model_query"),
+                      question="帮我找李明", cipher=q_cipher)
+    assert process_model_query(
+        conn, "T", "I", oauth_cipher, planner, q_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=sender,
+    ) == task_id
+    assert len(ai_events) == 2
+    assert ai_events[0][0] == "start"
+    assert "查询本组织通讯录：李明" in ai_events[0][2]["initial_content"]
+    assert ai_events[1][0] == "finish"
+    assert ai_events[1][1]["failed"] is False
+    final_content = ai_events[1][1]["content"]
+    assert final_content.startswith("✓ 已查询通讯录 · ")
+    assert "在本组织通讯录中找到唯一匹配同事：" in final_content
+    assert "• 李明（研发一部）" in final_content
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors) is False
+    assert text_replies == []
+
+    # 2. If AI card finish fails -> falls back seamlessly to Outbox text delivery!
+    ai_events.clear()
+    fallback_sender = SimpleNamespace(
+        start_ai_card=lambda emp, **kw: ai_events.append(("start", emp, kw)) or "ACCEPTED",
+        stream_ai_card=lambda **kw: "ACCEPTED",
+        finish_ai_card=lambda **kw: "FAILED",
+        send_contact_read_result=lambda emp, msg: text_replies.append(msg) or ("ACCEPTED", "rcpt-fb"),
+    )
+    task_id2 = receive(conn, InboundEvent("T", "I", "m-read-2", "A", "dm-A", "private", "model_query"),
+                       question="帮我找李明", cipher=q_cipher)
+    assert process_model_query(
+        conn, "T", "I", oauth_cipher, planner, q_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=fallback_sender,
+    ) == task_id2
+    assert deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors) is True
+    assert len(text_replies) == 1
+    assert "• 李明（研发一部）" in text_replies[0]
+
+    # 3. Mid-flight revocation right before AI card finalize -> MUST NOT leak colleague data!
+    revoked_events = []
+    revoked_sender = SimpleNamespace(
+        start_ai_card=lambda emp, **kw: revoked_events.append(("start", kw)) or "ACCEPTED",
+        stream_ai_card=lambda **kw: "ACCEPTED",
+        finish_ai_card=lambda **kw: revoked_events.append(("finish", kw)) or "ACCEPTED",
+    )
+    orig_current = oauth_cipher.credential_is_current
+    calls_n = {"n": 0}
+
+    def revoke_on_final(db_conn, principal, ref):
+        calls_n["n"] += 1
+        # Allow search to complete (calls 1..5), revoke right before final AI card check
+        return orig_current(db_conn, principal, ref) if calls_n["n"] <= 5 else False
+
+    monkeypatch.setattr(oauth_cipher, "credential_is_current", revoke_on_final)
+    task_id3 = receive(conn, InboundEvent("T", "I", "m-read-3", "A", "dm-A", "private", "model_query"),
+                       question="帮我找李明", cipher=q_cipher)
+    assert process_model_query(
+        conn, "T", "I", oauth_cipher, planner, q_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=revoked_sender,
+    ) == task_id3
+    assert revoked_events[-1][0] == "finish"
+    assert revoked_events[-1][1]["failed"] is True
+    assert "李明" not in revoked_events[-1][1]["content"]
+    assert "研发一部" not in revoked_events[-1][1]["content"]
+    assert "✕ 通讯录查询未完成" in revoked_events[-1][1]["content"]

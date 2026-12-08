@@ -18,10 +18,7 @@ def _format_candidate_line(candidate: Candidate) -> str:
     return f"• {label}（未显示部门信息）"
 
 
-def stage_contact_reply(conn, lease, principal, result, credential_ref, cipher, *, query_name: str):
-    authorized = result.status in {"resolved", "clarify", "no_match", "partial"} and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
+def format_contact_reply(result, *, authorized: bool, query_name: str) -> str:
     safe_query = _sanitize(query_name, max_len=60) or "该同事"
     if authorized:
         if result.status == "resolved" and len(result.candidates) == 1:
@@ -51,8 +48,15 @@ def stage_contact_reply(conn, lease, principal, result, credential_ref, cipher, 
         lines = ["通讯录查找缺少有效授权，请检查权限或发送 /authorize。"]
     else:
         lines = ["暂时无法查询本组织通讯录，请稍后重试。"]
+    return "\n".join(lines)
 
-    stage_lookup_reply(conn, lease, principal, "\n".join(lines), credential_ref if authorized else None,
+
+def stage_contact_reply(conn, lease, principal, result, credential_ref, cipher, *, query_name: str):
+    authorized = result.status in {"resolved", "clarify", "no_match", "partial"} and cipher.credential_is_current(
+        conn, principal, credential_ref,
+    )
+    message = format_contact_reply(result, authorized=authorized, query_name=query_name)
+    stage_lookup_reply(conn, lease, principal, message, credential_ref if authorized else None,
                        cipher, template=TEMPLATE)
 
 

@@ -1,4 +1,4 @@
-"""Unit tests for DingTalk Official AI Streaming Card live activity timeline."""
+"""Unit tests for single-card DingTalk Official AI Streaming Card in-place replacement."""
 import json
 from unittest.mock import Mock
 from uuid import uuid4
@@ -13,77 +13,78 @@ from eureka.tasks.ai_card_stream import (
 )
 
 
-def test_ai_card_stream_reporter_emits_real_timeline_and_elapsed_times():
+def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_result():
     events = []
     sender = Mock()
     sender.start_ai_card = lambda emp, **kw: events.append(("start", emp, kw)) or "ACCEPTED"
     sender.stream_ai_card = lambda **kw: events.append(("stream", kw)) or "ACCEPTED"
     sender.finish_ai_card = lambda **kw: events.append(("finish", kw)) or "ACCEPTED"
 
-    ticks = iter([10.0, 11.2, 11.5, 11.9])
+    ticks = iter([11.4])
     tid = uuid4()
-    rep = AICardStreamReporter(sender, "emp-1", tid, clock=lambda: next(ticks))
+    rep = AICardStreamReporter(sender, "emp-1", tid, started_at=10.0, clock=lambda: next(ticks))
 
-    rep.start_step("理解需求")
-    rep.start_step("通讯录查找参会人：熊关越", previous_outcome="识别为创建会议「周会」")
-    rep.start_step("查询参会人忙闲（本人、熊关越）", previous_outcome="命中 1 人（2组 · 测试）")
-    rep.complete("会议信息已就绪，请在下方卡片确认。", last_outcome="所有参会人均空闲")
+    rep.start_step("查询本人主日历（2026-12-08）")
+    ok = rep.finish_with_result(
+        "已查询日程",
+        "2026-12-08 主日历的日程（北京时间）。\n• 15:00 周会",
+        failed=False,
+    )
+    assert ok is True
+    assert len(events) == 2
 
-    assert len(events) == 4
     assert events[0][0] == "start"
     assert events[0][1] == "emp-1"
     assert events[0][2]["out_track_id"] == f"ai-{tid}"
     assert events[0][2]["template_id"] == DEFAULT_AI_CARD_TEMPLATE_ID
     assert events[0][2]["content_key"] == DEFAULT_AI_CARD_CONTENT_KEY
-    assert "- ● 理解需求…" in events[0][2]["initial_content"]
+    assert "- ● 查询本人主日历（2026-12-08）…" in events[0][2]["initial_content"]
 
-    assert events[1][0] == "stream"
-    assert "- ✓ 理解需求 — 识别为创建会议「周会」 · 1.2s" in events[1][1]["content"]
-    assert "- ● 通讯录查找参会人：熊关越…" in events[1][1]["content"]
-
-    assert events[2][0] == "stream"
-    assert "- ✓ 通讯录查找参会人：熊关越 — 命中 1 人（2组 · 测试） · 0.3s" in events[2][1]["content"]
-    assert "- ● 查询参会人忙闲（本人、熊关越）…" in events[2][1]["content"]
-
-    assert events[3][0] == "finish"
-    assert events[3][1]["failed"] is False
-    final_md = events[3][1]["content"]
-    assert "- ✓ 查询参会人忙闲（本人、熊关越） — 所有参会人均空闲 · 0.4s" in final_md
-    assert "会议信息已就绪，请在下方卡片确认。" in final_md
-    assert "由 AI 代发" in final_md
+    assert events[1][0] == "finish"
+    assert events[1][1]["failed"] is False
+    final_md = events[1][1]["content"]
+    assert final_md.startswith("✓ 已查询日程 · 1.4s\n\n2026-12-08 主日历的日程（北京时间）。\n• 15:00 周会")
+    assert final_md.endswith("由 AI 代发")
 
 
-def test_ai_card_stream_reporter_disables_cleanly_on_403_or_exception():
-    # 1. stream_ai_card returns FAILED (e.g. missing Card.Streaming.Write) -> stops streaming cleanly
+def test_ai_card_stream_reporter_handles_failures_fallback_and_noop():
+    # 1. finish_ai_card returns FAILED -> returns False so caller falls back to Outbox text
     sender = Mock()
     sender.start_ai_card = Mock(return_value="ACCEPTED")
-    sender.stream_ai_card = Mock(return_value="FAILED")
-    sender.finish_ai_card = Mock(return_value="ACCEPTED")
+    sender.stream_ai_card = Mock(return_value="ACCEPTED")
+    sender.finish_ai_card = Mock(return_value="FAILED")
 
-    rep = AICardStreamReporter(sender, "emp-1", uuid4(), clock=lambda: 1.0)
-    rep.start_step("理解需求")
-    rep.start_step("查询日程")
-    rep.complete("完成")
-    assert sender.start_ai_card.call_count == 1
-    assert sender.stream_ai_card.call_count == 1
-    sender.finish_ai_card.assert_not_called()
+    rep = AICardStreamReporter(sender, "emp-1", uuid4(), started_at=1.0, clock=lambda: 1.5)
+    rep.start_step("查询本组织通讯录：李明")
+    assert rep.finish_with_result("已查询通讯录", "结果正文") is False
 
-    # 2. start_ai_card throws -> silently disabled, never fails business flow
+    # 2. Failed outcome renders ✕ summary
+    sender2 = Mock()
+    captured = {}
+    sender2.start_ai_card = Mock(return_value="ACCEPTED")
+    sender2.stream_ai_card = Mock(return_value="ACCEPTED")
+    sender2.finish_ai_card = lambda **kw: captured.update(kw) or "ACCEPTED"
+    rep2 = AICardStreamReporter(sender2, "emp-1", uuid4(), started_at=2.0, clock=lambda: 2.3)
+    rep2.start_step("查询本组织通讯录：李明")
+    assert rep2.finish_with_result("通讯录查询未完成", "通讯录查找缺少有效授权。", failed=True) is True
+    assert captured["failed"] is True
+    assert captured["content"].startswith("✕ 通讯录查询未完成 · 0.3s\n\n通讯录查找缺少有效授权。")
+
+    # 3. start_ai_card throws -> silently disabled, returns False
     broken = Mock()
     broken.start_ai_card = Mock(side_effect=RuntimeError("boom"))
     broken.stream_ai_card = Mock()
     broken.finish_ai_card = Mock()
-    rep2 = AICardStreamReporter(broken, "emp-1", uuid4())
-    rep2.start_step("理解需求")
-    rep2.fail("中止")
-    broken.stream_ai_card.assert_not_called()
+    rep3 = AICardStreamReporter(broken, "emp-1", uuid4())
+    rep3.start_step("查询日程")
+    assert rep3.finish_with_result("已查询日程", "正文") is False
     broken.finish_ai_card.assert_not_called()
 
-    # 3. None sender -> no-op
+    # 4. None sender -> no-op
     noop = AICardStreamReporter(None, "emp-1", uuid4())
     assert noop.enabled is False
-    noop.start_step("理解需求")
-    noop.complete("完成")
+    noop.start_step("查询日程")
+    assert noop.finish_with_result("已查询日程", "正文") is False
 
 
 def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
@@ -108,13 +109,13 @@ def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
         out_track_id="ai-123",
         template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
         content_key="msgContent",
-        initial_content="- ● 理解需求…",
+        initial_content="- ● 查询日程…",
     ) == "ACCEPTED"
     assert replies.stream_ai_card(
-        out_track_id="ai-123", content_key="msgContent", content="- ✓ 理解需求",
+        out_track_id="ai-123", content_key="msgContent", content="- ● 查询中…",
     ) == "ACCEPTED"
     assert replies.finish_ai_card(
-        out_track_id="ai-123", content_key="msgContent", content="- ✓ 完成", failed=False,
+        out_track_id="ai-123", content_key="msgContent", content="✓ 已查询日程 · 1.2s\n\n正文", failed=False,
     ) == "ACCEPTED"
 
     assert calls[0][0] == "POST" and calls[0][1].endswith("/v1.0/card/instances/createAndDeliver")

@@ -148,7 +148,7 @@ def build_confirmed_meeting_request(
 
 def resolve_meeting_proposal(
     conn, oauth, lease, base_request_json: str, attendee_names: tuple[str, ...],
-    *, pilot_actor: str, dws_mcp, form_card_enabled: bool = False, on_step=None,
+    *, pilot_actor: str, dws_mcp, form_card_enabled: bool = False,
 ) -> tuple[str, object]:
     """Resolve meeting attendee names via C05, returning ('proposal'|'batch'|'notice', payload).
 
@@ -184,12 +184,8 @@ def resolve_meeting_proposal(
     ambiguous_groups: list[tuple[str, tuple]] = []
     missing_names: list[str] = []
     partial_names: list[str] = []
-    total_names = len(attendee_names)
-    prev_outcome: str | None = f"识别为创建会议「{req['summary'][:20]}」"
 
-    for idx, raw_name in enumerate(attendee_names, start=1):
-        prefix = f"通讯录查找参会人（{idx}/{total_names}）：{raw_name}" if total_names > 1 else f"通讯录查找参会人：{raw_name}"
-        _emit_step(on_step, prefix, prev_outcome)
+    for raw_name in attendee_names:
         source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
         res = resolve_contact_search(source, principal, raw_name)
         if res.status == "denied":
@@ -198,24 +194,20 @@ def resolve_meeting_proposal(
             return "error", "暂时无法查询本组织通讯录来确认参会人，请稍后重试。"
         if res.status == "no_match":
             missing_names.append(raw_name)
-            prev_outcome = "未找到匹配同事"
             continue
         if res.status == "resolved" and len(res.candidates) == 1:
             cand = res.candidates[0]
             if cand.ref not in seen_fixed:
                 seen_fixed.add(cand.ref)
                 fixed_attendees.append({"staff_id": cand.ref, "name": cand.label, "hint": cand.hint})
-            prev_outcome = f"命中 1 人（{cand.hint}）" if cand.hint else "命中 1 人"
             continue
         # clarify or partial -> user must disambiguate explicitly
         if res.status == "partial":
             partial_names.append(raw_name)
         if res.candidates:
             ambiguous_groups.append((raw_name, res.candidates))
-            prev_outcome = f"命中 {len(res.candidates)} 位候选"
         else:
             missing_names.append(raw_name)
-            prev_outcome = "未找到匹配同事"
 
     if missing_names:
         joined = "、".join(missing_names)
@@ -275,5 +267,5 @@ def resolve_meeting_proposal(
     # All attendees uniquely resolved -> map to unionIds, check C12 freebusy, hand off to confirmation card.
     return build_confirmed_meeting_request(
         conn, oauth, principal, base_request_json, fixed_attendees,
-        dws_mcp=dws_mcp, on_step=on_step, previous_outcome=prev_outcome,
+        dws_mcp=dws_mcp,
     )

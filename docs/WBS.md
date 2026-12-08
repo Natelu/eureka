@@ -629,6 +629,9 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - `alpha-eureka-dev` 实测证据：开通 `Card.Streaming.Write` 后复测官方预置 AI 卡片模板 `382e4302-551d-4880-bf29-a30acfab2e71.schema`：`POST /v1.0/card/instances` 返回 `HTTP 200`，`PUT /v1.0/card/streaming` 以 `key="msgContent"` 返回 `HTTP 200`（`key="content"` 返回 500），`PUT /v1.0/card/instances`（`flowStatus="3"`）返回 `HTTP 200`。已将默认流式变量键设为 `msgContent`。
   - 本地验证：全量单元测试 `222 passed, 15 skipped`（含新增 [tests/test_ai_card_stream.py](../tests/test_ai_card_stream.py) 3 项），临时 PostgreSQL 16 集成测试 [tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`（验证多人约会 AI 卡片流式事件轨迹与重名表单卡真实步骤刷新），`helm lint deploy/helm/eureka` `0 failed`。
   - 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 20，提交 `71fac6a`，不可变镜像 digest `sha256:50e727e359cb2da99d91887f9d935c21aa8aeb47c13937152018607f0e88b4a2`，`2026-12-07`）：依次完成迁移 Job `alpha-eureka-v2-migrate-50e727e359cb`（`0035_group_read_reply`）与赋权 Job `alpha-eureka-v2-grant-fjh9m`（`eureka_alpha_runtime`），Helm `--reuse-values --set aiCard.enabled=true` 升级至 Revision 20；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 `200`，Worker 已加载 `EUREKA_AI_CARD_ENABLED=1`（`382e4302-551d-4880-bf29-a30acfab2e71.schema` / `msgContent`）。回滚路径：`helm rollback alpha-eureka-v2 19 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（无需降级 `0035`）。真机单聊流式 AI 卡片体验待验收。
+  - `2026-12-07~12-08` 真机交互收口优化（补齐 `sys_full_json_obj` + 减少卡片堆积）：
+    - Revision 21（提交 `d34ca65`）补齐官方 `AIMarkdownCardInstance` 所需的 `sys_full_json_obj` 与 `msgTitle`，解决 AI 卡片白板问题，真机单聊实测通过「重名选人 `FormCard` → `StandardCard` 确认创建多人会议 → 独立回查确认参会人名单」全链路；
+    - 针对真机反馈“顶部多一张废卡”，收敛交互为：**只读查询**（查日程/查待办/找同事/找群/核验授权）使用官方 AI 卡片并在查完复核凭证未撤权后，以「一行精简耗时摘要 + 最终查询结果」原地覆盖同一张卡（零重复文本、失败自动降级 Outbox）；**写操作**（约会议/建改删日程/建待办）直接出 `FormCard` / `StandardCard`，不再额外发顶部进度卡（重名约会 3 张 → 2 张，不重名约会 2 张 → 1 张）。
 
 ### 2026-12-07 E-007/C06 钉钉单聊找群
 
