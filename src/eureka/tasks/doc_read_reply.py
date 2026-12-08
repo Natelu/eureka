@@ -151,13 +151,14 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
         if not matches:
             note = "（注意：文档较长，仅在扫描范围内检索。）" if outcome.truncated else ""
             return f"{header}\n\n在文档正文中未找到包含「{content_kw}」的片段。{note}"
-        lines = [f"{header}", f"在文档中找到 {len(matches)} 处与「{content_kw}」相关的片段：", ""]
-        for idx, snippet in enumerate(matches, 1):
-            lines.append(f"{idx}. {snippet}")
+        blocks = [header, f"关键词「{content_kw}」 · 展示 {len(matches)} 条匹配片段"]
+        for idx, match in enumerate(matches, 1):
+            page = f" · PDF 第 {match.page_number} 页" if match.page_number is not None else ""
+            blocks.extend((f"【片段 {idx}{page}】", f"“{match.snippet}”"))
         if outcome.truncated:
             end_tip = "点击上方链接查看原文档" if doc_url else "在钉钉中打开原文件查看"
-            lines.extend(("", f"（文档较长，仅在扫描范围内检索，完整内容请{end_tip}。）"))
-        return "\n".join(lines)
+            blocks.append(f"（文档较长，仅在扫描范围内检索，完整内容请{end_tip}。）")
+        return "\n\n".join(blocks)
 
     display_truncated = outcome.truncated or len(content) > MAX_CARD_DOC_EXCERPT_CHARS
     excerpt = content[:MAX_CARD_DOC_EXCERPT_CHARS].rstrip() if len(content) > MAX_CARD_DOC_EXCERPT_CHARS else content

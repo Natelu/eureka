@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
 import json
+import re
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
@@ -193,6 +194,13 @@ class DwsDocHeading:
 
 
 @dataclass(frozen=True)
+class DwsPdfPageSpan:
+    page_number: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
 class DwsDocContentResult:
     status: str  # "ok", "unsupported_type", "file_too_large", "empty_text", "not_found", "denied", "unavailable"
     node_id: str = ""
@@ -203,6 +211,7 @@ class DwsDocContentResult:
     truncated: bool = False
     scope: str = "full"
     outline: tuple[DwsDocHeading, ...] = field(default=(), repr=False)
+    pdf_pages: tuple[DwsPdfPageSpan, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -238,54 +247,46 @@ class DwsDocPermissionsResult:
     total_count: int | None = None
 
 
+@dataclass(frozen=True)
+class DocKeywordMatch:
+    snippet: str = field(repr=False)
+    page_number: int | None = None
+
+
 def extract_doc_keyword_matches(
     markdown: str,
     keyword: str,
     *,
+    pdf_pages: tuple[DwsPdfPageSpan, ...] = (),
     max_matches: int = MAX_KEYWORD_MATCHES,
-    context_chars: int = 120,
-) -> tuple[str, ...]:
-    """Deterministically extract bounded contextual excerpts matching keyword (supports 'a|b' OR terms)."""
-    if not isinstance(markdown, str) or not markdown.strip() or not isinstance(keyword, str) or not keyword.strip():
+    context_chars: int = 72,
+) -> tuple[DocKeywordMatch, ...]:
+    """Collect literal keyword matches and keep PDF excerpts within their source page."""
+    if (not isinstance(markdown, str) or not markdown.strip() or not isinstance(keyword, str)
+            or max_matches < 1 or context_chars < 0):
         return ()
     terms = [part.strip() for part in keyword.split("|") if part.strip()]
     if not terms:
         return ()
-    text = markdown.strip()
-    lower = text.casefold()
-    terms_cf = [t.casefold() for t in terms]
-
-    hits: list[tuple[int, int]] = []
-    pos = 0
-    while pos < len(lower) and len(hits) < max_matches * 3:
-        best_idx = -1
-        best_len = 0
-        for term in terms_cf:
-            found = lower.find(term, pos)
-            if found != -1 and (best_idx == -1 or found < best_idx):
-                best_idx = found
-                best_len = len(term)
-        if best_idx == -1:
-            break
-        hits.append((best_idx, best_idx + best_len))
-        pos = best_idx + max(1, best_len)
-
-    if not hits:
-        return ()
-    excerpts: list[str] = []
-    last_end = -1
-    for start, end in hits:
-        if start < last_end:
-            continue
-        win_start = max(0, start - context_chars)
-        win_end = min(len(text), end + context_chars)
-        snippet = " ".join(text[win_start:win_end].split())
-        prefix = "…" if win_start > 0 else ""
-        suffix = "…" if win_end < len(text) else ""
-        excerpts.append(f"{prefix}{snippet}{suffix}")
-        last_end = win_end
-        if len(excerpts) >= max_matches:
-            break
+    pattern = re.compile("|".join(re.escape(term) for term in terms), re.IGNORECASE)
+    sections = ((page.page_number, markdown[page.start:page.end]) for page in pdf_pages) if pdf_pages else (
+        (None, markdown.strip()),
+    )
+    excerpts: list[DocKeywordMatch] = []
+    for page_number, text in sections:
+        last_end = 0
+        for match in pattern.finditer(text):
+            if match.end() <= last_end:
+                continue
+            start = max(0, match.start() - context_chars)
+            end = min(len(text), match.end() + context_chars)
+            snippet = " ".join(text[start:end].split())
+            prefix = "…" if start else ""
+            suffix = "…" if end < len(text) else ""
+            excerpts.append(DocKeywordMatch(f"{prefix}{snippet}{suffix}", page_number))
+            last_end = end
+            if len(excerpts) >= max_matches:
+                return tuple(excerpts)
     return tuple(excerpts)
 
 
@@ -471,7 +472,9 @@ def _extract_docx_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
     return _clean_markdown("\n\n".join(paragraphs), max_chars=max_chars)
 
 
-def _extract_pdf_text(raw_bytes: bytes, *, max_chars: int, max_pages: int = MAX_PDF_PAGES) -> tuple[str, bool]:
+def _extract_pdf_text(
+    raw_bytes: bytes, *, max_chars: int, max_pages: int = MAX_PDF_PAGES,
+) -> tuple[str, bool, tuple[DwsPdfPageSpan, ...]]:
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(raw_bytes))
@@ -485,23 +488,32 @@ def _extract_pdf_text(raw_bytes: bytes, *, max_chars: int, max_pages: int = MAX_
     total_pages = len(reader.pages)
     limit_pages = min(total_pages, max_pages)
     chunks: list[str] = []
+    pages: list[DwsPdfPageSpan] = []
     total_len = 0
     truncated = total_pages > max_pages
 
     for idx in range(limit_pages):
-        page_text = (reader.pages[idx].extract_text() or "").strip()
+        page_text, page_cut = _clean_markdown(reader.pages[idx].extract_text() or "", max_chars=max_chars)
         if not page_text:
             continue
-        block = f"[第 {idx + 1} 页]\n{page_text}"
-        chunks.append(block)
-        total_len += len(block) + 2
+        label = f"[第 {idx + 1} 页]\n"
+        start = total_len + len(label)
+        end = start + len(page_text)
+        pages.append(DwsPdfPageSpan(idx + 1, start, end))
+        chunks.append(label + page_text)
+        total_len = end + 2
+        truncated |= page_cut
         if total_len >= max_chars:
             if idx + 1 < total_pages:
                 truncated = True
             break
 
     cleaned, cut = _clean_markdown("\n\n".join(chunks), max_chars=max_chars)
-    return cleaned, (truncated or cut)
+    visible_pages = tuple(
+        DwsPdfPageSpan(page.page_number, page.start, min(page.end, len(cleaned)))
+        for page in pages if page.start < len(cleaned)
+    )
+    return cleaned, (truncated or cut), visible_pages
 
 
 def _extract_downloaded_file_text(
@@ -509,28 +521,29 @@ def _extract_downloaded_file_text(
     raw_bytes: bytes,
     *,
     max_chars: int,
-) -> tuple[str, str, bool]:
-    """Return (status, text, truncated) where status is 'ok', 'empty_text', 'file_too_large', 'unsupported_type', or 'unavailable'."""
+) -> tuple[str, str, bool, tuple[DwsPdfPageSpan, ...]]:
+    """Return a status, bounded text, truncation flag and optional PDF page positions."""
     ext = (extension or "").lower()
+    pages: tuple[DwsPdfPageSpan, ...] = ()
     try:
         if ext in ("txt", "md", "markdown"):
             text, truncated = _extract_plain_text(raw_bytes, max_chars=max_chars)
         elif ext == "docx":
             text, truncated = _extract_docx_text(raw_bytes, max_chars=max_chars)
         elif ext == "pdf":
-            text, truncated = _extract_pdf_text(raw_bytes, max_chars=max_chars)
+            text, truncated, pages = _extract_pdf_text(raw_bytes, max_chars=max_chars)
         else:
-            return "unsupported_type", "", False
+            return "unsupported_type", "", False, ()
     except OverflowError:
-        return "file_too_large", "", False
+        return "file_too_large", "", False, ()
     except PermissionError:
-        return "unsupported_type", "", False
+        return "unsupported_type", "", False, ()
     except (zipfile.BadZipFile, KeyError, ET.ParseError, ValueError, Exception):
-        return "unavailable", "", False
+        return "unavailable", "", False, ()
 
     if not text.strip():
-        return "empty_text", "", truncated
-    return "ok", text, truncated
+        return "empty_text", "", truncated, ()
+    return "ok", text, truncated, pages
 
 
 def _verify_principal(
@@ -821,7 +834,7 @@ def read_doc_content_dws_mcp(
             return DwsDocContentResult(
                 file_status, node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
             )
-        ext_status, extracted_text, truncated = _extract_downloaded_file_text(info_ext, raw_bytes, max_chars=max_chars)
+        ext_status, extracted_text, truncated, pages = _extract_downloaded_file_text(info_ext, raw_bytes, max_chars=max_chars)
         if grant_is_current() is not True:
             return DwsDocContentResult("denied")
         if ext_status != "ok":
@@ -837,6 +850,7 @@ def read_doc_content_dws_mcp(
             content=extracted_text,
             truncated=truncated,
             scope=scope,
+            pdf_pages=pages,
         )
 
     # 2b. DingTalk online document (adoc): fetch body under the still-valid personal grant.

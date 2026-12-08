@@ -13,6 +13,7 @@ from eureka.integrations.dingtalk.dws_docs import (
     MAX_SEARCHABLE_TEXT_CHARS,
     VALID_DOC_SCOPES,
     VALID_RECENT_MODES,
+    DocKeywordMatch,
     DwsDocContentResult,
     DwsDocItem,
     DwsDocPermissionsResult,
@@ -68,7 +69,7 @@ class DocReadOutcome:
     truncated: bool = False
     candidates: tuple[DwsDocItem, ...] = field(default=(), repr=False)
     content_keyword: str = field(default="", repr=False)
-    keyword_matches: tuple[str, ...] = field(default=(), repr=False)
+    keyword_matches: tuple[DocKeywordMatch, ...] = field(default=(), repr=False)
 
 
 def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace):
@@ -341,7 +342,10 @@ def read_my_doc_by_query(
         )
     )
     if body.status == "ok":
-        kw_matches = extract_doc_keyword_matches(body.content, cleaned_ckw) if cleaned_ckw else ()
+        kw_matches = (
+            extract_doc_keyword_matches(body.content, cleaned_ckw, pdf_pages=body.pdf_pages)
+            if cleaned_ckw else ()
+        )
         bounded_content = body.content[:max_chars].rstrip() if len(body.content) > max_chars else body.content
         return DocReadOutcome(
             "ok",

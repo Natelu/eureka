@@ -423,7 +423,8 @@ def test_doc_advanced_recent_url_direct_keyword_and_internal_gateway_channels(
     ) == t2
     assert search_calls == 0
     card2 = ai_cards.updates[-1][1]
-    assert "找到 1 处与「回滚」相关的片段" in card2 and "helm rollback" in card2
+    assert "关键词「回滚」 · 展示 1 条匹配片段" in card2
+    assert "【片段 1】\n\n“# 北辰方案" in card2 and "helm rollback" in card2
 
     # 3. Internal Gateway channels (outline, list_nodes, versions, permissions) + A/B isolation & /revoke
     receive(conn, InboundEvent("T", "I", "doc-int-a", "A", "dm-A", "private", "model_query"),
@@ -527,5 +528,16 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
         conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == t1
     card = ai_cards.updates[-1][1]
-    assert "已在文档中完成检索" in card and "第 1 页" in card and "FeatureEngineering Score 0.96" in card
+    assert "已在文档中完成检索" in card and "关键词「FeatureEngineering」 · 展示 1 条匹配片段" in card
+    assert "【片段 1 · PDF 第 1 页】\n\n“Adaptive Drift FeatureEngineering Score 0.96”" in card
     assert "点击链接" not in card
+
+    fallback = receive(conn, InboundEvent("T", "I", "pdf-kw-fallback", "A", "dm-A", "private", "model_query"),
+                       question="在测试文档中找 FeatureEngineering", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws,
+    ) == fallback
+    sender = SimpleNamespace(send_group_read_result=Mock(return_value=("ACCEPTED", "rcpt")))
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors) is True
+    actor, text = sender.send_group_read_result.call_args.args
+    assert actor == "A" and "【片段 1 · PDF 第 1 页】\n\n“Adaptive Drift FeatureEngineering Score 0.96”" in text

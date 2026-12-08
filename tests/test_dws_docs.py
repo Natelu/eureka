@@ -8,6 +8,7 @@ import pytest
 from eureka.agent.planner import ChatPlanner, PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_docs import (
+    DocKeywordMatch,
     DwsDocItem,
     extract_doc_keyword_matches,
     list_doc_nodes_dws_mcp,
@@ -339,11 +340,11 @@ def test_doc_reply_formatting_never_leaks_unauthorized_data_and_bounds_excerpts(
     r_kw = format_doc_read_reply(
         DocReadOutcome(
             "ok", "周报", doc=item_adoc, content="正文",
-            content_keyword="回滚", keyword_matches=("…演练回滚步骤如下…",),
+            content_keyword="回滚", keyword_matches=(DocKeywordMatch("…演练回滚步骤如下…"),),
         ),
         authorized=True,
     )
-    assert "找到 1 处与「回滚」相关的片段" in r_kw and "演练回滚步骤如下" in r_kw
+    assert "关键词「回滚」 · 展示 1 条匹配片段\n\n【片段 1】\n\n“…演练回滚步骤如下…”" in r_kw
     r_kw_miss = format_doc_read_reply(
         DocReadOutcome("ok", "周报", doc=item_adoc, content="正文", content_keyword="不存在", keyword_matches=()),
         authorized=True,
@@ -416,7 +417,8 @@ def test_c10_url_direct_read_scoped_jsonml_outline_section_and_keyword_extract(m
     # 3. Deterministic keyword extraction (supports OR terms and bounds context)
     md = "开头段落。这里提到灰度发布与回滚策略，确保 5 分钟内恢复。末尾段落提到验收标准。"
     hits = extract_doc_keyword_matches(md, "回滚|验收", context_chars=15)
-    assert len(hits) == 2 and "回滚" in hits[0] and "验收" in hits[1]
+    assert len(hits) == 2 and "回滚" in hits[0].snippet and "验收" in hits[1].snippet
+    assert all(hit.page_number is None for hit in hits)
 
     # 4. Tool parser accepts URL & optional keyword / recent_mode, and planner exposes ONLY 2 doc tools (+0 bloat)
     r_url = DOC_READ.parse_arguments({"query": doc_url, "keyword": "《回滚》"})
@@ -530,14 +532,16 @@ def _make_minimal_docx(paragraphs: list[str]) -> bytes:
     return buf.getvalue()
 
 
-def _make_minimal_pdf(text: str) -> bytes:
+def _make_minimal_pdf(*page_texts: str) -> bytes:
     import io
     from pypdf import PdfWriter
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
     writer = PdfWriter()
-    page = writer.add_blank_page(width=400, height=400)
-    if text:
+    for text in page_texts:
+        page = writer.add_blank_page(width=400, height=400)
+        if not text:
+            continue
         font = DictionaryObject({
             NameObject("/Type"): NameObject("/Font"),
             NameObject("/Subtype"): NameObject("/Type1"),
@@ -572,8 +576,8 @@ def test_c10_downloadable_pdf_docx_txt_limits_empty_text_and_linkless_reply(monk
     s = _settings()
     dl_url = "https://download.dingtalk.com/temp/file-bin"
 
-    # 1. PDF in-memory extraction with [第 1 页] page tag
-    pdf_bytes = _make_minimal_pdf("Feature Engineering Pipeline v2")
+    # Page positions follow actual PDF pages, even when an intervening page has no text.
+    pdf_bytes = _make_minimal_pdf("Feature Engineering Pipeline v2", "", "Feature Engineering Checklist")
     monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(pdf_bytes)]))
     monkeypatch.setattr("requests.post", Mock(side_effect=[
         _profile_resp("T", "A"),
@@ -585,6 +589,16 @@ def test_c10_downloadable_pdf_docx_txt_limits_empty_text_and_linkless_reply(monk
         node_id="n-pdf", grant_is_current=lambda: True,
     )
     assert pdf_res.status == "ok" and "[第 1 页]" in pdf_res.content and "Feature Engineering Pipeline v2" in pdf_res.content
+    matches = extract_doc_keyword_matches(pdf_res.content, "feature engineering", pdf_pages=pdf_res.pdf_pages)
+    assert matches == (DocKeywordMatch("Feature Engineering Pipeline v2", 1),
+                       DocKeywordMatch("Feature Engineering Checklist", 3))
+    assert extract_doc_keyword_matches(pdf_res.content, "第 3 页", pdf_pages=pdf_res.pdf_pages) == ()
+    reply = format_doc_read_reply(
+        DocReadOutcome("ok", "测试文件.pdf", content=pdf_res.content, content_keyword="feature engineering",
+                       keyword_matches=matches),
+        authorized=True,
+    )
+    assert "【片段 1 · PDF 第 1 页】\n\n“Feature Engineering Pipeline v2”\n\n【片段 2 · PDF 第 3 页】" in reply
 
     # 2. Blank / scanned PDF -> honest empty_text
     blank_pdf = _make_minimal_pdf("")
