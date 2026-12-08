@@ -741,6 +741,10 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - **对外工具数 +0（升级现有 2 个工具）**：`search_my_docs` 在无 `keyword`/`extensions` 时改走真实 `get_recent_list` 并支持 `recent_mode="visited"|"edited"`；`read_my_doc_content` 支持直接粘贴 `https://*.dingtalk.com` 文档链接跳过标题搜索，并支持可选 `keyword` 在文档正文内做确定性上下文片段提取（支持 `词A|词B`）；同步更新 [doc_tools.py](../src/eureka/tools/doc_tools.py)、[proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)、[doc_read_reply.py](../src/eureka/tasks/doc_read_reply.py) 与 [profile_check.py](../src/eureka/tasks/profile_check.py)；
   - **对内基础通道（不裸露为首轮模型工具）**：[dws_docs.py](../src/eureka/integrations/dingtalk/dws_docs.py) 与 [gateway_documents.py](../src/eureka/tools/gateway_documents.py) 新增 `read_my_doc(scope="outline"|"section"|"range", max_depth, start_block_id, end_block_id, history_version)`（内置 JSONML 大纲/Markdown 投影）以及 `list_my_doc_nodes`、`list_my_doc_versions`、`list_my_doc_permissions` 供后续受控 Agent Loop 分层读长文档与核查版本/权限使用。
 - 本地验证：全量单元测试 `270 passed, 15 skipped`（含 [tests/test_dws_docs.py](../tests/test_dws_docs.py) URL 直读、JSONML 大纲/章节、关键词提取、最近访问/编辑、目录/版本/权限及 Planner 仅暴露 2 个文档工具断言）；临时 PostgreSQL 16 集成测试 [tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) `2 passed`；真实 `deepseek-flash` 模型路由实测 `6/6` 准确。待部署到 `alpha-eureka-dev` 验证单聊 URL 直读与最近编辑文档，C09/C10 保持 `UNVERIFIED`。
+- 远端部署与普通文件扩展（`2026-12-08`）：
+  - Revision 30（提交 `abe1004`，digest `sha256:ecdb760709472296a7d75a1592822ccd983459732e4471ff3f1cbb2fa394214e`）真机单聊验证「在某 PDF 里找某关键词」准确命中 `read_my_doc_content` 并定位目标 PDF；
+  - 实测 `SERVER_DOC / download_file` 返回 `status=ok`（含 `resourceUrl`、`headers`、`fileSize`），新增纯 Python 轻量依赖 `pypdf>=5,<7`（`pyproject.toml` + `uv.lock`，零系统 C 依赖、兼容 K8s `readOnlyRootFilesystem: true`）并复用标准库 `zipfile` + XML，扩展 C10 支持 **PDF / Word（`.docx`）/ TXT / Markdown** 纯内存流式解析（硬上限 `8 MB`、`80` 页 PDF、`.docx` XML `8 MB` 防 Zip Bomb、文档内关键词扫描上限 `150,000` 字、PDF 片段附 `[第 N 页]`、超大/扫描版分别诚实返回 `file_too_large` / `empty_text`）；同步修复无 `docUrl` 时误提示「点击链接」与非正文结果 AI 卡片标题文案。
+  - 本地验证：全量单元测试 `271 passed, 15 skipped`，[tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) `3 passed`（含 PDF 关键词端到端检索）。
 
 
 

@@ -190,4 +190,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-08 E-008/C09+C10 文档侧沿用「对外工具零膨胀 + 对内补齐通道」策略：在现有 `SERVER_DOC` 上实测通过 `get_recent_list`、URL 直传 `get_document_info`/`get_document_content`、`format="jsonml"` 分层 `scope`（`outline`/`section`/`range`）、`list_nodes`、`list_doc_versions` 与 `list_permission`。模型侧仍只保持 `search_my_docs`（无词查询自动切至 `get_recent_list` 区分 `visited`/`edited`）与 `read_my_doc_content`（支持 `https://*.dingtalk.com` 链接直读跳过搜索 + 可选文档内确定性 `keyword` 片段提取）；`outline`/`section` 分层读与目录/版本/权限仅作为内部 Tool Gateway 通道留给后续受控 Agent Loop，零新权限、零新迁移。C09/C10 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md)
 
+2026-12-08 E-008/C10 为支持钉盘常见 PDF / Word（`.docx`）/ TXT / Markdown 文件正文读取与文档内检索，在现有 `SERVER_DOC` 实测通过 `download_file` 后引入纯 Python 轻依赖 `pypdf>=5,<7`（无 C 扩展、不写磁盘，兼容 K8s `readOnlyRootFilesystem: true` 与 `USER 65532`；`.docx`/`.txt`/`.md` 仅用 Python 标准库）。针对 Worker `192Mi` 内存上限实施硬护栏：单文件流式下载上限 `8 MB`、`fileSize` 预检超限直接拒绝、PDF 最多解析 `80` 页且达到字符预算即停、`.docx` 限制 `word/document.xml` 解压体积 `≤ 8 MB`，超大文件与扫描版图片 PDF 分别诚实返回 `file_too_large` 与 `empty_text`。C10 保持 `UNVERIFIED`。
+
 

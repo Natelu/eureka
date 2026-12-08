@@ -512,3 +512,141 @@ def test_doc_recent_nodes_versions_and_permissions_internal_channels(monkeypatch
     assert perms.status == "ok" and len(perms.permissions) == 1 and perms.permissions[0].role == "EDITOR"
     assert "张三" not in repr(perms)
     assert post_perm.call_args_list[1].kwargs["json"]["params"]["arguments"]["filterRoleIds"] == ["EDITOR"]
+
+
+def _make_minimal_docx(paragraphs: list[str]) -> bytes:
+    import io
+    import zipfile
+
+    body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs)
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{body}</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", xml.encode("utf-8"))
+    return buf.getvalue()
+
+
+def _make_minimal_pdf(text: str) -> bytes:
+    import io
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=400, height=400)
+    if text:
+        font = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)}),
+        })
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 40 350 Td ({text}) Tj ET".encode("latin-1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def _bin_resp(data: bytes, *, status=200, content_length: int | None = None):
+    headers = {}
+    if content_length is not None:
+        headers["content-length"] = str(content_length)
+    return Mock(
+        status_code=status,
+        headers=headers,
+        iter_content=Mock(return_value=iter([data])),
+        close=Mock(),
+    )
+
+
+def test_c10_downloadable_pdf_docx_txt_limits_empty_text_and_linkless_reply(monkeypatch):
+    from eureka.integrations.dingtalk.dws_docs import MAX_DOWNLOAD_FILE_BYTES
+
+    s = _settings()
+    dl_url = "https://download.dingtalk.com/temp/file-bin"
+
+    # 1. PDF in-memory extraction with [第 1 页] page tag
+    pdf_bytes = _make_minimal_pdf("Feature Engineering Pipeline v2")
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(pdf_bytes)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-pdf", "name": "论文终稿.pdf", "extension": "pdf", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {"x-sig": "ok"}, "fileSize": len(pdf_bytes)}),
+    ]))
+    pdf_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-pdf", grant_is_current=lambda: True,
+    )
+    assert pdf_res.status == "ok" and "[第 1 页]" in pdf_res.content and "Feature Engineering Pipeline v2" in pdf_res.content
+
+    # 2. Blank / scanned PDF -> honest empty_text
+    blank_pdf = _make_minimal_pdf("")
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(blank_pdf)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-scan", "name": "扫描件.pdf", "extension": "pdf", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(blank_pdf)}),
+    ]))
+    scan_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-scan", grant_is_current=lambda: True,
+    )
+    assert scan_res.status == "empty_text" and scan_res.content == ""
+
+    # 3. Oversized file (>8 MB reported by fileSize) -> file_too_large BEFORE HTTP download
+    get_mock = Mock(return_value=_admission_ok())
+    monkeypatch.setattr("requests.get", get_mock)
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-big", "name": "超大.pdf", "extension": "pdf", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": MAX_DOWNLOAD_FILE_BYTES + 1}),
+    ]))
+    big_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-big", grant_is_current=lambda: True,
+    )
+    assert big_res.status == "file_too_large" and get_mock.call_count == 1  # only admission GET, zero download GET
+
+    # 4. Word (.docx) in-memory extraction via stdlib zipfile + XML
+    docx_bytes = _make_minimal_docx(["第一章 特征工程", "采用时序窗口统计特征抗概念漂移。"])
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(docx_bytes)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-docx", "name": "方案.docx", "extension": "docx", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(docx_bytes)}),
+    ]))
+    docx_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-docx", grant_is_current=lambda: True,
+    )
+    assert docx_res.status == "ok" and "采用时序窗口统计特征抗概念漂移" in docx_res.content
+
+    # 5. Plain UTF-8 Markdown / TXT extraction
+    md_bytes = "# 会议纪要\n\n确认周四上线。".encode("utf-8")
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(md_bytes)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-md", "name": "notes.md", "extension": "md", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(md_bytes)}),
+    ]))
+    md_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-md", grant_is_current=lambda: True,
+    )
+    assert md_res.status == "ok" and "确认周四上线" in md_res.content
+
+    # 6. UX reply copy: linkless file NEVER says "点击链接"
+    linkless_item = DwsDocItem(node_id="n-x", name="演示稿", doc_url="", extension="pptx", node_type="file")
+    msg_unsup = format_doc_read_reply(DocReadOutcome("unsupported_type", "演示稿", doc=linkless_item), authorized=True)
+    assert "点击链接" not in msg_unsup and "请在钉钉文档或钉盘中打开查看" in msg_unsup
+    msg_big = format_doc_read_reply(DocReadOutcome("file_too_large", "超大", doc=linkless_item), authorized=True)
+    assert "超过 8 MB" in msg_big and "点击链接" not in msg_big
+    msg_empty = format_doc_read_reply(DocReadOutcome("empty_text", "扫描件", doc=linkless_item), authorized=True)
+    assert "扫描版" in msg_empty and "点击链接" not in msg_empty

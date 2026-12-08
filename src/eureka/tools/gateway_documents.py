@@ -10,6 +10,7 @@ from eureka.integrations.dingtalk.dws_docs import (
     DOC_PAGE_BUDGET,
     MAX_DOC_CONTENT_CHARS,
     MAX_DOC_KEYWORD,
+    MAX_SEARCHABLE_TEXT_CHARS,
     VALID_DOC_SCOPES,
     VALID_RECENT_MODES,
     DwsDocContentResult,
@@ -37,7 +38,17 @@ DOC_VERSIONS_TOOL = "workplace.docs.list_versions"
 DOC_PERMISSIONS_TOOL = "workplace.docs.list_permissions"
 
 DocSearchStatus = Literal["ok", "no_match", "partial", "denied", "unavailable"]
-DocReadStatus = Literal["ok", "clarify", "no_match", "unsupported_type", "not_found", "denied", "unavailable"]
+DocReadStatus = Literal[
+    "ok",
+    "clarify",
+    "no_match",
+    "unsupported_type",
+    "file_too_large",
+    "empty_text",
+    "not_found",
+    "denied",
+    "unavailable",
+]
 
 
 @dataclass(frozen=True)
@@ -295,36 +306,49 @@ def read_my_doc_by_query(
             return DocReadOutcome("unsupported_type", cleaned, doc=target, content_keyword=cleaned_ckw)
         target_ref = target.node_id
 
+    fetch_budget = max(max_chars, MAX_SEARCHABLE_TEXT_CHARS) if cleaned_ckw else max_chars
     body = read_doc_content_dws_mcp(
         principal=principal,
         settings=dws_mcp,
         access_token=token,
         node_id=target_ref,
         grant_is_current=current,
-        max_chars=max_chars,
+        max_chars=fetch_budget,
     )
     if not current() or body.status == "denied":
         return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)
 
-    resolved_doc = target or (
+    resolved_doc = (
         DwsDocItem(
-            node_id=body.node_id,
-            name=body.title or cleaned,
-            doc_url=body.doc_url or (cleaned if direct_url else ""),
-            extension=body.extension,
-            node_type="folder" if body.extension == "folder" else "file",
+            node_id=body.node_id or target.node_id,
+            name=body.title or target.name,
+            doc_url=body.doc_url or target.doc_url,
+            extension=body.extension or target.extension,
+            node_type=target.node_type,
+            updated_at=target.updated_at,
         )
-        if body.node_id or body.title
-        else None
+        if target is not None
+        else (
+            DwsDocItem(
+                node_id=body.node_id,
+                name=body.title or cleaned,
+                doc_url=body.doc_url or (cleaned if direct_url else ""),
+                extension=body.extension,
+                node_type="folder" if body.extension == "folder" else "file",
+            )
+            if body.node_id or body.title
+            else None
+        )
     )
     if body.status == "ok":
         kw_matches = extract_doc_keyword_matches(body.content, cleaned_ckw) if cleaned_ckw else ()
+        bounded_content = body.content[:max_chars].rstrip() if len(body.content) > max_chars else body.content
         return DocReadOutcome(
             "ok",
             cleaned,
             doc=resolved_doc,
-            content=body.content,
-            truncated=body.truncated,
+            content=bounded_content,
+            truncated=body.truncated if cleaned_ckw else (body.truncated or len(body.content) > max_chars),
             content_keyword=cleaned_ckw,
             keyword_matches=kw_matches,
         )

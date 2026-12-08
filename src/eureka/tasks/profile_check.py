@@ -324,12 +324,19 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         return True
 
     if isinstance(result, _DocReadOutcome):
-        ok_statuses = {"ok", "clarify", "no_match", "unsupported_type", "not_found"}
+        ok_statuses = {"ok", "clarify", "no_match", "unsupported_type", "file_too_large", "empty_text", "not_found"}
         with conn.transaction():
             authorized = (result.outcome.status in ok_statuses
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = format_doc_read_reply(result.outcome, authorized=authorized)
-        summary = "已读取文档内容" if authorized else "文档读取未完成"
+        if not authorized:
+            summary = "文档读取未完成"
+        elif result.outcome.status == "ok":
+            summary = "已在文档中完成检索" if result.outcome.content_keyword else "已读取文档内容"
+        elif result.outcome.status == "no_match":
+            summary = "未找到匹配文档"
+        else:
+            summary = "已定位文档"
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():

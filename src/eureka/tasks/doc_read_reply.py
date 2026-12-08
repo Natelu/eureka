@@ -105,11 +105,31 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
         doc = outcome.doc
         title = _escape_md_label(doc.name) if doc is not None else query
         type_label = doc.type_label if doc is not None else "该类型文件"
-        doc_ref = f"[{title}]({doc.doc_url})" if (doc is not None and doc.doc_url) else f"「{title}」"
+        has_link = bool(doc is not None and doc.doc_url)
+        doc_ref = f"[{title}]({doc.doc_url})" if has_link else f"「{title}」"
+        view_tip = "你可以点击链接在钉钉中查看。" if has_link else "请在钉钉文档或钉盘中打开查看。"
         return (
-            f"已定位到 {doc_ref}（{type_label}），但当前仅支持读取钉钉在线文档（adoc）的 Markdown 正文，"
-            f"暂不支持直接解析{type_label}内容。你可以点击链接在钉钉中查看。"
+            f"已定位到 {doc_ref}（{type_label}），但当前仅支持读取钉钉在线文档（adoc）及 "
+            f"PDF / Word（docx）/ TXT / Markdown 文件正文，暂不支持直接解析{type_label}内容。{view_tip}"
         )
+
+    if outcome.status == "file_too_large":
+        doc = outcome.doc
+        title = _escape_md_label(doc.name) if doc is not None else query
+        type_label = doc.type_label if doc is not None else "文件"
+        has_link = bool(doc is not None and doc.doc_url)
+        doc_ref = f"[{title}]({doc.doc_url})" if has_link else f"「{title}」"
+        view_tip = "你可以点击链接在钉钉中查看。" if has_link else "请在钉钉文档或钉盘中打开查看。"
+        return f"已定位到 {doc_ref}（{type_label}），但文件超过 8 MB 解析上限，暂不支持直接读取。{view_tip}"
+
+    if outcome.status == "empty_text":
+        doc = outcome.doc
+        title = _escape_md_label(doc.name) if doc is not None else query
+        type_label = doc.type_label if doc is not None else "文件"
+        has_link = bool(doc is not None and doc.doc_url)
+        doc_ref = f"[{title}]({doc.doc_url})" if has_link else f"「{title}」"
+        view_tip = "你可以点击链接在钉钉中查看。" if has_link else "请在钉钉文档或钉盘中打开查看。"
+        return f"已打开 {doc_ref}（{type_label}），但未能提取到可选文字（可能是扫描版图片文件或正文为空）。{view_tip}"
 
     if outcome.status == "not_found":
         return f"未能读取「{query}」的内容（文档可能已被移动、删除或无权查看）。"
@@ -129,28 +149,30 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
     if content_kw:
         matches = getattr(outcome, "keyword_matches", ()) or ()
         if not matches:
-            note = "（注意：文档较长，仅在前 8000 字内检索。）" if outcome.truncated else ""
+            note = "（注意：文档较长，仅在扫描范围内检索。）" if outcome.truncated else ""
             return f"{header}\n\n在文档正文中未找到包含「{content_kw}」的片段。{note}"
         lines = [f"{header}", f"在文档中找到 {len(matches)} 处与「{content_kw}」相关的片段：", ""]
         for idx, snippet in enumerate(matches, 1):
             lines.append(f"{idx}. {snippet}")
         if outcome.truncated:
-            lines.extend(("", "（文档较长，仅在前 8000 字内检索，完整内容请点击上方链接查看原文档。）"))
+            end_tip = "点击上方链接查看原文档" if doc_url else "在钉钉中打开原文件查看"
+            lines.extend(("", f"（文档较长，仅在扫描范围内检索，完整内容请{end_tip}。）"))
         return "\n".join(lines)
 
     display_truncated = outcome.truncated or len(content) > MAX_CARD_DOC_EXCERPT_CHARS
     excerpt = content[:MAX_CARD_DOC_EXCERPT_CHARS].rstrip() if len(content) > MAX_CARD_DOC_EXCERPT_CHARS else content
     lines = [header, "", excerpt]
     if display_truncated:
+        end_tip = "点击上方链接查看原文档" if doc_url else "在钉钉中打开原文件查看"
         lines.extend((
             "",
-            f"…（正文较长，已截断展示前 {MAX_CARD_DOC_EXCERPT_CHARS} 字，完整内容请点击上方链接查看原文档。）",
+            f"…（正文较长，已截断展示前 {MAX_CARD_DOC_EXCERPT_CHARS} 字，完整内容请{end_tip}。）",
         ))
     return "\n".join(lines)
 
 
 def stage_doc_read_reply(conn, lease, principal, outcome, credential_ref, cipher):
-    ok_statuses = {"ok", "clarify", "no_match", "unsupported_type", "not_found"}
+    ok_statuses = {"ok", "clarify", "no_match", "unsupported_type", "file_too_large", "empty_text", "not_found"}
     authorized = (
         outcome.status in ok_statuses
         and cipher.credential_is_current(conn, principal, credential_ref)

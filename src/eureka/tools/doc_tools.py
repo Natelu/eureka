@@ -139,9 +139,9 @@ DOC_SEARCH = ModelTool(
 DOC_READ = ModelTool(
     DOC_READ_FUNCTION,
     DOC_READ_TOOL,
-    "Read a specific DingTalk online document's Markdown body — or extract contextual passages matching an in-doc "
-    "`keyword` — by document title OR a pasted https://alidocs.dingtalk.com/... URL (C10), e.g. "
-    "'读一下《北辰方案》的内容', '帮我看看这个文档 https://alidocs.dingtalk.com/i/nodes/...', "
+    "Read a specific DingTalk document or file (online doc adoc, PDF, Word docx, TXT, Markdown) — or extract "
+    "contextual passages matching an in-doc `keyword` — by document title OR a pasted https://alidocs.dingtalk.com/... "
+    "URL (C10), e.g. '读一下《北辰方案》的内容', '帮我看看这个文档 https://alidocs.dingtalk.com/i/nodes/...', "
     "'在《北辰方案》里找一下关于回滚的内容'. "
     "Call this DIRECTLY (do NOT call search_my_docs first — the server resolves URLs directly, searches titles, "
     "asks for clarification if multiple docs match, and reports unsupported file types honestly).",

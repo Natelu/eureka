@@ -2,9 +2,14 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import io
 import json
 from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
+import zipfile
 from zoneinfo import ZoneInfo
+
+import requests
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_mcp import (
@@ -17,6 +22,7 @@ MCP_TOOL_SEARCH_DOCS = "search_documents"
 MCP_TOOL_RECENT_DOCS = "get_recent_list"
 MCP_TOOL_DOC_INFO = "get_document_info"
 MCP_TOOL_DOC_CONTENT = "get_document_content"
+MCP_TOOL_DOWNLOAD_FILE = "download_file"
 MCP_TOOL_LIST_NODES = "list_nodes"
 MCP_TOOL_LIST_VERSIONS = "list_doc_versions"
 MCP_TOOL_LIST_PERMISSIONS = "list_permission"
@@ -31,11 +37,17 @@ MAX_DOC_KEYWORD = 64
 MAX_DOC_QUERY_URL = 512
 MAX_DOC_TITLE_CHARS = 120
 MAX_DOC_CONTENT_CHARS = 8000
+MAX_SEARCHABLE_TEXT_CHARS = 150_000
+MAX_DOWNLOAD_FILE_BYTES = 8 * 1024 * 1024
+MAX_DOCX_XML_BYTES = 8 * 1024 * 1024
+MAX_PDF_PAGES = 80
 MAX_KEYWORD_MATCHES = 8
 VALID_DOC_SCOPES = frozenset({"full", "outline", "section", "range"})
 VALID_RECENT_MODES = frozenset({"visited", "edited"})
 VALID_PERMISSION_ROLES = frozenset({"OWNER", "MANAGER", "EDITOR", "DOWNLOADER", "READER"})
-READABLE_DOC_EXTENSIONS = frozenset({"adoc"})
+ONLINE_DOC_EXTENSIONS = frozenset({"adoc"})
+DOWNLOADABLE_TEXT_EXTENSIONS = frozenset({"pdf", "docx", "txt", "md", "markdown"})
+READABLE_DOC_EXTENSIONS = ONLINE_DOC_EXTENSIONS | DOWNLOADABLE_TEXT_EXTENSIONS
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 DOC_TYPE_LABELS = {
@@ -182,7 +194,7 @@ class DwsDocHeading:
 
 @dataclass(frozen=True)
 class DwsDocContentResult:
-    status: str  # "ok", "unsupported_type", "not_found", "denied", "unavailable"
+    status: str  # "ok", "unsupported_type", "file_too_large", "empty_text", "not_found", "denied", "unavailable"
     node_id: str = ""
     title: str = ""
     doc_url: str = ""
@@ -359,6 +371,166 @@ def _render_jsonml_markdown(raw_jsonml, *, max_chars: int) -> tuple[str, bool]:
 
     walk(parsed)
     return _clean_markdown("\n\n".join(blocks), max_chars=max_chars)
+
+
+def _download_file_bytes(
+    resource_url: str,
+    headers: dict | None = None,
+    *,
+    max_bytes: int = MAX_DOWNLOAD_FILE_BYTES,
+) -> tuple[str, bytes]:
+    """Stream-download a DingTalk-signed file URL strictly into memory with a hard size cap."""
+    if not isinstance(resource_url, str) or not resource_url.strip():
+        return "unavailable", b""
+    url = resource_url.strip()
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname
+            or any(ch.isspace() or not ch.isprintable() for ch in url)):
+        return "unavailable", b""
+
+    req_headers: dict[str, str] = {}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip():
+                req_headers[k.strip()] = v
+
+    try:
+        resp = requests.get(
+            url,
+            headers=req_headers,
+            allow_redirects=False,
+            timeout=(3, 15),
+            stream=True,
+        )
+    except requests.RequestException:
+        return "unavailable", b""
+
+    try:
+        if resp.status_code in (401, 403):
+            return "denied", b""
+        if resp.status_code != 200:
+            return "unavailable", b""
+        raw_len = resp.headers.get("content-length") if isinstance(resp.headers, dict) else None
+        if isinstance(raw_len, str) and raw_len.strip().isdigit() and int(raw_len.strip()) > max_bytes:
+            return "file_too_large", b""
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return "file_too_large", b""
+        return "ok", bytes(buf)
+    except requests.RequestException:
+        return "unavailable", b""
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+
+
+def _extract_plain_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
+    text: str | None = None
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw_bytes.decode("utf-8", errors="replace")
+    return _clean_markdown(text, max_chars=max_chars)
+
+
+def _extract_docx_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        info = zf.getinfo("word/document.xml")
+        if info.file_size > MAX_DOCX_XML_BYTES:
+            raise OverflowError("docx xml exceeds memory budget")
+        with zf.open(info, "r") as stream:
+            xml_bytes = stream.read(MAX_DOCX_XML_BYTES + 1)
+        if len(xml_bytes) > MAX_DOCX_XML_BYTES:
+            raise OverflowError("docx xml exceeds memory budget")
+
+    root = ET.fromstring(xml_bytes)
+    paragraphs: list[str] = []
+    for elem in root.iter():
+        if elem.tag.endswith("}p") or elem.tag == "p":
+            parts: list[str] = []
+            for child in elem.iter():
+                tag = child.tag.rsplit("}", 1)[-1]
+                if tag == "t" and child.text:
+                    parts.append(child.text)
+                elif tag == "tab":
+                    parts.append("\t")
+                elif tag in ("br", "cr"):
+                    parts.append("\n")
+            line = "".join(parts).strip()
+            if line:
+                paragraphs.append(line)
+    return _clean_markdown("\n\n".join(paragraphs), max_chars=max_chars)
+
+
+def _extract_pdf_text(raw_bytes: bytes, *, max_chars: int, max_pages: int = MAX_PDF_PAGES) -> tuple[str, bool]:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    if reader.is_encrypted:
+        try:
+            if not reader.decrypt(""):
+                raise PermissionError("encrypted pdf")
+        except Exception as exc:
+            raise PermissionError("encrypted pdf") from exc
+
+    total_pages = len(reader.pages)
+    limit_pages = min(total_pages, max_pages)
+    chunks: list[str] = []
+    total_len = 0
+    truncated = total_pages > max_pages
+
+    for idx in range(limit_pages):
+        page_text = (reader.pages[idx].extract_text() or "").strip()
+        if not page_text:
+            continue
+        block = f"[第 {idx + 1} 页]\n{page_text}"
+        chunks.append(block)
+        total_len += len(block) + 2
+        if total_len >= max_chars:
+            if idx + 1 < total_pages:
+                truncated = True
+            break
+
+    cleaned, cut = _clean_markdown("\n\n".join(chunks), max_chars=max_chars)
+    return cleaned, (truncated or cut)
+
+
+def _extract_downloaded_file_text(
+    extension: str,
+    raw_bytes: bytes,
+    *,
+    max_chars: int,
+) -> tuple[str, str, bool]:
+    """Return (status, text, truncated) where status is 'ok', 'empty_text', 'file_too_large', 'unsupported_type', or 'unavailable'."""
+    ext = (extension or "").lower()
+    try:
+        if ext in ("txt", "md", "markdown"):
+            text, truncated = _extract_plain_text(raw_bytes, max_chars=max_chars)
+        elif ext == "docx":
+            text, truncated = _extract_docx_text(raw_bytes, max_chars=max_chars)
+        elif ext == "pdf":
+            text, truncated = _extract_pdf_text(raw_bytes, max_chars=max_chars)
+        else:
+            return "unsupported_type", "", False
+    except OverflowError:
+        return "file_too_large", "", False
+    except PermissionError:
+        return "unsupported_type", "", False
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, ValueError, Exception):
+        return "unavailable", "", False
+
+    if not text.strip():
+        return "empty_text", "", truncated
+    return "ok", text, truncated
 
 
 def _verify_principal(
@@ -594,7 +766,80 @@ def read_doc_content_dws_mcp(
             scope=scope,
         )
 
-    # 2. Fetch body under the still-valid personal grant.
+    # 2a. Downloadable binary/text files (pdf / docx / txt / md): in-memory streaming with hard caps.
+    if info_ext in DOWNLOADABLE_TEXT_EXTENSIONS:
+        if scope != "full" or history_version is not None:
+            return DwsDocContentResult(
+                "unsupported_type",
+                node_id=resolved_id,
+                title=info_title,
+                doc_url=info_url,
+                extension=info_ext,
+                scope=scope,
+            )
+        dl_status, dl_payloads = client.call_tool(
+            SERVER_DOC,
+            MCP_TOOL_DOWNLOAD_FILE,
+            {"nodeId": resolved_id},
+            access_token,
+            request_id=3,
+        )
+        if grant_is_current() is not True:
+            return DwsDocContentResult("denied")
+        if dl_status != "ok":
+            return DwsDocContentResult(
+                "denied" if dl_status == "denied" else "unavailable",
+                node_id=resolved_id,
+                title=info_title,
+                doc_url=info_url,
+                extension=info_ext,
+                scope=scope,
+            )
+        dl_obj = next(
+            (part for part in (dl_payloads or ()) if isinstance(part, dict) and ("resourceUrl" in part or "resourceUrls" in part)),
+            None,
+        )
+        if not isinstance(dl_obj, dict):
+            return DwsDocContentResult(
+                "unavailable", node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
+            )
+        reported_size = dl_obj.get("fileSize")
+        if type(reported_size) is int and reported_size > MAX_DOWNLOAD_FILE_BYTES:
+            return DwsDocContentResult(
+                "file_too_large", node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
+            )
+        raw_url = dl_obj.get("resourceUrl")
+        if isinstance(raw_url, list):
+            raw_url = raw_url[0] if raw_url else ""
+        elif not isinstance(raw_url, str):
+            rurls = dl_obj.get("resourceUrls")
+            raw_url = rurls[0] if isinstance(rurls, list) and rurls else ""
+        file_status, raw_bytes = _download_file_bytes(raw_url, dl_obj.get("headers"), max_bytes=MAX_DOWNLOAD_FILE_BYTES)
+        if grant_is_current() is not True:
+            return DwsDocContentResult("denied")
+        if file_status != "ok":
+            return DwsDocContentResult(
+                file_status, node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
+            )
+        ext_status, extracted_text, truncated = _extract_downloaded_file_text(info_ext, raw_bytes, max_chars=max_chars)
+        if grant_is_current() is not True:
+            return DwsDocContentResult("denied")
+        if ext_status != "ok":
+            return DwsDocContentResult(
+                ext_status, node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
+            )
+        return DwsDocContentResult(
+            "ok",
+            node_id=resolved_id,
+            title=info_title,
+            doc_url=info_url,
+            extension=info_ext,
+            content=extracted_text,
+            truncated=truncated,
+            scope=scope,
+        )
+
+    # 2b. DingTalk online document (adoc): fetch body under the still-valid personal grant.
     # DingTalk requires format="jsonml" whenever scope != "full".
     use_jsonml = scope != "full"
     content_args: dict[str, object] = {

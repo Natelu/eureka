@@ -452,3 +452,80 @@ def test_doc_advanced_recent_url_direct_keyword_and_internal_gateway_channels(
     assert list_my_doc_nodes(conn, oauth, lease_a, dws_mcp=dws, credential_ref=ref_a).status == "denied"
     assert list_my_doc_versions(conn, oauth, lease_a, doc_url, dws_mcp=dws, credential_ref=ref_a).status == "denied"
     assert list_my_doc_permissions(conn, oauth, lease_a, doc_url, dws_mcp=dws, credential_ref=ref_a).status == "denied"
+
+
+def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, database, monkeypatch):
+    import io
+    import requests
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=400, height=400)
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    })
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)}),
+    })
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 40 350 Td (Adaptive Drift FeatureEngineering Score 0.96) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    pdf_buf = io.BytesIO()
+    writer.write(pdf_buf)
+    pdf_bytes = pdf_buf.getvalue()
+
+    cipher = _cipher(b"7")
+    question_cipher = _cipher(b"8")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), doc_search_enabled=True)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+
+    dl_url = "https://download.dingtalk.com/temp/thesis.pdf"
+
+    def fake_get(url, **kwargs):
+        if url == DEFAULT_ADMISSION_URL:
+            return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+        assert url == dl_url
+        return Mock(status_code=200, headers={"content-length": str(len(pdf_bytes))},
+                    iter_content=Mock(return_value=iter([pdf_bytes])), close=Mock())
+
+    def fake_post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function",
+                "function": {"name": DOC_READ.name, "arguments": '{"query":"抗概念漂移终稿","keyword":"FeatureEngineering"}'},
+            }]}}]})
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        mcp_name = json["params"]["name"]
+        if mcp_name == "search_documents":
+            return _mcp_resp(json["id"], {"success": True, "hasMore": False, "documents": [{
+                "nodeId": "n-thesis", "name": "抗概念漂移终稿", "docUrl": "", "extension": "pdf", "nodeType": "file",
+            }]})
+        if mcp_name == "get_document_info":
+            return _mcp_resp(json["id"], {
+                "success": True, "nodeId": "n-thesis", "name": "抗概念漂移终稿",
+                "docUrl": "", "extension": "pdf", "nodeType": "file",
+            })
+        if mcp_name == "download_file":
+            return _mcp_resp(json["id"], {
+                "success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(pdf_bytes),
+            })
+        raise AssertionError(f"unexpected {mcp_name}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    ai_cards = _FakeAICardSender()
+
+    t1 = receive(conn, InboundEvent("T", "I", "pdf-kw-a", "A", "dm-A", "private", "model_query"),
+                 question="在抗概念漂移终稿里找一下FeatureEngineering相关内容", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == t1
+    card = ai_cards.updates[-1][1]
+    assert "已在文档中完成检索" in card and "第 1 页" in card and "FeatureEngineering Score 0.96" in card
+    assert "点击链接" not in card
