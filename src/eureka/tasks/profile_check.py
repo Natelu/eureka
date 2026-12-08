@@ -1,12 +1,16 @@
 """Run the admitted self-profile check and enqueue a private evidence reply."""
 from dataclasses import dataclass, field
+import logging
 import time
 from uuid import UUID, uuid4
 
+from eureka.agent.harness import AgentLoopHarness
+from eureka.agent.loop_tools import LoopToolContext, LoopToolRegistry
 from eureka.agent.planner import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL,
     CALENDAR_UPDATE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
 )
+from eureka.agent.policy import AgentLoopSettings
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
@@ -22,7 +26,7 @@ from eureka.tasks.calendar_read_reply import (
     format_calendar_reply, stage_calendar_notice, stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
-from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
+from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply, stage_lookup_reply
 from eureka.tasks.doc_read_reply import (
     format_doc_read_reply,
     format_doc_search_reply,
@@ -37,7 +41,7 @@ from eureka.tasks.group_messages_reply import (
     stage_message_search_reply,
     stage_unread_chats_reply,
 )
-from eureka.tasks.group_read_reply import format_group_reply, stage_group_reply
+from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_TEMPLATE, format_group_reply, stage_group_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_reply
 from eureka.tools.gateway import (
@@ -152,6 +156,70 @@ class _DocReadOutcome:
     credential_ref: UUID = field(repr=False)
 
 
+@dataclass(frozen=True)
+class _AgentLoopOutcome:
+    answer: str = field(repr=False)
+    summary_label: str
+    credential_ref: UUID = field(repr=False)
+
+
+def _resolve_write_proposal(
+    conn,
+    oauth,
+    lease,
+    credential_ref,
+    proposal,
+    *,
+    calendar_write_enabled: bool,
+    meeting_invite_enabled: bool,
+    form_card_enabled: bool,
+    todo_write_enabled: bool,
+    calendar_pilot,
+    todo_pilot,
+    dws_mcp,
+):
+    """Turn a validated write ToolProposal into a terminal confirmation handoff (never executes writes)."""
+    if proposal.tool_id == CALENDAR_PROPOSE_TOOL:
+        if not calendar_write_enabled or not proposal.calendar_request:
+            return None
+        if proposal.calendar_attendee_names:
+            if not meeting_invite_enabled:
+                return None
+            kind, content = resolve_meeting_proposal(
+                conn, oauth, lease, proposal.calendar_request, proposal.calendar_attendee_names,
+                pilot_actor=calendar_pilot.actor, dws_mcp=dws_mcp,
+                form_card_enabled=form_card_enabled,
+            )
+            if kind == "proposal":
+                return _WriteHandoff("calendar", content, credential_ref, calendar_pilot)
+            if kind == "batch":
+                return _BatchHandoff(content, credential_ref, calendar_pilot)
+            return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice"))
+        return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot)
+    if proposal.tool_id == CALENDAR_BATCH_CREATE_TOOL:
+        if not (calendar_write_enabled and form_card_enabled and proposal.calendar_batch_create):
+            return None
+        spec = build_calendar_batch_create_spec(proposal.calendar_batch_create)
+        return _BatchHandoff(spec, credential_ref, calendar_pilot)
+    if proposal.tool_id in (CALENDAR_UPDATE_TOOL, CALENDAR_CANCEL_TOOL):
+        if not calendar_write_enabled or not proposal.calendar_modify:
+            return None
+        kind, content = resolve_calendar_modification(
+            conn, oauth, lease, proposal.calendar_modify,
+            pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled, dws_mcp=dws_mcp,
+        )
+        if kind == "proposal":
+            return _WriteHandoff("calendar", content, credential_ref, calendar_pilot)
+        if kind == "batch":
+            return _BatchHandoff(content, credential_ref, calendar_pilot)
+        return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice"))
+    if proposal.tool_id == TODO_PROPOSE_TOOL:
+        if not todo_write_enabled or not proposal.todo_subject:
+            return None
+        return _WriteHandoff("todo", proposal.todo_subject, credential_ref, todo_pilot)
+    return None
+
+
 def process_profile_check(conn, tenant, installation, cipher):
     return _process(conn, tenant, installation, cipher, command="self_profile")
 
@@ -160,13 +228,16 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
                         todo_mcp=None, dws_mcp=None, form_card_enabled=False,
                         ai_card_sender=None, ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
+                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY,
+                        agent_loop: AgentLoopSettings | None = None,
+                        loop_harness: AgentLoopHarness | None = None):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     ai_card_sender=ai_card_sender, ai_card_template_id=ai_card_template_id,
-                    ai_card_content_key=ai_card_content_key)
+                    ai_card_content_key=ai_card_content_key,
+                    agent_loop=agent_loop, loop_harness=loop_harness)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -323,6 +394,17 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
+    if isinstance(result, _AgentLoopOutcome):
+        with conn.transaction():
+            authorized = cipher.credential_is_current(conn, principal, result.credential_ref)
+        body = result.answer if authorized else PROFILE_REPLIES["profile_denied_v1"]
+        summary = result.summary_label if authorized else "个人授权已失效"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
     if isinstance(result, _DocReadOutcome):
         ok_statuses = {"ok", "clarify", "no_match", "unsupported_type", "file_too_large", "empty_text", "not_found"}
         with conn.transaction():
@@ -384,7 +466,9 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
              dws_mcp=None, form_card_enabled=False, ai_card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY,
+             agent_loop: AgentLoopSettings | None = None,
+             loop_harness: AgentLoopHarness | None = None):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
@@ -394,7 +478,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                                calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                                form_card_enabled=form_card_enabled, ai_card_sender=ai_card_sender,
                                ai_card_template_id=ai_card_template_id,
-                               ai_card_content_key=ai_card_content_key)
+                               ai_card_content_key=ai_card_content_key,
+                               agent_loop=agent_loop, loop_harness=loop_harness)
         if stream is not None and stream.started:
             with conn.transaction():
                 actor = profile_subject(conn, lease)
@@ -473,6 +558,19 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 """, lease.key)
                 return lease.task_id
+            if isinstance(result, _AgentLoopOutcome):
+                authorized = cipher.credential_is_current(conn, principal, result.credential_ref)
+                message = result.answer if authorized else PROFILE_REPLIES["profile_denied_v1"]
+                stage_lookup_reply(
+                    conn, lease, principal, message,
+                    result.credential_ref if authorized else None,
+                    cipher, template=GROUP_READ_TEMPLATE,
+                )
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, _DocReadOutcome):
                 stage_doc_read_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
                 conn.execute("""
@@ -519,7 +617,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
           calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
           form_card_enabled=False, ai_card_sender=None,
           ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-          ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
+          ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY,
+          agent_loop: AgentLoopSettings | None = None,
+          loop_harness: AgentLoopHarness | None = None):
     tool = SELF_PROFILE_TOOL
     stream: AICardStreamReporter | None = None
     if planner is not None:
@@ -566,6 +666,60 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if not group_search_enabled and is_group_lookup_request(question):
                 return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
+            if agent_loop is not None and loop_harness is not None and agent_loop.allows(principal):
+                def _grant_current() -> bool:
+                    with conn.transaction():
+                        return cipher.credential_is_current(conn, principal, credential_ref)
+
+                ctx = LoopToolContext(
+                    conn=conn,
+                    oauth=oauth,
+                    lease=lease,
+                    credential_ref=credential_ref,
+                    grant_is_current=_grant_current,
+                    resolve_write=lambda prop: _resolve_write_proposal(
+                        conn, oauth, lease, credential_ref, prop,
+                        calendar_write_enabled=calendar_write_enabled,
+                        meeting_invite_enabled=meeting_invite_enabled,
+                        form_card_enabled=form_card_enabled,
+                        todo_write_enabled=todo_write_enabled,
+                        calendar_pilot=calendar_pilot,
+                        todo_pilot=todo_pilot,
+                        dws_mcp=dws_mcp,
+                    ),
+                    dws_mcp=dws_mcp if dws_mcp_enabled else None,
+                    calendar_actor=calendar_actor,
+                    todo_pilot=todo_pilot,
+                    todo_mcp=todo_mcp if todo_mcp_enabled else None,
+                    calendar_enabled=calendar_enabled,
+                    calendar_write_enabled=calendar_write_enabled,
+                    meeting_invite_enabled=meeting_invite_enabled,
+                    form_card_enabled=form_card_enabled,
+                    todo_read_enabled=todo_read_enabled,
+                    todo_write_enabled=todo_write_enabled,
+                    contact_search_enabled=contact_search_enabled,
+                    group_search_enabled=group_search_enabled,
+                    group_messages_enabled=group_messages_enabled,
+                    doc_search_enabled=doc_search_enabled,
+                )
+                loop_res = loop_harness.run(
+                    question,
+                    LoopToolRegistry(ctx),
+                    grant_is_current=_grant_current,
+                    on_step=stream.start_step,
+                )
+                logging.getLogger(__name__).info(
+                    "agent_loop finished kind=%s audit=%s", loop_res.kind, loop_res.audit,
+                )
+                if loop_res.kind == "handoff" and loop_res.terminal is not None:
+                    if stream.started:
+                        stream.finish_with_result("已生成确认草稿", "请在下方的确认卡片中核对并确认操作。")
+                    return loop_res.terminal, None
+                if loop_res.kind == "revoked":
+                    return ReadResult(ProfileCheck("CredentialRevoked")), stream
+                if loop_res.kind == "answer":
+                    return _AgentLoopOutcome(loop_res.answer, loop_res.summary_label, credential_ref), stream
+                return ReadResult(ProfileCheck("Transient")), stream
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,

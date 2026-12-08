@@ -750,5 +750,22 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - C10 单条命中独立成段（IN_PROGRESS）。「第 N 处」和可用页码独占一行，原文为该条的一段引用。命中条目间附可见分隔线，继续使用 3 条简短预览。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 为 `272 passed, 15 skipped`，`tests/test_dws_docs_postgres.py` 为 `3 passed`，覆盖双页 PDF 在卡片和普通文本的分隔。HTTP 合成测试核对 AI 卡终帧和结束更新均保留排版。本次无迁移，alpha 回滚基线为 Revision 31。
   - 获准部署到 `kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 32。镜像基于提交 `85a5dd3`，摘要 `sha256:855e3ba7a3eca15cc9dafa3be7c21ec5de9efdd50afe1eede5b18c52fcec7b9c`。Helm 预演确认只更新既有应用镜像，无迁移 Job。API、Bot、Worker 各 `1/1` 就绪，`/health/live` 和 `/health/ready` 通过。新 Worker 内的合成结果验证了 `visible_matches=3 separators=2` 及换行。真机显示待确认。回滚使用 `helm rollback alpha-eureka-v2 31 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
 
+### 2026-12-08 E-005 + E-009 受控 Agent Loop Phase 1（DeepSeek Harness 风格，零 DB 迁移）
+
+- IN_PROGRESS。基于 `Agent = Model + Harness` 架构实现单次请求内多步受控 Agent Loop，并同步支持写提议终端 Handoff 与独立灰度开关 `agentLoop.enabled` + `agentLoop.actors`（默认关闭、Worker-only，未命中白名单仍走既有单步 `ChatPlanner`）。
+- 实现变更：
+  - [model_adapter.py](../src/eureka/agent/model_adapter.py)：DeepSeek / OpenAI 兼容多轮适配器，原生保存并回传历史 `assistant.reasoning_content` + `tool_calls`（含空串兜底防思考模式 `400`），限制单轮最多 `4` 个并行工具调用，强制 `store=False`；
+  - [trajectory.py](../src/eureka/agent/trajectory.py)：内存 Append-Only 轨迹与保配对上下文压缩（压缩早期大观测值时不破坏 `tool_call_id` 与 `reasoning_content`），`audit()` 仅输出脱敏步数/工具名/停止原因；
+  - [policy.py](../src/eureka/agent/policy.py)：`AgentLoopSettings`（支持 JSON 列表或逗号分隔白名单）、`LoopBudget`（`max_steps=6`、`max_tool_calls=10`、`max_wall_seconds=80s`、每步观测 `6000` 字 / 总观测 `24000` 字）、重复调用签名熔断、`<tool_result trust="untrusted_office_data">` 防注入边界封装，以及 `sanitize_final_answer` 仅保留工具实际返回过的 URL；
+  - [loop_tools.py](../src/eureka/agent/loop_tools.py)：静态能力注册表（`静态配置 ∩ 员工运行时授权`），统一过 Tool Gateway 并使用任务内不透明短句柄（`d1`/`h1`/`m1`）防模型伪造跨资源 ID；在 Loop 内解锁 `read_group_messages`、`fetch_messages`、`read_thread_replies`、`read_doc_by_ref`、`read_doc_outline`、`read_doc_section`、`list_doc_versions`、`list_doc_permissions`、`list_doc_folder`；写工具（`propose_*`）仅校验参数并立即返回终端 Handoff，绝不在 Loop 内执行写入；
+  - [harness.py](../src/eureka/agent/harness.py)：有界多步执行引擎，每步模型调用前与工具调用前后重检 `credential_is_current()`，触发步数/工具数/时间预算时给模型 1 次禁工具收敛总结，并实时驱动 [ai_card_stream.py](../src/eureka/tasks/ai_card_stream.py) 单卡展示多步进度；
+  - [profile_check.py](../src/eureka/tasks/profile_check.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[worker.py](../src/eureka/apps/worker.py) 与 Helm Chart（[values.yaml](../deploy/helm/eureka/values.yaml)、[runtime.yaml](../deploy/helm/eureka/templates/runtime.yaml)）：接入灰度路由、写提议复用既有 `_WriteHandoff`/`_BatchHandoff` 确认流水线、Outbox 加密回退（复用 `contact_read_replies` 零迁移，`/revoke` 自动清理）。
+- 本地验证：
+  - 全量单元测试 `283 passed, 4 skipped`（含 [tests/test_agent_loop.py](../tests/test_agent_loop.py) `11 passed`，覆盖 DeepSeek `reasoning_content` 往返、并行调用上限、URL 伪造拦截、脱敏审计、写提议立即终止、中途撤权中断、重复调用熔断、预算收敛、压缩配对、不透明句柄隔离、白名单解析）；
+  - Helm 模板校验 [tests/test_helm_image_placement.py](../tests/test_helm_image_placement.py)（`test_agent_loop_is_opt_in_and_worker_only` 通过，确认默认关闭且仅注入 Worker）；
+  - PostgreSQL 16 集成测试 [tests/test_agent_loop_postgres.py](../tests/test_agent_loop_postgres.py) `1 passed`（覆盖白名单多步文档问答上单 AI 卡片、非白名单回落单步 Planner、读文档后转待办写提议子任务落库、Outbox 回退及 `/revoke` 阻断投递）。
+- 待验证项与回滚：待合并测试集群既有白名单到 `agentLoop` Secret 并部署至 `alpha-eureka-dev` 验证真机单聊多步文档问答、群聊总结、跨源工作简报与读后转写确认；回滚只需 `--set agentLoop.enabled=false` 或 `helm rollback` 至 Revision 32。
+
+
 
 

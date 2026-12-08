@@ -169,3 +169,31 @@ def test_dws_mcp_is_opt_in_and_worker_only():
     assert 'name: "fixture-dws-mcp"' in worker
     assert "key: EUREKA_DWS_MCP_ACTORS" in worker
     assert "key: EUREKA_DWS_MCP_TODO_URL" in worker
+
+
+def test_agent_loop_is_opt_in_and_worker_only():
+    render = [
+        "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
+        "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
+    ]
+    default_render = subprocess.run(render, text=True, check=True, capture_output=True, timeout=15)
+    assert "EUREKA_AGENT_LOOP" not in default_render.stdout
+    incomplete = subprocess.run(render + ["--set", "agentLoop.enabled=true"],
+                                text=True, capture_output=True, timeout=15)
+    assert incomplete.returncode and "agentLoop.enabled requires model.askEnabled" in incomplete.stderr
+    rendered = subprocess.run(render + [
+        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true,oauth.selfProfile=true",
+        "--set", "model.askEnabled=true,agentLoop.enabled=true",
+        "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth",
+        "--set-string", "model.questionSecretName=fixture-q,model.providerSecretName=fixture-m",
+        "--set-string", "agentLoop.secretName=fixture-loop",
+    ], text=True, check=True, capture_output=True, timeout=15).stdout
+    docs = rendered.split("\n---\n")
+    api = next(doc for doc in docs if "name: fixture-api\n" in doc)
+    bot = next(doc for doc in docs if "name: fixture-bot\n" in doc)
+    worker = next(doc for doc in docs if "name: fixture-worker\n" in doc)
+    assert "EUREKA_AGENT_LOOP" not in api
+    assert "EUREKA_AGENT_LOOP" not in bot
+    assert "EUREKA_AGENT_LOOP_ENABLED" in worker
+    assert 'name: "fixture-loop"' in worker
+    assert "key: EUREKA_AGENT_LOOP_ACTORS" in worker

@@ -32,6 +32,13 @@ model:
   askEnabled: false
   questionSecretName: ""
   providerSecretName: ""
+agentLoop:
+  # Controlled multi-step Agent Loop (DeepSeek Harness-style), worker-only and opt-in by actor allowlist.
+  enabled: false
+  # Existing Secret with key EUREKA_AGENT_LOOP_ACTORS (JSON list or comma-separated staff IDs).
+  secretName: ""
+  # Optional inline allowlist (never commit real staff IDs to Git; prefer secretName in cluster deployments).
+  actors: ""
 calendarPilot:
   # Enable only after verifying delegated calendar access and approving a test employee and calendar.
   enabled: false

@@ -6,7 +6,10 @@ from functools import partial
 
 import psycopg
 
+from eureka.agent.harness import AgentLoopHarness
+from eureka.agent.model_adapter import ChatCompletionsAdapter
 from eureka.agent.planner import ChatPlanner
+from eureka.agent.policy import AgentLoopSettings
 from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
@@ -52,6 +55,11 @@ def main():
     document_pilot = DocumentPilot.from_env()
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
+    agent_loop = AgentLoopSettings.from_env() if planner else None
+    loop_harness = (
+        AgentLoopHarness(ChatCompletionsAdapter.from_env(), budget=agent_loop.budget)
+        if agent_loop else None
+    )
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
     calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
     todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
@@ -118,6 +126,8 @@ def main():
                         ai_card_sender=sender if ai_card_enabled else None,
                         ai_card_template_id=ai_card_template_id,
                         ai_card_content_key=ai_card_content_key,
+                        agent_loop=agent_loop,
+                        loop_harness=loop_harness,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(
@@ -138,6 +148,7 @@ def main():
                                        group_search_actors=group_search_actors,
                                        group_messages_actors=group_messages_actors,
                                        doc_search_actors=doc_search_actors,
+                                       agent_loop_actors=agent_loop.actors if agent_loop else (),
                                        document_pilot=document_pilot, oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,

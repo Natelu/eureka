@@ -1,6 +1,12 @@
 {{- if and .Values.model.askEnabled (not (and .Values.oauth.enabled .Values.oauth.selfProfile)) }}
 {{- fail "model.askEnabled requires oauth.enabled and oauth.selfProfile" }}
 {{- end }}
+{{- if and .Values.agentLoop .Values.agentLoop.enabled (not (and .Values.model.askEnabled .Values.runtime.worker)) }}
+{{- fail "agentLoop.enabled requires model.askEnabled and runtime.worker" }}
+{{- end }}
+{{- if and .Values.agentLoop .Values.agentLoop.enabled (not (or .Values.agentLoop.secretName .Values.agentLoop.actors)) }}
+{{- fail "agentLoop.enabled requires agentLoop.secretName or agentLoop.actors" }}
+{{- end }}
 {{- range $kind := list "calendar" "todo" "document" }}
 {{- $pilot := index $.Values (printf "%sPilot" $kind) }}
 {{- if and $pilot.enabled (not (and $.Values.oauth.enabled $.Values.runtime.bot $.Values.runtime.worker)) }}
@@ -137,6 +143,20 @@ spec:
                 secretKeyRef:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
+            {{- end }}
+            {{- if and $.Values.agentLoop $.Values.agentLoop.enabled }}
+            - name: EUREKA_AGENT_LOOP_ENABLED
+              value: "1"
+            {{- if $.Values.agentLoop.secretName }}
+            - name: EUREKA_AGENT_LOOP_ACTORS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.agentLoop.secretName | quote }}
+                  key: EUREKA_AGENT_LOOP_ACTORS
+            {{- else }}
+            - name: EUREKA_AGENT_LOOP_ACTORS
+              value: {{ $.Values.agentLoop.actors | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}
