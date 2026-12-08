@@ -23,7 +23,8 @@ class DwsGroupMcpSource:
     _visible_refs: set[str] = field(default_factory=set, init=False, repr=False)
 
     def search(self, actor: Principal, query: QuerySpec, cursor: str | None) -> Page:
-        if actor != self.principal or not self.settings.allows_group_search(actor) or not self.grant_is_current():
+        allowed = self.settings.allows_group_search(actor) or self.settings.allows_group_messages(actor)
+        if actor != self.principal or not allowed or not self.grant_is_current():
             return Page(status="denied")
         if query.kind != "group" or query.dates is not None:
             return Page(status="unavailable")

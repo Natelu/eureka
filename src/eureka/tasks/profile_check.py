@@ -23,6 +23,7 @@ from eureka.tasks.calendar_read_reply import (
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
+from eureka.tasks.group_messages_reply import format_group_messages_reply, stage_group_messages_reply
 from eureka.tasks.group_read_reply import format_group_reply, stage_group_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_reply
@@ -30,13 +31,16 @@ from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
     CALENDAR_TODAY_TOOL,
     CONTACT_SEARCH_TOOL,
+    GROUP_MESSAGES_TOOL,
     GROUP_SEARCH_TOOL,
     SELF_PROFILE_TOOL,
     TODO_LIST_TOOL,
+    GroupMessagesOutcome,
     ReadResult,
     build_calendar_batch_create_spec,
     invoke,
     read_calendar_range,
+    read_group_messages,
     read_todo_list,
     read_today_calendar,
     resolve_active_delegated_token,
@@ -90,6 +94,12 @@ class _GroupReadOutcome:
     result: Resolution = field(repr=False)
     credential_ref: UUID = field(repr=False)
     enabled: bool = True
+
+
+@dataclass(frozen=True)
+class _GroupMessagesOutcome:
+    outcome: GroupMessagesOutcome = field(repr=False)
+    credential_ref: UUID = field(repr=False)
 
 
 def process_profile_check(conn, tenant, installation, cipher):
@@ -210,6 +220,19 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
+    if isinstance(result, _GroupMessagesOutcome):
+        ok_statuses = {"ok", "no_match", "partial", "clarify_group", "group_partial", "group_not_found"}
+        with conn.transaction():
+            authorized = (result.outcome.status in ok_statuses
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_group_messages_reply(result.outcome, authorized=authorized)
+        summary = "已读取群历史消息" if authorized else "群历史消息读取未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
     if isinstance(result, tuple):
         calendar, credential_ref, date_range = result
         with conn.transaction():
@@ -312,6 +335,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 """, lease.key)
                 return lease.task_id
+            if isinstance(result, _GroupMessagesOutcome):
+                stage_group_messages_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, tuple):
                 calendar, credential_ref, date_range = result
                 stage_calendar_reply(conn, lease, principal, calendar, credential_ref, cipher,
@@ -393,6 +423,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
             contact_search_enabled = dws_mcp_enabled
             group_search_enabled = dws_mcp_enabled and dws_mcp.allows_group_search(principal)
+            group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
             if not group_search_enabled and is_group_lookup_request(question):
                 return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
@@ -403,6 +434,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 todo_write_enabled=todo_write_enabled,
                 contact_search_enabled=contact_search_enabled,
                 group_search_enabled=group_search_enabled,
+                group_messages_enabled=group_messages_enabled,
                 meeting_invite_enabled=meeting_invite_enabled,
                 form_card_enabled=form_card_enabled,
             )
@@ -494,6 +526,20 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 groups = search_visible_groups(conn, oauth, lease, proposal.group_query,
                                                dws_mcp=dws_mcp, credential_ref=credential_ref)
                 return _GroupReadOutcome(groups, credential_ref), stream
+            if proposal.tool_id == GROUP_MESSAGES_TOOL:
+                if (not group_messages_enabled or not proposal.group_query
+                        or proposal.start_date is None or proposal.end_date is None):
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                span = (proposal.start_date.isoformat()
+                        if proposal.start_date == proposal.end_date
+                        else f"{proposal.start_date.isoformat()} 至 {proposal.end_date.isoformat()}")
+                stream.start_step(f"读取群历史消息：{proposal.group_query}（{span}）")
+                outcome = read_group_messages(
+                    conn, oauth, lease, proposal.group_query,
+                    proposal.start_date, proposal.end_date,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                return _GroupMessagesOutcome(outcome, credential_ref), stream
             tool = proposal.tool_id
             stream.start_step("核验个人授权状态")
         except PlanningFailed:

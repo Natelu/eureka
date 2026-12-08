@@ -652,4 +652,22 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - Windows 全量回归 376 项通过、17 项跳过。3 项健康探针使用 Windows 不支持的 `pass_fds`，另 1 项备份恢复夹具按无扩展名查找 `pg_dump` 失败。四项均在 C06 前的 Git 快照复现。
 - 试点在迁移到 `0035_group_read_reply` 后通过 `dwsMcp.groupSearchEnabled` 启用。关闭开关可停止该入口和待发群结果投递。真机单聊和真实 A/B 非成员、机器人未入群用例待验，C06 保持 `UNVERIFIED`。提交可用 `git log -1 -- src/eureka/tools/gateway_groups.py` 定位。
 
+### 2026-12-08 E-008/C07 历史群消息读取（DWS IM Messages MCP + 单卡 AI 原位回复）
+
+- IN_PROGRESS（`alpha-eureka-dev` 只读接口探测、本地代码、脱敏探针、全量单测、临时 PostgreSQL 端到端集成测试及 Helm 校验均通过；零新增数据库迁移；远端镜像构建部署、真机单聊、双员工 A/B 非成员及机器人入群前历史待验）。
+- `alpha-eureka-dev` 只读实测证据（[C07 脱敏证据](evidence/E-008/c07-group-messages.md)）：实测发现 DWS IM 消息服务为独立 MCP 端点（`SERVER_IM_MESSAGES`，区别于 C06 `SERVER_IM`），暴露 `list_conversation_message_v2` 等只读工具；复用 E-004 委托凭证在获准内部测试群验证 `forward=false, mark_as_read=false` 两页倒序拉取（`overlap=0`、`nextCursor` 毫秒时间戳衔接）、`forward=true` 与非法会话返回 `OPEN_CID_INVALID`。
+- 实现变更：
+  - [dws_mcp.py](../src/eureka/integrations/dingtalk/dws_mcp.py) 静态登记 `SERVER_IM_MESSAGES` 与独立门控 `group_messages_enabled`（`EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED`，默认关闭）；同步更新 [values.yaml](../deploy/helm/eureka/values.yaml) 与 [_runtime.tpl](../deploy/helm/eureka/templates/_runtime.tpl) 仅向 Worker 注入；
+  - [dws_groups.py](../src/eureka/integrations/dingtalk/dws_groups.py) 允许仅启用 C07 时通过内部群检索消歧；
+  - 新增 [dws_messages.py](../src/eureka/integrations/dingtalk/dws_messages.py) 实现 `DwsGroupMessagesMcpSource`（遵循 `RetrievalSource` 协议，单页 20 条、最多 3 页、最多 14 天，`mark_as_read=false`，跨会话行整页失败关闭为 `unavailable`，游标停滞或空页 `hasMore=true` 诚实返回 `partial`，中途撤权立即 `denied`，JSON/富文本消息脱敏截断）；
+  - 新增 [gateway_messages.py](../src/eureka/tools/gateway_messages.py)（`workplace.groups.read_messages`：先走 C06 `resolve_entities` 找群，重名/不完整直接返回候选列表且零次调用消息端点，唯一命中后执行 `retrieve()` 并按时间升序排列）与 [group_messages_reply.py](../src/eureka/tasks/group_messages_reply.py)（复用 `0035_group_read_reply` 的 `group_read_v1` 与 `contact_read_replies`，零新迁移）；
+  - 接入 [gateway.py](../src/eureka/tools/gateway.py)、[group_tools.py](../src/eureka/tools/group_tools.py)（`read_group_messages`）、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)（复用单卡官方 AI 流式卡片原地覆写「✓ 已读取群历史消息 · Xs」+ 结果，零重复 Outbox，失败自动降级 `group_read_v1`）、[delivery.py](../src/eureka/tasks/delivery.py)（`group_messages_actors` 投递门控）、[worker.py](../src/eureka/apps/worker.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)（动态 `/help` 补充「查群消息」）；
+  - 新增可重复脱敏只读探测脚本 [scripts/probe-group-messages.py](../scripts/probe-group-messages.py)。
+- 本地验证：
+  - 单元测试：`.venv\Scripts\python.exe -m pytest --ignore-glob="*_postgres.py" --ignore=tests/test_health.py -q` → `247 passed, 15 skipped`（含新增 [tests/test_dws_messages.py](../tests/test_dws_messages.py) 5 项及 [tests/test_dws_mcp.py](../tests/test_dws_mcp.py)、[tests/test_robot_replies.py](../tests/test_robot_replies.py)）；
+  - 临时 PostgreSQL 16 集成测试：[tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) + [tests/test_dws_contacts_postgres.py](../tests/test_dws_contacts_postgres.py) → `4 passed`（覆盖 AI 单卡原位覆写与零重复 Outbox、Outbox 降级与门控阻断、重名群消歧零消息请求、A/B 非成员隔离与 `/revoke` 撤权阻断）；
+  - Helm 校验：`helm lint deploy/helm/eureka` `0 failed`；`helm template` 确认 `EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED=1` 仅注入 Worker Deployment。
+- 部署与回滚：无新增数据库迁移，可在测试集群（已处于 `0035_group_read_reply`）构建并滚动升级镜像后按需通过 `--set dwsMcp.groupMessagesEnabled=true` 开启；回滚只需关闭开关或回退 Helm revision。C07 在完成真机单聊及真实 A/B 非成员、机器人入群前历史验收前保持 `UNVERIFIED`。
+
+
 

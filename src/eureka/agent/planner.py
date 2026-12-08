@@ -27,7 +27,12 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
-from eureka.tools.group_tools import GROUP_SEARCH, direct_lookup_kind
+from eureka.tools.group_tools import (
+    GROUP_MESSAGES,
+    GROUP_MESSAGES_FUNCTION as GROUP_MESSAGES_FUNCTION,
+    GROUP_SEARCH,
+    direct_lookup_kind,
+)
 from eureka.tools.profile_tools import (
     CONTACT_SEARCH,
     CONTACT_SEARCH_FUNCTION as CONTACT_SEARCH_FUNCTION,
@@ -49,8 +54,8 @@ WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE,
-        CALENDAR_UPDATE, CALENDAR_CANCEL, TODO_LIST, TODO_PROPOSE,
+        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, CALENDAR_RANGE, CALENDAR_PROPOSE,
+        CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL, TODO_LIST, TODO_PROPOSE,
     )
 }
 
@@ -83,7 +88,7 @@ class ChatPlanner:
 
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
-                  meeting_invite_enabled=False, group_search_enabled=False,
+                  meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
         lookup_kind = direct_lookup_kind(question)
         if (lookup_kind == "group" and not group_search_enabled
@@ -102,6 +107,8 @@ class ChatPlanner:
             tools.append(CONTACT_SEARCH)
         if group_search_enabled:
             tools.append(GROUP_SEARCH)
+        if group_messages_enabled:
+            tools.append(GROUP_MESSAGES)
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
@@ -154,11 +161,22 @@ class ChatPlanner:
             if contact_search_enabled and lookup_kind != "group"
             else "For requests about another person, do not call any tool. "
         )
-        group_rule = (
-            "Use search_visible_groups if the user asks to find a group by name. "
-            "For requests to read, search, or summarize chat messages, do not call any tool. "
-            if group_search_enabled and lookup_kind != "person" else ""
-        )
+        if group_messages_enabled and lookup_kind is None:
+            group_rule = (
+                "Use search_visible_groups if the user asks to find a group by name. "
+                "Use read_group_messages if the user asks to read or view historical messages in a specific group "
+                "(pass group_name plus start_date/end_date in Beijing time; default to today if no date is specified). "
+                if group_search_enabled
+                else "Use read_group_messages if the user asks to read or view historical messages in a specific group "
+                     "(pass group_name plus start_date/end_date in Beijing time; default to today if no date is specified). "
+            )
+        elif group_search_enabled and lookup_kind != "person":
+            group_rule = (
+                "Use search_visible_groups if the user asks to find a group by name. "
+                "For requests to read, search, or summarize chat messages, do not call any tool. "
+            )
+        else:
+            group_rule = ""
         system_prompt = (
             "Select an available tool for the requester's own DingTalk data. "
             f"{time_note}. "

@@ -15,9 +15,13 @@ from eureka.integrations.dingtalk.dws_mcp import (
     DwsMcpClient,
     DwsMcpSettings,
     DwsTodoMcpSource,
+    IM_MCP_URL,
+    IM_MESSAGES_MCP_URL,
     MAX_RESPONSE_BYTES,
     SERVER_CALENDAR,
     SERVER_CONTACT,
+    SERVER_IM,
+    SERVER_IM_MESSAGES,
     SERVER_TODO,
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
@@ -93,8 +97,17 @@ def test_dws_mcp_settings_validation_and_extensibility(monkeypatch):
     assert s.server_url(SERVER_CONTACT) == DEFAULT_CONTACT_MCP_URL
     assert s.server_url(SERVER_TODO) == DEFAULT_TODO_MCP_URL
     assert s.server_url(SERVER_CALENDAR) == DEFAULT_CALENDAR_MCP_URL
+    assert s.server_url(SERVER_IM) is None
+    assert s.server_url(SERVER_IM_MESSAGES) is None
+    assert s.allows_group_messages(ACTOR_A) is False
     assert s.server_url("chat") == "https://mcp-gw.dingtalk.com/server/chat123"
     assert s.server_url("unknown") is None
+
+    s_msg = _settings(actors=frozenset({"A"}), group_messages_enabled=True)
+    assert s_msg.allows_group_messages(ACTOR_A) is True
+    assert s_msg.allows_group_messages(ACTOR_B) is False
+    assert s_msg.server_url(SERVER_IM) == IM_MCP_URL
+    assert s_msg.server_url(SERVER_IM_MESSAGES) == IM_MESSAGES_MCP_URL
 
     for bad in (
         {"actors": frozenset()},
@@ -120,9 +133,11 @@ def test_dws_mcp_settings_validation_and_extensibility(monkeypatch):
     monkeypatch.setenv("DINGTALK_INSTALLATION_ID", "I")
     monkeypatch.setenv("DINGTALK_ROBOT_CODE", "bot")
     monkeypatch.setenv("EUREKA_DWS_MCP_ACTORS", '["A","B"]')
+    monkeypatch.setenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED", "1")
     monkeypatch.delenv("EUREKA_DWS_MCP_ACTOR", raising=False)
     loaded = DwsMcpSettings.from_env()
     assert loaded is not None and loaded.actors == frozenset({"A", "B"})
+    assert loaded.group_messages_enabled is True
 
 
 def test_dws_mcp_admission_and_bounded_body(monkeypatch):
