@@ -28,8 +28,14 @@ from eureka.integrations.dingtalk.dws_mcp import (
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
+from eureka.tasks.leases import claim
 from eureka.tasks.profile_check import process_model_query
-from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL, MESSAGE_SEARCH_TOOL
+from eureka.tools.gateway_messages import (
+    GROUP_MESSAGES_TOOL,
+    MESSAGE_SEARCH_TOOL,
+    fetch_messages_by_ids,
+    read_thread_replies,
+)
 from eureka.tools.group_tools import GROUP_MESSAGES, MESSAGE_SEARCH, MY_MENTIONS, UNREAD_CHATS
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
@@ -632,3 +638,92 @@ def test_c16_unread_chats_ai_card_isolation_exclude_muted_and_revocation(conn, d
     while deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=dws.actors):
         pass
     sender.send_group_read_result.assert_not_called()
+
+
+def test_internal_mget_and_thread_replies_gateway_isolation_and_revocation(conn, database, monkeypatch):
+    cipher = _cipher(b"t")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A", "B"}), group_messages_enabled=True)
+    ref_a = _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    ref_b = _grant_employee(conn, ACTOR_B, cipher, access="token-B")
+
+    def fake_post(url, *, headers, json, **kwargs):
+        actor = headers["x-user-access-token"].removeprefix("token-")
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": actor}}]})
+        if url == IM_MCP_URL and json["params"]["name"] == "list_messages_by_ids":
+            if actor == "B":
+                # Actor B cannot access Actor A's private group messages
+                return _mcp_resp(json["id"], {"success": True, "result": {"messages": []}})
+            return _mcp_resp(json["id"], {"success": True, "result": {"messages": [{
+                "openMessageId": "m-root-1", "openConversationId": "cid-alpha",
+                "openConvThreadId": "tid-alpha", "createTime": "2026-12-08 14:00:00",
+                "sender": "张三", "content": "发布时间定在今晚 8 点，大家在话题里确认",
+            }]}})
+        assert url == IM_MESSAGES_MCP_URL and json["params"]["name"] == "list_topic_replies"
+        assert actor == "A"
+        args = json["params"]["arguments"]
+        assert args["openconversationId"] == "cid-alpha" and args["topicId"] == "tid-alpha"
+        return _mcp_resp(json["id"], {"success": True, "result": {
+            "hasMore": False,
+            "replies": [
+                {"openMessageId": "r-2", "openConversationId": "cid-alpha",
+                 "createTime": "2026-12-08 14:12:00", "sender": "王五", "content": "最终拍板：20:00 准时开始"},
+                {"openMessageId": "r-1", "openConversationId": "cid-alpha",
+                 "createTime": "2026-12-08 14:05:00", "sender": "李四", "content": "我这边准备好了"},
+            ],
+        }})
+
+    admission = {"success": True, "result": {"cliAuthEnabled": True}}
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: _json_resp(admission))
+    monkeypatch.setattr("requests.post", fake_post)
+
+    # Claim real leases for A and B
+    q_cipher = _cipher(b"q")
+    receive(conn, InboundEvent("T", "I", "mget-a", "A", "dm-A", "private", "model_query"),
+            question="展开话题回复", cipher=q_cipher)
+    with conn.transaction():
+        lease_a = claim(conn, "T", "I", command="model_query", seconds=60)
+    receive(conn, InboundEvent("T", "I", "mget-b", "B", "dm-B", "private", "model_query"),
+            question="展开话题回复", cipher=q_cipher)
+    with conn.transaction():
+        lease_b = claim(conn, "T", "I", command="model_query", seconds=60)
+    assert lease_a is not None and lease_b is not None
+
+    # 1. Actor A: mget full message + resolve root_message_id -> chronological thread replies
+    mget_a = fetch_messages_by_ids(
+        conn, oauth, lease_a, ["m-root-1"],
+        expected_conversation_id="cid-alpha", dws_mcp=dws, credential_ref=ref_a,
+    )
+    assert mget_a.status == "ok" and len(mget_a.messages) == 1
+    assert mget_a.messages[0].thread_id == "tid-alpha"
+
+    replies_a = read_thread_replies(
+        conn, oauth, lease_a, root_message_id="m-root-1", dws_mcp=dws, credential_ref=ref_a,
+    )
+    assert replies_a.status == "ok"
+    assert [r.open_message_id for r in replies_a.replies] == ["r-1", "r-2"]
+    assert "最终拍板" in replies_a.replies[1].content
+
+    # 2. Actor B: cannot read A's messages (no_match / not_thread) and mismatched credential_ref is denied
+    mget_b = fetch_messages_by_ids(
+        conn, oauth, lease_b, ["m-root-1"], dws_mcp=dws, credential_ref=ref_b,
+    )
+    assert mget_b.status == "no_match" and mget_b.messages == ()
+    assert read_thread_replies(
+        conn, oauth, lease_b, root_message_id="m-root-1", dws_mcp=dws, credential_ref=ref_b,
+    ).status == "not_thread"
+    assert fetch_messages_by_ids(
+        conn, oauth, lease_b, ["m-root-1"], dws_mcp=dws, credential_ref=ref_a,
+    ).status == "denied"
+
+    # 3. After /revoke of Actor A, both internal channels immediately return denied
+    receive(conn, InboundEvent("T", "I", "revoke-a-mget", "A", "dm-A", "private", "revoke"))
+    assert process_revocation(conn, "T", "I") is not None
+    assert fetch_messages_by_ids(
+        conn, oauth, lease_a, ["m-root-1"], dws_mcp=dws, credential_ref=ref_a,
+    ).status == "denied"
+    assert read_thread_replies(
+        conn, oauth, lease_a, conversation_id="cid-alpha", thread_id="tid-alpha",
+        dws_mcp=dws, credential_ref=ref_a,
+    ).status == "denied"

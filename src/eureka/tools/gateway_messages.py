@@ -11,13 +11,19 @@ from eureka.integrations.dingtalk.dws_messages import (
     DEFAULT_SEARCH_DAYS,
     DwsGroupMessagesMcpSource,
     MAX_MESSAGE_HISTORY_DAYS,
+    MAX_MGET_MESSAGE_IDS,
     MAX_SEARCH_DAYS,
     MAX_SEARCH_KEYWORD,
     MAX_SENDER_CHARS,
     MAX_UNREAD_CHAT_COUNT,
     MESSAGE_PAGE_BUDGET,
+    THREAD_REPLIES_PAGE_BUDGET,
+    MessageDetail,
     MessageSearchHit,
+    ThreadReply,
     UnreadConversation,
+    fetch_messages_by_ids_mcp,
+    list_thread_replies_mcp,
     list_unread_chats_mcp,
     query_message_hits_mcp,
 )
@@ -32,6 +38,8 @@ GROUP_MESSAGES_TOOL = "workplace.groups.read_messages"
 MESSAGE_SEARCH_TOOL = "workplace.messages.search"
 MY_MENTIONS_TOOL = "workplace.messages.list_my_mentions"
 UNREAD_CHATS_TOOL = "workplace.messages.list_unread_chats"
+MESSAGE_MGET_TOOL = "workplace.messages.mget"
+THREAD_REPLIES_TOOL = "workplace.messages.thread_replies"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 GroupMessagesStatus = Literal[
@@ -71,6 +79,22 @@ class UnreadChatsOutcome:
     status: Literal["ok", "no_match", "denied", "unavailable"]
     conversations: tuple[UnreadConversation, ...] = field(default=(), repr=False)
     exclude_muted: bool = False
+
+
+@dataclass(frozen=True)
+class MessageMgetOutcome:
+    status: Literal["ok", "no_match", "denied", "unavailable"]
+    messages: tuple[MessageDetail, ...] = field(default=(), repr=False)
+    missing_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ThreadRepliesOutcome:
+    status: Literal["ok", "no_match", "partial", "not_thread", "denied", "unavailable"]
+    open_conversation_id: str = ""
+    thread_id: str = ""
+    replies: tuple[ThreadReply, ...] = field(default=(), repr=False)
+    resolved_from_message_id: str = ""
 
 
 def read_group_messages(
@@ -331,3 +355,133 @@ def list_unread_chats(
     if res.status == "unavailable":
         return UnreadChatsOutcome("unavailable", exclude_muted=exclude_muted)
     return UnreadChatsOutcome(res.status, conversations=res.conversations, exclude_muted=exclude_muted)
+
+
+def fetch_messages_by_ids(
+    conn,
+    oauth,
+    lease,
+    message_ids: list[str] | tuple[str, ...],
+    *,
+    expected_conversation_id: str | None = None,
+    dws_mcp,
+    credential_ref,
+) -> MessageMgetOutcome:
+    """Internal Tool Gateway (+messages-mget): batch fetch full details for 1-50 verified openMessageIds."""
+    if not isinstance(message_ids, (list, tuple)) or not 1 <= len(message_ids) <= MAX_MGET_MESSAGE_IDS:
+        raise ValueError("expected 1 to 50 message IDs")
+    cleaned_ids: list[str] = []
+    for raw in message_ids:
+        if (not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 256
+                or any(ch.isspace() or not ch.isprintable() for ch in raw.strip())):
+            raise ValueError("invalid openMessageId")
+        cleaned_ids.append(raw.strip())
+    if expected_conversation_id is not None and (
+        not isinstance(expected_conversation_id, str) or not expected_conversation_id.strip()
+        or len(expected_conversation_id.strip()) > 256
+        or any(ch.isspace() or not ch.isprintable() for ch in expected_conversation_id.strip())
+    ):
+        raise ValueError("invalid expected_conversation_id")
+
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+    if oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
+        return MessageMgetOutcome("denied")
+    try:
+        ref, token = resolve_active_delegated_token(conn, oauth, principal)
+    except PermissionError:
+        return MessageMgetOutcome("denied")
+    except AuthorizationUnavailable:
+        return MessageMgetOutcome("unavailable")
+    if ref != credential_ref:
+        return MessageMgetOutcome("denied")
+
+    def current():
+        with conn.transaction():
+            return oauth.cipher.credential_is_current(conn, principal, ref)
+
+    res = fetch_messages_by_ids_mcp(
+        principal=principal,
+        settings=dws_mcp,
+        access_token=token,
+        message_ids=cleaned_ids,
+        grant_is_current=current,
+        expected_conversation_id=expected_conversation_id.strip() if expected_conversation_id else None,
+    )
+    if not current() or res.status == "denied":
+        return MessageMgetOutcome("denied")
+    if res.status == "unavailable":
+        return MessageMgetOutcome("unavailable")
+    return MessageMgetOutcome(res.status, messages=res.messages, missing_ids=res.missing_ids)
+
+
+def read_thread_replies(
+    conn,
+    oauth,
+    lease,
+    *,
+    conversation_id: str | None = None,
+    thread_id: str | None = None,
+    root_message_id: str | None = None,
+    page_budget: int = THREAD_REPLIES_PAGE_BUDGET,
+    dws_mcp,
+    credential_ref,
+) -> ThreadRepliesOutcome:
+    """Internal Tool Gateway (+thread-replies): read bounded replies under one topic/thread."""
+    if type(page_budget) is not int or not 1 <= page_budget <= 20:
+        raise ValueError("invalid thread replies page_budget")
+    if root_message_id is not None:
+        if thread_id is not None:
+            raise ValueError("root_message_id and thread_id are mutually exclusive")
+    elif not conversation_id or not thread_id:
+        raise ValueError("provide either (conversation_id, thread_id) or root_message_id")
+    for label, val in (("conversation_id", conversation_id), ("thread_id", thread_id), ("root_message_id", root_message_id)):
+        if val is not None and (
+            not isinstance(val, str) or not val.strip() or len(val.strip()) > 256
+            or any(ch.isspace() or not ch.isprintable() for ch in val.strip())
+        ):
+            raise ValueError(f"invalid {label}")
+
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+    if oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
+        return ThreadRepliesOutcome("denied")
+    try:
+        ref, token = resolve_active_delegated_token(conn, oauth, principal)
+    except PermissionError:
+        return ThreadRepliesOutcome("denied")
+    except AuthorizationUnavailable:
+        return ThreadRepliesOutcome("unavailable")
+    if ref != credential_ref:
+        return ThreadRepliesOutcome("denied")
+
+    def current():
+        with conn.transaction():
+            return oauth.cipher.credential_is_current(conn, principal, ref)
+
+    res = list_thread_replies_mcp(
+        principal=principal,
+        settings=dws_mcp,
+        access_token=token,
+        grant_is_current=current,
+        conversation_id=conversation_id.strip() if conversation_id else None,
+        thread_id=thread_id.strip() if thread_id else None,
+        root_message_id=root_message_id.strip() if root_message_id else None,
+        page_budget=page_budget,
+    )
+    if not current() or res.status == "denied":
+        return ThreadRepliesOutcome("denied")
+    if res.status == "unavailable":
+        return ThreadRepliesOutcome(
+            "unavailable",
+            open_conversation_id=res.open_conversation_id,
+            thread_id=res.thread_id,
+            resolved_from_message_id=res.resolved_from_message_id,
+        )
+    return ThreadRepliesOutcome(
+        res.status,
+        open_conversation_id=res.open_conversation_id,
+        thread_id=res.thread_id,
+        replies=res.replies,
+        resolved_from_message_id=res.resolved_from_message_id,
+    )

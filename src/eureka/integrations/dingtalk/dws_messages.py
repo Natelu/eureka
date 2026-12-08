@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_mcp import (
-    DwsMcpClient, DwsMcpSettings, SERVER_IM_MESSAGES,
+    DwsMcpClient, DwsMcpSettings, SERVER_IM, SERVER_IM_MESSAGES,
 )
 from eureka.workplace.retrieval import Evidence, Page, SearchRequest, SearchScope
 
@@ -15,8 +15,12 @@ MCP_TOOL_LIST_MESSAGES = "list_conversation_message_v2"
 MCP_TOOL_SEARCH_MESSAGES = "search_messages_by_keyword"
 MCP_TOOL_SEARCH_MENTIONS = "search_at_me_message"
 MCP_TOOL_UNREAD_CHATS = "unread_message_conversation_list"
+MCP_TOOL_MGET_MESSAGES = "list_messages_by_ids"
+MCP_TOOL_TOPIC_REPLIES = "list_topic_replies"
 MESSAGE_PAGE_SIZE = 20
 MESSAGE_PAGE_BUDGET = 3
+THREAD_REPLIES_PAGE_BUDGET = 5
+MAX_MGET_MESSAGE_IDS = 50
 MAX_UNREAD_CHAT_COUNT = 50
 MAX_MESSAGE_HISTORY_DAYS = 14
 MAX_SEARCH_DAYS = 30
@@ -26,6 +30,7 @@ MAX_SEARCH_KEYWORD = 64
 MAX_SENDER_CHARS = 40
 MAX_CONV_TITLE_CHARS = 60
 MAX_SNIPPET_CHARS = 200
+MAX_DETAIL_CONTENT_CHARS = 2000
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
@@ -36,12 +41,12 @@ def _clean_text(value: str, *, max_len: int) -> str:
     return collapsed[: max_len - 1].rstrip() + "…"
 
 
-def _extract_snippet(raw_content: object) -> str:
+def _extract_snippet(raw_content: object, *, max_len: int = MAX_SNIPPET_CHARS) -> str:
     if isinstance(raw_content, dict):
         for key in ("text", "content", "title", "summary"):
             val = raw_content.get(key)
             if isinstance(val, str) and val.strip():
-                return _clean_text(val, max_len=MAX_SNIPPET_CHARS)
+                return _clean_text(val, max_len=max_len)
         return "[非文本消息]"
     if not isinstance(raw_content, str):
         return "[非文本消息]"
@@ -54,8 +59,50 @@ def _extract_snippet(raw_content: object) -> str:
         except ValueError:
             parsed = None
         if isinstance(parsed, dict):
-            return _extract_snippet(parsed)
-    return _clean_text(stripped, max_len=MAX_SNIPPET_CHARS)
+            return _extract_snippet(parsed, max_len=max_len)
+    return _clean_text(stripped, max_len=max_len)
+
+
+def _valid_identifier(raw: object) -> str | None:
+    if (not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 256
+            or any(ch.isspace() or not ch.isprintable() for ch in raw.strip())):
+        return None
+    return raw.strip()
+
+
+def _extract_message_id(row: dict) -> str | None:
+    for key in ("openMessageId", "openMsgId", "messageId", "message_id", "msgId", "msg_id"):
+        val = _valid_identifier(row.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_conversation_id(row: dict) -> str | None:
+    for key in ("openConversationId", "openconversation_id", "conversationId", "conversation_id", "chatId", "chat_id", "cid", "openCid"):
+        val = _valid_identifier(row.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_thread_id(row: dict) -> str:
+    for key in ("openConvThreadId", "openConversationThreadId", "threadId", "thread_id", "topicId", "topic_id"):
+        val = _valid_identifier(row.get(key))
+        if val is not None:
+            return val
+    return ""
+
+
+def _extract_sender(row: dict) -> str:
+    raw_sender = row.get("sender")
+    if isinstance(raw_sender, dict):
+        raw_sender = raw_sender.get("name") or raw_sender.get("nick") or raw_sender.get("senderName")
+    if isinstance(raw_sender, str) and raw_sender.strip() and raw_sender.strip().lower() != "null":
+        return _clean_text(raw_sender, max_len=MAX_SENDER_CHARS)
+    if row.get("sendType") == "robot":
+        return "机器人"
+    return "成员"
 
 
 def _parse_create_time_utc(raw_time: object) -> datetime | None:
@@ -260,6 +307,7 @@ class MessageSearchHit:
     occurred_at: datetime
     sender: str
     snippet: str
+    thread_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -346,6 +394,7 @@ def _parse_message_search_page(
                 occurred_at=occurred_at,
                 sender=sender,
                 snippet=_extract_snippet(row.get("content")),
+                thread_id=_extract_thread_id(row),
             ))
 
     has_more = page["hasMore"]
@@ -641,3 +690,416 @@ def list_unread_chats_mcp(
     if not conversations:
         return UnreadChatsResult("no_match")
     return UnreadChatsResult("ok", tuple(conversations))
+
+
+def _verify_messages_principal(
+    settings: DwsMcpSettings,
+    principal: Principal,
+    access_token: str,
+    grant_is_current: Callable[[], bool],
+) -> tuple[str, DwsMcpClient | None]:
+    if not settings.allows_group_messages(principal) or not isinstance(access_token, str) or not access_token.strip():
+        return "denied", None
+    if grant_is_current() is not True:
+        return "denied", None
+    client = DwsMcpClient(settings)
+    admission = client.check_cli_admission(access_token)
+    if admission != "allowed":
+        return ("denied" if admission == "denied" else "unavailable"), None
+    if grant_is_current() is not True:
+        return "denied", None
+    identity = client.verify_self_identity(principal, access_token)
+    if identity != "verified":
+        return ("denied" if identity == "denied" else "unavailable"), None
+    if grant_is_current() is not True:
+        return "denied", None
+    return "ok", client
+
+
+@dataclass(frozen=True)
+class MessageDetail:
+    open_message_id: str
+    open_conversation_id: str
+    occurred_at: datetime
+    sender: str
+    content: str = field(repr=False)
+    thread_id: str = ""
+    quoted_message_id: str = ""
+    quoted_sender: str = ""
+    quoted_content: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class MessageMgetResult:
+    status: str  # "ok", "no_match", "denied", "unavailable"
+    messages: tuple[MessageDetail, ...] = field(default=(), repr=False)
+    missing_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ThreadReply:
+    open_message_id: str
+    open_conversation_id: str
+    thread_id: str
+    occurred_at: datetime
+    sender: str
+    content: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ThreadRepliesResult:
+    status: str  # "ok", "no_match", "partial", "not_thread", "denied", "unavailable"
+    open_conversation_id: str = ""
+    thread_id: str = ""
+    replies: tuple[ThreadReply, ...] = field(default=(), repr=False)
+    resolved_from_message_id: str = ""
+
+
+def _locate_list_container(payloads, keys: tuple[str, ...]) -> tuple[list | None, dict | None, bool]:
+    """Find a list container in MCP payloads along with its enclosing page dict."""
+    saw_empty_success = False
+    for part in (payloads or ()):
+        if not isinstance(part, dict):
+            continue
+        for key in keys:
+            if key in part:
+                if isinstance(part[key], list):
+                    return part[key], part, False
+                if part[key] is None:
+                    saw_empty_success = True
+        inner = part.get("result")
+        if isinstance(inner, dict):
+            for key in keys:
+                if key in inner:
+                    if isinstance(inner[key], list):
+                        return inner[key], inner, False
+                    if inner[key] is None:
+                        saw_empty_success = True
+            if part.get("success") is True and not inner:
+                saw_empty_success = True
+        elif part.get("success") is True and inner is None:
+            saw_empty_success = True
+    return None, None, saw_empty_success
+
+
+def _extract_quoted_fields(row: dict) -> tuple[str, str, str]:
+    quoted = None
+    for key in ("quotedMessage", "quoteMessage", "replyMessage", "repliedMessage"):
+        val = row.get(key)
+        if isinstance(val, dict):
+            quoted = val
+            break
+    if quoted is None:
+        return "", "", ""
+    q_id = _extract_message_id(quoted) or ""
+    q_sender = _extract_sender(quoted) if (quoted.get("sender") or quoted.get("sendType")) else ""
+    q_content = _extract_snippet(quoted.get("content") or quoted.get("text"), max_len=MAX_SNIPPET_CHARS)
+    return q_id, q_sender, q_content
+
+
+def _parse_mget_messages(
+    payloads,
+    *,
+    requested_ids: list[str],
+    expected_conversation_id: str | None = None,
+) -> tuple[str, list[MessageDetail], list[str]]:
+    raw_rows, _, saw_empty = _locate_list_container(payloads, ("messages", "list", "items", "records"))
+    if raw_rows is None:
+        if saw_empty:
+            return "ok", [], list(requested_ids)
+        return "unavailable", [], []
+
+    allowed = set(requested_ids)
+    by_id: dict[str, MessageDetail] = {}
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            return "unavailable", [], []
+        msg_id = _extract_message_id(row)
+        if msg_id is None:
+            return "unavailable", [], []
+        if msg_id not in allowed or msg_id in by_id:
+            continue
+        cid = _extract_conversation_id(row)
+        if cid is None:
+            return "unavailable", [], []
+        if expected_conversation_id is not None and cid != expected_conversation_id:
+            return "unavailable", [], []
+        occurred_at = _parse_create_time_utc(row.get("createTime"))
+        if occurred_at is None:
+            return "unavailable", [], []
+        q_id, q_sender, q_content = _extract_quoted_fields(row)
+        by_id[msg_id] = MessageDetail(
+            open_message_id=msg_id,
+            open_conversation_id=cid,
+            occurred_at=occurred_at,
+            sender=_extract_sender(row),
+            content=_extract_snippet(row.get("content"), max_len=MAX_DETAIL_CONTENT_CHARS),
+            thread_id=_extract_thread_id(row),
+            quoted_message_id=q_id,
+            quoted_sender=q_sender,
+            quoted_content=q_content,
+        )
+
+    ordered = [by_id[mid] for mid in requested_ids if mid in by_id]
+    missing = [mid for mid in requested_ids if mid not in by_id]
+    return "ok", ordered, missing
+
+
+def fetch_messages_by_ids_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    message_ids: list[str] | tuple[str, ...],
+    grant_is_current: Callable[[], bool],
+    expected_conversation_id: str | None = None,
+) -> MessageMgetResult:
+    """Internal channel (+messages-mget): batch fetch full details for 1-50 verified openMessageIds."""
+    if not isinstance(message_ids, (list, tuple)) or not message_ids:
+        return MessageMgetResult("unavailable")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw_id in message_ids:
+        clean = _valid_identifier(raw_id)
+        if clean is None:
+            return MessageMgetResult("unavailable")
+        if clean not in seen:
+            seen.add(clean)
+            deduped.append(clean)
+    if not 1 <= len(deduped) <= MAX_MGET_MESSAGE_IDS:
+        return MessageMgetResult("unavailable")
+    clean_expected_cid: str | None = None
+    if expected_conversation_id is not None:
+        clean_expected_cid = _valid_identifier(expected_conversation_id)
+        if clean_expected_cid is None:
+            return MessageMgetResult("unavailable")
+
+    verify_status, client = _verify_messages_principal(settings, principal, access_token, grant_is_current)
+    if verify_status != "ok" or client is None:
+        return MessageMgetResult(verify_status)
+
+    call_status, payloads = client.call_tool(
+        SERVER_IM,
+        MCP_TOOL_MGET_MESSAGES,
+        {"openMsgIds": deduped},
+        access_token,
+        request_id=2,
+    )
+    if grant_is_current() is not True:
+        return MessageMgetResult("denied")
+    if call_status != "ok":
+        return MessageMgetResult("denied" if call_status == "denied" else "unavailable")
+
+    parse_status, ordered, missing = _parse_mget_messages(
+        payloads, requested_ids=deduped, expected_conversation_id=clean_expected_cid,
+    )
+    if parse_status != "ok":
+        return MessageMgetResult("unavailable")
+    if grant_is_current() is not True:
+        return MessageMgetResult("denied")
+    if not ordered:
+        return MessageMgetResult("no_match", missing_ids=tuple(missing))
+    return MessageMgetResult("ok", messages=tuple(ordered), missing_ids=tuple(missing))
+
+
+def _parse_topic_replies_page(
+    payloads,
+    *,
+    target_conversation_id: str,
+    target_thread_id: str,
+) -> tuple[str, list[ThreadReply], bool | None, int | None]:
+    raw_rows, page, saw_empty = _locate_list_container(
+        payloads, ("replies", "messages", "list", "items", "records"),
+    )
+    if raw_rows is None:
+        if saw_empty:
+            return "ok", [], False, None
+        return "unavailable", [], None, None
+    if len(raw_rows) > MESSAGE_PAGE_SIZE * 2:
+        return "unavailable", [], None, None
+
+    replies: list[ThreadReply] = []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            return "unavailable", [], None, None
+        msg_id = _extract_message_id(row)
+        if msg_id is None:
+            return "unavailable", [], None, None
+        row_cid = _extract_conversation_id(row)
+        if row_cid is not None and row_cid != target_conversation_id:
+            return "unavailable", [], None, None
+        occurred_at = _parse_create_time_utc(row.get("createTime"))
+        if occurred_at is None:
+            return "unavailable", [], None, None
+        replies.append(ThreadReply(
+            open_message_id=msg_id,
+            open_conversation_id=target_conversation_id,
+            thread_id=_extract_thread_id(row) or target_thread_id,
+            occurred_at=occurred_at,
+            sender=_extract_sender(row),
+            content=_extract_snippet(row.get("content"), max_len=MAX_DETAIL_CONTENT_CHARS),
+        ))
+
+    has_more = page.get("hasMore") if isinstance(page, dict) else None
+    if not isinstance(has_more, bool):
+        return "ok", replies, None, None
+
+    next_ms: int | None = None
+    if has_more and isinstance(page, dict):
+        raw_next = page.get("nextCursor")
+        if type(raw_next) is int and raw_next > 0:
+            next_ms = raw_next
+        elif isinstance(raw_next, str) and raw_next.strip().isdigit() and int(raw_next.strip()) > 0:
+            next_ms = int(raw_next.strip())
+    return "ok", replies, has_more, next_ms
+
+
+def list_thread_replies_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    grant_is_current: Callable[[], bool],
+    conversation_id: str | None = None,
+    thread_id: str | None = None,
+    root_message_id: str | None = None,
+    page_budget: int = THREAD_REPLIES_PAGE_BUDGET,
+) -> ThreadRepliesResult:
+    """Internal channel (+thread-replies): paginate topic replies by (conversation_id, thread_id) or root_message_id."""
+    if type(page_budget) is not int or not 1 <= page_budget <= 20:
+        return ThreadRepliesResult("unavailable")
+    clean_cid = _valid_identifier(conversation_id) if conversation_id is not None else None
+    clean_tid = _valid_identifier(thread_id) if thread_id is not None else None
+    clean_root = _valid_identifier(root_message_id) if root_message_id is not None else None
+    if conversation_id is not None and clean_cid is None:
+        return ThreadRepliesResult("unavailable")
+    if thread_id is not None and clean_tid is None:
+        return ThreadRepliesResult("unavailable")
+    if root_message_id is not None and clean_root is None:
+        return ThreadRepliesResult("unavailable")
+
+    if clean_root is not None:
+        if clean_tid is not None:
+            return ThreadRepliesResult("unavailable")
+    elif clean_cid is None or clean_tid is None:
+        return ThreadRepliesResult("unavailable")
+
+    verify_status, client = _verify_messages_principal(settings, principal, access_token, grant_is_current)
+    if verify_status != "ok" or client is None:
+        return ThreadRepliesResult(verify_status)
+
+    req_seq = 2
+    target_cid = clean_cid or ""
+    target_tid = clean_tid or ""
+    resolved_from = ""
+
+    if clean_root is not None:
+        resolved_from = clean_root
+        mget_status, mget_payloads = client.call_tool(
+            SERVER_IM,
+            MCP_TOOL_MGET_MESSAGES,
+            {"openMsgIds": [clean_root]},
+            access_token,
+            request_id=req_seq,
+        )
+        req_seq += 1
+        if grant_is_current() is not True:
+            return ThreadRepliesResult("denied")
+        if mget_status != "ok":
+            return ThreadRepliesResult("denied" if mget_status == "denied" else "unavailable", resolved_from_message_id=resolved_from)
+        parse_st, found, _ = _parse_mget_messages(mget_payloads, requested_ids=[clean_root])
+        if parse_st != "ok":
+            return ThreadRepliesResult("unavailable", resolved_from_message_id=resolved_from)
+        if not found or not found[0].thread_id:
+            return ThreadRepliesResult("not_thread", resolved_from_message_id=resolved_from)
+        root_msg = found[0]
+        if clean_cid is not None and root_msg.open_conversation_id != clean_cid:
+            return ThreadRepliesResult("denied", resolved_from_message_id=resolved_from)
+        target_cid = root_msg.open_conversation_id
+        target_tid = root_msg.thread_id
+
+    seen_ids: set[str] = set()
+    seen_cursors: set[int] = set()
+    collected: list[ThreadReply] = []
+    start_time_str: str | None = None
+    complete = False
+
+    for _ in range(page_budget):
+        if grant_is_current() is not True:
+            return ThreadRepliesResult("denied")
+        args: dict[str, object] = {
+            "openconversationId": target_cid,
+            "topicId": target_tid,
+            "pageSize": MESSAGE_PAGE_SIZE,
+            "forward": False,
+        }
+        if start_time_str is not None:
+            args["startTime"] = start_time_str
+        call_status, payloads = client.call_tool(
+            SERVER_IM_MESSAGES,
+            MCP_TOOL_TOPIC_REPLIES,
+            args,
+            access_token,
+            request_id=req_seq,
+        )
+        req_seq += 1
+        if grant_is_current() is not True:
+            return ThreadRepliesResult("denied")
+        if call_status != "ok":
+            if call_status == "denied":
+                return ThreadRepliesResult("denied")
+            if collected:
+                complete = False
+                break
+            return ThreadRepliesResult(
+                "unavailable",
+                open_conversation_id=target_cid,
+                thread_id=target_tid,
+                resolved_from_message_id=resolved_from,
+            )
+
+        parse_st, page_replies, has_more, next_ms = _parse_topic_replies_page(
+            payloads, target_conversation_id=target_cid, target_thread_id=target_tid,
+        )
+        if parse_st != "ok":
+            return ThreadRepliesResult(
+                "unavailable",
+                open_conversation_id=target_cid,
+                thread_id=target_tid,
+                resolved_from_message_id=resolved_from,
+            )
+
+        added = 0
+        for rep in page_replies:
+            if rep.open_message_id not in seen_ids:
+                seen_ids.add(rep.open_message_id)
+                collected.append(rep)
+                added += 1
+
+        if has_more is False:
+            complete = True
+            break
+        if has_more is not True or next_ms is None or next_ms in seen_cursors or added == 0:
+            complete = False
+            break
+        seen_cursors.add(next_ms)
+        start_time_str = datetime.fromtimestamp(next_ms / 1000.0, tz=SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+
+    if grant_is_current() is not True:
+        return ThreadRepliesResult("denied")
+
+    collected.sort(key=lambda rep: (rep.occurred_at, rep.open_message_id))
+    if not collected:
+        return ThreadRepliesResult(
+            "no_match" if complete else "partial",
+            open_conversation_id=target_cid,
+            thread_id=target_tid,
+            resolved_from_message_id=resolved_from,
+        )
+    return ThreadRepliesResult(
+        "ok" if complete else "partial",
+        open_conversation_id=target_cid,
+        thread_id=target_tid,
+        replies=tuple(collected),
+        resolved_from_message_id=resolved_from,
+    )

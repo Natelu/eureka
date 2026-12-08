@@ -12,16 +12,20 @@ from eureka.integrations.dingtalk.dws_mcp import (
     DEFAULT_ADMISSION_URL,
     DEFAULT_CONTACT_MCP_URL,
     DwsMcpSettings,
+    IM_MCP_URL,
     IM_MESSAGES_MCP_URL,
 )
 from eureka.integrations.dingtalk.dws_messages import (
     DwsGroupMessagesMcpSource,
     MAX_MESSAGE_HISTORY_DAYS,
+    MAX_MGET_MESSAGE_IDS,
     MAX_SEARCH_DAYS,
     MESSAGE_PAGE_BUDGET,
     MESSAGE_PAGE_SIZE,
     MessageSearchHit,
     UnreadConversation,
+    fetch_messages_by_ids_mcp,
+    list_thread_replies_mcp,
     list_unread_chats_mcp,
     query_message_hits_mcp,
 )
@@ -893,3 +897,235 @@ def test_c16_unread_chats_tool_parser_planner_gating_and_reply_formatting(monkey
 
     empty_muted = format_unread_chats_reply(UnreadChatsOutcome("no_match", exclude_muted=True), authorized=True)
     assert "已排除免打扰" in empty_muted
+
+
+def test_internal_mget_messages_contract_order_missing_cross_conv_and_revocation(monkeypatch):
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    long_body = "详细结论：" + ("甲" * 450)
+    post_mock = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({
+            "success": True,
+            "result": {
+                "messages": [
+                    {
+                        "openMessageId": "m-unexpected",
+                        "openConversationId": "cid-alpha",
+                        "createTime": "2026-12-08 10:00:00",
+                        "sender": "旁人",
+                        "content": "绝不应混入结果",
+                    },
+                    {
+                        "openMessageId": "m-2",
+                        "openConversationId": "cid-alpha",
+                        "createTime": "2026-12-08 10:05:00",
+                        "sender": "李四",
+                        "content": "同意，周四上线",
+                        "quotedMessage": {
+                            "openMessageId": "m-1",
+                            "sender": "张三",
+                            "content": "是否定在周四？",
+                        },
+                    },
+                    {
+                        "openMessageId": "m-1",
+                        "openConversationId": "cid-alpha",
+                        "createTime": "2026-12-08 10:01:00",
+                        "sender": "张三",
+                        "content": long_body,
+                        "openConvThreadId": "tid-42",
+                    },
+                ],
+            },
+        }, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", post_mock)
+
+    res = fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        message_ids=["m-1", "m-2", "m-1", "m-missing"],
+        grant_is_current=lambda: True, expected_conversation_id="cid-alpha",
+    )
+    assert res.status == "ok"
+    assert [m.open_message_id for m in res.messages] == ["m-1", "m-2"]
+    assert res.missing_ids == ("m-missing",)
+    assert res.messages[0].content == long_body and res.messages[0].thread_id == "tid-42"
+    assert (res.messages[1].quoted_message_id, res.messages[1].quoted_sender) == ("m-1", "张三")
+    assert "详细结论" not in repr(res) and "详细结论" not in repr(res.messages[0])
+    assert post_mock.call_args_list[1].args[0] == IM_MCP_URL
+    assert post_mock.call_args_list[1].kwargs["json"]["params"] == {
+        "name": "list_messages_by_ids",
+        "arguments": {"openMsgIds": ["m-1", "m-2", "m-missing"]},
+    }
+
+    # Cross-conversation mismatch fails closed and drops all messages
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-1", "openConversationId": "cid-OTHER",
+            "createTime": "2026-12-08 10:01:00", "sender": "张三", "content": "泄露内容",
+        }]}}, req_id=2),
+    ]))
+    leaked = fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        message_ids=["m-1"], grant_is_current=lambda: True, expected_conversation_id="cid-alpha",
+    )
+    assert leaked.status == "unavailable" and leaked.messages == ()
+
+    # Bounds (>50 IDs) and disabled switch make ZERO network calls
+    noop_get, noop_post = Mock(), Mock()
+    monkeypatch.setattr("requests.get", noop_get)
+    monkeypatch.setattr("requests.post", noop_post)
+    assert fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        message_ids=[f"m-{i}" for i in range(MAX_MGET_MESSAGE_IDS + 1)],
+        grant_is_current=lambda: True,
+    ).status == "unavailable"
+    assert fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(group_messages_enabled=False), access_token="tok-a",
+        message_ids=["m-1"], grant_is_current=lambda: True,
+    ).status == "denied"
+    noop_get.assert_not_called()
+    noop_post.assert_not_called()
+
+    # Revocation after fetch drops result
+    checks = iter([True, True, True, False])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-1", "openConversationId": "cid-alpha",
+            "createTime": "2026-12-08 10:01:00", "sender": "张三", "content": "机密",
+        }]}}, req_id=2),
+    ]))
+    rev = fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        message_ids=["m-1"], grant_is_current=lambda: next(checks),
+    )
+    assert rev.status == "denied" and rev.messages == ()
+
+
+def test_internal_thread_replies_root_resolution_pagination_isolation_and_planner_hidden(monkeypatch):
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    cursor_ms = int(datetime(2026, 12, 8, 10, 5, 0, tzinfo=SHANGHAI).timestamp() * 1000)
+
+    # 1. Resolve from root_message_id via SERVER_IM mget -> paginate 2 pages on SERVER_IM_MESSAGES -> sorted asc
+    post_mock = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-root", "openConversationId": "cid-alpha",
+            "openConvThreadId": "tid-99", "createTime": "2026-12-08 09:50:00",
+            "sender": "发起人", "content": "讨论灰度时间",
+        }]}}, req_id=2),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": True, "nextCursor": cursor_ms,
+            "replies": [{
+                "openMessageId": "r-2", "openConversationId": "cid-alpha",
+                "createTime": "2026-12-08 10:10:00", "sender": "李四", "content": "定在周四 20:00",
+            }],
+        }}, req_id=3),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": False,
+            "replies": [
+                {"openMessageId": "r-2", "openConversationId": "cid-alpha",
+                 "createTime": "2026-12-08 10:10:00", "sender": "李四", "content": "定在周四 20:00"},
+                {"openMessageId": "r-1", "openConversationId": "cid-alpha",
+                 "createTime": "2026-12-08 10:02:00", "sender": "张三", "content": "建议周四晚上"},
+            ],
+        }}, req_id=4),
+    ])
+    monkeypatch.setattr("requests.post", post_mock)
+
+    res = list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, root_message_id="m-root",
+    )
+    assert res.status == "ok" and res.open_conversation_id == "cid-alpha" and res.thread_id == "tid-99"
+    assert res.resolved_from_message_id == "m-root"
+    assert [r.open_message_id for r in res.replies] == ["r-1", "r-2"]
+    assert "周四 20:00" not in repr(res)
+    assert post_mock.call_args_list[1].args[0] == IM_MCP_URL
+    assert post_mock.call_args_list[2].args[0] == IM_MESSAGES_MCP_URL
+    assert post_mock.call_args_list[2].kwargs["json"]["params"] == {
+        "name": "list_topic_replies",
+        "arguments": {"openconversationId": "cid-alpha", "topicId": "tid-99", "pageSize": MESSAGE_PAGE_SIZE, "forward": False},
+    }
+    assert post_mock.call_args_list[3].kwargs["json"]["params"]["arguments"]["startTime"] == "2026-12-08 10:05:00"
+
+    # 2. Root message is NOT a thread -> returns not_thread with ZERO calls to list_topic_replies
+    not_thread_post = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-plain", "openConversationId": "cid-alpha",
+            "createTime": "2026-12-08 09:50:00", "sender": "张三", "content": "普通消息",
+        }]}}, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", not_thread_post)
+    nt = list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, root_message_id="m-plain",
+    )
+    assert nt.status == "not_thread" and not_thread_post.call_count == 2
+
+    # 3. Root conversation mismatch -> denied with ZERO calls to list_topic_replies
+    mismatch_post = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-root", "openConversationId": "cid-OTHER",
+            "openConvThreadId": "tid-99", "createTime": "2026-12-08 09:50:00",
+            "sender": "张三", "content": "跨群话题",
+        }]}}, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", mismatch_post)
+    assert list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, conversation_id="cid-alpha", root_message_id="m-root",
+    ).status == "denied"
+    assert mismatch_post.call_count == 2
+
+    # 4. Cross-conversation leak in reply row -> fails closed as unavailable
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": False,
+            "replies": [{"openMessageId": "r-leak", "openConversationId": "cid-OTHER",
+                         "createTime": "2026-12-08 10:10:00", "sender": "外部", "content": "不应泄露"}],
+        }}, req_id=2),
+    ]))
+    leaked = list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, conversation_id="cid-alpha", thread_id="tid-99",
+    )
+    assert leaked.status == "unavailable" and leaked.replies == ()
+
+    # 5. Stagnant cursor -> honest partial
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": True, "nextCursor": cursor_ms,
+            "replies": [{"openMessageId": "r-1", "openConversationId": "cid-alpha",
+                         "createTime": "2026-12-08 10:10:00", "sender": "张三", "content": "第一条"}],
+        }}, req_id=2),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": True, "nextCursor": cursor_ms,
+            "replies": [{"openMessageId": "r-0", "openConversationId": "cid-alpha",
+                         "createTime": "2026-12-08 10:01:00", "sender": "李四", "content": "第二条"}],
+        }}, req_id=3),
+    ]))
+    stalled = list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, conversation_id="cid-alpha", thread_id="tid-99",
+    )
+    assert stalled.status == "partial" and [r.open_message_id for r in stalled.replies] == ["r-0", "r-1"]
+
+    # 6. Internal channels MUST NOT be exposed as raw model tools in ChatPlanner
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    advertised: list[set[str]] = []
+
+    def capture_tools(url, *, json, **kwargs):
+        advertised.append({t["function"]["name"] for t in json["tools"]})
+        return _resp({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]})
+
+    monkeypatch.setattr("requests.post", capture_tools)
+    planner.plan_tool("看看最近的消息", group_messages_enabled=True, group_search_enabled=True)
+    assert advertised and not any("mget" in name or "thread" in name for name in advertised[-1])

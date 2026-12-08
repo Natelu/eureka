@@ -716,6 +716,18 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 临时 PostgreSQL 16 集成测试：[tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `4 passed`（覆盖单卡 AI 原位覆写 0 Outbox、`excludeMuted`、A/B 跨员工隔离与 `/revoke` 撤权清理）；
   - 真实 `deepseek-flash` 模型路由实测：`8/8` 准确路由（覆盖未读消息、排除免打扰未读、找未读群聊、@我、关键词搜消息、找群、搜/读文档）。
 - 即将连同 `f26ef8b`（`@我的消息`）一并部署到 `alpha-eureka-dev` 进行真机单聊验收；真实双员工 A/B 隔离与真机正例完成前 C16 保持 `UNVERIFIED`。
+- 远端测试集群部署（`alpha-eureka-dev` Revision 29，提交 `784dc97`，不可变镜像 digest `sha256:9ba85934ce3335440f1de0a3dae33bfe49fef5b06b99e106a4c47954071ef333`，`2026-12-08`）：`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），`live=200 ready=200`，`bot_has_dws=False`，Worker 已加载 `['list_my_mentions', 'list_unread_chats']` 及 C09/C10。
+
+### 2026-12-08 E-008/E-009 消息批读与话题回复内部通道（`+messages-mget` + `+thread-replies`）
+
+- IN_PROGRESS（内部地基通道，暂不直接暴露为单步模型工具，供后续受控 Agent Loop / E-009 展开命中消息完整正文、引用消息与话题回复线使用）。
+- 服务端只读探测（`alpha-eureka-dev` 试点员工 E-004 委托，零新增权限、零新迁移）：
+  - 在 `SERVER_IM` 核实 `list_messages_by_ids`（入参 `openMsgIds: string[]`），实测单条样本返回 `status=ok, result.messages=[...]`（含 `openMessageId`、`openConversationId`、`createTime`、`sender`、`sendType`、`senderOpenDingTalkId`、`content`、`readStatus`），非法 ID 失败关闭；
+  - 在 `SERVER_IM_MESSAGES` 核实 `list_topic_replies`（入参 `openconversationId`、`topicId`、可选 `startTime`/`pageSize`/`forward`），非法 `topicId` 失败关闭。
+- 实现变更：
+  - [dws_messages.py](../src/eureka/integrations/dingtalk/dws_messages.py)：新增 `fetch_messages_by_ids_mcp`（1–50 条去重按原序返回、正文预算 2,000 字且隐藏 `repr`、丢弃非请求 ID、可选校验 `expected_conversation_id` 越界整批失败关闭、记录 `missing_ids`、提取 `thread_id` 与引用消息）与 `list_thread_replies_mcp`（支持 `(conversation_id, thread_id)` 直查或由 `root_message_id` 先经 `list_messages_by_ids` 解析 `thread_id`，非话题诚实返回 `not_thread`，最多 5 页倒序翻页后按时间升序返回，跨会话行失败关闭，游标停滞/缺 `hasMore` 如实 `partial`，每步复核撤权）；同步在 `MessageSearchHit` 上保留可选 `thread_id` 字段；
+  - [gateway_messages.py](../src/eureka/tools/gateway_messages.py) 与 [gateway.py](../src/eureka/tools/gateway.py)：暴露内部 Gateway 函数 `fetch_messages_by_ids`（`workplace.messages.mget`）与 `read_thread_replies`（`workplace.messages.thread_replies`），复用 `dwsMcp.groupMessagesEnabled`、租约主体与凭证一致校验；`planner.py` 不暴露这两个原始工具。
+- 本地验证：全量单元测试 `268 passed, 15 skipped`（含 [tests/test_dws_messages.py](../tests/test_dws_messages.py) 批读/越界/超限/话题根解析/非话题/游标停滞/撤权及 Planner 隐藏校验）；临时 PostgreSQL 16 集成测试 [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `5 passed`（覆盖真实租约下的 A/B 隔离、跨凭证拒绝与 `/revoke` 即刻拒绝）。无数据库迁移，待与后续受控 Agent Loop 一并发布联调。
 
 
 
