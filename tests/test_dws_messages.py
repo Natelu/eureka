@@ -21,7 +21,7 @@ from eureka.integrations.dingtalk.dws_messages import (
     MESSAGE_PAGE_BUDGET,
     MESSAGE_PAGE_SIZE,
     MessageSearchHit,
-    search_messages_by_keyword_mcp,
+    query_message_hits_mcp,
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.group_messages_reply import (
@@ -33,12 +33,14 @@ from eureka.tasks.group_messages_reply import (
 from eureka.tools.gateway_messages import (
     GROUP_MESSAGES_TOOL,
     MESSAGE_SEARCH_TOOL,
+    MY_MENTIONS_TOOL,
     GroupMessagesOutcome,
     MessageSearchOutcome,
 )
 from eureka.tools.group_tools import (
     GROUP_MESSAGES,
     MESSAGE_SEARCH,
+    MY_MENTIONS,
     direct_lookup_kind,
     is_group_lookup_request,
 )
@@ -482,7 +484,7 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
     monkeypatch.setattr("requests.get", get_mock)
     monkeypatch.setattr("requests.post", post_mock)
 
-    res = search_messages_by_keyword_mcp(
+    res = query_message_hits_mcp(
         principal=ACTOR_A,
         settings=_settings(),
         access_token="tok-a",
@@ -506,7 +508,7 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
         _profile_resp("T", "A"),
         _mcp_resp({"success": True, "result": {"hasMore": False, "nextCursor": "opaque"}}, req_id=2),
     ]))
-    empty = search_messages_by_keyword_mcp(
+    empty = query_message_hits_mcp(
         principal=ACTOR_A, settings=_settings(), access_token="tok-a",
         keyword="不存在词", start_utc=start_utc, end_utc=end_utc, grant_is_current=lambda: True,
     )
@@ -521,7 +523,7 @@ def test_c08_search_messages_fails_closed_on_cross_group_leak_revocation_and_dis
     get_mock, post_mock = Mock(), Mock()
     monkeypatch.setattr("requests.get", get_mock)
     monkeypatch.setattr("requests.post", post_mock)
-    assert search_messages_by_keyword_mcp(
+    assert query_message_hits_mcp(
         principal=ACTOR_A, settings=_settings(group_messages_enabled=False), access_token="tok-a",
         keyword="部署", start_utc=start_utc, end_utc=end_utc, grant_is_current=lambda: True,
     ).status == "denied"
@@ -551,7 +553,7 @@ def test_c08_search_messages_fails_closed_on_cross_group_leak_revocation_and_dis
             },
         }, req_id=2),
     ]))
-    leaked = search_messages_by_keyword_mcp(
+    leaked = query_message_hits_mcp(
         principal=ACTOR_A, settings=_settings(), access_token="tok-a",
         keyword="部署", start_utc=start_utc, end_utc=end_utc,
         grant_is_current=lambda: True, resolved_group_id="cid-alpha",
@@ -582,7 +584,7 @@ def test_c08_search_messages_fails_closed_on_cross_group_leak_revocation_and_dis
             },
         }, req_id=2),
     ]))
-    revoked = search_messages_by_keyword_mcp(
+    revoked = query_message_hits_mcp(
         principal=ACTOR_A, settings=_settings(), access_token="tok-a",
         keyword="部署", start_utc=start_utc, end_utc=end_utc,
         grant_is_current=lambda: next(checks), resolved_group_id="cid-alpha",
@@ -639,3 +641,90 @@ def test_c08_message_search_tool_parser_and_formatting():
         MessageSearchOutcome("no_match", keyword="不存在", group_name="测试群", date_range=(today, today)),
         authorized=True, today=today,
     )
+
+
+def test_mentions_tool_is_gated_and_cannot_accept_an_identity_or_keyword(monkeypatch):
+    reply = {
+        "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function",
+            "function": {"name": MY_MENTIONS.name, "arguments": '{}'},
+        }]}}],
+    }
+    post = Mock(side_effect=lambda *a, **kw: _resp(reply))
+    monkeypatch.setattr("requests.post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("谁@了我")
+    for bad in ({"user_id": "B"}, {"keyword": "@我"}, {"sender_name": "李明"},
+                {"start_date": "2026-12-08", "end_date": "2026-12-07"}):
+        with pytest.raises(ValueError):
+            MY_MENTIONS.parse_arguments(bad)
+
+    proposal = planner.plan_tool("谁@了我", group_messages_enabled=True)
+    assert proposal.tool_id == MY_MENTIONS_TOOL
+    assert proposal.message_keyword is None and proposal.start_date is None
+    tools = {schema["function"]["name"]: schema["function"] for schema in post.call_args.kwargs["json"]["tools"]}
+    assert set(tools[MY_MENTIONS.name]["parameters"]["properties"]) == {"group_name", "start_date", "end_date"}
+    assert MESSAGE_SEARCH.name in tools and GROUP_MESSAGES.name not in tools
+
+
+@pytest.mark.parametrize("failure", [None, "wrong_user", "wrong_conversation", "revoked", "stalled", "empty"])
+def test_mentions_dws_contract_pagination_and_authorization(monkeypatch, failure):
+    start = datetime(2026, 12, 8, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+    access_token = "personal-a"
+    active = True
+    message_calls = []
+
+    def provider_post(url, *, headers, json, **kwargs):
+        nonlocal active
+        assert headers["x-user-access-token"] == access_token
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _profile_resp(staff_id="B" if failure == "wrong_user" else "A")
+        assert url == IM_MESSAGES_MCP_URL
+        assert json["params"]["name"] == "search_at_me_message"
+        args = json["params"]["arguments"]
+        message_calls.append(args)
+        assert args == {
+            "startTime": int(start.timestamp() * 1000), "endTime": int(end.timestamp() * 1000),
+            "limit": MESSAGE_PAGE_SIZE, "openConversationId": "cid-alpha",
+            "cursor": "0" if len(message_calls) == 1 else "431",
+        }
+        if failure == "empty":
+            return _mcp_resp({"success": True, "result": {"hasMore": False}}, req_id=json["id"])
+        first = len(message_calls) == 1
+        if failure == "revoked" and not first:
+            active = False
+        row = {"openMessageId": "m-one", "createTime": "2026-12-08T12:00:00Z",
+               "sender": "甲", "content": "请核对验收"}
+        conversations = [{
+            "openConversationId": "other-group" if failure == "wrong_conversation" and not first else "cid-alpha",
+            "title": "测试群", "messages": [row] if first else [row, {**row, "openMessageId": "m-two"}],
+        }]
+        return _mcp_resp({"success": True, "result": {
+            "hasMore": first or failure == "stalled", "nextCursor": 431,
+            "conversationMessagesList": conversations,
+        }}, req_id=json["id"])
+
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", provider_post)
+    result = query_message_hits_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token=access_token, keyword=None,
+        start_utc=start, end_utc=end, grant_is_current=lambda: active, resolved_group_id="cid-alpha",
+    )
+    expected = {None: "ok", "wrong_user": "denied", "wrong_conversation": "unavailable",
+                "revoked": "denied", "stalled": "partial", "empty": "no_match"}
+    assert result.status == expected[failure]
+    assert len(message_calls) == {"wrong_user": 0, "empty": 1}.get(failure, 2)
+    if failure in (None, "stalled"):
+        assert [hit.open_message_id for hit in result.hits] == ["m-one", "m-two"]
+    else:
+        assert result.hits == ()
+    text = format_message_search_reply(
+        MessageSearchOutcome(result.status, keyword=None, hits=result.hits),
+        authorized=result.status in {"ok", "partial", "no_match"},
+    )
+    assert "@ 你的消息" in text
+    assert ("请核对验收" in text) is (failure in (None, "stalled"))
+    if failure == "stalled":
+        assert "部分搜索结果" in text

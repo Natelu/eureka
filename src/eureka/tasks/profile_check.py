@@ -47,6 +47,7 @@ from eureka.tools.gateway import (
     GROUP_MESSAGES_TOOL,
     GROUP_SEARCH_TOOL,
     MESSAGE_SEARCH_TOOL,
+    MY_MENTIONS_TOOL,
     SELF_PROFILE_TOOL,
     TODO_LIST_TOOL,
     DocReadOutcome,
@@ -277,7 +278,10 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             authorized = (result.outcome.status in ok_statuses
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = format_message_search_reply(result.outcome, authorized=authorized)
-        summary = "已定位相关消息" if authorized else "消息搜索未完成"
+        if result.outcome.keyword is None:
+            summary = "已查询 @ 你的消息" if authorized else "未完成 @ 提及查询"
+        else:
+            summary = "已定位相关消息" if authorized else "消息搜索未完成"
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
@@ -639,15 +643,19 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     dws_mcp=dws_mcp, credential_ref=credential_ref,
                 )
                 return _GroupMessagesOutcome(outcome, credential_ref), stream
-            if proposal.tool_id == MESSAGE_SEARCH_TOOL:
-                if not group_messages_enabled or not proposal.message_keyword:
+            if proposal.tool_id in (MESSAGE_SEARCH_TOOL, MY_MENTIONS_TOOL):
+                mentions_only = proposal.tool_id == MY_MENTIONS_TOOL
+                if not group_messages_enabled or (not mentions_only and not proposal.message_keyword):
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
-                stream.start_step(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」")
+                if mentions_only:
+                    stream.start_step(f"在{scope_hint}查询 @ 你的消息")
+                else:
+                    stream.start_step(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」")
                 outcome = search_messages(
-                    conn, oauth, lease, proposal.message_keyword,
+                    conn, oauth, lease, None if mentions_only else proposal.message_keyword,
                     group_name=proposal.group_query,
-                    sender_name=proposal.message_sender,
+                    sender_name=None if mentions_only else proposal.message_sender,
                     start_date=proposal.start_date,
                     end_date=proposal.end_date,
                     dws_mcp=dws_mcp, credential_ref=credential_ref,

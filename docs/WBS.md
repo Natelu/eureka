@@ -698,5 +698,13 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 真实 `deepseek-flash` 模型路由实测：`8/8` 准确路由（覆盖找文档/最近文档/多维表筛选/读文档正文/搜群消息/找群/查日程）。
 - 待部署到 `alpha-eureka-dev` 进行真机单聊验收及后续双员工 A/B 隔离验证，C09/C10 保持 `UNVERIFIED`。
 
+### 2026-12-08 E-012/C16 私聊查询 @ 我的消息
+
+- IN_PROGRESS。私聊增加 `list_my_mentions`，复用 C06 群名消歧、C08 消息查询及私聊 AI 卡片与加密 Outbox。 [工具定义](../src/eureka/tools/group_tools.py) · [消息 Gateway](../src/eureka/tools/gateway_messages.py) · [Worker 路由](../src/eureka/tasks/profile_check.py)
+- DWS IM Messages MCP 使用 `search_at_me_message`，查询本人可见会话或唯一解析的内部群。默认最近 7 个北京时间自然日（含今天），可指定最多 30 天，结束时间截到当前时刻。每页 20 条、最多 3 页，跨页去重，游标停滞、超页或后续失败会标注结果不完整。CLI 准入、个人身份与撤权沿用 C08。按会话校验范围，授权到期、错账号或返回越界会话时不交付消息内容。 [官方实现](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/at_me.go) · [Eureka 适配器](../src/eureka/integrations/dingtalk/dws_messages.py)
+- 用户批准的 `alpha-eureka-dev` 只读探测以现有试点员工委托调用一次，按默认 7 天返回 `status=ok, count=0, has_more=false`。只保存状态、条数和分页标记。真实命中、真机展示及真实双员工隔离仍待验证，未读查询尚未接入。
+- 本地 `.venv/Scripts/python.exe -m pytest -q --basetemp <独立临时目录> --ignore-glob='*_postgres.py' --ignore=tests/test_health.py` 结果为 `264 passed, 15 skipped`。同一入口定向执行 `tests/test_dws_messages_postgres.py`，使用临时 PostgreSQL 和合成模型、钉钉响应，`3 passed`。覆盖双员工委托、非成员、卡片展示、撤权及 C07/C08 回归。
+- 无数据库迁移、无新增依赖、未发布。复用已有 `dwsMcp.groupMessagesEnabled`。部署须经批准，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tools/group_tools.py` 定位。
+
 
 

@@ -1,4 +1,4 @@
-"""C07 historical group message retrieval over employee-scoped DWS IM Messages MCP."""
+"""Employee-scoped message history, keyword search and personal mentions over DWS MCP."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -13,11 +13,13 @@ from eureka.workplace.retrieval import Evidence, Page, SearchRequest, SearchScop
 
 MCP_TOOL_LIST_MESSAGES = "list_conversation_message_v2"
 MCP_TOOL_SEARCH_MESSAGES = "search_messages_by_keyword"
+MCP_TOOL_SEARCH_MENTIONS = "search_at_me_message"
 MESSAGE_PAGE_SIZE = 20
 MESSAGE_PAGE_BUDGET = 3
 MAX_MESSAGE_HISTORY_DAYS = 14
 MAX_SEARCH_DAYS = 30
 DEFAULT_SEARCH_DAYS = 14
+DEFAULT_MENTION_DAYS = 7
 MAX_SEARCH_KEYWORD = 64
 MAX_SENDER_CHARS = 40
 MAX_CONV_TITLE_CHARS = 60
@@ -264,14 +266,14 @@ class MessageSearchResult:
     hits: tuple[MessageSearchHit, ...] = ()
 
 
-def _parse_keyword_search_page(
+def _parse_message_search_page(
     payloads,
     *,
     resolved_group_id: str | None,
     start_utc: datetime,
     end_utc: datetime,
 ) -> tuple[str, list[MessageSearchHit], bool, str | None]:
-    """Parse one `search_messages_by_keyword` MCP page into validated hits + pagination state."""
+    """Parse one conversation-grouped MCP page into validated hits and pagination state."""
     pages = [part for part in (payloads or ()) if isinstance(part.get("hasMore"), bool)]
     if not pages:
         return "unavailable", [], False, None
@@ -316,6 +318,8 @@ def _parse_keyword_search_page(
             if (not isinstance(row_cid, str) or not row_cid.strip() or len(row_cid) > 256
                     or any(ch.isspace() or not ch.isprintable() for ch in row_cid)):
                 return "unavailable", [], False, None
+            if conv_cid is not None and row_cid != conv_cid:
+                return "unavailable", [], False, None
             if resolved_group_id is not None and row_cid != resolved_group_id:
                 return "unavailable", [], False, None
             occurred_at = _parse_create_time_utc(row.get("createTime"))
@@ -344,16 +348,18 @@ def _parse_keyword_search_page(
 
     has_more = page["hasMore"]
     raw_next = page.get("nextCursor")
+    if type(raw_next) is int and raw_next >= 0:
+        raw_next = str(raw_next)
     next_cursor = raw_next.strip() if isinstance(raw_next, str) and raw_next.strip() else None
     return "ok", hits, has_more, next_cursor
 
 
-def search_messages_by_keyword_mcp(
+def query_message_hits_mcp(
     *,
     principal: Principal,
     settings: DwsMcpSettings,
     access_token: str,
-    keyword: str,
+    keyword: str | None,
     start_utc: datetime,
     end_utc: datetime,
     grant_is_current: Callable[[], bool],
@@ -361,13 +367,14 @@ def search_messages_by_keyword_mcp(
     sender_name: str | None = None,
     page_budget: int = MESSAGE_PAGE_BUDGET,
 ) -> MessageSearchResult:
-    """C08 keyword message search over employee-scoped DWS IM Messages MCP (`search_messages_by_keyword`)."""
-    cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
-    if (not cleaned_kw or len(cleaned_kw) > MAX_SEARCH_KEYWORD
-            or not all(ch.isprintable() for ch in cleaned_kw)
-            or start_utc.utcoffset() is None or end_utc.utcoffset() is None
+    """Search by keyword, or query only the verified employee's mentions when keyword is None."""
+    if (start_utc.utcoffset() is None or end_utc.utcoffset() is None
             or start_utc >= end_utc or page_budget < 1):
         return MessageSearchResult("unavailable")
+    if keyword is not None:
+        keyword = keyword.strip() if isinstance(keyword, str) else ""
+        if not keyword or len(keyword) > MAX_SEARCH_KEYWORD or not keyword.isprintable():
+            return MessageSearchResult("unavailable")
     if not settings.allows_group_messages(principal) or not isinstance(access_token, str) or not access_token.strip():
         return MessageSearchResult("denied")
     if grant_is_current() is not True:
@@ -386,10 +393,19 @@ def search_messages_by_keyword_mcp(
     if grant_is_current() is not True:
         return MessageSearchResult("denied")
 
-    start_ms = int(start_utc.timestamp() * 1000)
-    end_ms = int(end_utc.timestamp() * 1000)
-    cursor = ""
-    seen_cursors: set[str] = set()
+    arguments: dict[str, object] = {
+        "startTime": int(start_utc.timestamp() * 1000),
+        "endTime": int(end_utc.timestamp() * 1000),
+        "limit": MESSAGE_PAGE_SIZE,
+    }
+    if keyword is None:
+        tool_name, cursor = MCP_TOOL_SEARCH_MENTIONS, "0"
+    else:
+        tool_name, cursor = MCP_TOOL_SEARCH_MESSAGES, ""
+        arguments["keyword"] = keyword
+    if resolved_group_id is not None:
+        arguments["openConversationId"] = resolved_group_id
+    seen_cursors = {cursor}
     seen_keys: set[tuple[str, str]] = set()
     collected: list[MessageSearchHit] = []
     complete = False
@@ -397,20 +413,10 @@ def search_messages_by_keyword_mcp(
     for page_num in range(page_budget):
         if grant_is_current() is not True:
             return MessageSearchResult("denied")
-        arguments: dict[str, object] = {
-            "keyword": cleaned_kw,
-            "startTime": start_ms,
-            "endTime": end_ms,
-            "limit": MESSAGE_PAGE_SIZE,
-            "cursor": cursor,
-        }
-        if resolved_group_id is not None:
-            arguments["openConversationId"] = resolved_group_id
-
         call_status, payloads = client.call_tool(
             SERVER_IM_MESSAGES,
-            MCP_TOOL_SEARCH_MESSAGES,
-            arguments,
+            tool_name,
+            {**arguments, "cursor": cursor},
             access_token,
             request_id=2 + page_num,
         )
@@ -424,7 +430,7 @@ def search_messages_by_keyword_mcp(
                 break
             return MessageSearchResult("unavailable")
 
-        parse_status, page_hits, has_more, next_cursor = _parse_keyword_search_page(
+        parse_status, page_hits, has_more, next_cursor = _parse_message_search_page(
             payloads,
             resolved_group_id=resolved_group_id,
             start_utc=start_utc,

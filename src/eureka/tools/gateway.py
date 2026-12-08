@@ -48,6 +48,7 @@ from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL, search_visible_groups
 from eureka.tools.gateway_messages import (
     GROUP_MESSAGES_TOOL,
     MESSAGE_SEARCH_TOOL,
+    MY_MENTIONS_TOOL,
     GroupMessagesOutcome,
     MessageSearchOutcome,
     read_group_messages,
@@ -79,6 +80,7 @@ __all__ = [
     "GroupMessagesOutcome",
     "MAX_CALENDAR_DAYS",
     "MESSAGE_SEARCH_TOOL",
+    "MY_MENTIONS_TOOL",
     "MessageSearchOutcome",
     "ReadResult",
     "SELF_PROFILE_TOOL",

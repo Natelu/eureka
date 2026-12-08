@@ -1,4 +1,4 @@
-"""Format and stage C07 historical group message replies for the original private requester."""
+"""Format and stage message history, search and mention replies for the private requester."""
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
@@ -85,14 +85,16 @@ def stage_group_messages_reply(conn, lease, principal, outcome, credential_ref, 
 
 def format_message_search_reply(outcome, *, authorized: bool, today: date | None = None) -> str:
     label, multi_day = _span_label(outcome.date_range, today)
+    mentions_only = outcome.keyword is None
     keyword = (outcome.keyword or "").strip()
     group_title = (outcome.group_name or "").strip()
     sender_filter = (outcome.sender_name or "").strip()
+    query_desc = "查询 @ 你的消息" if mentions_only else "搜索聊天消息"
 
     if not authorized:
         if outcome.status == "unavailable":
-            return "暂时无法搜索聊天消息，请稍后重试。"
-        return "搜索聊天消息需要有效的个人授权，请检查权限或发送 /authorize。"
+            return f"暂时无法{query_desc}，请稍后重试。"
+        return f"{query_desc}需要有效的个人授权，请检查权限或发送 /authorize。"
 
     if outcome.status == "group_not_found":
         return f"在你可见的本组织内部群中未找到「{group_title}」，请核对群名后重试。"
@@ -114,19 +116,21 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
     scope_desc = f"群「{group_title}」" if group_title else "可见会话"
     sender_desc = f"发件人「{sender_filter}」" if sender_filter else ""
     filter_desc = f"{scope_desc}{('中' + sender_desc) if sender_desc else ''}"
+    message_desc = "@ 你的消息" if mentions_only else f"包含「{keyword}」的消息"
 
     if outcome.status == "no_match" or (outcome.status == "ok" and not outcome.hits):
-        return f"在 {label} 的{filter_desc}中没有找到包含「{keyword}」的消息（北京时间）。"
+        return f"在 {label} 的{filter_desc}中没有找到{message_desc}（北京时间）。"
     if outcome.status == "partial" and not outcome.hits:
         return (
-            f"在 {label} 的{filter_desc}中暂未命中包含「{keyword}」的消息（搜索超出单次分页上限，结果不完整，"
-            "建议缩小日期范围、指定具体群名或换更精确的关键词重试）。"
+            f"在 {label} 的{filter_desc}中暂未命中{message_desc}（结果不完整，"
+            "可缩小日期范围或指定具体群名重试）。"
         )
 
     shown = outcome.hits[:MAX_DISPLAYED_HITS]
     total = len(outcome.hits)
     count_hint = f"命中 {total} 条" if outcome.status == "ok" else f"已命中 {total} 条（部分结果）"
-    lines = [f"在 {label} 的{filter_desc}中搜索「{keyword}」（北京时间，{count_hint}）："]
+    search_label = query_desc if mentions_only else f"搜索「{keyword}」"
+    lines = [f"在 {label} 的{filter_desc}中{search_label}（北京时间，{count_hint}）："]
     for hit in shown:
         local = hit.occurred_at.astimezone(SHANGHAI)
         ts = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
@@ -137,9 +141,10 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
         lines.append(f"• {ts} {source_prefix}{hit.sender}：{hit.snippet}")
 
     if outcome.status == "partial":
-        lines.append("当前仅显示部分搜索结果（超出单次分页上限），可缩小时间范围或指定群名以更精准定位。")
+        lines.append("当前仅显示部分搜索结果，可缩小时间范围或指定群名重试。")
     elif total > MAX_DISPLAYED_HITS:
-        lines.append(f"仅展示最新的 {MAX_DISPLAYED_HITS} 条命中消息，可补充更具体的关键词或日期缩小范围。")
+        scope_tip = "指定群名或日期" if mentions_only else "补充更具体的关键词或日期"
+        lines.append(f"仅展示最新的 {MAX_DISPLAYED_HITS} 条命中消息，可{scope_tip}缩小范围。")
     return "\n".join(lines)
 
 

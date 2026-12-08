@@ -39,6 +39,7 @@ from eureka.tools.group_tools import (
     GROUP_SEARCH,
     MESSAGE_SEARCH,
     MESSAGE_SEARCH_FUNCTION as MESSAGE_SEARCH_FUNCTION,
+    MY_MENTIONS,
     direct_lookup_kind,
 )
 from eureka.tools.profile_tools import (
@@ -62,7 +63,7 @@ WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH,
+        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, MY_MENTIONS,
         DOC_SEARCH, DOC_READ,
         CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
         TODO_LIST, TODO_PROPOSE,
@@ -120,7 +121,7 @@ class ChatPlanner:
             tools.append(GROUP_SEARCH)
         if group_messages_enabled:
             # Expose cohesive C08 keyword message search; keep C07 raw history internal for future summarization/loop.
-            tools.append(MESSAGE_SEARCH)
+            tools.extend((MESSAGE_SEARCH, MY_MENTIONS))
         if doc_search_enabled:
             tools.extend((DOC_SEARCH, DOC_READ))
         if calendar_enabled:
@@ -177,7 +178,10 @@ class ChatPlanner:
         )
         if group_messages_enabled and lookup_kind is None:
             search_hint = (
-                "Use search_group_messages DIRECTLY whenever the user wants to find, locate, or search specific chat/group "
+                "For actual DingTalk @mentions of the requester (e.g. '今天谁@了我'), use list_my_mentions DIRECTLY. "
+                "Do not use message tools to infer unread state or structured @mentions of other people. "
+                "For a literal search for text containing '@', use keyword search. "
+                "Otherwise use search_group_messages DIRECTLY to find specific chat/group "
                 "messages by keyword, topic, sender, group, or date (NEVER call search_visible_groups or search_org_contacts "
                 "first — the server resolves group names and filters senders automatically). "
                 "Extract a concise keyword and omit group_name/sender_name/dates unless mentioned. "

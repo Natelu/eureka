@@ -182,4 +182,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-08 E-008/C09+C10/V2-006 文档搜索与正文读取选用钉钉官方 DWS Doc MCP（`https://mcp-gw.dingtalk.com/server/doc`）替代此前返回 `HTTP 403 AccessTokenPermissionDenied` 的个人委托 OpenAPI 节点方案。复用 E-004 个人委托与组织 CLI 准入（零新增 OpenAPI 权限），前置 `check_cli_admission` 与 `get_current_user_profile` 核验后，由 `search_documents`（C09）支持可选关键词/扩展名筛选与最近可见文档列表，由 `get_document_info` + `get_document_content(format="markdown")`（C10）在先核验 `nodeId` 与扩展名后读取 `adoc` 在线文档 Markdown 正文（多文档先澄清零正文调用，非 `adoc` 如多维表/文件夹诚实返回 `unsupported_type` 与经 `https://*.dingtalk.com` 校验的原文档链接；Gateway 正文预算 8,000 字供后续受控 Agent Loop 做文档总结，单聊卡片预览截断至前 1,500 字）。复用单卡 AI 原位回复与 `group_read_v1` Outbox 降级、独立默认关闭开关 `dwsMcp.docSearchEnabled`（仅注入 Worker），零新数据库迁移；真机单聊及真实 A/B 文档可见性隔离验收前 V2-006 保持 Conditional，C09/C10 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md)
 
+2026-12-08 E-012/C16 将私聊「@ 我的消息」注册为独立只读工具 `list_my_mentions`，沿用 C07 目录曾发现的 DWS IM Messages MCP `search_at_me_message`，首游标 `"0"`。平台按经 E-004 复核的委托身份匹配提及，模型只可给群名与日期。复用 `dwsMcp.groupMessagesEnabled` 及 C08 的分页、加密私聊 Outbox、AI 卡片和撤权检查。官方 DWS `+at-me` 提供接口参考，Eureka 的查询逻辑由 Worker 内部实现。C16 的未读维度和真机正例仍待验，状态为 `UNVERIFIED`。 [DWS 源码](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/at_me.go)
+
 

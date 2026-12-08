@@ -1,4 +1,4 @@
-"""C07 Tool Gateway: resolve an authorized internal group and read bounded historical messages."""
+"""Tool Gateway for authorized message history, keyword search and personal mentions."""
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource, GROUP_PAGE_BUDGET
 from eureka.integrations.dingtalk.dws_messages import (
+    DEFAULT_MENTION_DAYS,
     DEFAULT_SEARCH_DAYS,
     DwsGroupMessagesMcpSource,
     MAX_MESSAGE_HISTORY_DAYS,
@@ -15,7 +16,7 @@ from eureka.integrations.dingtalk.dws_messages import (
     MAX_SENDER_CHARS,
     MESSAGE_PAGE_BUDGET,
     MessageSearchHit,
-    search_messages_by_keyword_mcp,
+    query_message_hits_mcp,
 )
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.leases import profile_subject
@@ -26,6 +27,7 @@ from eureka.workplace.retrieval import Evidence, SearchRequest, SearchScope, ret
 
 GROUP_MESSAGES_TOOL = "workplace.groups.read_messages"
 MESSAGE_SEARCH_TOOL = "workplace.messages.search"
+MY_MENTIONS_TOOL = "workplace.messages.list_my_mentions"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 GroupMessagesStatus = Literal[
@@ -52,7 +54,7 @@ class GroupMessagesOutcome:
 @dataclass(frozen=True)
 class MessageSearchOutcome:
     status: GroupMessagesStatus
-    keyword: str = field(default="", repr=False)
+    keyword: str | None = field(default="", repr=False)
     group_name: str = field(default="", repr=False)
     sender_name: str = field(default="", repr=False)
     group_candidates: tuple[Candidate, ...] = field(default=(), repr=False)
@@ -146,7 +148,7 @@ def search_messages(
     conn,
     oauth,
     lease,
-    keyword: str,
+    keyword: str | None,
     *,
     group_name: str | None = None,
     sender_name: str | None = None,
@@ -155,10 +157,12 @@ def search_messages(
     dws_mcp,
     credential_ref,
 ) -> MessageSearchOutcome:
-    """C08 Tool Gateway: locate chat messages by keyword with optional C06 group disambiguation & sender filter."""
-    cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
-    if not cleaned_kw or len(cleaned_kw) > MAX_SEARCH_KEYWORD or not all(ch.isprintable() for ch in cleaned_kw):
-        raise ValueError("invalid message search keyword")
+    """Locate keyword matches or the requester's own mentions, optionally scoped to one visible group."""
+    cleaned_kw = keyword
+    if keyword is not None:
+        cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
+        if not cleaned_kw or len(cleaned_kw) > MAX_SEARCH_KEYWORD or not cleaned_kw.isprintable():
+            raise ValueError("invalid message search keyword")
 
     cleaned_sender = sender_name.strip() if isinstance(sender_name, str) and sender_name.strip() else ""
     if cleaned_sender and (len(cleaned_sender) > MAX_SENDER_CHARS or not all(ch.isprintable() for ch in cleaned_sender)):
@@ -167,7 +171,8 @@ def search_messages(
     today = datetime.now(SHANGHAI).date()
     if start_date is None and end_date is None:
         end_day = today
-        start_day = today - timedelta(days=DEFAULT_SEARCH_DAYS - 1)
+        default_days = DEFAULT_MENTION_DAYS if cleaned_kw is None else DEFAULT_SEARCH_DAYS
+        start_day = today - timedelta(days=default_days - 1)
     elif start_date is not None and end_date is not None:
         if type(start_date) is not date or type(end_date) is not date:
             raise ValueError("invalid message search date range")
@@ -243,7 +248,7 @@ def search_messages(
         return MessageSearchOutcome(
             "no_match", cleaned_kw, resolved_group_label or raw_group_label, cleaned_sender, date_range=span,
         )
-    res = search_messages_by_keyword_mcp(
+    res = query_message_hits_mcp(
         principal=principal,
         settings=dws_mcp,
         access_token=token,

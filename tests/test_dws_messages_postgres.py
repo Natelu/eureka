@@ -25,12 +25,12 @@ from eureka.integrations.dingtalk.dws_mcp import (
     IM_MCP_URL,
     IM_MESSAGES_MCP_URL,
 )
-from eureka.integrations.dingtalk.inbound import StreamBinding
+from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.profile_check import process_model_query
 from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL, MESSAGE_SEARCH_TOOL
-from eureka.tools.group_tools import GROUP_MESSAGES, MESSAGE_SEARCH
+from eureka.tools.group_tools import GROUP_MESSAGES, MESSAGE_SEARCH, MY_MENTIONS
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
 ACTOR_A = Principal("T", "I", "A")
@@ -461,3 +461,85 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
     while deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=dws.actors):
         pass
     assert delivered == []
+
+
+def test_c16_mentions_private_stream_personal_scope_and_revocation(conn, database, monkeypatch):
+    cipher, question_cipher = _cipher(), _cipher(b"q")
+    oauth = _oauth(database, cipher)
+    binding = oauth.binding
+    dws = DwsMcpSettings(binding, frozenset({"A", "B"}), group_messages_enabled=True)
+    for principal in (ACTOR_A, ACTOR_B):
+        _grant_employee(conn, principal, cipher, access=f"token-{principal.actor}")
+
+    yesterday = datetime.now(SHANGHAI).date() - timedelta(days=1)
+    calls = []
+
+    def model_response(question):
+        arguments = ({"group_name": "测试群", "start_date": yesterday.isoformat()}
+                     if "测试群" in question else {})
+        return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": MY_MENTIONS.name, "arguments": json.dumps(arguments)},
+        }]}}]})
+
+    def fake_post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            assert MY_MENTIONS.name in {schema["function"]["name"] for schema in json["tools"]}
+            return model_response(json["messages"][-1]["content"])
+        actor = headers["x-user-access-token"].removeprefix("token-")
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": actor}}]})
+        if url == IM_MCP_URL:
+            group = {"corpId": "T", "openConversationId": "cid-alpha", "title": "测试群", "memberCount": 2}
+            return _mcp_resp(json["id"], {"result": {"groups": [group] if actor == "A" else [], "hasMore": False}})
+        assert url == IM_MESSAGES_MCP_URL and json["params"]["name"] == "search_at_me_message"
+        args = json["params"]["arguments"]
+        assert args.keys() <= {"startTime", "endTime", "limit", "cursor", "openConversationId"}
+        calls.append((actor, args))
+        return _mcp_resp(json["id"], {"result": {"hasMore": False, "conversationMessagesList": [{
+            "openConversationId": args.get("openConversationId", f"cid-{actor}"), "title": "测试群",
+            "messages": [{"openMessageId": f"msg-{actor}", "createTime": f"{yesterday} 09:30:00",
+                          "sender": "测试同事", "content": f"仅给 {actor} 的提及"}],
+        }]}})
+
+    admission = {"success": True, "result": {"cliAuthEnabled": True}}
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: _json_resp(admission))
+    monkeypatch.setattr("requests.post", fake_post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    cards = _FakeAICardSender()
+
+    def ask(actor, question, *, sender=cards):
+        payload = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId=uuid4().hex,
+                       senderId=actor, chatbotUserId="bot", senderStaffId=actor, conversationId=f"dm-{actor}",
+                       conversationType="1", msgtype="text", text={"content": question})
+        task = accept_callback(conn, binding, BOT_TOPIC, payload, authorization_enabled=True,
+                               profile_enabled=True, model_cipher=question_cipher)
+        assert task is not None and process_model_query(
+            conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=sender,
+        ) == task
+        return task
+
+    for actor, other in (("A", "B"), ("B", "A")):
+        ask(actor, "谁@了我")
+        assert cards.created[-1][0] == actor
+        body = cards.updates[-1][1]
+        assert f"仅给 {actor} 的提及" in body and f"仅给 {other} 的提及" not in body
+        token_actor, arguments = calls[-1]
+        assert token_actor == actor and "openConversationId" not in arguments
+        start = datetime.fromtimestamp(arguments["startTime"] / 1000, SHANGHAI)
+        assert start.date() == yesterday - timedelta(days=5)
+
+    ask("A", "查一下测试群昨天谁@了我")
+    assert calls[-1][1]["openConversationId"] == "cid-alpha"
+    assert datetime.fromtimestamp(calls[-1][1]["startTime"] / 1000, SHANGHAI).date() == yesterday
+    before = len(calls)
+    ask("B", "查一下测试群昨天谁@了我")
+    assert len(calls) == before and "未找到「测试群」" in cards.updates[-1][1]
+
+    queued = ask("A", "谁@了我", sender=None)
+    assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (queued,)).fetchone()[0] == 1
+    receive(conn, InboundEvent("T", "I", "revoke-a-c16", "A", "dm-A", "private", "revoke"))
+    assert process_revocation(conn, "T", "I") is not None
+    sender = SimpleNamespace(send_group_read_result=Mock(), send_revocation=Mock(return_value=("ACCEPTED", "rcpt")))
+    while deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=dws.actors):
+        pass
+    sender.send_group_read_result.assert_not_called()

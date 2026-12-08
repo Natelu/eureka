@@ -1,23 +1,35 @@
-"""Model-facing tools for C06 group discovery and C07 historical group message reading."""
+"""Model-facing tools for group discovery, message search and personal mentions."""
 from datetime import date
 import re
 from typing import Literal
 
 from eureka.integrations.dingtalk.dws_groups import MAX_GROUP_NAME
 from eureka.integrations.dingtalk.dws_messages import (
+    DEFAULT_MENTION_DAYS,
     MAX_MESSAGE_HISTORY_DAYS,
     MAX_SEARCH_DAYS,
     MAX_SEARCH_KEYWORD,
     MAX_SENDER_CHARS,
 )
 from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL
-from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL, MESSAGE_SEARCH_TOOL
+from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL, MESSAGE_SEARCH_TOOL, MY_MENTIONS_TOOL
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 _DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 GROUP_MESSAGES_FUNCTION = "read_group_messages"
 MESSAGE_SEARCH_FUNCTION = "search_group_messages"
-_ALLOWED_MESSAGE_SEARCH_KEYS = frozenset({"keyword", "group_name", "sender_name", "start_date", "end_date"})
+MY_MENTIONS_FUNCTION = "list_my_mentions"
+_MESSAGE_SCOPE_PROPERTIES = {
+    "group_name": {
+        "type": "string",
+        "description": f"Optional internal group name or keyword (1-{MAX_GROUP_NAME} characters). Omit for all visible chats.",
+    },
+    "start_date": {
+        "type": "string",
+        "description": f"Optional inclusive Beijing start date YYYY-MM-DD, within {MAX_SEARCH_DAYS} days of end_date.",
+    },
+    "end_date": {"type": "string", "description": "Optional inclusive Beijing end date YYYY-MM-DD."},
+}
 
 
 _LOOKUP = re.compile(r"(?:请\s*)?(?:帮我\s*)?(?:查找|搜索|找(?:一下|下)?|搜(?:一下|下)?)\s*(.+)")
@@ -74,14 +86,19 @@ def _parse_group_messages_args(arguments) -> ToolProposal:
     return ToolProposal(GROUP_MESSAGES_TOOL, start_date=start_day, end_date=end_day, group_query=name.strip())
 
 
-def _parse_message_search_args(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(_ALLOWED_MESSAGE_SEARCH_KEYS):
+def _parse_message_search_args(arguments, *, mentions_only=False) -> ToolProposal:
+    allowed_keys = _MESSAGE_SCOPE_PROPERTIES.keys()
+    if not mentions_only:
+        allowed_keys = allowed_keys | {"keyword", "sender_name"}
+    if not isinstance(arguments, dict) or not arguments.keys() <= allowed_keys:
         raise ValueError("unexpected message search arguments")
-    raw_kw = arguments.get("keyword")
-    if (not isinstance(raw_kw, str) or not raw_kw.strip()
-            or len(raw_kw.strip()) > MAX_SEARCH_KEYWORD or not all(ch.isprintable() for ch in raw_kw.strip())):
-        raise ValueError("invalid message search keyword")
-    keyword = raw_kw.strip()
+    keyword = None
+    if not mentions_only:
+        raw_kw = arguments.get("keyword")
+        if (not isinstance(raw_kw, str) or not raw_kw.strip()
+                or len(raw_kw.strip()) > MAX_SEARCH_KEYWORD or not raw_kw.strip().isprintable()):
+            raise ValueError("invalid message search keyword")
+        keyword = raw_kw.strip()
 
     group_query: str | None = None
     if arguments.get("group_name") not in (None, ""):
@@ -120,13 +137,17 @@ def _parse_message_search_args(arguments) -> ToolProposal:
             raise ValueError("message search date range out of bounds")
 
     return ToolProposal(
-        MESSAGE_SEARCH_TOOL,
+        MY_MENTIONS_TOOL if mentions_only else MESSAGE_SEARCH_TOOL,
         start_date=start_day,
         end_date=end_day,
         group_query=group_query,
         message_keyword=keyword,
         message_sender=sender_name,
     )
+
+
+def _parse_mentions_args(arguments) -> ToolProposal:
+    return _parse_message_search_args(arguments, mentions_only=True)
 
 
 GROUP_SEARCH = ModelTool(
@@ -187,25 +208,14 @@ MESSAGE_SEARCH = ModelTool(
     {
         "type": "object",
         "properties": {
+            **_MESSAGE_SCOPE_PROPERTIES,
             "keyword": {
                 "type": "string",
                 "description": f"Required concise search keyword or phrase (1-{MAX_SEARCH_KEYWORD} chars, e.g. '算力方案', '回调地址', '部署').",
             },
-            "group_name": {
-                "type": "string",
-                "description": f"OPTIONAL. Target internal group name or keyword (1-{MAX_GROUP_NAME} chars) ONLY if the user specifies a group; omit to search all visible chats.",
-            },
             "sender_name": {
                 "type": "string",
                 "description": f"OPTIONAL. Sender's name (1-{MAX_SENDER_CHARS} chars) ONLY if the user specifies who sent the message; otherwise omit.",
-            },
-            "start_date": {
-                "type": "string",
-                "description": f"OPTIONAL. Inclusive Beijing start date YYYY-MM-DD (within {MAX_SEARCH_DAYS} days of end_date); omit to default to recent 14 days.",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "OPTIONAL. Inclusive Beijing end date YYYY-MM-DD; omit to default to today.",
             },
         },
         "required": ["keyword"],
@@ -213,4 +223,17 @@ MESSAGE_SEARCH = ModelTool(
     },
     strict=False,
     parse_arguments=_parse_message_search_args,
+)
+
+
+MY_MENTIONS = ModelTool(
+    MY_MENTIONS_FUNCTION,
+    MY_MENTIONS_TOOL,
+    "List messages with an actual DingTalk @mention of the current requester, e.g. '今天谁@了我' or "
+    "'查一下测试群上周@我的消息'. Only the requester is the target. Use the group or dates only if specified. "
+    f"When omitted, search visible conversations over the last {DEFAULT_MENTION_DAYS} Beijing calendar days, including today. "
+    "For a single day pass the same date in both fields. This is not an unread filter or general keyword search.",
+    {"type": "object", "properties": _MESSAGE_SCOPE_PROPERTIES, "additionalProperties": False},
+    strict=False,
+    parse_arguments=_parse_mentions_args,
 )
