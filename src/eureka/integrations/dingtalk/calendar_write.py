@@ -25,6 +25,7 @@ PROVIDER = "dingtalk-open-api"
 MAX_REMINDER_MINUTES = 40320
 MAX_ALL_DAY_SPAN = 14
 MAX_ATTENDEES = 10
+EVENT_DETAIL_ATTENDEE_LIMIT = 100
 
 
 def _segment(value):
@@ -242,8 +243,12 @@ def fetch_calendar_event_detail(source, event_id):
     if source.grant_is_current() is not True:
         return None
     path = _event_resource(source, event_id)
-    body = _provider_json(requests.get, source, path, params={"maxAttendees": MAX_EVENT_ATTENDEES})
+    body = _provider_json(requests.get, source, path, params={"maxAttendees": EVENT_DETAIL_ATTENDEE_LIMIT})
     if not isinstance(body, dict) or body.get("id") != event_id:
+        return None
+    attendees = body.get("attendees")
+    if isinstance(attendees, list) and len(attendees) >= EVENT_DETAIL_ATTENDEE_LIMIT:
+        # A response at the requested limit may have omitted participants.
         return None
     if source.grant_is_current() is not True:
         return None

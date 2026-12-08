@@ -640,6 +640,7 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - IN_PROGRESS。允许本人主日历下由本人组织的非重复多人会议进入单条确认卡或批量勾选卡。多人会议支持已有定时日程提前、顺延、改到指定时间，以及取消。批量选择仍最多 10 条，确认卡展示其他参会人数与变更影响。
 - 确认绑定旧时间、组织者与参会人集合的摘要，执行前重新读取并核验快照。改期 PUT 仅携带时间字段及所需的日程标识，省略 `attendees`，并回查新时间与原参会人集合。取消继续使用 DELETE，回查取消或资源不存在。两条路径均复用现有授权、单次派发和终态反馈。没有数据库迁移。
 - 本地定向回归 58 项通过，覆盖个人日程兼容、多人与单人混合选择、非组织者、循环日程、确认后名单发生变更、读回丢参会人和重复提交，以及临时 PostgreSQL 的单条与批量确认。改动见 `gateway_calendar.py`、`calendar_write.py`、`calendar_request.py`、`calendar_confirmation.py`、`calendar_jobs.py`、`batch_selection.py` 和 `calendar_tools.py`。
+- 详情参数回归修复（IN_PROGRESS）。获准在 alpha 测试环境只读核对，匹配的两条日程在 `maxAttendees=5000` 时均返回 HTTP 400 `invalidParameter`，改用官方示例中的 `100` 后均返回 200 并生成改期草稿。日程详情请求采用已验证值，返回条数达到该值时视为参会人可能被截断。批量查询详情全部失败时明确提示详情读取失败。本地 `.venv/Scripts/python.exe -m pytest -q tests/test_calendar_modify.py tests/test_batch_selection.py tests/test_dingtalk_calendar.py` 通过 38 项，未部署修复或进行真实写入。提交可通过 `git log -1 -- src/eureka/integrations/dingtalk/calendar_write.py` 定位。
 - alpha 部署与真机受邀人端验证待安排。新版兼容已有单人日程草稿。回退上一镜像前应核对待处理的多人会议确认，旧代码不支持新的确认快照。提交可通过 `git log -1 -- src/eureka/integrations/dingtalk/calendar_write.py` 定位。[钉钉修改日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093542) · [钉钉删除日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093541)
 
 ### 2026-12-07 E-007/C06 钉钉单聊找群

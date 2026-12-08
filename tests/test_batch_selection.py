@@ -382,6 +382,14 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
         )
         assert status == "batch" and len(spec.items) == 2 and "已自动跳过 1 条" in spec.description
 
+    monkeypatch.setattr("eureka.tools.gateway.fetch_calendar_event_detail", lambda _s, _eid: None)
+    status, notice = resolve_calendar_modification(
+        _FakeConn(), oauth, lease,
+        {"action": "update", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "offset_minutes": 60},
+        pilot_actor="A", form_card_enabled=True,
+    )
+    assert status == "notice" and "暂时无法核实这些日程的详情" in notice
+
 
 def test_planner_advertises_batch_create_only_when_form_card_enabled(monkeypatch):
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "k")

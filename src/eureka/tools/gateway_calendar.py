@@ -428,6 +428,7 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
 
         options: list[BatchOption] = []
         skipped = 0
+        unavailable_details = 0
         has_meetings = False
         single_day = start_day == end_day
         for ev in matches[:MAX_BATCH_ITEMS]:
@@ -436,12 +437,16 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
                                                 check_freebusy=check_freebusy)
             if built is None:
                 skipped += 1
+                if detail is None:
+                    unavailable_details += 1
                 continue
             req_json, label, is_meeting = built
             has_meetings |= is_meeting
             options.append(BatchOption(index=f"opt_{len(options) + 1}", label=label, request_json=req_json))
         if not options:
             examined = f"检查了前 {MAX_BATCH_ITEMS} 条日程" if len(matches) > MAX_BATCH_ITEMS else "检查了匹配的日程"
+            if unavailable_details == skipped:
+                return "notice", f"在 {span_label} {examined}，暂时无法核实这些日程的详情，请稍后重试。"
             return "notice", (f"在 {span_label} {examined}，其中没有可执行本次操作的日程。多人会议须由本人组织、"
                               "核实参会人且为非重复日程，支持改期或取消。")
         if len(options) == 1:

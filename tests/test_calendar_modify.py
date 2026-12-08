@@ -219,7 +219,8 @@ def test_resolve_calendar_modification_matching_disambiguation_and_safety(monkey
     assert kind == "proposal" and parse_calendar_request(payload)["event_id"] == "evt-1"
 
 
-@pytest.mark.parametrize("scenario", ["shift", "lost_attendee", "cancel", "changed", "not_organizer", "recurring"])
+@pytest.mark.parametrize("scenario", ["shift", "lost_attendee", "cancel", "changed", "not_organizer", "recurring",
+                                      "attendee_limit_reached"])
 def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeypatch, scenario):
     original = {
         "id": "evt-meeting", "summary": "测试评审会", "isAllDay": False,
@@ -245,6 +246,9 @@ def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeyp
         snapshot["organizer"] = {"id": "union-b", "self": False}
     elif scenario == "recurring":
         snapshot["seriesMasterId"] = "series-1"
+    elif scenario == "attendee_limit_reached":
+        # The original participant IDs alone do not prove completeness at the limit.
+        snapshot["attendees"] = original["attendees"] * 50
     updated = {**original,
                "start": {**original["start"], "dateTime": request.get("start")},
                "end": {**original["end"], "dateTime": request.get("end")}}
@@ -259,7 +263,8 @@ def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeyp
     monkeypatch.setattr("requests.delete", delete)
 
     status, _ = _execute_single_calendar_item(SOURCE, item)
-    if scenario in ("changed", "not_organizer", "recurring"):
+    assert get.call_args_list[0].kwargs["params"] == {"maxAttendees": 100}
+    if scenario in ("changed", "not_organizer", "recurring", "attendee_limit_reached"):
         assert status == "failed" and get.call_count == 1
         put.assert_not_called()
         delete.assert_not_called()
