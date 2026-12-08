@@ -487,7 +487,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 kind, content = resolve_calendar_modification(
                     conn, oauth, lease, proposal.calendar_modify,
-                    pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled,
+                    pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled, dws_mcp=dws_mcp,
                 )
                 if kind == "proposal":
                     return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None

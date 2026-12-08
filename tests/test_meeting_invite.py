@@ -9,6 +9,7 @@ import requests
 
 from eureka.agent.planner import CALENDAR_PROPOSE_FUNCTION, CALENDAR_PROPOSE_TOOL, ChatPlanner
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.oauth import resolve_attendee_staff_ids
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.calendar_freebusy import (
     query_freebusy_dws_mcp, resolve_staff_union_ids,
@@ -47,6 +48,18 @@ def _mcp_rpc(req_id, inner):
         "id": req_id,
         "result": {"isError": False, "content": [{"type": "text", "text": json.dumps(inner, ensure_ascii=False)}]},
     })
+
+
+def test_reschedule_staff_resolution_keeps_only_internal_employees(monkeypatch):
+    post = Mock(side_effect=[
+        _mcp_json({"accessToken": "app-token"}),
+        _mcp_json({"errcode": 0, "result": {"userid": "staff-1", "contact_type": 0}}),
+        _mcp_json({"errcode": 0, "result": {"userid": "external-1", "contact_type": 1}}),
+    ])
+    monkeypatch.setattr(requests, "post", post)
+    assert resolve_attendee_staff_ids("app", "key", ["union-1", "union-2"],
+                                      grant_is_current=lambda: True, deadline=float("inf")) == {"union-1": "staff-1"}
+    assert [call.kwargs["json"] for call in post.call_args_list[1:]] == [{"unionid": "union-1"}, {"unionid": "union-2"}]
 
 
 def test_query_freebusy_dws_mcp_handles_free_busy_all_day_tentative_stub_and_revocation(monkeypatch):
@@ -144,7 +157,8 @@ def test_query_freebusy_dws_mcp_handles_free_busy_all_day_tentative_stub_and_rev
     assert "本人（全天 忙碌）" in summary
     assert "李明（15:00-15:30 待定）" in summary
     assert "未查到忙闲：王芳" in summary
-    assert "其余 1 人空闲" in summary
+    assert "另有 1 人空闲" in summary
+    assert "赵" not in summary
 
     # 3. CLI admission denied -> honest permission_denied, zero busy calls
     monkeypatch.setattr(requests, "get", Mock(return_value=_mcp_json({"success": True, "result": {"cliAuthEnabled": False}})))

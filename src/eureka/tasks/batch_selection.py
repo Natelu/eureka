@@ -435,7 +435,7 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         return "revoked", "授权已失效"
     req = dict(parse_calendar_request(item.request_json))
     action = req.pop("action", "create")
-    for key in ("original_summary", "original_time_text", "original_location"):
+    for key in ("original_summary", "original_time_text", "original_location", "freebusy_note"):
         req.pop(key, None)
 
     if action == "delete":

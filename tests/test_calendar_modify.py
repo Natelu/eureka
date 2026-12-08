@@ -13,6 +13,9 @@ from eureka.agent.planner import (
 )
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult, OwnCalendarSource
+from eureka.integrations.dingtalk.calendar_freebusy import (
+    AttendeeFreebusy, BusyInterval, FreebusyResult, with_reschedule_overlap,
+)
 from eureka.integrations.dingtalk.calendar_write import (
     _request_body, calendar_delete_plan, calendar_meeting_guard, calendar_update_plan,
 )
@@ -232,7 +235,8 @@ def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeyp
                "original_summary": original["summary"], "original_time_text": "12-04 10:00-11:00"}
     if action == "update":
         request.update(summary=original["summary"], start="2026-12-04T11:00:00+08:00",
-                       end="2026-12-04T12:00:00+08:00", time_zone="Asia/Shanghai")
+                       end="2026-12-04T12:00:00+08:00", time_zone="Asia/Shanghai",
+                       freebusy_note="存在冲突：测试同事（时段冲突）")
     item = BatchOption("opt_1", "测试评审会", serialize_calendar_request(request))
     snapshot = original.copy()
     if scenario == "changed":
@@ -269,3 +273,18 @@ def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeyp
         delete.assert_not_called()
         assert set(put.call_args.kwargs["json"]) == {"id", "isAllDay", "start", "end"}
         assert get.call_count == 2
+
+
+def test_reschedule_busy_overlap_distinguishes_original_meeting_from_new_conflicts():
+    def point(hour, minute=0):
+        return datetime(2026, 12, 4, hour, minute, tzinfo=timezone.utc)
+
+    before = FreebusyResult("ok", (
+        AttendeeFreebusy("a", "测试同事甲", "busy", (BusyInterval(point(9), point(10)),)),
+        AttendeeFreebusy("b", "测试同事乙", "busy", (BusyInterval(point(10, 15), point(10, 30)),)),
+        AttendeeFreebusy("c", "测试同事丙", "free"),
+    ))
+    summary = with_reschedule_overlap(before, point(9, 30), point(10, 30), point(9), point(10)).summary_line()
+    assert summary.startswith("存在冲突：测试同事乙")
+    assert "可能冲突：测试同事甲（与原会议时间重叠）" in summary
+    assert "测试同事丙" not in summary and "另有 1 人空闲" in summary

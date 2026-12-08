@@ -456,6 +456,8 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     assert "李明（研发一部）" in confirm_md
     assert "运营部" not in confirm_md
     assert "存在冲突：李明（15:00-15:30 忙碌）" in confirm_md
+    body_text = sent_confirm_cards[0]["card_data"]["contents"][0]["text"]
+    assert body_text.startswith("**⚠️ 有参会人存在时间冲突**")
 
 
 def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, database, monkeypatch):

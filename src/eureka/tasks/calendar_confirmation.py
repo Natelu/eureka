@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.calendar_freebusy import CONFLICT_NOTE_PREFIX, POSSIBLE_CONFLICT_NOTE_PREFIX
 from eureka.integrations.dingtalk.calendar_write import (
     CALENDAR_TOOLS, DELETE_TOOL, PROVIDER, UPDATE_TOOL, _request_body,
 )
@@ -58,6 +59,14 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
     offer = offer_write(conn, lease, plan, credential_ref, cipher)
     is_update = plan.tool == UPDATE_TOOL
     details = ["日历：本人主日历"]
+    freebusy_note = ctx.get("freebusy_note")
+    attention = None
+    if freebusy_note:
+        if freebusy_note.startswith(CONFLICT_NOTE_PREFIX):
+            attention = "⚠️ 有参会人存在时间冲突"
+        elif freebusy_note.startswith(POSSIBLE_CONFLICT_NOTE_PREFIX):
+            attention = "⚠️ 有参会人可能存在时间冲突"
+        details.insert(0, f"忙闲核验：{freebusy_note}")
     if is_update:
         orig_summary = ctx.get("original_summary")
         if orig_summary and orig_summary != title:
@@ -93,8 +102,6 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
             for a in plan_attendees
         ]
         details.append("参会人：" + "、".join(labels))
-        if ctx.get("freebusy_note"):
-            details.append(f"忙闲核验：{ctx['freebusy_note']}")
     if is_update:
         card_title = "请确认修改日程"
         if meeting_guard:
@@ -117,6 +124,7 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         details=tuple(details),
         notice=card_notice,
         confirm_command=CONFIRM_COMMAND,
+        attention=attention,
     )
     store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)
 

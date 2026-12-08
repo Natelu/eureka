@@ -42,9 +42,10 @@ class ConfirmationCardSpec:
     details: tuple[str, ...]
     notice: str
     confirm_command: str
+    attention: str | None = None
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "task_command": self.task_command,
             "tool": self.tool,
             "provider": self.provider,
@@ -54,6 +55,9 @@ class ConfirmationCardSpec:
             "notice": self.notice,
             "confirm_command": self.confirm_command,
         }
+        if self.attention:
+            data["attention"] = self.attention
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "ConfirmationCardSpec":
@@ -68,7 +72,10 @@ class ConfirmationCardSpec:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"invalid confirmation card field: {key}")
             fields[key] = value
-        return cls(details=tuple(details), **fields)
+        attention = data.get("attention")
+        if attention is not None and (not isinstance(attention, str) or not attention.strip()):
+            raise ValueError("invalid confirmation card attention")
+        return cls(details=tuple(details), attention=attention, **fields)
 
 
 @dataclass(frozen=True)
@@ -112,6 +119,8 @@ class ConfirmationMessage:
             f"{self.spec.notice}请在本私聊回复：",
             f"{self.spec.confirm_command} {self.operation_id} {self.nonce}",
         ]
+        if self.spec.attention:
+            lines.insert(0, self.spec.attention)
         return "\n".join(lines)
 
 
@@ -144,6 +153,8 @@ def store_confirmation_card_message(conn, lease, principal, offer, spec: Confirm
 
 def _body_markdown(spec: ConfirmationCardSpec, *, footer: str) -> str:
     parts = [f"**{spec.subject}**"]
+    if spec.attention:
+        parts.insert(0, f"**{spec.attention}**")
     if spec.details:
         parts.append("\n".join(f"- {line}" for line in spec.details))
     parts.append(footer)

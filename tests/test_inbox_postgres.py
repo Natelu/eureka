@@ -3085,7 +3085,8 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch,
             "start": "2026-12-04T15:00:00+08:00",
             "end": "2026-12-04T16:00:00+08:00",
             "time_zone": "Asia/Shanghai",
-            **({"meeting_guard": calendar_meeting_guard(source, old_event)} if meeting else {"location": "A会议室"}),
+            **({"meeting_guard": calendar_meeting_guard(source, old_event),
+                "freebusy_note": "存在冲突：测试同事（15:00-15:30 忙碌）"} if meeting else {"location": "A会议室"}),
         })
         upd_task = receive(runtime, InboundEvent("T", "I", "cal-upd-1", "A", "priv-a", "private", "calendar_write"),
                            calendar_request=upd_req, cipher=cal_cipher)
@@ -3099,7 +3100,9 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch,
         assert upd_kwargs["card_data"]["header"]["title"]["text"] == "请确认修改日程"
         assert "原时间：2026-12-04 10:00-11:00" in upd_kwargs["card_data"]["contents"][0]["text"]
         if meeting:
-            assert "其他参会人：1 人" in upd_kwargs["card_data"]["contents"][0]["text"]
+            card_text = upd_kwargs["card_data"]["contents"][0]["text"]
+            assert card_text.startswith("**⚠️ 有参会人存在时间冲突**")
+            assert "测试同事（15:00-15:30 忙碌）" in card_text and "其他参会人：1 人" in card_text
         upd_op = UUID(upd_kwargs["card_biz_id"])
         upd_token = urlsplit(upd_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
 

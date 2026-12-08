@@ -1,11 +1,17 @@
 """Calendar read, modification matching, batch card building, and write dispatch."""
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult, _event
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
+from eureka.integrations.dingtalk.calendar_freebusy import (
+    CONFLICT_NOTE_PREFIX, POSSIBLE_CONFLICT_NOTE_PREFIX,
+    AttendeeFreebusy, FreebusyResult, MAX_FREEBUSY_USERS, query_freebusy_dws_mcp, with_reschedule_overlap,
+)
 from eureka.integrations.dingtalk.calendar_write import calendar_meeting_guard, fetch_calendar_event_detail
+from eureka.integrations.dingtalk.oauth import resolve_attendee_staff_ids
 from eureka.tasks.batch_selection import (
     BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS, build_form_card_update, process_calendar_batch,
 )
@@ -18,6 +24,7 @@ from eureka.workplace.query import DateRange
 CALENDAR_TODAY_TOOL = "workplace.calendar.today"
 CALENDAR_RANGE_TOOL = "workplace.calendar.list_events"
 MAX_CALENDAR_DAYS = 14
+RESCHEDULE_BUSY_PREVIEW_SECONDS = 35
 
 
 def read_today_calendar(conn, oauth, lease, *, pilot_actor):
@@ -167,8 +174,61 @@ def build_calendar_batch_create_spec(requests: tuple[str, ...]) -> BatchSelectio
     )
 
 
+def _reschedule_busy_note(source, oauth, dws_mcp, staff_cache, deadline, match, detail, payload):
+    if dws_mcp is None or not dws_mcp.allows(source.principal):
+        return FreebusyResult("permission_denied").summary_line()
+    if monotonic() >= deadline:
+        return FreebusyResult("unavailable").summary_line()
+
+    guests = {}
+    for row in detail["attendees"]:
+        if row.get("self") is True or row["id"] == source.calendar_user_id:
+            continue
+        name = row.get("displayName")
+        if isinstance(name, str):
+            name = " ".join("".join(ch if ch.isprintable() else " " for ch in name).split())[:60]
+        else:
+            name = ""
+        guests.setdefault(row["id"], name or f"参会人 {len(guests) + 1}")
+
+    preview_guests = list(guests.items())[:MAX_FREEBUSY_USERS]
+    unmapped = [uid for uid, _ in preview_guests if uid not in staff_cache]
+    if unmapped:
+        resolved = resolve_attendee_staff_ids(oauth.client_id, oauth.client_secret, unmapped,
+                                             grant_is_current=source.grant_is_current, deadline=deadline)
+        staff_cache.update({uid: resolved.get(uid) for uid in unmapped})
+
+    targets = []
+    unknown = []
+    seen = {source.principal.actor}
+    for uid, name in preview_guests:
+        staff_id = staff_cache[uid]
+        if not staff_id or staff_id in seen:
+            unknown.append(AttendeeFreebusy(uid, name, "unknown"))
+            continue
+        targets.append((staff_id, name))
+        seen.add(staff_id)
+    if len(guests) > MAX_FREEBUSY_USERS:
+        unknown.append(AttendeeFreebusy("", f"另有 {len(guests) - MAX_FREEBUSY_USERS} 位参会人", "unknown"))
+    if not targets:
+        return FreebusyResult("ok", tuple(unknown)).summary_line()
+    if monotonic() >= deadline:
+        return FreebusyResult("unavailable").summary_line()
+
+    start, end = (datetime.fromisoformat(payload[key]) for key in ("start", "end"))
+    query = gateway_dep("query_freebusy_dws_mcp", query_freebusy_dws_mcp)
+    result = query(principal=source.principal, settings=dws_mcp, access_token=source.access_token,
+                   targets=targets, start=start, end=end, grant_is_current=source.grant_is_current,
+                   time_zone=payload["time_zone"])
+    result = with_reschedule_overlap(result, start, end, match.start, match.end)
+    result = FreebusyResult(result.status, result.attendees + tuple(unknown))
+    if result.status == "ok" and result.attendees and all(item.status == "free" for item in result.attendees):
+        return "已查忙闲：其他参会人在新时段均有空"
+    return result.summary_line(time_zone=payload["time_zone"])
+
+
 def _build_modification_payload(source, match, detail: dict | None, spec: dict, zone: ZoneInfo,
-                                *, single_day: bool = False) -> tuple[str, str, bool] | None:
+                                *, single_day: bool = False, check_freebusy=None) -> tuple[str, str, bool] | None:
     """Build the validated draft, card label and meeting marker for one editable event."""
     if detail is None or detail.get("status") == "cancelled" or detail.get("recurrence") or detail.get("seriesMasterId"):
         return None
@@ -283,10 +343,21 @@ def _build_modification_payload(source, match, detail: dict | None, spec: dict, 
         change_notes.append("更新备注")
 
     suffix = f" → {' '.join(change_notes)}" if change_notes else ""
-    return serialize_calendar_request(payload), f"{compact_time} {orig_summary[:24]}{meeting_label}{suffix}", bool(meeting_guard)
+    label = f"{compact_time} {orig_summary[:24]}{meeting_label}{suffix}"
+    if meeting_guard and check_freebusy is not None:
+        note = check_freebusy(match, detail, payload)
+        payload["freebusy_note"] = note
+        brief = note if len(note) <= 95 else f"{note[:94]}…"
+        if note.startswith("已查忙闲："):
+            brief = "其他参会人有空"
+        if note.startswith((CONFLICT_NOTE_PREFIX, POSSIBLE_CONFLICT_NOTE_PREFIX)):
+            label = f"⚠️ {label}｜{brief}"
+        else:
+            label = f"{label}｜{brief}"
+    return serialize_calendar_request(payload), label, bool(meeting_guard)
 
 
-def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False):
+def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False, dws_mcp=None):
     """Locate editable event(s) on the requester's main calendar and build a single or batch confirmation draft."""
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
@@ -338,6 +409,12 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
         return "notice", f"在 {span_label} 的本人主日历中没有找到可操作的日程。"
 
     detail_fn = gateway_dep("fetch_calendar_event_detail", fetch_calendar_event_detail)
+    deadline = monotonic() + RESCHEDULE_BUSY_PREVIEW_SECONDS
+    staff_cache = {}
+
+    def check_freebusy(match, detail, payload):
+        return _reschedule_busy_note(source, oauth, dws_mcp, staff_cache, deadline, match, detail, payload)
+
     if len(matches) > 1:
         if not form_card_enabled:
             header = (f"在 {span_label} 找到多条匹配「{query}」的日程，请补充更具体的标题或开始时间后重试："
@@ -355,7 +432,8 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
         single_day = start_day == end_day
         for ev in matches[:MAX_BATCH_ITEMS]:
             detail = detail_fn(source, ev.ref)
-            built = _build_modification_payload(source, ev, detail, spec, zone, single_day=single_day)
+            built = _build_modification_payload(source, ev, detail, spec, zone, single_day=single_day,
+                                                check_freebusy=check_freebusy)
             if built is None:
                 skipped += 1
                 continue
@@ -392,7 +470,7 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     detail = detail_fn(source, match.ref)
     if detail is None or detail.get("status") == "cancelled":
         return "notice", f"未能核实日程「{match.summary}」的最新详情（可能已被取消），请刷新日历后重试。"
-    built = _build_modification_payload(source, match, detail, spec, zone)
+    built = _build_modification_payload(source, match, detail, spec, zone, check_freebusy=check_freebusy)
     if built is None:
         if not isinstance(match.start, datetime) and "offset_minutes" in spec:
             return "notice", f"日程「{match.summary}」为全天日程，请直接指定新日期。"

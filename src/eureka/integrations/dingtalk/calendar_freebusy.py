@@ -1,5 +1,5 @@
 """C12 DingTalk calendar freebusy query (DWS Calendar MCP) and staffId-to-unionId mapping."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
@@ -14,6 +14,8 @@ from eureka.integrations.dingtalk.reply import ORIGIN
 USER_GET_URL = "https://oapi.dingtalk.com/topapi/v2/user/get"
 MCP_TOOL_QUERY_BUSY = "query_busy_status"
 MAX_FREEBUSY_USERS = 20
+CONFLICT_NOTE_PREFIX = "存在冲突："
+POSSIBLE_CONFLICT_NOTE_PREFIX = "可能冲突："
 
 
 @dataclass(frozen=True)
@@ -28,7 +30,7 @@ class BusyInterval:
 class AttendeeFreebusy:
     staff_id: str
     name: str
-    status: str  # "free", "busy", "unknown"
+    status: str  # "free", "busy", "possible", "unknown"
     busy_intervals: tuple[BusyInterval, ...] = ()
 
 
@@ -71,6 +73,7 @@ class FreebusyResult:
 
         zone = ZoneInfo(time_zone)
         busy_parts: list[str] = []
+        possible_parts: list[str] = []
         unknown_names: list[str] = []
         free_count = 0
         for item in self.attendees:
@@ -79,19 +82,48 @@ class FreebusyResult:
             elif item.status == "busy":
                 detail = _format_busy_slots(item.busy_intervals, zone)
                 busy_parts.append(f"{item.name}（{detail}）")
+            elif item.status == "possible":
+                possible_parts.append(item.name)
             else:
                 unknown_names.append(item.name)
 
-        if not busy_parts and not unknown_names and free_count == len(self.attendees):
+        if free_count == len(self.attendees):
             return "已查忙闲：所有参会人在该时段均空闲"
         segments: list[str] = []
         if busy_parts:
-            segments.append("存在冲突：" + "，".join(busy_parts))
+            segments.append(CONFLICT_NOTE_PREFIX + _bounded_list(busy_parts, 130))
+        if possible_parts:
+            segments.append(POSSIBLE_CONFLICT_NOTE_PREFIX + _bounded_list(possible_parts, 54) + "（与原会议时间重叠）")
         if unknown_names:
-            segments.append("未查到忙闲：" + "、".join(unknown_names))
+            segments.append("未查到忙闲：" + _bounded_list(unknown_names, 60))
         if free_count:
-            segments.append(f"其余 {free_count} 人空闲")
-        return "；".join(segments)
+            segments.append(f"另有 {free_count} 人空闲")
+        return "。".join(segments)
+
+
+def _bounded_list(items, max_chars):
+    rendered = "、".join(items)
+    if len(rendered) <= max_chars:
+        return rendered
+    for count in range(len(items) - 1, 0, -1):
+        summary = f"{'、'.join(items[:count])}，另有 {len(items) - count} 人"
+        if len(summary) <= max_chars:
+            return summary
+    suffix = f"…共 {len(items)} 人"
+    return items[0][:max_chars - len(suffix)] + suffix
+
+
+def with_reschedule_overlap(result, start, end, original_start, original_end):
+    """A busy interval within the old slot can be caused by the meeting being moved."""
+    def overlaps_only_old_slot(item):
+        return item.status == "busy" and bool(item.busy_intervals) and all(
+            original_start <= max(slot.start, start) and min(slot.end, end) <= original_end
+            for slot in item.busy_intervals
+        )
+
+    return replace(result, attendees=tuple(
+        replace(item, status="possible") if overlaps_only_old_slot(item) else item for item in result.attendees
+    ))
 
 
 def resolve_staff_union_ids(client_id: str, client_secret: str, staff_ids: list[str]) -> dict[str, str] | None:
