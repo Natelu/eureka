@@ -32,6 +32,8 @@ SERVER_TODO = "todo"
 SERVER_CALENDAR = "calendar"
 SERVER_IM = "im"
 SERVER_IM_MESSAGES = "im_messages"
+SERVER_DOC = "doc"
+DEFAULT_DOC_MCP_URL = "https://mcp-gw.dingtalk.com/server/doc"
 IM_MCP_URL = (
     "https://mcp-gw.dingtalk.com/server/"
     "450eede6b54d83e030140e66ec77c98a2e89a0869ef4db481f8217a98a42f821"
@@ -100,9 +102,11 @@ class DwsMcpSettings:
     contact_url: str = DEFAULT_CONTACT_MCP_URL
     todo_url: str = DEFAULT_TODO_MCP_URL
     calendar_url: str = DEFAULT_CALENDAR_MCP_URL
+    doc_url: str = DEFAULT_DOC_MCP_URL
     extra_servers: tuple[tuple[str, str], ...] = ()
     group_search_enabled: bool = False
     group_messages_enabled: bool = False
+    doc_search_enabled: bool = False
 
     @classmethod
     def from_env(cls):
@@ -125,8 +129,10 @@ class DwsMcpSettings:
             contact_url=os.getenv("EUREKA_DWS_MCP_CONTACT_URL") or DEFAULT_CONTACT_MCP_URL,
             todo_url=os.getenv("EUREKA_DWS_MCP_TODO_URL") or DEFAULT_TODO_MCP_URL,
             calendar_url=os.getenv("EUREKA_DWS_MCP_CALENDAR_URL") or DEFAULT_CALENDAR_MCP_URL,
+            doc_url=os.getenv("EUREKA_DWS_MCP_DOC_URL") or DEFAULT_DOC_MCP_URL,
             group_search_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_SEARCH_ENABLED") == "1",
             group_messages_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED") == "1",
+            doc_search_enabled=os.getenv("EUREKA_DWS_MCP_DOC_SEARCH_ENABLED") == "1",
         )
 
     def __post_init__(self):
@@ -139,7 +145,8 @@ class DwsMcpSettings:
         _validate_dingtalk_https_url(self.contact_url, "DWS MCP contact_url")
         _validate_dingtalk_https_url(self.todo_url, "DWS MCP todo_url")
         _validate_dingtalk_https_url(self.calendar_url, "DWS MCP calendar_url")
-        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES}
+        _validate_dingtalk_https_url(self.doc_url, "DWS MCP doc_url")
+        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES, SERVER_DOC}
         for name, url in self.extra_servers:
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ValueError("invalid DWS MCP extra server name")
@@ -164,6 +171,8 @@ class DwsMcpSettings:
             return IM_MCP_URL if (self.group_search_enabled or self.group_messages_enabled) else None
         if server_key == SERVER_IM_MESSAGES:
             return IM_MESSAGES_MCP_URL if self.group_messages_enabled else None
+        if server_key == SERVER_DOC:
+            return self.doc_url if self.doc_search_enabled else None
         for name, url in self.extra_servers:
             if name == server_key:
                 return url
@@ -174,6 +183,9 @@ class DwsMcpSettings:
 
     def allows_group_messages(self, principal: Principal) -> bool:
         return self.group_messages_enabled and self.allows(principal)
+
+    def allows_doc_search(self, principal: Principal) -> bool:
+        return self.doc_search_enabled and self.allows(principal)
 
 
 def _error_code(obj: dict) -> str | None:

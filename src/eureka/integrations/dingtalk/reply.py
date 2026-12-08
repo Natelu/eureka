@@ -29,7 +29,7 @@ class RobotReplies:
                  calendar_read_actor=None, calendar_write_actor=None,
                  todo_read_actors=(), todo_write_actor=None,
                  contact_search_actors=(), group_search_actors=(), group_messages_actors=(),
-                 document_actor=None, form_card_enabled=False):
+                 doc_search_actors=(), document_actor=None, form_card_enabled=False):
         self.client_id = client_id
         self.client_secret = client_secret
         self.robot_code = robot_code
@@ -43,6 +43,7 @@ class RobotReplies:
         self.contact_search_actors = frozenset(a for a in contact_search_actors if isinstance(a, str) and a.strip())
         self.group_search_actors = frozenset(group_search_actors)
         self.group_messages_actors = frozenset(group_messages_actors)
+        self.doc_search_actors = frozenset(doc_search_actors)
         self.document_actor = document_actor
         self.form_card_enabled = form_card_enabled
 
@@ -100,7 +101,10 @@ class RobotReplies:
                 capabilities.append("• 找群：如「帮我找项目评审群」")
             if destination in self.group_messages_actors:
                 capabilities.append("• 搜消息：如「找一下项目群上周关于评审的消息」「查张三昨天发的部署记录」")
-        if self.authorization_enabled and destination == self.document_actor:
+            if destination in self.doc_search_actors:
+                capabilities.append("• 找/读文档：如「帮我找一下周报文档」「读一下《项目方案》的内容」")
+        if (self.authorization_enabled and destination == self.document_actor
+                and destination not in self.doc_search_actors):
             capabilities.append("• 找文档：发送「找文档 <关键词>」")
 
         commands = ["/help  查看帮助"]

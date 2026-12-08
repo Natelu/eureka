@@ -23,6 +23,12 @@ from eureka.tasks.calendar_read_reply import (
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
+from eureka.tasks.doc_read_reply import (
+    format_doc_read_reply,
+    format_doc_search_reply,
+    stage_doc_read_reply,
+    stage_doc_search_reply,
+)
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply,
     format_message_search_reply,
@@ -36,11 +42,15 @@ from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
     CALENDAR_TODAY_TOOL,
     CONTACT_SEARCH_TOOL,
+    DOC_READ_TOOL,
+    DOC_SEARCH_TOOL,
     GROUP_MESSAGES_TOOL,
     GROUP_SEARCH_TOOL,
     MESSAGE_SEARCH_TOOL,
     SELF_PROFILE_TOOL,
     TODO_LIST_TOOL,
+    DocReadOutcome,
+    DocSearchOutcome,
     GroupMessagesOutcome,
     MessageSearchOutcome,
     ReadResult,
@@ -48,12 +58,14 @@ from eureka.tools.gateway import (
     invoke,
     read_calendar_range,
     read_group_messages,
+    read_my_doc_by_query,
     read_todo_list,
     read_today_calendar,
     resolve_active_delegated_token,
     resolve_calendar_modification,
     resolve_meeting_proposal,
     search_messages,
+    search_my_docs,
     search_org_contacts,
     search_visible_groups,
 )
@@ -113,6 +125,18 @@ class _GroupMessagesOutcome:
 @dataclass(frozen=True)
 class _MessageSearchOutcome:
     outcome: MessageSearchOutcome = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _DocSearchOutcome:
+    outcome: DocSearchOutcome = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _DocReadOutcome:
+    outcome: DocReadOutcome = field(repr=False)
     credential_ref: UUID = field(repr=False)
 
 
@@ -260,6 +284,31 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
+    if isinstance(result, _DocSearchOutcome):
+        with conn.transaction():
+            authorized = (result.outcome.status in {"ok", "no_match", "partial"}
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_doc_search_reply(result.outcome, authorized=authorized)
+        summary = "已搜索文档" if authorized else "文档搜索未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
+    if isinstance(result, _DocReadOutcome):
+        ok_statuses = {"ok", "clarify", "no_match", "unsupported_type", "not_found"}
+        with conn.transaction():
+            authorized = (result.outcome.status in ok_statuses
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_doc_read_reply(result.outcome, authorized=authorized)
+        summary = "已读取文档内容" if authorized else "文档读取未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
     if isinstance(result, tuple):
         calendar, credential_ref, date_range = result
         with conn.transaction():
@@ -376,6 +425,20 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 """, lease.key)
                 return lease.task_id
+            if isinstance(result, _DocSearchOutcome):
+                stage_doc_search_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
+            if isinstance(result, _DocReadOutcome):
+                stage_doc_read_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, tuple):
                 calendar, credential_ref, date_range = result
                 stage_calendar_reply(conn, lease, principal, calendar, credential_ref, cipher,
@@ -458,6 +521,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             contact_search_enabled = dws_mcp_enabled
             group_search_enabled = dws_mcp_enabled and dws_mcp.allows_group_search(principal)
             group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
+            doc_search_enabled = dws_mcp_enabled and dws_mcp.allows_doc_search(principal)
             if not group_search_enabled and is_group_lookup_request(question):
                 return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
@@ -469,6 +533,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 contact_search_enabled=contact_search_enabled,
                 group_search_enabled=group_search_enabled,
                 group_messages_enabled=group_messages_enabled,
+                doc_search_enabled=doc_search_enabled,
                 meeting_invite_enabled=meeting_invite_enabled,
                 form_card_enabled=form_card_enabled,
             )
@@ -588,6 +653,30 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     dws_mcp=dws_mcp, credential_ref=credential_ref,
                 )
                 return _MessageSearchOutcome(outcome, credential_ref), stream
+            if proposal.tool_id == DOC_SEARCH_TOOL:
+                if not doc_search_enabled:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                step_label = (
+                    f"搜索可见文档：「{proposal.doc_query}」"
+                    if proposal.doc_query
+                    else "查询最近可见文档"
+                )
+                stream.start_step(step_label)
+                outcome = search_my_docs(
+                    conn, oauth, lease, proposal.doc_query,
+                    extensions=proposal.doc_extensions or None,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                return _DocSearchOutcome(outcome, credential_ref), stream
+            if proposal.tool_id == DOC_READ_TOOL:
+                if not doc_search_enabled or not proposal.doc_query:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                stream.start_step(f"读取文档内容：「{proposal.doc_query}」")
+                outcome = read_my_doc_by_query(
+                    conn, oauth, lease, proposal.doc_query,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                return _DocReadOutcome(outcome, credential_ref), stream
             tool = proposal.tool_id
             stream.start_step("核验个人授权状态")
         except PlanningFailed:

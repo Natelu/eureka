@@ -681,6 +681,22 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - [gateway_messages.py](../src/eureka/tools/gateway_messages.py) 新增 `workplace.messages.search`（默认近 14 天、最长 30 天；指定群名时先经 C06 消歧，未命中或重名零消息调用；省略群名时在员工全部可见会话检索并标明来源群名/单聊名）；
   - [group_tools.py](../src/eureka/tools/group_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[group_messages_reply.py](../src/eureka/tasks/group_messages_reply.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)：模型侧暴露高内聚 `search_group_messages` 并**收起裸的 `read_group_messages`**（保留 C07 内部通道供后续 E-009 总结与 Agent Loop 使用），复用单卡官方 AI 流式卡片原位展示「✓ 已定位相关消息」与 Outbox 降级，零新迁移。
 - 本地验证：单元测试 `252 passed, 15 skipped`；临时 PostgreSQL 16 集成测试 [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `2 passed`（含 C08 全局/指定群+发件人检索、A/B 非成员隔离、重名群消歧与 `/revoke` 撤权阻断）；真实 `deepseek-flash` 6/6 路由实测准确。真机单聊及真实 A/B 隔离待部署验收，C08 保持 `UNVERIFIED`。
+- 远端测试集群部署（`alpha-eureka-dev` Revision 27，提交 `b6d8df9`，不可变镜像 digest `sha256:6a5ce4631b77151597029f74a596e0ee621592144a7d11b9d5cb3b70a3ad74ea`，`2026-12-08`）：修复钉钉 `search_messages_by_keyword` 传入未来 `endTime` 静默返回空结果的边界问题（截断 `end_utc = min(raw_end_utc, now_utc)`），真机单聊验证精确关键词定位命中正常；真实双员工 A/B 非成员隔离待补测。
+
+### 2026-12-08 E-008/C09+C10 文档搜索与 Markdown 正文读取（DWS Doc MCP）
+
+- IN_PROGRESS。基于 `alpha-eureka-dev` 运行中 Worker 只读探测钉钉官方 DWS Doc MCP（`https://mcp-gw.dingtalk.com/server/doc`），复用 E-004 个人委托凭证（零新增 OpenAPI 权限），实测通过 `search_documents`（C09，2 页无重叠、支持可选关键词/扩展名筛选与最近文档列表）、`get_document_info` 与 `get_document_content`（C10，`adoc` 返回真实 Markdown，非 `adoc` 如 `able` 返回参数错误）。[C09/C10 脱敏证据](evidence/E-008/c09-c10-dws-docs.md)
+- 实现变更：
+  - [dws_mcp.py](../src/eureka/integrations/dingtalk/dws_mcp.py) 静态登记 `SERVER_DOC`（`DEFAULT_DOC_MCP_URL`）与独立开关 `doc_search_enabled`（`EUREKA_DWS_MCP_DOC_SEARCH_ENABLED`，默认关闭）；同步更新 [values.yaml](../deploy/helm/eureka/values.yaml) 与 [_runtime.tpl](../deploy/helm/eureka/templates/_runtime.tpl) 仅向 Worker 注入；
+  - 新增 [dws_docs.py](../src/eureka/integrations/dingtalk/dws_docs.py)（C09 `search_docs_dws_mcp` 与 C10 `read_doc_content_dws_mcp`：前置 CLI 准入与本人身份核验、每步复核撤权、严格校验 `https://*.dingtalk.com` 链接、先查 `get_document_info` 对非 `adoc` 与文件夹诚实返回 `unsupported_type`、核验正文 `nodeId` 一致并按字符上限截断）；
+  - 扩展 [gateway_documents.py](../src/eureka/tools/gateway_documents.py) 与 [gateway.py](../src/eureka/tools/gateway.py)（`workplace.docs.search` / `workplace.docs.read`，`read_my_doc_by_query` 先定位、多篇澄清零正文调用、单篇读取 Markdown）；
+  - 新增 [doc_tools.py](../src/eureka/tools/doc_tools.py)（`search_my_docs`、`read_my_doc_content`）与 [doc_read_reply.py](../src/eureka/tasks/doc_read_reply.py)（复用 `group_read_v1` 与 `contact_read_replies`，零新数据库迁移），接入 [proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)（单卡官方 AI 流式卡片原位覆写 + Outbox 降级）、[delivery.py](../src/eureka/tasks/delivery.py)（`doc_search_actors` 门控）、[worker.py](../src/eureka/apps/worker.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)（动态 `/help` 补充「找/读文档」）。
+- 本地验证：
+  - 单元测试：`257 passed, 15 skipped`（含新增 [tests/test_dws_docs.py](../tests/test_dws_docs.py)）；
+  - 临时 PostgreSQL 16 集成测试：[tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) + [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) → `3 passed`；
+  - Helm 校验：`helm lint` `0 failed`，`helm template` 确认 `EUREKA_DWS_MCP_DOC_SEARCH_ENABLED` 仅注入 Worker；
+  - 真实 `deepseek-flash` 模型路由实测：`8/8` 准确路由（覆盖找文档/最近文档/多维表筛选/读文档正文/搜群消息/找群/查日程）。
+- 待部署到 `alpha-eureka-dev` 进行真机单聊验收及后续双员工 A/B 隔离验证，C09/C10 保持 `UNVERIFIED`。
 
 
 

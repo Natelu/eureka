@@ -34,8 +34,15 @@ from eureka.tools.gateway_delegated import (
     resolve_active_delegated_token,
 )
 from eureka.tools.gateway_documents import (
+    DOC_READ_TOOL,
+    DOC_SEARCH_TOOL,
+    DocReadOutcome,
+    DocSearchOutcome,
+    read_my_doc,
+    read_my_doc_by_query,
     recheck_document_reply,
     search_document_pilot,
+    search_my_docs,
 )
 from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL, search_visible_groups
 from eureka.tools.gateway_messages import (
@@ -63,6 +70,10 @@ __all__ = [
     "CALENDAR_RANGE_TOOL",
     "CALENDAR_TODAY_TOOL",
     "CONTACT_SEARCH_TOOL",
+    "DOC_READ_TOOL",
+    "DOC_SEARCH_TOOL",
+    "DocReadOutcome",
+    "DocSearchOutcome",
     "GROUP_MESSAGES_TOOL",
     "GROUP_SEARCH_TOOL",
     "GroupMessagesOutcome",
@@ -81,6 +92,8 @@ __all__ = [
     "read_calendar_pilot",
     "read_calendar_range",
     "read_group_messages",
+    "read_my_doc",
+    "read_my_doc_by_query",
     "read_today_calendar",
     "read_todo_dws_mcp_pilot",
     "read_todo_list",
@@ -98,6 +111,7 @@ __all__ = [
     "run_todo_pilot",
     "search_document_pilot",
     "search_messages",
+    "search_my_docs",
     "search_org_contacts",
     "search_org_contacts_dws_mcp_pilot",
     "search_visible_groups",

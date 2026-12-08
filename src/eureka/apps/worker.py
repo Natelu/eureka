@@ -57,6 +57,7 @@ def main():
     todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
     group_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_search_enabled else ()
     group_messages_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_messages_enabled else ()
+    doc_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.doc_search_enabled else ()
     if todo_mcp is not None:
         todo_read_actors.add(todo_mcp.actor)
     if todo_pilot is not None:
@@ -72,6 +73,7 @@ def main():
         contact_search_actors=dws_mcp.actors if dws_mcp else (),
         group_search_actors=group_search_actors,
         group_messages_actors=group_messages_actors,
+        doc_search_actors=doc_search_actors,
         document_actor=document_pilot.actor if document_pilot else None,
         form_card_enabled=form_card_enabled,
     )
@@ -135,6 +137,7 @@ def main():
                                        dws_mcp_actors=dws_mcp.actors if dws_mcp else None,
                                        group_search_actors=group_search_actors,
                                        group_messages_actors=group_messages_actors,
+                                       doc_search_actors=doc_search_actors,
                                        document_pilot=document_pilot, oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,

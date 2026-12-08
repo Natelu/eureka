@@ -180,4 +180,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-08 E-008/C08 消息定位检索基于实测通过的 DWS IM Messages MCP `search_messages_by_keyword` 实现，向模型收敛为单个高内聚只读工具 `search_group_messages`（支持关键词必填 + 可选群名经 C06 消歧 + 可选发件人过滤 + 可选最长 30 天时间窗），同时将裸的 C07「列出最近群历史」工具（`read_group_messages`）从模型工具列表收起、仅保留为内部数据通道供后续 E-009 群聊总结与受控 Agent Loop 补充上下文，减少工具路由冲突并贴合真实「定位指定消息」需求。复用 `dwsMcp.groupMessagesEnabled` 开关、单卡 AI 原位回复与 `group_read_v1` Outbox 降级，零新数据库迁移；真机与 A/B 非成员实测完成前 C08 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c08-message-search.md)
 
+2026-12-08 E-008/C09+C10/V2-006 文档搜索与正文读取选用钉钉官方 DWS Doc MCP（`https://mcp-gw.dingtalk.com/server/doc`）替代此前返回 `HTTP 403 AccessTokenPermissionDenied` 的个人委托 OpenAPI 节点方案。复用 E-004 个人委托与组织 CLI 准入（零新增 OpenAPI 权限），前置 `check_cli_admission` 与 `get_current_user_profile` 核验后，由 `search_documents`（C09）支持可选关键词/扩展名筛选与最近可见文档列表，由 `get_document_info` + `get_document_content(format="markdown")`（C10）在先核验 `nodeId` 与扩展名后读取 `adoc` 在线文档 Markdown 正文（多文档先澄清零正文调用，非 `adoc` 如多维表/文件夹诚实返回 `unsupported_type` 与经 `https://*.dingtalk.com` 校验的原文档链接；Gateway 正文预算 8,000 字供后续受控 Agent Loop 做文档总结，单聊卡片预览截断至前 1,500 字）。复用单卡 AI 原位回复与 `group_read_v1` Outbox 降级、独立默认关闭开关 `dwsMcp.docSearchEnabled`（仅注入 Worker），零新数据库迁移；真机单聊及真实 A/B 文档可见性隔离验收前 V2-006 保持 Conditional，C09/C10 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md)
+
 

@@ -26,6 +26,12 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_FUNCTION as CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
+from eureka.tools.doc_tools import (
+    DOC_READ,
+    DOC_READ_FUNCTION as DOC_READ_FUNCTION,
+    DOC_SEARCH,
+    DOC_SEARCH_FUNCTION as DOC_SEARCH_FUNCTION,
+)
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
 from eureka.tools.group_tools import (
     GROUP_MESSAGES,
@@ -57,6 +63,7 @@ _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
         SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH,
+        DOC_SEARCH, DOC_READ,
         CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
         TODO_LIST, TODO_PROPOSE,
     )
@@ -92,7 +99,8 @@ class ChatPlanner:
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
                   meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
-                  form_card_enabled=False, today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
+                  doc_search_enabled=False, form_card_enabled=False, today: date | None = None,
+                  now: datetime | None = None) -> ToolProposal | None:
         lookup_kind = direct_lookup_kind(question)
         if (lookup_kind == "group" and not group_search_enabled
                 or lookup_kind == "person" and not contact_search_enabled):
@@ -113,6 +121,8 @@ class ChatPlanner:
         if group_messages_enabled:
             # Expose cohesive C08 keyword message search; keep C07 raw history internal for future summarization/loop.
             tools.append(MESSAGE_SEARCH)
+        if doc_search_enabled:
+            tools.extend((DOC_SEARCH, DOC_READ))
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
@@ -184,12 +194,22 @@ class ChatPlanner:
             )
         else:
             group_rule = ""
+        if doc_search_enabled and lookup_kind is None:
+            doc_rule = (
+                "Use search_my_docs when the user wants to find or list their visible DingTalk documents/files "
+                "(omit keyword for recent docs). "
+                "Use read_my_doc_content DIRECTLY when the user explicitly asks to read or view the content of "
+                "a specific DingTalk document by title/name (do NOT call search_my_docs first). "
+            )
+        else:
+            doc_rule = ""
         system_prompt = (
             "Select an available tool for the requester's own DingTalk data. "
             f"{time_note}. "
             f"{write_rule}"
             f"{other_person_rule}"
             f"{group_rule}"
+            f"{doc_rule}"
             "Do not answer with personal information."
         )
         try:

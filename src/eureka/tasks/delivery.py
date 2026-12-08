@@ -57,7 +57,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
                 dws_mcp_actors=None, document_pilot=None, oauth=None, calendar_read_actor=None,
                 card_callback=None, form_card_enabled=False, group_search_actors=(),
-                group_messages_actors=()):
+                group_messages_actors=(), doc_search_actors=()):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -144,7 +144,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 message = take_contact_reply(
                     conn, Principal(tenant, installation, destination), row[0], oauth.cipher,
                     include_authorized=(destination in group_search_actors
-                                        or destination in group_messages_actors),
+                                        or destination in group_messages_actors
+                                        or destination in doc_search_actors),
                 )
             except PermissionError:
                 message = None

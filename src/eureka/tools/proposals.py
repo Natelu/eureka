@@ -21,6 +21,8 @@ class ToolProposal:
     group_query: str | None = None
     message_keyword: str | None = None
     message_sender: str | None = None
+    doc_query: str | None = None
+    doc_extensions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

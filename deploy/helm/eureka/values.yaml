@@ -50,6 +50,7 @@ dwsMcp:
   enabled: false
   groupSearchEnabled: false
   groupMessagesEnabled: false
+  docSearchEnabled: false
   secretName: ""
 confirmationCard:
   # Enable interactive confirmation cards with Confirm/Cancel buttons (requires /callbacks/dingtalk/card route).
