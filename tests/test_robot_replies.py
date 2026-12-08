@@ -86,10 +86,10 @@ def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_pri
     msg_g = json.loads(post.call_args_list[5].kwargs["json"]["msgParam"])["content"]
 
     for expected in (
-        "【直接说话就能办】", "查日程", "管日程", "批量操作", "查待办", "建待办", "找同事", "找群", "查群消息", "确认卡片", "/authorize",
+        "【直接说话就能办】", "查日程", "管日程", "批量操作", "查待办", "建待办", "找同事", "找群", "搜消息", "确认卡片", "/authorize",
     ):
         assert expected in msg_a
     assert ("查日程" not in msg_b and "查待办" not in msg_b and "找同事" not in msg_b
-            and "查群消息" not in msg_b and "也可以直接输入办公问题" in msg_b)
+            and "搜消息" not in msg_b and "也可以直接输入办公问题" in msg_b)
     assert ("/authorize" not in msg_g and "查日程" not in msg_g and "找同事" not in msg_g
-            and "查群消息" not in msg_g and "/help" in msg_g)
+            and "搜消息" not in msg_g and "/help" in msg_g)

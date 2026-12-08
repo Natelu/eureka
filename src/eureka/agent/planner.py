@@ -31,6 +31,8 @@ from eureka.tools.group_tools import (
     GROUP_MESSAGES,
     GROUP_MESSAGES_FUNCTION as GROUP_MESSAGES_FUNCTION,
     GROUP_SEARCH,
+    MESSAGE_SEARCH,
+    MESSAGE_SEARCH_FUNCTION as MESSAGE_SEARCH_FUNCTION,
     direct_lookup_kind,
 )
 from eureka.tools.profile_tools import (
@@ -54,8 +56,9 @@ WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, CALENDAR_RANGE, CALENDAR_PROPOSE,
-        CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL, TODO_LIST, TODO_PROPOSE,
+        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH,
+        CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
+        TODO_LIST, TODO_PROPOSE,
     )
 }
 
@@ -108,7 +111,8 @@ class ChatPlanner:
         if group_search_enabled:
             tools.append(GROUP_SEARCH)
         if group_messages_enabled:
-            tools.append(GROUP_MESSAGES)
+            # Expose cohesive C08 keyword message search; keep C07 raw history internal for future summarization/loop.
+            tools.append(MESSAGE_SEARCH)
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
@@ -162,13 +166,16 @@ class ChatPlanner:
             else "For requests about another person, do not call any tool. "
         )
         if group_messages_enabled and lookup_kind is None:
+            search_hint = (
+                "Use search_group_messages DIRECTLY whenever the user wants to find, locate, or search specific chat/group "
+                "messages by keyword, topic, sender, group, or date (NEVER call search_visible_groups or search_org_contacts "
+                "first — the server resolves group names and filters senders automatically). "
+                "Extract a concise keyword and omit group_name/sender_name/dates unless mentioned. "
+            )
             group_rule = (
-                "Use search_visible_groups if the user asks to find a group by name. "
-                "Use read_group_messages if the user asks to read or view historical messages in a specific group "
-                "(pass group_name plus start_date/end_date in Beijing time; default to today if no date is specified). "
+                f"Use search_visible_groups ONLY if the user explicitly asks to find a group by name without searching messages. {search_hint}"
                 if group_search_enabled
-                else "Use read_group_messages if the user asks to read or view historical messages in a specific group "
-                     "(pass group_name plus start_date/end_date in Beijing time; default to today if no date is specified). "
+                else search_hint
             )
         elif group_search_enabled and lookup_kind != "person":
             group_rule = (

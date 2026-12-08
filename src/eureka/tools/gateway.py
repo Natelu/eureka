@@ -40,8 +40,11 @@ from eureka.tools.gateway_documents import (
 from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL, search_visible_groups
 from eureka.tools.gateway_messages import (
     GROUP_MESSAGES_TOOL,
+    MESSAGE_SEARCH_TOOL,
     GroupMessagesOutcome,
+    MessageSearchOutcome,
     read_group_messages,
+    search_messages,
 )
 from eureka.tools.gateway_meeting import (
     build_confirmed_meeting_request,
@@ -64,6 +67,8 @@ __all__ = [
     "GROUP_SEARCH_TOOL",
     "GroupMessagesOutcome",
     "MAX_CALENDAR_DAYS",
+    "MESSAGE_SEARCH_TOOL",
+    "MessageSearchOutcome",
     "ReadResult",
     "SELF_PROFILE_TOOL",
     "TODO_LIST_TOOL",
@@ -92,6 +97,7 @@ __all__ = [
     "run_calendar_pilot",
     "run_todo_pilot",
     "search_document_pilot",
+    "search_messages",
     "search_org_contacts",
     "search_org_contacts_dws_mcp_pilot",
     "search_visible_groups",

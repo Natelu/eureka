@@ -4,13 +4,20 @@ import re
 from typing import Literal
 
 from eureka.integrations.dingtalk.dws_groups import MAX_GROUP_NAME
-from eureka.integrations.dingtalk.dws_messages import MAX_MESSAGE_HISTORY_DAYS
+from eureka.integrations.dingtalk.dws_messages import (
+    MAX_MESSAGE_HISTORY_DAYS,
+    MAX_SEARCH_DAYS,
+    MAX_SEARCH_KEYWORD,
+    MAX_SENDER_CHARS,
+)
 from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL
-from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL
+from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL, MESSAGE_SEARCH_TOOL
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 _DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 GROUP_MESSAGES_FUNCTION = "read_group_messages"
+MESSAGE_SEARCH_FUNCTION = "search_group_messages"
+_ALLOWED_MESSAGE_SEARCH_KEYS = frozenset({"keyword", "group_name", "sender_name", "start_date", "end_date"})
 
 
 _LOOKUP = re.compile(r"(?:请\s*)?(?:帮我\s*)?(?:查找|搜索|找(?:一下|下)?|搜(?:一下|下)?)\s*(.+)")
@@ -67,6 +74,61 @@ def _parse_group_messages_args(arguments) -> ToolProposal:
     return ToolProposal(GROUP_MESSAGES_TOOL, start_date=start_day, end_date=end_day, group_query=name.strip())
 
 
+def _parse_message_search_args(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(_ALLOWED_MESSAGE_SEARCH_KEYS):
+        raise ValueError("unexpected message search arguments")
+    raw_kw = arguments.get("keyword")
+    if (not isinstance(raw_kw, str) or not raw_kw.strip()
+            or len(raw_kw.strip()) > MAX_SEARCH_KEYWORD or not all(ch.isprintable() for ch in raw_kw.strip())):
+        raise ValueError("invalid message search keyword")
+    keyword = raw_kw.strip()
+
+    group_query: str | None = None
+    if arguments.get("group_name") not in (None, ""):
+        raw_g = arguments["group_name"]
+        if (not isinstance(raw_g, str) or not raw_g.strip()
+                or len(raw_g.strip()) > MAX_GROUP_NAME or not all(ch.isprintable() for ch in raw_g.strip())):
+            raise ValueError("invalid group_name")
+        group_query = raw_g.strip()
+
+    sender_name: str | None = None
+    if arguments.get("sender_name") not in (None, ""):
+        raw_s = arguments["sender_name"]
+        if (not isinstance(raw_s, str) or not raw_s.strip()
+                or len(raw_s.strip()) > MAX_SENDER_CHARS or not all(ch.isprintable() for ch in raw_s.strip())):
+            raise ValueError("invalid sender_name")
+        sender_name = raw_s.strip()
+
+    start_day: date | None = None
+    end_day: date | None = None
+    start_raw = arguments.get("start_date")
+    end_raw = arguments.get("end_date")
+    if start_raw not in (None, ""):
+        if not isinstance(start_raw, str) or not _DATE_TEXT.fullmatch(start_raw.strip()):
+            raise ValueError("invalid message search start_date")
+        start_day = date.fromisoformat(start_raw.strip())
+        if not 2000 <= start_day.year <= 2100:
+            raise ValueError("message search start_date out of bounds")
+    if end_raw not in (None, ""):
+        if not isinstance(end_raw, str) or not _DATE_TEXT.fullmatch(end_raw.strip()):
+            raise ValueError("invalid message search end_date")
+        end_day = date.fromisoformat(end_raw.strip())
+        if not 2000 <= end_day.year <= 2100:
+            raise ValueError("message search end_date out of bounds")
+    if start_day is not None and end_day is not None:
+        if start_day > end_day or (end_day - start_day).days >= MAX_SEARCH_DAYS:
+            raise ValueError("message search date range out of bounds")
+
+    return ToolProposal(
+        MESSAGE_SEARCH_TOOL,
+        start_date=start_day,
+        end_date=end_day,
+        group_query=group_query,
+        message_keyword=keyword,
+        message_sender=sender_name,
+    )
+
+
 GROUP_SEARCH = ModelTool(
     "search_visible_groups",
     GROUP_SEARCH_TOOL,
@@ -110,4 +172,45 @@ GROUP_MESSAGES = ModelTool(
         "additionalProperties": False,
     },
     parse_arguments=_parse_group_messages_args,
+)
+
+MESSAGE_SEARCH = ModelTool(
+    MESSAGE_SEARCH_FUNCTION,
+    MESSAGE_SEARCH_TOOL,
+    "Locate specific DingTalk chat messages by keyword across the requester's visible conversations "
+    "(optionally scoped to a specific internal group by `group_name`, filtered by `sender_name`, and/or bounded by "
+    f"Beijing dates up to {MAX_SEARCH_DAYS} days; defaults to the recent 14 days when dates are omitted). "
+    "Use whenever the user asks to find, locate, or search chat/group messages about a topic, keyword, link, "
+    "decision, or someone's remark (e.g. '上周谁在项目群发过算力方案', '找一下张三昨天发的回调地址', '搜一下测试群关于部署的消息'). "
+    "Extract a concise, distinctive keyword (2-12 chars); OMIT group_name, sender_name, start_date, and end_date "
+    "unless the user explicitly mentions them.",
+    {
+        "type": "object",
+        "properties": {
+            "keyword": {
+                "type": "string",
+                "description": f"Required concise search keyword or phrase (1-{MAX_SEARCH_KEYWORD} chars, e.g. '算力方案', '回调地址', '部署').",
+            },
+            "group_name": {
+                "type": "string",
+                "description": f"OPTIONAL. Target internal group name or keyword (1-{MAX_GROUP_NAME} chars) ONLY if the user specifies a group; omit to search all visible chats.",
+            },
+            "sender_name": {
+                "type": "string",
+                "description": f"OPTIONAL. Sender's name (1-{MAX_SENDER_CHARS} chars) ONLY if the user specifies who sent the message; otherwise omit.",
+            },
+            "start_date": {
+                "type": "string",
+                "description": f"OPTIONAL. Inclusive Beijing start date YYYY-MM-DD (within {MAX_SEARCH_DAYS} days of end_date); omit to default to recent 14 days.",
+            },
+            "end_date": {
+                "type": "string",
+                "description": "OPTIONAL. Inclusive Beijing end date YYYY-MM-DD; omit to default to today.",
+            },
+        },
+        "required": ["keyword"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_message_search_args,
 )

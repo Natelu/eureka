@@ -178,4 +178,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-08 E-011/C13 在现有单条确认和批量选择中接入组织者改期、取消非重复多人会议。以经过核验的本人主日历为范围，将会议原状态与参会人集合的摘要绑定至确认草稿。执行前核对快照，改期提交部分字段并按原参会人集合与新时间回查，取消以组织者身份调用并核对取消状态。确认卡标明参会人数，取消文案说明钉钉会通知参会人。真实写入和参会人客户端送达仍待获准测试，C13 保持 `UNVERIFIED`。[钉钉修改日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093542) · [钉钉删除日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093541)
 
+2026-12-08 E-008/C08 消息定位检索基于实测通过的 DWS IM Messages MCP `search_messages_by_keyword` 实现，向模型收敛为单个高内聚只读工具 `search_group_messages`（支持关键词必填 + 可选群名经 C06 消歧 + 可选发件人过滤 + 可选最长 30 天时间窗），同时将裸的 C07「列出最近群历史」工具（`read_group_messages`）从模型工具列表收起、仅保留为内部数据通道供后续 E-009 群聊总结与受控 Agent Loop 补充上下文，减少工具路由冲突并贴合真实「定位指定消息」需求。复用 `dwsMcp.groupMessagesEnabled` 开关、单卡 AI 原位回复与 `group_read_v1` Outbox 降级，零新数据库迁移；真机与 A/B 非成员实测完成前 C08 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c08-message-search.md)
+
 

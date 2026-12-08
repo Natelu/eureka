@@ -99,7 +99,7 @@ class RobotReplies:
             if destination in self.group_search_actors:
                 capabilities.append("• 找群：如「帮我找项目评审群」")
             if destination in self.group_messages_actors:
-                capabilities.append("• 查群消息：如「看看项目评审群今天的历史消息」")
+                capabilities.append("• 搜消息：如「找一下项目群上周关于评审的消息」「查张三昨天发的部署记录」")
         if self.authorization_enabled and destination == self.document_actor:
             capabilities.append("• 找文档：发送「找文档 <关键词>」")
 

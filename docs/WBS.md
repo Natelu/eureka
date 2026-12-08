@@ -672,5 +672,14 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 部署与回滚：无新增数据库迁移，可在测试集群（已处于 `0035_group_read_reply`）构建并滚动升级镜像后按需通过 `--set dwsMcp.groupMessagesEnabled=true` 开启；回滚只需关闭开关或回退 Helm revision。C07 在完成真机单聊及真实 A/B 非成员、机器人入群前历史验收前保持 `UNVERIFIED`。
 - 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 23，提交 `b3766d9`，不可变镜像 digest `sha256:3839058cb75fd7684a9856f856057a053799b7f36530792c618bf44522c6aef2`，`2026-12-08`）：无新增迁移，Helm `--reuse-values --set dwsMcp.groupSearchEnabled=true --set dwsMcp.groupMessagesEnabled=true` 升级至 Revision 23；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 `200`，Bot 未注入任何 `EUREKA_DWS_MCP_*` 环境变量（`bot_has_dws=False`），Worker 实测加载 `c06=True, c07=True, ai_card=1, actor_count=1`；容器内用真实部署模型验证「帮我找测试评审群」命中 `workplace.groups.search`、「看看测试评审群今天的历史消息」命中 `workplace.groups.read_messages`（含完整日期范围）。回滚路径：`helm rollback alpha-eureka-v2 22 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。真机单聊验收及真实 A/B 非成员与机器人入群前历史待实测。
 
+### 2026-12-08 E-008/C08 消息关键词定位检索（收起裸群历史工具）
+
+- IN_PROGRESS。基于 `alpha-eureka-dev` 只读实测 DWS IM Messages MCP `search_messages_by_keyword` 契约（[C08 脱敏证据](evidence/E-008/c08-message-search.md)）：支持跨可见会话或限定单一 `openConversationId` 按关键词 + 毫秒时间窗分页检索（`conversationMessagesList`、`hasMore`、256 字符不透明 `nextCursor`，空命中省略列表字段，2 页翻页 `overlap=0`，非法会话失败关闭）。
+- 实现变更：
+  - [dws_messages.py](../src/eureka/integrations/dingtalk/dws_messages.py) 新增 `search_messages_by_keyword_mcp`（前置 CLI 准入与本人身份核验、单次最多 3 页 × 20 条、跨页去重、限定群时严格核验每条 `openConversationId` 一致否则整次失败关闭、支持可选 `sender_name` 过滤、每页前后及返回前复核凭证未撤权）；
+  - [gateway_messages.py](../src/eureka/tools/gateway_messages.py) 新增 `workplace.messages.search`（默认近 14 天、最长 30 天；指定群名时先经 C06 消歧，未命中或重名零消息调用；省略群名时在员工全部可见会话检索并标明来源群名/单聊名）；
+  - [group_tools.py](../src/eureka/tools/group_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[group_messages_reply.py](../src/eureka/tasks/group_messages_reply.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)：模型侧暴露高内聚 `search_group_messages` 并**收起裸的 `read_group_messages`**（保留 C07 内部通道供后续 E-009 总结与 Agent Loop 使用），复用单卡官方 AI 流式卡片原位展示「✓ 已定位相关消息」与 Outbox 降级，零新迁移。
+- 本地验证：单元测试 `252 passed, 15 skipped`；临时 PostgreSQL 16 集成测试 [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `2 passed`（含 C08 全局/指定群+发件人检索、A/B 非成员隔离、重名群消歧与 `/revoke` 撤权阻断）；真实 `deepseek-flash` 6/6 路由实测准确。真机单聊及真实 A/B 隔离待部署验收，C08 保持 `UNVERIFIED`。
+
 
 

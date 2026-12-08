@@ -29,8 +29,8 @@ from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.profile_check import process_model_query
-from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL
-from eureka.tools.group_tools import GROUP_MESSAGES
+from eureka.tools.gateway_messages import GROUP_MESSAGES_TOOL, MESSAGE_SEARCH_TOOL
+from eureka.tools.group_tools import GROUP_MESSAGES, MESSAGE_SEARCH
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
 ACTOR_A = Principal("T", "I", "A")
@@ -207,7 +207,12 @@ def test_group_messages_ai_card_single_replace_outbox_fallback_disambiguation_an
 
     monkeypatch.setattr(requests, "get", fake_get)
     monkeypatch.setattr(requests, "post", fake_post)
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    # C07 read_group_messages stays an internal foundation tool (not advertised to model); invoke via stub planner
+    planner = SimpleNamespace(
+        plan_tool=lambda q, **kw: ToolProposal(
+            GROUP_MESSAGES_TOOL, group_query="项目评审群", start_date=today, end_date=today,
+        ),
+    )
 
     # 1. AI Streaming Card path: single-card in-place replacement with ZERO Outbox rows
     ai_cards = _FakeAICardSender()
@@ -297,3 +302,157 @@ def test_group_messages_ai_card_single_replace_outbox_fallback_disambiguation_an
     while deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=dws.actors):
         pass
     assert len(delivered) == 1
+
+
+def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_revocation(
+    conn, database, monkeypatch,
+):
+    import requests
+
+    cipher = _cipher(b"3")
+    question_cipher = _cipher(b"4")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(
+        StreamBinding("T", "I", "bot"), frozenset({"A", "B"}),
+        group_search_enabled=False, group_messages_enabled=True,
+    )
+    for principal in (ACTOR_A, ACTOR_B):
+        _grant_employee(conn, principal, cipher, access=f"token-{principal.actor}")
+
+    today = datetime.now(SHANGHAI).date()
+    today_str = today.isoformat()
+    search_calls: list[tuple[str, dict]] = []
+    model_response_args = {"keyword": "算力方案"}
+
+    def fake_get(url, **kwargs):
+        assert url == DEFAULT_ADMISSION_URL
+        return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+
+    def fake_post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            tool_names = {t["function"]["name"] for t in json["tools"]}
+            assert MESSAGE_SEARCH.name in tool_names
+            assert GROUP_MESSAGES.name not in tool_names
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": MESSAGE_SEARCH.name,
+                    "arguments": __import__("json").dumps(model_response_args, ensure_ascii=False),
+                },
+            }]}}]})
+        token = headers["x-user-access-token"]
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {
+                "corpId": "T", "orgUserId": token.removeprefix("token-"),
+            }}]})
+        if url == IM_MCP_URL:
+            kw = json["params"]["arguments"]["keyword"]
+            if kw == "重名群":
+                return _mcp_resp(json["id"], {"result": {"groups": [
+                    {"corpId": "T", "openConversationId": "cid-1", "title": "重名群一部", "memberCount": 4},
+                    {"corpId": "T", "openConversationId": "cid-2", "title": "重名群二部", "memberCount": 6},
+                ], "hasMore": False}})
+            if token == "token-A":
+                return _mcp_resp(json["id"], {"result": {"groups": [
+                    {"corpId": "T", "openConversationId": "cid-review", "title": "项目评审群", "memberCount": 5},
+                ], "hasMore": False}})
+            return _mcp_resp(json["id"], {"result": {"groups": [], "hasMore": False}})
+        if url == IM_MESSAGES_MCP_URL:
+            assert json["params"]["name"] == "search_messages_by_keyword"
+            args = json["params"]["arguments"]
+            search_calls.append((token, args))
+            return _mcp_resp(json["id"], {"success": True, "result": {
+                "hasMore": False,
+                "nextCursor": "",
+                "conversationMessagesList": [{
+                    "openConversationId": args.get("openConversationId", "cid-review"),
+                    "title": "项目评审群",
+                    "singleChat": False,
+                    "messages": [
+                        {
+                            "openMessageId": "m-hit-1",
+                            "openConversationId": args.get("openConversationId", "cid-review"),
+                            "createTime": f"{today_str} 11:20:00",
+                            "sender": "张三",
+                            "content": "算力方案最终版已发文档",
+                        },
+                        {
+                            "openMessageId": "m-hit-2",
+                            "openConversationId": args.get("openConversationId", "cid-review"),
+                            "createTime": f"{today_str} 10:05:00",
+                            "sender": "李四",
+                            "content": "算力方案收到",
+                        },
+                    ],
+                }],
+            }})
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+
+    # 1. Global search via real ChatPlanner -> AI card in-place overwrite showing [项目评审群] and ZERO Outbox rows
+    ai_cards = _FakeAICardSender()
+    t1 = receive(conn, InboundEvent("T", "I", "c08-a1", "A", "dm-A", "private", "model_query"),
+                 question="帮我找一下关于算力方案的消息", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == t1
+    card1 = ai_cards.updates[-1][1]
+    assert "已定位相关消息" in card1 and "[项目评审群]" in card1 and "算力方案最终版已发文档" in card1
+    assert "cid-review" not in card1
+    assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (t1,)).fetchone()[0] == 0
+
+    # 2. Scoped group + sender search -> passes openConversationId and filters to 张三 only
+    model_response_args = {"keyword": "算力方案", "group_name": "项目评审群", "sender_name": "张三"}
+    t2 = receive(conn, InboundEvent("T", "I", "c08-a2", "A", "dm-A", "private", "model_query"),
+                 question="找一下项目评审群张三发的算力方案", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == t2
+    assert search_calls[-1][1].get("openConversationId") == "cid-review"
+    card2 = ai_cards.updates[-1][1]
+    assert "张三：算力方案最终版已发文档" in card2 and "李四" not in card2
+
+    # 3. Actor B (non-member of 项目评审群) -> group_not_found and ZERO calls to IM_MESSAGES_MCP_URL
+    before = len(search_calls)
+    t3 = receive(conn, InboundEvent("T", "I", "c08-b1", "B", "dm-B", "private", "model_query"),
+                 question="找一下项目评审群里的算力方案", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == t3
+    assert len(search_calls) == before
+    assert "未找到「项目评审群」" in ai_cards.updates[-1][1]
+
+    # 4. Ambiguous group -> clarify_group and ZERO calls to IM_MESSAGES_MCP_URL
+    model_response_args = {"keyword": "算力方案", "group_name": "重名群"}
+    t4 = receive(conn, InboundEvent("T", "I", "c08-a-clarify", "A", "dm-A", "private", "model_query"),
+                 question="找一下重名群里的算力方案", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == t4
+    assert len(search_calls) == before
+    assert "重名群一部（4 人）" in ai_cards.updates[-1][1]
+
+    # 5. Outbox fallback + /revoke purges staged reply and blocks delivery
+    model_response_args = {"keyword": "算力方案"}
+    delivered: list[tuple[str, str]] = []
+    sender = SimpleNamespace(
+        send_group_read_result=lambda actor, msg: (delivered.append((actor, msg)) or ("ACCEPTED", "rcpt")),
+        send_revocation=lambda actor: ("ACCEPTED", "rev-rcpt"),
+    )
+    t5 = receive(conn, InboundEvent("T", "I", "c08-a-rev", "A", "dm-A", "private", "model_query"),
+                 question="找一下算力方案", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws,
+    ) == t5
+    receive(conn, InboundEvent("T", "I", "revoke-A-c08", "A", "dm-A", "private", "revoke"))
+    assert process_revocation(conn, "T", "I") is not None
+    while deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=dws.actors):
+        pass
+    assert delivered == []

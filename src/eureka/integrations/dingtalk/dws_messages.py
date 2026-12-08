@@ -12,10 +12,15 @@ from eureka.integrations.dingtalk.dws_mcp import (
 from eureka.workplace.retrieval import Evidence, Page, SearchRequest, SearchScope
 
 MCP_TOOL_LIST_MESSAGES = "list_conversation_message_v2"
+MCP_TOOL_SEARCH_MESSAGES = "search_messages_by_keyword"
 MESSAGE_PAGE_SIZE = 20
 MESSAGE_PAGE_BUDGET = 3
 MAX_MESSAGE_HISTORY_DAYS = 14
+MAX_SEARCH_DAYS = 30
+DEFAULT_SEARCH_DAYS = 14
+MAX_SEARCH_KEYWORD = 64
 MAX_SENDER_CHARS = 40
+MAX_CONV_TITLE_CHARS = 60
 MAX_SNIPPET_CHARS = 200
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -240,3 +245,220 @@ def _parse_message_page(request: SearchRequest, payloads, *, anchor_ms: int) -> 
         # Stagnant cursor or empty page claiming hasMore=True -> stop honestly as partial.
         return Page(tuple(items), cursor=None, complete=False)
     return Page(tuple(items), cursor=str(next_ms), complete=False)
+
+
+@dataclass(frozen=True)
+class MessageSearchHit:
+    open_message_id: str
+    open_conversation_id: str
+    conversation_title: str
+    single_chat: bool
+    occurred_at: datetime
+    sender: str
+    snippet: str
+
+
+@dataclass(frozen=True)
+class MessageSearchResult:
+    status: str  # "ok", "no_match", "partial", "denied", "unavailable"
+    hits: tuple[MessageSearchHit, ...] = ()
+
+
+def _parse_keyword_search_page(
+    payloads,
+    *,
+    resolved_group_id: str | None,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> tuple[str, list[MessageSearchHit], bool, str | None]:
+    """Parse one `search_messages_by_keyword` MCP page into validated hits + pagination state."""
+    pages = [part for part in (payloads or ()) if isinstance(part.get("hasMore"), bool)]
+    if not pages:
+        return "unavailable", [], False, None
+    page = pages[-1]
+    raw_convs = page.get("conversationMessagesList")
+    if raw_convs is None:
+        raw_convs = []
+    if not isinstance(raw_convs, list):
+        return "unavailable", [], False, None
+
+    hits: list[MessageSearchHit] = []
+    for conv in raw_convs:
+        if not isinstance(conv, dict):
+            return "unavailable", [], False, None
+        conv_cid = conv.get("openConversationId")
+        if conv_cid is not None:
+            if (not isinstance(conv_cid, str) or not conv_cid.strip() or len(conv_cid) > 256
+                    or any(ch.isspace() or not ch.isprintable() for ch in conv_cid)):
+                return "unavailable", [], False, None
+            if resolved_group_id is not None and conv_cid != resolved_group_id:
+                return "unavailable", [], False, None
+        single_chat = bool(conv.get("singleChat", False))
+        raw_title = conv.get("title")
+        if isinstance(raw_title, str) and raw_title.strip():
+            conv_title = _clean_text(raw_title, max_len=MAX_CONV_TITLE_CHARS)
+        else:
+            conv_title = "单聊" if single_chat else "群聊"
+
+        rows = conv.get("messages")
+        if rows is None:
+            rows = []
+        if not isinstance(rows, list):
+            return "unavailable", [], False, None
+        for row in rows:
+            if not isinstance(row, dict):
+                return "unavailable", [], False, None
+            msg_id = row.get("openMessageId") or row.get("messageId")
+            if (not isinstance(msg_id, str) or not msg_id.strip() or len(msg_id) > 256
+                    or any(ch.isspace() or not ch.isprintable() for ch in msg_id)):
+                return "unavailable", [], False, None
+            row_cid = row.get("openConversationId") or conv_cid
+            if (not isinstance(row_cid, str) or not row_cid.strip() or len(row_cid) > 256
+                    or any(ch.isspace() or not ch.isprintable() for ch in row_cid)):
+                return "unavailable", [], False, None
+            if resolved_group_id is not None and row_cid != resolved_group_id:
+                return "unavailable", [], False, None
+            occurred_at = _parse_create_time_utc(row.get("createTime"))
+            if occurred_at is None:
+                return "unavailable", [], False, None
+            if occurred_at < start_utc or occurred_at > end_utc:
+                continue
+
+            raw_sender = row.get("sender")
+            if isinstance(raw_sender, str) and raw_sender.strip():
+                sender = _clean_text(raw_sender, max_len=MAX_SENDER_CHARS)
+            elif row.get("sendType") == "robot":
+                sender = "机器人"
+            else:
+                sender = "成员"
+
+            hits.append(MessageSearchHit(
+                open_message_id=msg_id,
+                open_conversation_id=row_cid,
+                conversation_title=conv_title,
+                single_chat=single_chat,
+                occurred_at=occurred_at,
+                sender=sender,
+                snippet=_extract_snippet(row.get("content")),
+            ))
+
+    has_more = page["hasMore"]
+    raw_next = page.get("nextCursor")
+    next_cursor = raw_next.strip() if isinstance(raw_next, str) and raw_next.strip() else None
+    return "ok", hits, has_more, next_cursor
+
+
+def search_messages_by_keyword_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    keyword: str,
+    start_utc: datetime,
+    end_utc: datetime,
+    grant_is_current: Callable[[], bool],
+    resolved_group_id: str | None = None,
+    sender_name: str | None = None,
+    page_budget: int = MESSAGE_PAGE_BUDGET,
+) -> MessageSearchResult:
+    """C08 keyword message search over employee-scoped DWS IM Messages MCP (`search_messages_by_keyword`)."""
+    cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
+    if (not cleaned_kw or len(cleaned_kw) > MAX_SEARCH_KEYWORD
+            or not all(ch.isprintable() for ch in cleaned_kw)
+            or start_utc.utcoffset() is None or end_utc.utcoffset() is None
+            or start_utc >= end_utc or page_budget < 1):
+        return MessageSearchResult("unavailable")
+    if not settings.allows_group_messages(principal) or not isinstance(access_token, str) or not access_token.strip():
+        return MessageSearchResult("denied")
+    if grant_is_current() is not True:
+        return MessageSearchResult("denied")
+
+    client = DwsMcpClient(settings)
+    admission = client.check_cli_admission(access_token)
+    if admission != "allowed":
+        return MessageSearchResult("denied" if admission == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return MessageSearchResult("denied")
+
+    identity = client.verify_self_identity(principal, access_token)
+    if identity != "verified":
+        return MessageSearchResult("denied" if identity == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return MessageSearchResult("denied")
+
+    start_ms = int(start_utc.timestamp() * 1000)
+    end_ms = int(end_utc.timestamp() * 1000)
+    cursor = ""
+    seen_cursors: set[str] = set()
+    seen_keys: set[tuple[str, str]] = set()
+    collected: list[MessageSearchHit] = []
+    complete = False
+
+    for page_num in range(page_budget):
+        if grant_is_current() is not True:
+            return MessageSearchResult("denied")
+        arguments: dict[str, object] = {
+            "keyword": cleaned_kw,
+            "startTime": start_ms,
+            "endTime": end_ms,
+            "limit": MESSAGE_PAGE_SIZE,
+            "cursor": cursor,
+        }
+        if resolved_group_id is not None:
+            arguments["openConversationId"] = resolved_group_id
+
+        call_status, payloads = client.call_tool(
+            SERVER_IM_MESSAGES,
+            MCP_TOOL_SEARCH_MESSAGES,
+            arguments,
+            access_token,
+            request_id=2 + page_num,
+        )
+        if grant_is_current() is not True:
+            return MessageSearchResult("denied")
+        if call_status != "ok":
+            if call_status == "denied":
+                return MessageSearchResult("denied")
+            if collected:
+                complete = False
+                break
+            return MessageSearchResult("unavailable")
+
+        parse_status, page_hits, has_more, next_cursor = _parse_keyword_search_page(
+            payloads,
+            resolved_group_id=resolved_group_id,
+            start_utc=start_utc,
+            end_utc=end_utc,
+        )
+        if parse_status != "ok":
+            # Cross-conversation leak or malformed payload fails closed and drops partial hits.
+            return MessageSearchResult("unavailable")
+
+        added = 0
+        for hit in page_hits:
+            key = (hit.open_conversation_id, hit.open_message_id)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                collected.append(hit)
+                added += 1
+
+        if not has_more:
+            complete = True
+            break
+        if not next_cursor or next_cursor in seen_cursors or added == 0:
+            complete = False
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    if grant_is_current() is not True:
+        return MessageSearchResult("denied")
+
+    if isinstance(sender_name, str) and sender_name.strip():
+        sender_cf = sender_name.strip().casefold()
+        collected = [hit for hit in collected if sender_cf in hit.sender.casefold()]
+
+    collected.sort(key=lambda hit: hit.occurred_at, reverse=True)
+    if not collected:
+        return MessageSearchResult("no_match" if complete else "partial")
+    return MessageSearchResult("ok" if complete else "partial", tuple(collected))

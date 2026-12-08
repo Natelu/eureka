@@ -19,6 +19,8 @@ class ToolProposal:
     todo_is_done: bool | None = None
     contact_query: str | None = None
     group_query: str | None = None
+    message_keyword: str | None = None
+    message_sender: str | None = None
 
 
 @dataclass(frozen=True)
