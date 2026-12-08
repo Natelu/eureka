@@ -668,6 +668,7 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 临时 PostgreSQL 16 集成测试：[tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) + [tests/test_dws_contacts_postgres.py](../tests/test_dws_contacts_postgres.py) → `4 passed`（覆盖 AI 单卡原位覆写与零重复 Outbox、Outbox 降级与门控阻断、重名群消歧零消息请求、A/B 非成员隔离与 `/revoke` 撤权阻断）；
   - Helm 校验：`helm lint deploy/helm/eureka` `0 failed`；`helm template` 确认 `EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED=1` 仅注入 Worker Deployment。
 - 部署与回滚：无新增数据库迁移，可在测试集群（已处于 `0035_group_read_reply`）构建并滚动升级镜像后按需通过 `--set dwsMcp.groupMessagesEnabled=true` 开启；回滚只需关闭开关或回退 Helm revision。C07 在完成真机单聊及真实 A/B 非成员、机器人入群前历史验收前保持 `UNVERIFIED`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 23，提交 `b3766d9`，不可变镜像 digest `sha256:3839058cb75fd7684a9856f856057a053799b7f36530792c618bf44522c6aef2`，`2026-12-08`）：无新增迁移，Helm `--reuse-values --set dwsMcp.groupSearchEnabled=true --set dwsMcp.groupMessagesEnabled=true` 升级至 Revision 23；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 `200`，Bot 未注入任何 `EUREKA_DWS_MCP_*` 环境变量（`bot_has_dws=False`），Worker 实测加载 `c06=True, c07=True, ai_card=1, actor_count=1`；容器内用真实部署模型验证「帮我找测试评审群」命中 `workplace.groups.search`、「看看测试评审群今天的历史消息」命中 `workplace.groups.read_messages`（含完整日期范围）。回滚路径：`helm rollback alpha-eureka-v2 22 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。真机单聊验收及真实 A/B 非成员与机器人入群前历史待实测。
 
 
 
