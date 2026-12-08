@@ -114,8 +114,9 @@ def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
     assert replies.stream_ai_card(
         out_track_id="ai-123", content_key="msgContent", content="- ● 查询中…",
     ) == "ACCEPTED"
+    final_body = "【第 1 处】\n\n“第一段。”\n\n────────────\n\n【第 2 处】\n\n“第二段。”"
     assert replies.finish_ai_card(
-        out_track_id="ai-123", content_key="msgContent", content="✓ 已查询日程 · 1.2s\n\n正文", failed=False,
+        out_track_id="ai-123", content_key="msgContent", content=final_body, failed=False,
     ) == "ACCEPTED"
 
     assert calls[0][0] == "POST" and calls[0][1].endswith("/v1.0/card/instances/createAndDeliver")
@@ -133,8 +134,10 @@ def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
 
     assert calls[2][0] == "PUT" and calls[2][1].endswith("/v1.0/card/streaming")
     assert calls[2][2]["isFinalize"] is True and calls[2][2]["isError"] is False
+    assert calls[2][2]["content"] == final_body
     assert calls[3][0] == "PUT" and calls[3][1].endswith("/v1.0/card/instances")
     finish_map = calls[3][2]["cardData"]["cardParamMap"]
     assert finish_map["flowStatus"] == "3"
     assert finish_map["msgTitle"] == "Eureka"
+    assert finish_map["msgContent"] == final_body
     assert json.loads(finish_map["sys_full_json_obj"]) == {"order": ["msgTitle", "msgContent"]}

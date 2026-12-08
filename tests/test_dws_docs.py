@@ -344,7 +344,8 @@ def test_doc_reply_formatting_never_leaks_unauthorized_data_and_bounds_excerpts(
         ),
         authorized=True,
     )
-    assert "关键词「回滚」 · 展示 1 条匹配片段\n\n【片段 1】\n\n“…演练回滚步骤如下…”" in r_kw
+    assert "关键词「回滚」 · 展示 1 条匹配片段\n\n【第 1 处】\n\n“…演练回滚步骤如下…”" in r_kw
+    assert "────────────" not in r_kw
     r_kw_miss = format_doc_read_reply(
         DocReadOutcome("ok", "周报", doc=item_adoc, content="正文", content_keyword="不存在", keyword_matches=()),
         authorized=True,
@@ -366,8 +367,9 @@ def test_keyword_preview_keeps_three_short_readable_excerpts():
     )
     reply = format_doc_read_reply(result, authorized=True)
     assert "展示 3 条匹配片段" in reply and "另有匹配片段未展示" in reply
-    assert "“确认验收范围。”\n\n“然后核对附件。”\n\n“项目组负责签字。”" in reply
-    assert "【片段 3 · PDF 第 3 页】" in reply and "第四个片段" not in reply
+    assert "【第 1 处】\n\n“确认验收范围。然后核对附件。 项目组负责签字。”" in reply
+    assert reply.count("\n\n────────────\n\n") == 2
+    assert "【第 3 处 · PDF 第 3 页】" in reply and "第四个片段" not in reply
 
 
 def test_c10_url_direct_read_scoped_jsonml_outline_section_and_keyword_extract(monkeypatch):
@@ -616,7 +618,8 @@ def test_c10_downloadable_pdf_docx_txt_limits_empty_text_and_linkless_reply(monk
                        keyword_matches=matches),
         authorized=True,
     )
-    assert "【片段 1 · PDF 第 1 页】\n\n“Feature Engineering Pipeline v2”\n\n【片段 2 · PDF 第 3 页】" in reply
+    assert ("【第 1 处 · PDF 第 1 页】\n\n“Feature Engineering Pipeline v2”\n\n────────────\n\n"
+            "【第 2 处 · PDF 第 3 页】") in reply
 
     # 2. Blank / scanned PDF -> honest empty_text
     blank_pdf = _make_minimal_pdf("")

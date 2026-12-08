@@ -424,7 +424,7 @@ def test_doc_advanced_recent_url_direct_keyword_and_internal_gateway_channels(
     assert search_calls == 0
     card2 = ai_cards.updates[-1][1]
     assert "关键词「回滚」 · 展示 1 条匹配片段" in card2
-    assert "【片段 1】\n\n“# 北辰方案" in card2 and "helm rollback" in card2
+    assert "【第 1 处】\n\n“# 北辰方案" in card2 and "helm rollback" in card2
 
     # 3. Internal Gateway channels (outline, list_nodes, versions, permissions) + A/B isolation & /revoke
     receive(conn, InboundEvent("T", "I", "doc-int-a", "A", "dm-A", "private", "model_query"),
@@ -462,18 +462,21 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
     writer = PdfWriter()
-    page = writer.add_blank_page(width=400, height=400)
     font = DictionaryObject({
         NameObject("/Type"): NameObject("/Font"),
         NameObject("/Subtype"): NameObject("/Type1"),
         NameObject("/BaseFont"): NameObject("/Helvetica"),
     })
-    page[NameObject("/Resources")] = DictionaryObject({
-        NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)}),
-    })
-    stream = DecodedStreamObject()
-    stream.set_data(b"BT /F1 12 Tf 40 350 Td (Adaptive Drift FeatureEngineering Score 0.96. Verify in staging.) Tj ET")
-    page[NameObject("/Contents")] = writer._add_object(stream)
+    font_ref = writer._add_object(font)
+    for page_text in (b"Adaptive Drift FeatureEngineering Score 0.96. Verify in staging.",
+                      b"FeatureEngineering validation is complete."):
+        page = writer.add_blank_page(width=400, height=400)
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+        })
+        stream = DecodedStreamObject()
+        stream.set_data(b"BT /F1 12 Tf 40 350 Td (" + page_text + b") Tj ET")
+        page[NameObject("/Contents")] = writer._add_object(stream)
     pdf_buf = io.BytesIO()
     writer.write(pdf_buf)
     pdf_bytes = pdf_buf.getvalue()
@@ -528,8 +531,11 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
         conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == t1
     card = ai_cards.updates[-1][1]
-    assert "已在文档中完成检索" in card and "关键词「FeatureEngineering」 · 展示 1 条匹配片段" in card
-    expected_excerpt = "【片段 1 · PDF 第 1 页】\n\n“Adaptive Drift FeatureEngineering Score 0.96.”\n\n“Verify in staging.”"
+    assert "已在文档中完成检索" in card and "关键词「FeatureEngineering」 · 展示 2 条匹配片段" in card
+    expected_excerpt = (
+        "【第 1 处 · PDF 第 1 页】\n\n“Adaptive Drift FeatureEngineering Score 0.96. Verify in staging.”\n\n"
+        "────────────\n\n【第 2 处 · PDF 第 2 页】\n\n“FeatureEngineering validation is complete.”"
+    )
     assert expected_excerpt in card
     assert "点击链接" not in card
 

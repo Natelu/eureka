@@ -747,6 +747,7 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 本地验证：全量单元测试 `271 passed, 15 skipped`，[tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) `3 passed`（含 PDF 关键词端到端检索）。
   - C10 文档内检索展示修正（IN_PROGRESS）。关键词、展示条数及每条编号和原文分块展示，PDF 页码从解析结果随片段传递，并在同一页内截取上下文。普通文本回退复用相同布局。定向 PostgreSQL 测试 `3 passed`，覆盖合成 PDF、AI 卡片和加密 Outbox 回退。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 的本地回归为 `271 passed, 15 skipped`。未部署，真机展示待验，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tasks/doc_read_reply.py` 定位。
   - C10 检索预览精简（IN_PROGRESS）。单次最多展示前 3 条命中，关键词两侧各保留至多 40 字符，片段内保留段落并按句断行。有未展示的片段时单独提示。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 为 `272 passed, 15 skipped`，`tests/test_dws_docs_postgres.py` 为 `3 passed`，覆盖 AI 卡片和普通文本回退。未部署，真机展示待验，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tasks/doc_read_reply.py` 定位。
+  - C10 单条命中独立成段（IN_PROGRESS）。「第 N 处」和可用页码独占一行，原文为该条的一段引用。命中条目间附可见分隔线，继续使用 3 条简短预览。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 为 `272 passed, 15 skipped`，`tests/test_dws_docs_postgres.py` 为 `3 passed`，覆盖双页 PDF 在卡片和普通文本的分隔。HTTP 合成测试核对 AI 卡终帧和结束更新均保留排版。本次无迁移，alpha 回滚基线为 Revision 31。
 
 
 
