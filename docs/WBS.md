@@ -681,5 +681,7 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - [group_tools.py](../src/eureka/tools/group_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[group_messages_reply.py](../src/eureka/tasks/group_messages_reply.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)：模型侧暴露高内聚 `search_group_messages` 并**收起裸的 `read_group_messages`**（保留 C07 内部通道供后续 E-009 总结与 Agent Loop 使用），复用单卡官方 AI 流式卡片原位展示「✓ 已定位相关消息」与 Outbox 降级，零新迁移。
 - 本地验证：单元测试 `252 passed, 15 skipped`；临时 PostgreSQL 16 集成测试 [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `2 passed`（含 C08 全局/指定群+发件人检索、A/B 非成员隔离、重名群消歧与 `/revoke` 撤权阻断）；真实 `deepseek-flash` 6/6 路由实测准确。真机单聊及真实 A/B 隔离待部署验收，C08 保持 `UNVERIFIED`。
 
+### 2026-12-08 E-005 同一机器人多员工 Agent Loop 方案复评
 
-
+- IN_PROGRESS。更新[架构方案 §6.3](architecture.md#e005-multi-user-loop)，明确双员工只读、动态任务对照、卡片续办三个阶段的责任与验收条件。原生 Loop 和 LangGraph 的合成对照已有记录，V2-007 待真实场景复评。
+- 本轮交付为方案修订。多员工准入改造、运行时实现、真实并发及客户端证据待按阶段补齐。
