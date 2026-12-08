@@ -19,6 +19,7 @@
    - 翻页验证：带入 `nextCursor` 查询第 2 页返回 `ok`，两页各 5 条、`overlap=0`。
    - 空命中验证（合成未出现关键词）：返回 `success=true, hasMore=false` 且省略 `conversationMessagesList` 字段。
    - 限定会话验证（传入有效 `openConversationId`）：返回 `ok`，全部命中行满足 `openConversationId` 精确匹配。
+   - **重要边界实测（未来 `endTime` 陷阱）**：传入次日零点（未来时间戳）时，钉钉 `search_messages_by_keyword` 静默返回 `success=true, hasMore=false`（0 命中）；将 `endTime` 截断为 `min(end_day+1 00:00, now)` 后，同群同关键词立即精确命中全部目标消息（`1/1` 与 `6/6`）。
    - 非法会话验证（传入无效 `openConversationId`）：返回失败关闭（`unavailable`）。
 
 ## 3. 安全边界与实现要点

@@ -234,8 +234,15 @@ def search_messages(
         resolved_group_id = group_res.candidates[0].ref
         resolved_group_label = group_res.candidates[0].label
 
+    now_utc = datetime.now(timezone.utc)
     start_utc = datetime.combine(start_day, time.min, SHANGHAI).astimezone(timezone.utc)
-    end_utc = datetime.combine(end_day + timedelta(days=1), time.min, SHANGHAI).astimezone(timezone.utc)
+    raw_end_utc = datetime.combine(end_day + timedelta(days=1), time.min, SHANGHAI).astimezone(timezone.utc)
+    # DingTalk's search_messages_by_keyword silently returns empty when endTime is in the future.
+    end_utc = min(raw_end_utc, now_utc)
+    if start_utc >= end_utc:
+        return MessageSearchOutcome(
+            "no_match", cleaned_kw, resolved_group_label or raw_group_label, cleaned_sender, date_range=span,
+        )
     res = search_messages_by_keyword_mcp(
         principal=principal,
         settings=dws_mcp,

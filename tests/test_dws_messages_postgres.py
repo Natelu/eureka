@@ -361,6 +361,9 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
             assert json["params"]["name"] == "search_messages_by_keyword"
             args = json["params"]["arguments"]
             search_calls.append((token, args))
+            now_sh = datetime.now(SHANGHAI)
+            t_hit1 = (now_sh - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+            t_hit2 = (now_sh - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
             return _mcp_resp(json["id"], {"success": True, "result": {
                 "hasMore": False,
                 "nextCursor": "",
@@ -372,14 +375,14 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
                         {
                             "openMessageId": "m-hit-1",
                             "openConversationId": args.get("openConversationId", "cid-review"),
-                            "createTime": f"{today_str} 11:20:00",
+                            "createTime": t_hit1,
                             "sender": "张三",
                             "content": "算力方案最终版已发文档",
                         },
                         {
                             "openMessageId": "m-hit-2",
                             "openConversationId": args.get("openConversationId", "cid-review"),
-                            "createTime": f"{today_str} 10:05:00",
+                            "createTime": t_hit2,
                             "sender": "李四",
                             "content": "算力方案收到",
                         },
@@ -414,6 +417,8 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
         oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == t2
     assert search_calls[-1][1].get("openConversationId") == "cid-review"
+    # Verify endTime is clamped to <= now (DingTalk returns empty for future endTime)
+    assert search_calls[-1][1]["endTime"] <= int(datetime.now(timezone.utc).timestamp() * 1000) + 5000
     card2 = ai_cards.updates[-1][1]
     assert "张三：算力方案最终版已发文档" in card2 and "李四" not in card2
 
