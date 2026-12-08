@@ -765,6 +765,11 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - Helm 模板校验 [tests/test_helm_image_placement.py](../tests/test_helm_image_placement.py)（`test_agent_loop_is_opt_in_and_worker_only` 通过，确认默认关闭且仅注入 Worker）；
   - PostgreSQL 16 集成测试 [tests/test_agent_loop_postgres.py](../tests/test_agent_loop_postgres.py) `1 passed`（覆盖白名单多步文档问答上单 AI 卡片、非白名单回落单步 Planner、读文档后转待办写提议子任务落库、Outbox 回退及 `/revoke` 阻断投递）。
 - 待验证项与回滚：待合并测试集群既有白名单到 `agentLoop` Secret 并部署至 `alpha-eureka-dev` 验证真机单聊多步文档问答、群聊总结、跨源工作简报与读后转写确认；回滚只需 `--set agentLoop.enabled=false` 或 `helm rollback` 至 Revision 32。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 33，提交 `b483ad1`，不可变镜像 digest `sha256:5c5de11335e606ee5f5a36c3ed8fd754044694cab3fdd4ccd4d218c92584391c`，`2026-12-08`）：
+  - 将既有 5 处白名单（`EUREKA_DWS_MCP_ACTOR`、`EUREKA_PRIVATE_MEMBERS`、`EUREKA_CALENDAR_READ_ACTOR`、`EUREKA_CALENDAR_PILOT_ACTOR`、`EUREKA_TODO_PILOT_ACTOR`）去重合并为 Secret `alpha-eureka-agent-loop`（共 `3` 名测试员工），Helm `--reuse-values --set agentLoop.enabled=true --set-string agentLoop.secretName=alpha-eureka-agent-loop` 升级至 Revision 33（无新增迁移）；
+  - `api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 `200`，Bot 未注入任何 `EUREKA_AGENT_LOOP_*`（`bot_has_loop=False`）；
+  - Worker 实测加载 `worker_loop_actors=3`，容器内以真实部署 DeepSeek 模型完成多轮工具调用冒烟（`steps=2, stop_reason=completed, has_time=True`，`reasoning_content` + `tool_calls` 往返无 400）。
+  - 真机单聊验收（多步文档问答、群聊总结、跨源简报、读后转写确认卡）待实测；回滚命令：`helm rollback alpha-eureka-v2 32 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev` 或 `--set agentLoop.enabled=false`。
 
 
 
