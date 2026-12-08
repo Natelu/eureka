@@ -2,16 +2,15 @@
 from dataclasses import dataclass
 import json
 from uuid import UUID, uuid4
-from zoneinfo import ZoneInfoNotFoundError
 
 import requests
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.calendar import _event
 from eureka.integrations.dingtalk.calendar_write import (
     CREATE_TOOL, DELETE_TOOL, UPDATE_TOOL, _provider_json, _provider_response,
     _request_body, _segment, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
+    fetch_calendar_event_detail, meeting_mutation_is_current, observed_calendar_plan,
 )
 from eureka.tasks.calendar_request import parse_calendar_request
 from eureka.tasks.leases import _lock_active_installation, _require_owner, claim, finish_with_reply
@@ -24,7 +23,7 @@ FORM_CARD_TEMPLATE_ID = "c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema"
 FORM_FIELD_NAME = "selected_items"
 MAX_BATCH_ITEMS = 10
 AI_SIGNATURE = "由 AI 代发"
-VALID_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete"})
+VALID_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees"})
 
 
 @dataclass(frozen=True)
@@ -415,11 +414,16 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         key = (binding.tenant_id, binding.installation_id, task_id)
         conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
         conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+        processing_desc = (
+            f"已选定 {len(selected)} 位参会人，正在查询忙闲并生成最终确认卡片…"
+            if spec.kind == "meeting_attendees"
+            else f"已确认 {len(selected)} 项，正在逐条执行并回查结果…"
+        )
         return BatchCallbackOutcome(
             "confirmed", callback.batch_id,
             build_form_card_update(
                 card_status="processing",
-                description=f"已确认 {len(selected)} 项，正在逐条执行并回查结果…",
+                description=processing_desc,
                 button_text="处理中",
             ),
         )
@@ -431,15 +435,21 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         return "revoked", "授权已失效"
     req = dict(parse_calendar_request(item.request_json))
     action = req.pop("action", "create")
-    for key in ("original_summary", "original_time_text", "original_location"):
+    for key in ("original_summary", "original_time_text", "original_location", "freebusy_note"):
         req.pop(key, None)
 
     if action == "delete":
-        plan = calendar_delete_plan(source, event_id=req["event_id"])
+        plan = calendar_delete_plan(source, event_id=req["event_id"], meeting_guard=req.get("meeting_guard"))
+        if not meeting_mutation_is_current(source, plan):
+            return "failed", "会议详情已变更或无法核验，请重新发起"
         resp = _provider_response(requests.delete, source, plan.resource)
         if resp is None or resp.status_code not in (200, 204):
             return ("failed", "未提交") if (resp is not None and resp.status_code in (400, 401, 403, 404)) else ("unknown", "结果待核对")
+        if source.grant_is_current() is not True:
+            return "unknown", "已提交但授权失效，回查未确认"
         check = _provider_response(requests.get, source, plan.resource)
+        if source.grant_is_current() is not True:
+            return "unknown", "已提交但授权失效，回查未确认"
         if check is not None and check.status_code == 404:
             return "verified", "已取消并回查确认"
         if check is not None and check.status_code == 200:
@@ -454,10 +464,13 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
     if action == "update":
         plan = calendar_update_plan(source, **req)
         body = _request_body(source, plan)
+        if not meeting_mutation_is_current(source, plan):
+            return "failed", "会议详情已变更或无法核验，请重新发起"
         result = _provider_json(requests.put, source, plan.resource, json=body)
         if not isinstance(result, dict) or result.get("id") != req["event_id"]:
             return "unknown", "结果待核对"
-        detail = _provider_json(requests.get, source, plan.resource)
+        detail = (fetch_calendar_event_detail(source, req["event_id"]) if "meeting_guard" in plan.arguments
+                  else _provider_json(requests.get, source, plan.resource))
         if _verify_event_detail(source, plan, req["event_id"], detail):
             return "verified", "已修改并回查确认"
         return "unknown", "已提交但回查未确认"
@@ -480,50 +493,7 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
 
 
 def _verify_event_detail(source, plan, expected_id: str, body) -> bool:
-    expected_all_day = bool(plan.arguments.get("is_all_day", False))
-    if not isinstance(body, dict) or body.get("id") != expected_id or body.get("isAllDay") is not expected_all_day:
-        return False
-    attendees = body.get("attendees")
-    if (not isinstance(attendees, list) or any(not isinstance(a, dict) or a.get("self") is not True for a in attendees)
-            or body.get("recurrence") or body.get("seriesMasterId") or body.get("status") == "cancelled"):
-        return False
-    observed_optional = {}
-    if "description" in plan.arguments:
-        observed_optional["description"] = body.get("description")
-    if "location" in plan.arguments:
-        loc = body.get("location")
-        observed_optional["location"] = loc.get("displayName") if isinstance(loc, dict) else None
-    if "reminder_minutes" in plan.arguments:
-        reminders = body.get("reminders")
-        expected_minutes = plan.arguments["reminder_minutes"]
-        matched = None
-        if isinstance(reminders, list):
-            for entry in reminders:
-                if isinstance(entry, dict) and entry.get("method") == "dingtalk":
-                    raw_min = entry.get("minutes")
-                    if raw_min == expected_minutes or (isinstance(raw_min, str) and raw_min == str(expected_minutes)):
-                        matched = expected_minutes
-                        break
-        observed_optional["reminder_minutes"] = matched
-    if plan.arguments.get("online_meeting") is True:
-        meeting = body.get("onlineMeetingInfo")
-        observed_optional["online_meeting"] = isinstance(meeting, dict) and meeting.get("type") == "dingtalk"
-    try:
-        actual = _event(body)
-        builder = calendar_update_plan if plan.tool == UPDATE_TOOL else calendar_write_plan
-        extra_id = {"event_id": actual.ref} if plan.tool == UPDATE_TOOL else {}
-        if expected_all_day:
-            observed = builder(source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
-                               is_all_day=True, **observed_optional)
-        else:
-            zone = body["start"]["timeZone"]
-            if body["end"]["timeZone"] != zone:
-                return False
-            observed = builder(source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
-                               time_zone=zone, **observed_optional)
-    except (ValueError, TypeError, KeyError, OverflowError, ZoneInfoNotFoundError):
-        return False
-    return observed.digest() == plan.digest()
+    return observed_calendar_plan(source, plan, expected_id, body) == plan
 
 
 def _batch_action_label(kind: str) -> str:
@@ -531,10 +501,40 @@ def _batch_action_label(kind: str) -> str:
         "calendar_create": "批量创建日程",
         "calendar_update": "批量修改日程",
         "calendar_delete": "批量取消日程",
+        "meeting_attendees": "选择会议参会人",
     }.get(kind, "批量操作")
 
 
-def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *, pilot_actor=None):
+def _handoff_meeting_confirmation(conn, lease, principal: Principal, batch_id: UUID,
+                                  request_json: str, cipher) -> None:
+    actor, conversation, kind, command = _require_owner(conn, lease)
+    if kind != "private" or command != COMMAND or actor != principal.actor:
+        raise PermissionError("meeting handoff requires the original private batch task")
+    event_key = f"meeting-confirm:{batch_id}"
+    inserted = conn.execute("""
+        INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
+                                 conversation_kind, command)
+        VALUES (%s,%s,%s,%s,%s,'private','calendar_write')
+        ON CONFLICT DO NOTHING RETURNING event_key
+    """, (lease.tenant, lease.installation, event_key, actor, conversation)).fetchone()
+    if inserted is not None:
+        child_task_id = uuid4()
+        conn.execute("""
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
+            VALUES (%s,%s,%s,%s,'QUEUED')
+        """, (lease.tenant, lease.installation, event_key, child_task_id))
+        conn.execute("""
+            INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+        """, (lease.tenant, lease.installation, child_task_id))
+        sealed = cipher.seal_calendar_request(principal, child_task_id, request_json)
+        conn.execute("""
+            INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
+            VALUES (%s,%s,%s,%s)
+        """, (lease.tenant, lease.installation, child_task_id, sealed))
+
+
+def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *,
+                           pilot_actor=None, resolve_meeting_handoff=None, on_batch_progress=None):
     """Execute one confirmed batch selection job with single-dispatch fencing and per-item readback."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("batch worker requires its own transactions")
@@ -573,6 +573,55 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
         # Commit RUNNING before leaving the DB transaction so crashes never re-dispatch writes.
         conn.execute("UPDATE batch_selections SET status='RUNNING' WHERE batch_id=%s", (batch_id,))
 
+    if kind == "meeting_attendees":
+        if resolve_meeting_handoff is None or not selected_items:
+            with conn.transaction():
+                _finish_batch(conn, lease, principal, batch_id,
+                              "选择参会人失败：服务配置不可用或未选择参会人。", cipher, task_status="FAILED")
+            return lease.task_id
+        try:
+            first_payload = json.loads(selected_items[0].request_json)
+            base_request_json = first_payload["meeting_request"]
+            combined: list[dict] = list(first_payload.get("fixed_attendees") or [])
+            seen_staff = {a["staff_id"] for a in combined if isinstance(a, dict) and isinstance(a.get("staff_id"), str)}
+            for item in selected_items:
+                cand = json.loads(item.request_json)["candidate"]
+                sid = cand["staff_id"]
+                if sid not in seen_staff:
+                    seen_staff.add(sid)
+                    combined.append(cand)
+        except (ValueError, KeyError, TypeError):
+            with conn.transaction():
+                _finish_batch(conn, lease, principal, batch_id,
+                              "选择参会人失败：候选数据无效，请重新发起。", cipher, task_status="FAILED")
+            return lease.task_id
+
+        def _meeting_step(label: str, _prev=None):
+            if on_batch_progress is not None:
+                try:
+                    on_batch_progress(batch_id, f"● 正在{label}…", "处理中")
+                except Exception:
+                    pass
+
+        try:
+            outcome_kind, payload = resolve_meeting_handoff(
+                conn, principal, base_request_json, combined, on_step=_meeting_step,
+            )
+        except TypeError:
+            outcome_kind, payload = resolve_meeting_handoff(conn, principal, base_request_json, combined)
+        with conn.transaction():
+            if outcome_kind == "proposal":
+                _handoff_meeting_confirmation(conn, lease, principal, batch_id, payload, cipher)
+                chosen = "、".join(item.label for item in selected_items)
+                _finish_batch(
+                    conn, lease, principal, batch_id,
+                    f"已选定参会人：{chosen}。请在新收到的确认卡片中核对时间、参会人与忙闲信息并确认创建。",
+                    cipher, task_status="SUCCEEDED",
+                )
+            else:
+                _finish_batch(conn, lease, principal, batch_id, str(payload), cipher, task_status="FAILED")
+        return lease.task_id
+
     source = resolve_source(principal, None)
     if source is None or source.principal != principal:
         with conn.transaction():
@@ -583,7 +632,13 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
     outcomes = []
     verified_count = 0
     unknown_count = 0
-    for item in selected_items:
+    total_items = len(selected_items)
+    for idx, item in enumerate(selected_items, start=1):
+        if on_batch_progress is not None and total_items > 1:
+            try:
+                on_batch_progress(batch_id, f"● 正在执行第 {idx}/{total_items} 项：{item.label}…", f"执行中 {idx}/{total_items}")
+            except Exception:
+                pass
         code, detail = _execute_single_calendar_item(source, item)
         if code == "verified":
             verified_count += 1

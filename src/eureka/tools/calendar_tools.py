@@ -5,10 +5,12 @@ import re
 
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS
 from eureka.tasks.calendar_request import (
-    MAX_ALL_DAY_SPAN, MAX_REMINDER_MINUTES, TIMESTAMP, parse_calendar_request, serialize_calendar_request,
+    MAX_ALL_DAY_SPAN, MAX_ATTENDEES, MAX_REMINDER_MINUTES, TIMESTAMP,
+    parse_calendar_request, serialize_calendar_request,
 )
 from eureka.tools.gateway import CALENDAR_RANGE_TOOL, MAX_CALENDAR_DAYS
 from eureka.tools.proposals import ModelTool, ToolProposal
+from eureka.workplace.query import name_key
 
 
 CALENDAR_FUNCTION = "list_my_calendar_today"
@@ -64,6 +66,27 @@ ALLOWED_CALENDAR_PROPOSE_KEYS = frozenset({
     "summary", "is_all_day", "start_at", "end_at", "start_date", "end_date",
     "location", "description", "reminder_minutes", "online_meeting",
 })
+ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS = ALLOWED_CALENDAR_PROPOSE_KEYS | frozenset({"attendee_names"})
+
+
+def _parse_attendee_names(raw) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > MAX_ATTENDEES:
+        raise ValueError("invalid attendee_names list")
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or "\n" in item or "\r" in item:
+            raise ValueError("invalid attendee name")
+        cleaned = item.strip()
+        key = name_key(cleaned) if cleaned else ""
+        if not cleaned or len(cleaned) > 60 or not key:
+            raise ValueError("invalid attendee name")
+        if key not in seen:
+            seen.add(key)
+            names.append(cleaned)
+    return tuple(names)
 
 
 def _parse_single_calendar_request(arguments) -> str:
@@ -134,7 +157,15 @@ def _parse_single_calendar_request(arguments) -> str:
 
 
 def _parse_calendar_proposal(arguments) -> ToolProposal:
-    return ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request=_parse_single_calendar_request(arguments))
+    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS):
+        raise ValueError("unexpected calendar proposal arguments")
+    attendee_names = _parse_attendee_names(arguments.get("attendee_names"))
+    event_args = {k: v for k, v in arguments.items() if k != "attendee_names"}
+    return ToolProposal(
+        CALENDAR_PROPOSE_TOOL,
+        calendar_request=_parse_single_calendar_request(event_args),
+        calendar_attendee_names=attendee_names,
+    )
 
 
 def _parse_calendar_batch_create(arguments) -> ToolProposal:
@@ -167,6 +198,24 @@ _CALENDAR_EVENT_ITEM_SCHEMA = {
     "additionalProperties": False,
 }
 
+_CALENDAR_MEETING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **_CALENDAR_EVENT_ITEM_SCHEMA["properties"],
+        "attendee_names": {
+            "type": "array",
+            "maxItems": MAX_ATTENDEES,
+            "items": {"type": "string", "description": "Colleague's name (e.g. '李明', '王芳')"},
+            "description": (
+                "OPTIONAL. Fill ONLY when the user explicitly asks to invite specific colleagues to this meeting "
+                "(e.g. '约李明和王芳明天下午3点开评审会' -> ['李明', '王芳']); otherwise OMIT."
+            ),
+        },
+    },
+    "required": ["summary", "is_all_day"],
+    "additionalProperties": False,
+}
+
 CALENDAR_PROPOSE = ModelTool(
     CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL,
@@ -178,6 +227,22 @@ CALENDAR_PROPOSE = ModelTool(
     "unless the user EXPLICITLY mentions them. Never invent a location, never paraphrase summary into description, "
     "never add a default reminder, and never enable online_meeting unless explicitly requested.",
     _CALENDAR_EVENT_ITEM_SCHEMA,
+    strict=False,
+    parse_arguments=_parse_calendar_proposal,
+)
+
+CALENDAR_MEETING_PROPOSE = ModelTool(
+    CALENDAR_PROPOSE_FUNCTION,
+    CALENDAR_PROPOSE_TOOL,
+    "Prepare a confirmation draft to create ONE calendar event on the requester's own main calendar, "
+    "optionally inviting organization colleagues via `attendee_names` (the server resolves names in the directory, "
+    "handles homonym selection, checks freebusy, and shows a confirmation card before sending invites). "
+    "Call ONLY when the user wants to create a SINGLE event with a clear title and either "
+    "(a) a timed date+start time (default 30 min duration if end time is omitted; do NOT call if start time is missing) or "
+    "(b) an explicit all-day event (is_all_day=true with inclusive start_date and end_date). "
+    "STRICT NO-GUESSING RULE: OMIT optional fields (attendee_names, description, location, reminder_minutes, online_meeting) "
+    "unless the user EXPLICITLY mentions them.",
+    _CALENDAR_MEETING_SCHEMA,
     strict=False,
     parse_arguments=_parse_calendar_proposal,
 )
@@ -325,9 +390,10 @@ def _parse_calendar_update(arguments) -> ToolProposal:
 CALENDAR_UPDATE = ModelTool(
     CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL,
-    "DIRECTLY prepare a confirmation or multi-select batch card to modify one or multiple existing single-person events "
-    "on the requester's own main calendar (the server automatically looks up matching events and lets the user pick/check "
-    "them if multiple match — NEVER call list_my_calendar_events first). Use whenever the user asks to reschedule, shift, "
+    "DIRECTLY prepare a confirmation or multi-select batch card to modify one or multiple existing events on the "
+    "requester's own main calendar, including time changes to nonrecurring meetings organized by the requester. "
+    "The server automatically looks up matching events and lets the user pick/check "
+    "them if multiple match. NEVER call list_my_calendar_events first. Use whenever the user asks to reschedule, shift, "
     "move, rename, or batch-update location/time/description of existing event(s), EVEN IF the user only gives a date or "
     "generic word like '会议'/'日程' without an exact title (omit target_summary in that case). Provide ONLY the fields "
     "the user explicitly wants to change. Use offset_minutes for relative time shifts (e.g. '都延后1小时' -> offset_minutes=60, "
@@ -361,9 +427,10 @@ CALENDAR_UPDATE = ModelTool(
 CALENDAR_CANCEL = ModelTool(
     CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL,
-    "DIRECTLY prepare a confirmation or multi-select batch card to cancel/delete one or multiple existing single-person events "
-    "on the requester's own main calendar (the server automatically looks up matching events and lets the user check items "
-    "if multiple match — NEVER call list_my_calendar_events first). Use whenever the user asks to cancel, delete, or batch-cancel "
+    "DIRECTLY prepare a confirmation or multi-select batch card to cancel/delete one or multiple events on the requester's "
+    "own main calendar, including nonrecurring meetings organized by the requester. The server automatically looks up "
+    "matching events and lets the user check items if multiple match. NEVER call list_my_calendar_events first. Use whenever "
+    "the user asks to cancel, delete, or batch-cancel "
     "existing calendar event(s), EVEN IF the user only specifies a date or generic word like '明天的会议'/'批量取消明天的日程' "
     "without an exact title (omit target_summary when no specific title is given).",
     {

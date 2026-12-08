@@ -584,3 +584,102 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 变更文件为 DEVELOP.md、WBS、能力矩阵和 ADR，仅更新记录与发布步骤。回滚应用前核对与当前表结构的兼容性，保留前向迁移与已入库记录。本次发布继续使用现有镜像，文档变更未提交。
 
 - E-003 IN_PROGRESS. Unsupported Stream messages use the existing help Inbox and Outbox path. Help replies include text-message guidance for private chats and text-command guidance for group mentions. Changed `inbound.py`, `reply.py`, and `test_inbox_postgres.py`. Ran `.venv/bin/python -m pytest -q tests/test_inbox_postgres.py tests/test_robot_replies.py -k 'unsupported_stream or stream_callback_contract or recipient_and_receipt or help_outbox_atomic'` with 5 passed. Coverage includes routing, replay, and admission checks. Live DingTalk and Kubernetes remain unverified for this change. No deployment, migration, or commit. Rollback is a code revert.
+
+### 2026-12-07 E-007/C05 通讯录找人（DWS 通讯录 MCP + EntitySource 消歧）
+
+- IN_PROGRESS（`alpha-eureka-dev` 只读接口探测、本地代码、迁移 `0033`、单测与临时 PostgreSQL 集成测试均通过；远端构建部署、迁移及真机单聊/双员工验收待执行）。
+- 接口实测结论（[E-007 候选记录](evidence/E-007/provider-candidates.md)）：在 `alpha-eureka-dev` Worker 内使用 E-004 委托凭证（同时触发自动续期通过）探测，`OpenAPI POST /v1.0/contact/users/search` 返回 `HTTP 403 Forbidden.AccessDenied.AccessTokenPermissionDenied`；同凭证直调 `DEFAULT_CONTACT_MCP_URL` 成功通过 `cliAuthEnabled` 与 `tools/list`，实测 `search_user_by_key_word` 返回 `{"userId": [...]}`（无匹配为 `[]`），`get_user_info_by_user_ids` 返回受组织可见性控制的 `orgEmployeeModel`（含 `orgUserId`、`orgUserName`、`depts[].deptName`、`orgTitle`，不可见/无效 ID 返回空占位对象）。
+- 实现变更：
+  - 新增只读探针 [scripts/probe-contact-search.py](../scripts/probe-contact-search.py)（脱敏输出，零 PII）；
+  - 新增 [dws_contacts.py](../src/eureka/integrations/dingtalk/dws_contacts.py) 实现 `DwsContactMcpSource`（遵循 [entities.py](../src/eureka/workplace/entities.py) `EntitySource` 协议，复用 `resolve_entities()`：唯一精确命中 `resolved`、同名或模糊命中 `clarify`、超过 `MAX_CONTACT_CANDIDATES=10` 截断返回 `partial`、不可见占位过滤为 `no_match`、跨租户或途中撤权立即 `denied`，仅提取姓名/部门/职位，过滤手机号邮箱工号等 PII）；
+  - 新增 [gateway_contacts.py](../src/eureka/tools/gateway_contacts.py) 并经 [gateway.py](../src/eureka/tools/gateway.py) 导出；扩展 [profile_tools.py](../src/eureka/tools/profile_tools.py)（`search_org_contacts`）、[proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)（`contact_search_enabled` 门控）；
+  - 新增迁移 [0033_contact_read_reply.py](../migrations/versions/0033_contact_read_reply.py)（`eureka_secrets.contact_read_replies` 与 Outbox 模板 `contact_read_v1`）、[contact_read_reply.py](../src/eureka/tasks/contact_read_reply.py)、并更新 [grant_runtime.py](../src/eureka/apps/grant_runtime.py)、[vault.py](../src/eureka/identity/vault.py)、[authorization.py](../src/eureka/identity/authorization.py)（`/revoke` 联动清理）、[profile_check.py](../src/eureka/tasks/profile_check.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[reply.py](../src/eureka/integrations/dingtalk/reply.py)（动态 `/help` 补充「找同事」）及 [worker.py](../src/eureka/apps/worker.py)。
+- 本地验证（合成 HTTP + 临时 PostgreSQL 16）：
+  - 单元测试：`204 passed, 15 skipped`（含新增 [tests/test_dws_contacts.py](../tests/test_dws_contacts.py) 7 项与更新后的 [tests/test_robot_replies.py](../tests/test_robot_replies.py)）；
+  - PostgreSQL 集成测试：[tests/test_dws_contacts_postgres.py](../tests/test_dws_contacts_postgres.py) + [tests/test_dws_mcp_postgres.py](../tests/test_dws_mcp_postgres.py) 共 `4 passed`（覆盖 `0033` 升降级回环、`grant_runtime` 最小权限、端到端 `model_query` 同名部门消歧、A 可见/B 不可见同进程隔离与 `/revoke` 阻断投递）；[tests/test_inbox_postgres.py](../tests/test_inbox_postgres.py) 关键回归 `7 passed`。
+- 部署与回滚：按 [DEVELOP.md](../DEVELOP.md) 含迁移发布流程，构建并推送新镜像后先依次执行 `scripts/migrate.sh`（升级到 `0033_contact_read_reply`）与 `scripts/migrate.sh --grant-runtime`，再升级应用并在 `alpha` 单聊验收「帮我找<姓名>」；回滚可回退应用镜像（`0033` 新增表与模板约束向后兼容旧版）。C05 在完成真机单聊及 A/B 可见性验收前保持 `UNVERIFIED`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 17，提交 `4121275`，不可变镜像 digest `sha256:18a4ad44ee792f1809c85a027319ad3ecec72a93381a2f372cbabcc24f3df703`，`2026-12-07`）：依次完成迁移 Job `alpha-eureka-v2-migrate-18a4ad44ee79`（`0033_contact_read_reply`）与赋权 Job `alpha-eureka-v2-grant-trmsg`（`eureka_alpha_runtime`），Helm 升级至 Revision 17；`api`/`bot`/`worker` 均 `1/1 Running`（0 重启），API `/health/live` 与 `/health/ready` 均返回 200，Worker 无启动报错。部署后在 Worker 内运行只读探针 [scripts/probe-contact-search.py](../scripts/probe-contact-search.py) 返回退出码 `0`（`cli_admission=allowed`、`openapi_search_http=403`、`dws_contact_status=resolved candidate_count=1 has_hint=True`、`dws_contact_empty_status=no_match empty_count=0`），并用真实部署模型验证「帮我找李明」命中 `workplace.people.search`（`query=李明`）。回滚路径：`helm rollback alpha-eureka-v2 16 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（无需降级 `0033`）。真机单聊回复与双员工 A/B 可见性隔离待验收。
+
+### 2026-12-07 E-010/E-011/C12+C13 多人会议邀请、重名选人与忙闲核验
+
+- IN_PROGRESS（`alpha-eureka-dev` 实测接口契约、本地代码、迁移 `0034`、单测与临时 PostgreSQL 端到端集成测试均通过；远端构建部署、迁移 `0034` 与真机双员工拉会验收待执行）。
+- `alpha-eureka-dev` 实测接口证据：
+  - `POST https://oapi.dingtalk.com/topapi/v2/user/get`（应用凭证）成功将 C05 返回的 `staffId` 映射为 `unionId`（HTTP 200、`errcode=0`、与本人 `unionId` 匹配）；
+  - `GET /v1.0/calendar/users/{unionId}/calendars/primary/events` 确认 `attendees[].id` 即参会人 `unionId`（含 `displayName`、`isOptional`、`responseStatus`、`self`）；
+  - `POST /v1.0/calendar/users/{unionId}/querySchedule` 对当前应用返回 `HTTP 403 Forbidden.AccessDenied.AccessTokenPermissionDenied`，明确提示缺少 `Calendar.EventSchedule.Read`。
+- 实现变更：
+  - 新增 C12 忙闲与 `staffId -> unionId` 适配器 [calendar_freebusy.py](../src/eureka/integrations/dingtalk/calendar_freebusy.py)（`query_freebusy()` 支持 `200` 冲突/空闲/单人错误解析与 `403` 如实提示缺少 `Calendar.EventSchedule.Read`，绝不把查不到伪装为空闲）；
+  - 新增迁移 [0034_meeting_attendee_selection.py](../migrations/versions/0034_meeting_attendee_selection.py) 扩展 `batch_selections.kind` 支持 `'meeting_attendees'`，复用通用原生多选表单卡（`MULTI_CHECKBOX_GROUP`）承接重名/多候选参会人二次选择；
+  - 新增 [gateway_meeting.py](../src/eureka/tools/gateway_meeting.py) 串联 C05 `DwsContactMcpSource` 找人消歧、重名多选卡、`resolve_staff_union_ids()` 与 C12 `query_freebusy()`；
+  - 扩展 [calendar_request.py](../src/eureka/tasks/calendar_request.py)、[calendar_write.py](../src/eureka/integrations/dingtalk/calendar_write.py)、[calendar_confirmation.py](../src/eureka/tasks/calendar_confirmation.py)、[calendar_jobs.py](../src/eureka/tasks/calendar_jobs.py)、[batch_selection.py](../src/eureka/tasks/batch_selection.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[calendar_tools.py](../src/eureka/tools/calendar_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[gateway_calendar.py](../src/eureka/tools/gateway_calendar.py)、[gateway.py](../src/eureka/tools/gateway.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)：确认卡展示完整参会人名单（含部门）与忙闲核验结论，点确认后携带 `attendees: [{"id": unionId}]` 创建并发出邀请，独立 `GET` 回查严格核对受邀参会人 `unionId` 集合（缺任一人不标记 `VERIFIED`），通过后原位刷新确认卡。
+- 本地测试结果：
+  - 全量单元测试：`208 passed, 15 skipped`（含新增 [tests/test_meeting_invite.py](../tests/test_meeting_invite.py)）；
+  - 临时 PostgreSQL 16 集成测试：[tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`（覆盖迁移 `0034` 升降级回环、唯一参会人 + 403 忙闲如实提示 + 缺人回查重试 + 完整回查原位刷卡、以及重名多选卡 → 选定参会人 → 忙闲冲突提示 → 确认卡全链路）。
+- 部署与回滚：按 [DEVELOP.md](../DEVELOP.md) 含迁移发布流程，构建推送后先执行 `scripts/migrate.sh`（升级到 `0034_meeting_attendee_selection`），再升级应用（`0034` 仅放宽 `kind` CHECK 约束，向后兼容旧版应用；回滚只需回退应用镜像）。真实拉人建会与忙闲 `Calendar.EventSchedule.Read` 开通后实测待完成，C12/C13 保持 `UNVERIFIED`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 18，提交 `75b40f4`，不可变镜像 digest `sha256:e0e714bff21261e03171e8a4b927a5f20f19474777e5b2c5a9825acfd2e773d0`，`2026-12-07`）：依次完成迁移 Job `alpha-eureka-v2-migrate-e0e714bff212`（`0034_meeting_attendee_selection`）与赋权 Job `alpha-eureka-v2-grant-7kf59`（`eureka_alpha_runtime`），Helm 升级至 Revision 18；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 200，Worker 无启动异常、Bot Stream 正常连接；部署后在 Worker 内用真实模型验证「明天下午3点约李明和王芳开项目评审会」直接命中 `workplace.calendar.propose_event`（`attendees=('李明', '王芳')`）。回滚路径：`helm rollback alpha-eureka-v2 17 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（无需降级 `0034`）。真机单聊约同事建会与受邀人端推送实测待完成。
+- `2026-12-07` C12 忙闲核验切至 DWS 日历 MCP（解决 `alpha` 缺 `Calendar.EventSchedule.Read` 权限问题）：
+  - `alpha-eureka-dev` 只读实测证据：在 Worker 内用当前 E-004 委托 Token 探测 DWS 日历 MCP（`SERVER_CALENDAR` / `query_busy_status`，入参为 `staffId` 列表 + 毫秒时间戳）返回 `HTTP 200`（`isError=false, success=true`）；实测本人返回定时 `BUSY` 与全天 `date`（`end.date - start.date == 1`）占用段，同组织其他同事返回定时 `TENTATIVE` 占用段，无效/不可见 `staffId` 返回 `userId: null` 与全空占位项。
+  - 实现变更：在 [dws_mcp.py](../src/eureka/integrations/dingtalk/dws_mcp.py) 静态登记 `SERVER_CALENDAR`（支持可选 `EUREKA_DWS_MCP_CALENDAR_URL` 覆盖，同步更新 [_runtime.tpl](../deploy/helm/eureka/templates/_runtime.tpl)）；在 [calendar_freebusy.py](../src/eureka/integrations/dingtalk/calendar_freebusy.py) 新增 `query_freebusy_dws_mcp()`（先验组织 CLI 准入与本人身份、复核凭证未撤权，兼容 `dateTime` 与全天 `date`、`BUSY`/`TENTATIVE` 展示，将 `userId: null` 或空字段严格归类为 `unknown` 绝不伪造空闲）；在 [gateway_meeting.py](../src/eureka/tools/gateway_meeting.py)、[gateway_calendar.py](../src/eureka/tools/gateway_calendar.py)、[gateway.py](../src/eureka/tools/gateway.py) 与 [worker.py](../src/eureka/apps/worker.py) 优先走 DWS 日历 MCP（未启用 `dws_mcp` 时保留 OpenAPI 兜底），覆盖直接建会与重名多选卡回流两条路径。
+  - 本地验证：单元测试 `209 passed, 15 skipped`（含新增 DWS 日历 MCP 全天/待定/占位/撤权用例），临时 PostgreSQL 16 集成测试 [tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`，`helm lint deploy/helm/eureka` `0 failed`（无需新增数据库迁移）。
+  - 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 19，提交 `4d7379f`，不可变镜像 digest `sha256:c92d4edbd90cacc2900c72f7e33a142fc03e852ea3b8fb4a922e59f348f0235c`，`2026-12-07`）：无新增迁移，Helm `--reuse-values` 升级至 Revision 19；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 200，Bot Stream 正常、Worker 无报错；在 Worker 内运行只读 `query_freebusy_dws_mcp()` 实测：`2026-12-08 15:20-15:50` 命中真实冲突返回 `status=ok`（`存在冲突：本人（15:00-15:30 忙碌）`），空闲时段返回 `status=ok`（`已查忙闲：所有参会人在该时段均空闲`）。回滚路径：`helm rollback alpha-eureka-v2 18 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
+  - 清理残留（`2026-12-07`）：按负责人确认移除原 OpenAPI `querySchedule` / `Calendar.EventSchedule.Read` 兜底残留（`calendar_freebusy.py`、`gateway_meeting.py`、`gateway.py` 及对应单测），C12 统一收口为单一 DWS 日历 MCP `query_busy_status` 通道。
+- `2026-12-07` 官方钉钉 AI 流式进度卡片（实时工具执行轨迹，无假百分比）：
+  - 移除早期 `StandardCard` 假百分比废稿（删除 `progress_card.py`、`test_progress_card.py` 及 `StandardCard` 进度方法），统一采用钉钉官方 AI 流式卡片方案：[ai_card_stream.py](../src/eureka/tasks/ai_card_stream.py)（`AICardStreamReporter` + `render_activity_markdown`）与 [reply.py](../src/eureka/integrations/dingtalk/reply.py) 的 `start_ai_card` / `stream_ai_card` / `finish_ai_card`（`POST /v1.0/card/instances/createAndDeliver`、`PUT /v1.0/card/streaming`、`flowStatus` `1 -> 3/5`，默认模板 `382e4302-551d-4880-bf29-a30acfab2e71.schema`，`EUREKA_AI_CARD_ENABLED=1` 开关控制）。
+  - 接入 [profile_check.py](../src/eureka/tasks/profile_check.py)、[gateway_meeting.py](../src/eureka/tools/gateway_meeting.py)、[batch_selection.py](../src/eureka/tasks/batch_selection.py)、[gateway_calendar.py](../src/eureka/tools/gateway_calendar.py) 与 [worker.py](../src/eureka/apps/worker.py)：实时展示当前实际执行的工具步骤、查找对象、阶段结果与实测耗时（仅多参会人查找 `i/N` 与批量日程执行 `i/N` 展示真实计数）。
+  - `alpha-eureka-dev` 实测证据：开通 `Card.Streaming.Write` 后复测官方预置 AI 卡片模板 `382e4302-551d-4880-bf29-a30acfab2e71.schema`：`POST /v1.0/card/instances` 返回 `HTTP 200`，`PUT /v1.0/card/streaming` 以 `key="msgContent"` 返回 `HTTP 200`（`key="content"` 返回 500），`PUT /v1.0/card/instances`（`flowStatus="3"`）返回 `HTTP 200`。已将默认流式变量键设为 `msgContent`。
+  - 本地验证：全量单元测试 `222 passed, 15 skipped`（含新增 [tests/test_ai_card_stream.py](../tests/test_ai_card_stream.py) 3 项），临时 PostgreSQL 16 集成测试 [tests/test_meeting_invite_postgres.py](../tests/test_meeting_invite_postgres.py) `2 passed`（验证多人约会 AI 卡片流式事件轨迹与重名表单卡真实步骤刷新），`helm lint deploy/helm/eureka` `0 failed`。
+  - 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 20，提交 `71fac6a`，不可变镜像 digest `sha256:50e727e359cb2da99d91887f9d935c21aa8aeb47c13937152018607f0e88b4a2`，`2026-12-07`）：依次完成迁移 Job `alpha-eureka-v2-migrate-50e727e359cb`（`0035_group_read_reply`）与赋权 Job `alpha-eureka-v2-grant-fjh9m`（`eureka_alpha_runtime`），Helm `--reuse-values --set aiCard.enabled=true` 升级至 Revision 20；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 `200`，Worker 已加载 `EUREKA_AI_CARD_ENABLED=1`（`382e4302-551d-4880-bf29-a30acfab2e71.schema` / `msgContent`）。回滚路径：`helm rollback alpha-eureka-v2 19 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（无需降级 `0035`）。真机单聊流式 AI 卡片体验待验收。
+  - `2026-12-07~12-08` 真机交互收口优化（补齐 `sys_full_json_obj` + 减少卡片堆积）：
+    - Revision 21（提交 `d34ca65`）补齐官方 `AIMarkdownCardInstance` 所需的 `sys_full_json_obj` 与 `msgTitle`，解决 AI 卡片白板问题，真机单聊实测通过「重名选人 `FormCard` → `StandardCard` 确认创建多人会议 → 独立回查确认参会人名单」全链路；
+    - 针对真机反馈“顶部多一张废卡”，收敛交互为：**只读查询**（查日程/查待办/找同事/找群/核验授权）使用官方 AI 卡片并在查完复核凭证未撤权后，以「一行精简耗时摘要 + 最终查询结果」原地覆盖同一张卡（零重复文本、失败自动降级 Outbox）；**写操作**（约会议/建改删日程/建待办）直接出 `FormCard` / `StandardCard`，不再额外发顶部进度卡（重名约会 3 张 → 2 张，不重名约会 2 张 → 1 张）。
+
+### 2026-12-08 E-011/C13 本人组织的多人会议改期与取消
+
+- 创建与改期确认增强。冲突和可能冲突在单条确认卡顶部突出，批量改期的相关选项标记警示。空闲人员按人数汇总，未核验单独标示。改期只对刚核验的现有参会人按新时段查询，复用组织通讯录标识转换和 C12 个人委托。有界预览超时按未核验处理，与原会议占用重叠的时段标为可能冲突。相关单测与临时 PostgreSQL 确认链路通过，未部署或进行真实日历写入。
+
+- IN_PROGRESS。允许本人主日历下由本人组织的非重复多人会议进入单条确认卡或批量勾选卡。多人会议支持已有定时日程提前、顺延、改到指定时间，以及取消。批量选择仍最多 10 条，确认卡展示其他参会人数与变更影响。
+- 确认绑定旧时间、组织者与参会人集合的摘要，执行前重新读取并核验快照。改期 PUT 仅携带时间字段及所需的日程标识，省略 `attendees`，并回查新时间与原参会人集合。取消继续使用 DELETE，回查取消或资源不存在。两条路径均复用现有授权、单次派发和终态反馈。没有数据库迁移。
+- 本地定向回归 58 项通过，覆盖个人日程兼容、多人与单人混合选择、非组织者、循环日程、确认后名单发生变更、读回丢参会人和重复提交，以及临时 PostgreSQL 的单条与批量确认。改动见 `gateway_calendar.py`、`calendar_write.py`、`calendar_request.py`、`calendar_confirmation.py`、`calendar_jobs.py`、`batch_selection.py` 和 `calendar_tools.py`。
+- alpha 部署与真机受邀人端验证待安排。新版兼容已有单人日程草稿。回退上一镜像前应核对待处理的多人会议确认，旧代码不支持新的确认快照。提交可通过 `git log -1 -- src/eureka/integrations/dingtalk/calendar_write.py` 定位。[钉钉修改日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093542) · [钉钉删除日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093541)
+
+### 2026-12-07 E-007/C06 钉钉单聊找群
+
+- 路由类型优先级补充。带分隔符的「找同事」和「找群」标签优先于名称后缀。明确类型时，模型只获得对应的 C05 或 C06 工具，覆盖姓名以「群」结尾以及群名看起来像人名的情况。122 项相关回归通过。本地验证，未部署。
+
+- 路由修复。alpha 只读核对确认 C06 代码已部署，`groupSearchEnabled` 仍关闭。明确找群时，开启后模型仅获得找群工具，关闭时私聊提示未开通。短人名和找同事请求沿用原路由。定向回归 66 项通过，覆盖了关闭时跳过模型和通讯录、关闭后拦截已排队的群结果。本次交付本地修复。
+
+- IN_PROGRESS。新增 `workplace.groups.search`、DWS IM 群适配器和 Gateway 接线，复用 `EntitySource`、个人委托与加密私聊 Outbox。`0035_group_read_reply` 扩展 Outbox 私聊模板约束，沿用查找结果密文表及其撤权清理。
+- alpha 现有 Worker 只读使用单员工有效 E-004 委托验证 `tools/list` 和 `im/search_groups`。获准测试群精确命中一条，`corpId` 匹配测试组织。合成空查询返回空 `groups` 与 `hasMore=false`。未修改测试集群。[脱敏证据及复测步骤](evidence/E-007/c06-group-search.md)
+- 定向回归 55 项通过，含临时 PostgreSQL 迁移回环、真实 Planner 接线下的合成 DWS 请求、A/B 私聊隔离和待发结果撤权。Helm lint 与模板渲染通过，开关默认关闭且仅注入 Worker。可复现命令及用例见脱敏证据。
+- Windows 全量回归 376 项通过、17 项跳过。3 项健康探针使用 Windows 不支持的 `pass_fds`，另 1 项备份恢复夹具按无扩展名查找 `pg_dump` 失败。四项均在 C06 前的 Git 快照复现。
+- 试点在迁移到 `0035_group_read_reply` 后通过 `dwsMcp.groupSearchEnabled` 启用。关闭开关可停止该入口和待发群结果投递。真机单聊和真实 A/B 非成员、机器人未入群用例待验，C06 保持 `UNVERIFIED`。提交可用 `git log -1 -- src/eureka/tools/gateway_groups.py` 定位。
+
+### 2026-12-08 E-008/C07 历史群消息读取（DWS IM Messages MCP + 单卡 AI 原位回复）
+
+- IN_PROGRESS（`alpha-eureka-dev` 只读接口探测、本地代码、脱敏探针、全量单测、临时 PostgreSQL 端到端集成测试及 Helm 校验均通过；零新增数据库迁移；远端镜像构建部署、真机单聊、双员工 A/B 非成员及机器人入群前历史待验）。
+- `alpha-eureka-dev` 只读实测证据（[C07 脱敏证据](evidence/E-008/c07-group-messages.md)）：实测发现 DWS IM 消息服务为独立 MCP 端点（`SERVER_IM_MESSAGES`，区别于 C06 `SERVER_IM`），暴露 `list_conversation_message_v2` 等只读工具；复用 E-004 委托凭证在获准内部测试群验证 `forward=false, mark_as_read=false` 两页倒序拉取（`overlap=0`、`nextCursor` 毫秒时间戳衔接）、`forward=true` 与非法会话返回 `OPEN_CID_INVALID`。
+- 实现变更：
+  - [dws_mcp.py](../src/eureka/integrations/dingtalk/dws_mcp.py) 静态登记 `SERVER_IM_MESSAGES` 与独立门控 `group_messages_enabled`（`EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED`，默认关闭）；同步更新 [values.yaml](../deploy/helm/eureka/values.yaml) 与 [_runtime.tpl](../deploy/helm/eureka/templates/_runtime.tpl) 仅向 Worker 注入；
+  - [dws_groups.py](../src/eureka/integrations/dingtalk/dws_groups.py) 允许仅启用 C07 时通过内部群检索消歧；
+  - 新增 [dws_messages.py](../src/eureka/integrations/dingtalk/dws_messages.py) 实现 `DwsGroupMessagesMcpSource`（遵循 `RetrievalSource` 协议，单页 20 条、最多 3 页、最多 14 天，`mark_as_read=false`，跨会话行整页失败关闭为 `unavailable`，游标停滞或空页 `hasMore=true` 诚实返回 `partial`，中途撤权立即 `denied`，JSON/富文本消息脱敏截断）；
+  - 新增 [gateway_messages.py](../src/eureka/tools/gateway_messages.py)（`workplace.groups.read_messages`：先走 C06 `resolve_entities` 找群，重名/不完整直接返回候选列表且零次调用消息端点，唯一命中后执行 `retrieve()` 并按时间升序排列）与 [group_messages_reply.py](../src/eureka/tasks/group_messages_reply.py)（复用 `0035_group_read_reply` 的 `group_read_v1` 与 `contact_read_replies`，零新迁移）；
+  - 接入 [gateway.py](../src/eureka/tools/gateway.py)、[group_tools.py](../src/eureka/tools/group_tools.py)（`read_group_messages`）、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)（复用单卡官方 AI 流式卡片原地覆写「✓ 已读取群历史消息 · Xs」+ 结果，零重复 Outbox，失败自动降级 `group_read_v1`）、[delivery.py](../src/eureka/tasks/delivery.py)（`group_messages_actors` 投递门控）、[worker.py](../src/eureka/apps/worker.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)（动态 `/help` 补充「查群消息」）；
+  - 新增可重复脱敏只读探测脚本 [scripts/probe-group-messages.py](../scripts/probe-group-messages.py)。
+- 本地验证：
+  - 单元测试：`.venv\Scripts\python.exe -m pytest --ignore-glob="*_postgres.py" --ignore=tests/test_health.py -q` → `247 passed, 15 skipped`（含新增 [tests/test_dws_messages.py](../tests/test_dws_messages.py) 5 项及 [tests/test_dws_mcp.py](../tests/test_dws_mcp.py)、[tests/test_robot_replies.py](../tests/test_robot_replies.py)）；
+  - 临时 PostgreSQL 16 集成测试：[tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) + [tests/test_dws_contacts_postgres.py](../tests/test_dws_contacts_postgres.py) → `4 passed`（覆盖 AI 单卡原位覆写与零重复 Outbox、Outbox 降级与门控阻断、重名群消歧零消息请求、A/B 非成员隔离与 `/revoke` 撤权阻断）；
+  - Helm 校验：`helm lint deploy/helm/eureka` `0 failed`；`helm template` 确认 `EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED=1` 仅注入 Worker Deployment。
+- 部署与回滚：无新增数据库迁移，可在测试集群（已处于 `0035_group_read_reply`）构建并滚动升级镜像后按需通过 `--set dwsMcp.groupMessagesEnabled=true` 开启；回滚只需关闭开关或回退 Helm revision。C07 在完成真机单聊及真实 A/B 非成员、机器人入群前历史验收前保持 `UNVERIFIED`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 23，提交 `b3766d9`，不可变镜像 digest `sha256:3839058cb75fd7684a9856f856057a053799b7f36530792c618bf44522c6aef2`，`2026-12-08`）：无新增迁移，Helm `--reuse-values --set dwsMcp.groupSearchEnabled=true --set dwsMcp.groupMessagesEnabled=true` 升级至 Revision 23；`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 `200`，Bot 未注入任何 `EUREKA_DWS_MCP_*` 环境变量（`bot_has_dws=False`），Worker 实测加载 `c06=True, c07=True, ai_card=1, actor_count=1`；容器内用真实部署模型验证「帮我找测试评审群」命中 `workplace.groups.search`、「看看测试评审群今天的历史消息」命中 `workplace.groups.read_messages`（含完整日期范围）。回滚路径：`helm rollback alpha-eureka-v2 22 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。真机单聊验收及真实 A/B 非成员与机器人入群前历史待实测。
+
+### 2026-12-08 E-008/C08 消息关键词定位检索（收起裸群历史工具）
+
+- IN_PROGRESS。基于 `alpha-eureka-dev` 只读实测 DWS IM Messages MCP `search_messages_by_keyword` 契约（[C08 脱敏证据](evidence/E-008/c08-message-search.md)）：支持跨可见会话或限定单一 `openConversationId` 按关键词 + 毫秒时间窗分页检索（`conversationMessagesList`、`hasMore`、256 字符不透明 `nextCursor`，空命中省略列表字段，2 页翻页 `overlap=0`，非法会话失败关闭）。
+- 实现变更：
+  - [dws_messages.py](../src/eureka/integrations/dingtalk/dws_messages.py) 新增 `search_messages_by_keyword_mcp`（前置 CLI 准入与本人身份核验、单次最多 3 页 × 20 条、跨页去重、限定群时严格核验每条 `openConversationId` 一致否则整次失败关闭、支持可选 `sender_name` 过滤、每页前后及返回前复核凭证未撤权）；
+  - [gateway_messages.py](../src/eureka/tools/gateway_messages.py) 新增 `workplace.messages.search`（默认近 14 天、最长 30 天；指定群名时先经 C06 消歧，未命中或重名零消息调用；省略群名时在员工全部可见会话检索并标明来源群名/单聊名）；
+  - [group_tools.py](../src/eureka/tools/group_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[group_messages_reply.py](../src/eureka/tasks/group_messages_reply.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)：模型侧暴露高内聚 `search_group_messages` 并**收起裸的 `read_group_messages`**（保留 C07 内部通道供后续 E-009 总结与 Agent Loop 使用），复用单卡官方 AI 流式卡片原位展示「✓ 已定位相关消息」与 Outbox 降级，零新迁移。
+- 本地验证：单元测试 `252 passed, 15 skipped`；临时 PostgreSQL 16 集成测试 [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `2 passed`（含 C08 全局/指定群+发件人检索、A/B 非成员隔离、重名群消歧与 `/revoke` 撤权阻断）；真实 `deepseek-flash` 6/6 路由实测准确。真机单聊及真实 A/B 隔离待部署验收，C08 保持 `UNVERIFIED`。
+
+
+

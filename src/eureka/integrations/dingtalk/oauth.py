@@ -1,6 +1,7 @@
 """Resolve a delegated grant to a staff ID in its bound DingTalk installation."""
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from urllib.parse import quote, urlencode
 
 import requests
@@ -129,19 +130,49 @@ def resolve_employee_union_id(expected: Principal, client_id: str, client_secret
     profile = _object_request(requests.get, ORIGIN + "/v1.0/contact/users/me",
                               headers={"x-acs-dingtalk-access-token": token})
     union_id = _required_string(profile, "unionId")
-    app_grant = _object_request(requests.post, ORIGIN + "/v1.0/oauth2/accessToken",
-                                json={"appKey": client_id, "appSecret": client_secret})
+    staff_id = _directory_staff_id(_directory_token(client_id, client_secret), union_id)
+    if staff_id != expected.actor:
+        raise AuthorizationRejected("authorized employee differs from the task requester")
+    return union_id
+
+
+def _directory_token(client_id: str, client_secret: str) -> str:
+    grant = _object_request(requests.post, ORIGIN + "/v1.0/oauth2/accessToken",
+                            json={"appKey": client_id, "appSecret": client_secret})
+    return _required_string(grant, "accessToken")
+
+
+def _directory_staff_id(app_token: str, union_id: str) -> str:
     record = _object_request(requests.post, DIRECTORY,
-                             params={"access_token": _required_string(app_grant, "accessToken")},
+                             params={"access_token": app_token},
                              json={"unionid": union_id})
     employee = record.get("result")
     if record.get("errcode") != 0 or not isinstance(employee, dict):
         raise AuthorizationRejected("staff mapping unavailable")
     if type(employee.get("contact_type")) is not int or employee["contact_type"] != 0:
         raise AuthorizationRejected("mapped identity is not an internal employee")
-    if _required_string(employee, "userid") != expected.actor:
-        raise AuthorizationRejected("authorized employee differs from the task requester")
-    return union_id
+    return _required_string(employee, "userid")
+
+
+def resolve_attendee_staff_ids(client_id, client_secret, union_ids, *, grant_is_current, deadline):
+    """Resolve only previously verified meeting participants to internal staff IDs."""
+    if not union_ids or monotonic() >= deadline or grant_is_current() is not True:
+        return {}
+    try:
+        app_token = _directory_token(client_id, client_secret)
+    except (AuthorizationRejected, AuthorizationUnavailable):
+        return {}
+    resolved = {}
+    for union_id in union_ids:
+        if grant_is_current() is not True:
+            return {}
+        if monotonic() >= deadline:
+            break
+        try:
+            resolved[union_id] = _directory_staff_id(app_token, union_id)
+        except (AuthorizationRejected, AuthorizationUnavailable):
+            continue
+    return resolved if grant_is_current() is True else {}
 
 
 def redeem_callback(conn, binding, redirect_uri: str, state: str, code: str,

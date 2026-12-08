@@ -169,3 +169,15 @@ E-011/C03 通用互动卡片确认选用钉钉 `StandardCard`（`POST /v1.0/im/v
 E-011/C03 由原有终态 Outbox 用操作 ID 更新确认卡片。回调和终态投递共用卡片行锁，回调遇到已结束的写任务时跳过进度刷新。原卡片不可用或更新明确被拒绝时沿用文本回执，更新结果不明时记录 Outbox `UNKNOWN`，避免重复通知。钉钉接受更新表示投递已受理。
 
 E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instance.Write` 权限时选用钉钉新版互动卡片（`POST /v1.0/card/instances/createAndDeliver` + `PUT /v1.0/card/instances`）配合公有内置表单模板 `c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema` 的 `MULTI_CHECKBOX_GROUP` 原生复选框与 Stream 卡片回调（`/v1.0/card/instances/callback`），替代在旧版 `StandardCard` 上模拟每次勾选一次网络往返的按钮方案。卡片禁用转发（`supportForward=false`），服务端按 `corpId`、`userId`、`outTrackId` 与当前个人委托核验身份，持久化单次派发围栏（`CONFIRMED -> RUNNING` 提交先于外部写入，崩溃恢复转 `UNKNOWN` 不盲目重试），每条执行独立做 `GET` 回查并原地刷新卡片汇总；批量创建默认全选、批量修改/取消默认不选，单次有界上限 10 条，开关 `formCard.enabled` 默认关闭并在失败时降级为文本清单。
+
+2026-12-07 E-007/C05/V2-006 通讯录找人选用 DWS 通讯录 MCP（`search_user_by_key_word` + `get_user_info_by_user_ids`）而非 OpenAPI `SearchUser`。实测 `alpha-eureka-dev` 员工个人委托调用 `POST /v1.0/contact/users/search` 返回 `HTTP 403 AccessTokenPermissionDenied`；复用既有 `DEFAULT_CONTACT_MCP_URL` 与 E-004 委托续期链路，在 `check_cli_admission` 和 `get_current_user_profile` 核验组织及本人身份后批量拉取受组织可见性控制的同事姓名与部门（上限 10 条，超出显式返回 `partial`，过滤不可见占位对象与手机号/邮箱等 PII），直接接入共享 `EntitySource`/`resolve_entities()` 消歧与迁移 `0033_contact_read_reply` 短期加密私聊回复。远端部署与真实双员工 A/B 可见性隔离待验收，V2-006 保持 Conditional，C05 保持 `UNVERIFIED`。
+
+2026-12-07 E-010/E-011/C12+C13 多人会议邀请复用 C05 通讯录找人（确定本组织可见同事 `staffId`）、通用原生多选表单卡（迁移 `0034_meeting_attendee_selection` 扩展 `batch_selections.kind='meeting_attendees'` 承接重名/多候选二次选择）与通用 `StandardCard` 确认卡。仅对已通过 C05 可见性校验的同事用应用凭证调用实测通过的 `POST /topapi/v2/user/get` 映射 `unionId`（避免模型猜测或越权映射任意 ID）；忙闲调用 `POST /v1.0/calendar/users/{unionId}/querySchedule`，在当前应用缺少 `Calendar.EventSchedule.Read`（实测 403）或单人报错/服务异常时在确认卡如实提示未能核验忙闲，绝不伪造空闲；创建后由 `verify_calendar_write()` 独立 `GET` 严格比对全部受邀参会人 `unionId` 集合（缺任一人保持 `VERIFYING` 不标成功），核验通过后原位刷新确认卡。真机双员工拉会与开通忙闲权限后的实测待完成，C12/C13 保持 `UNVERIFIED`。
+
+2026-12-07 E-007/C06/V2-006 增加默认关闭的 DWS IM 群搜索试点。`search_groups` 采用已验证的 `groupType=INTERNAL` 与 E-004 个人委托，前置检查组织 CLI 准入和钉钉返回的员工身份，分页前后校验委托。群结果还须有与当前租户匹配的 `corpId`。Gateway 保留 `openConversationId` 作为内部候选标识，单聊只展示群名与人数。响应不完整时标记 `partial`。OpenAPI 候选仍待个人委托和成员可见性验证。V2-006 保持 Conditional，C06 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-007/c06-group-search.md)
+
+2026-12-08 E-011/C13 在现有单条确认和批量选择中接入组织者改期、取消非重复多人会议。以经过核验的本人主日历为范围，将会议原状态与参会人集合的摘要绑定至确认草稿。执行前核对快照，改期提交部分字段并按原参会人集合与新时间回查，取消以组织者身份调用并核对取消状态。确认卡标明参会人数，取消文案说明钉钉会通知参会人。真实写入和参会人客户端送达仍待获准测试，C13 保持 `UNVERIFIED`。[钉钉修改日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093542) · [钉钉删除日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093541)
+
+2026-12-08 E-008/C08 消息定位检索基于实测通过的 DWS IM Messages MCP `search_messages_by_keyword` 实现，向模型收敛为单个高内聚只读工具 `search_group_messages`（支持关键词必填 + 可选群名经 C06 消歧 + 可选发件人过滤 + 可选最长 30 天时间窗），同时将裸的 C07「列出最近群历史」工具（`read_group_messages`）从模型工具列表收起、仅保留为内部数据通道供后续 E-009 群聊总结与受控 Agent Loop 补充上下文，减少工具路由冲突并贴合真实「定位指定消息」需求。复用 `dwsMcp.groupMessagesEnabled` 开关、单卡 AI 原位回复与 `group_read_v1` Outbox 降级，零新数据库迁移；真机与 A/B 非成员实测完成前 C08 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c08-message-search.md)
+
+

@@ -1,0 +1,87 @@
+"""Stage and consume a short-lived organization contact search reply for the original private task."""
+from eureka.tasks.leases import finish_with_reply
+from eureka.workplace.entities import Candidate
+
+TEMPLATE = "contact_read_v1"
+MAX_DISPLAYED_CANDIDATES = 10
+
+
+def _sanitize(text: str, *, max_len: int) -> str:
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())[:max_len]
+
+
+def _format_candidate_line(candidate: Candidate) -> str:
+    label = _sanitize(candidate.label, max_len=60) or "未命名成员"
+    hint = _sanitize(candidate.hint, max_len=100)
+    if hint:
+        return f"• {label}（{hint}）"
+    return f"• {label}（未显示部门信息）"
+
+
+def format_contact_reply(result, *, authorized: bool, query_name: str) -> str:
+    safe_query = _sanitize(query_name, max_len=60) or "该同事"
+    if authorized:
+        if result.status == "resolved" and len(result.candidates) == 1:
+            lines = [
+                "在本组织通讯录中找到唯一匹配同事：",
+                _format_candidate_line(result.candidates[0]),
+            ]
+        elif result.status == "clarify":
+            lines = [f"在本组织通讯录中找到多位与「{safe_query}」相关的同事，请按部门确认："]
+            for candidate in result.candidates[:MAX_DISPLAYED_CANDIDATES]:
+                lines.append(_format_candidate_line(candidate))
+            if len(result.candidates) > MAX_DISPLAYED_CANDIDATES:
+                lines.append("当前仅显示部分候选，请补充完整姓名或部门缩小范围。")
+            else:
+                lines.append("如需精确定位，请补充完整姓名或部门信息。")
+        elif result.status == "partial":
+            if result.candidates:
+                lines = [f"在本组织通讯录中找到以下与「{safe_query}」相关的同事（结果未完全展示，可能还有其他匹配人员）："]
+                for candidate in result.candidates[:MAX_DISPLAYED_CANDIDATES]:
+                    lines.append(_format_candidate_line(candidate))
+                lines.append("请补充更精确的姓名或部门缩小范围。")
+            else:
+                lines = [f"「{safe_query}」的通讯录查询结果不完整，请补充更精确的姓名或部门重试。"]
+        else:
+            lines = [f"在当前可见的本组织通讯录中未找到与「{safe_query}」匹配的同事。"]
+    elif result.status == "denied":
+        lines = ["通讯录查找缺少有效授权，请检查权限或发送 /authorize。"]
+    else:
+        lines = ["暂时无法查询本组织通讯录，请稍后重试。"]
+    return "\n".join(lines)
+
+
+def stage_contact_reply(conn, lease, principal, result, credential_ref, cipher, *, query_name: str):
+    authorized = result.status in {"resolved", "clarify", "no_match", "partial"} and cipher.credential_is_current(
+        conn, principal, credential_ref,
+    )
+    message = format_contact_reply(result, authorized=authorized, query_name=query_name)
+    stage_lookup_reply(conn, lease, principal, message, credential_ref if authorized else None,
+                       cipher, template=TEMPLATE)
+
+
+def stage_lookup_reply(conn, lease, principal, message, credential_ref, cipher, *, template):
+    # The original contact-reply storage also binds group lookup replies to the private task and grant.
+    sealed = cipher.seal_contact_reply(principal, lease.task_id, message)
+    conn.execute("""
+        INSERT INTO eureka_secrets.contact_read_replies
+            (tenant_id, installation_id, task_id, credential_ref, ciphertext)
+        VALUES (%s,%s,%s,%s,%s)
+    """, (*lease.key, credential_ref, sealed))
+    finish_with_reply(conn, lease, template=template, status="SUCCEEDED" if credential_ref is not None else "FAILED")
+
+
+def take_contact_reply(conn, principal, task_id, cipher, *, include_authorized=True):
+    row = conn.execute("""
+        DELETE FROM eureka_secrets.contact_read_replies p USING tasks t, event_inbox e
+        WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+          AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s AND p.task_id=%s
+          AND e.command='model_query' AND e.conversation_kind='private' AND p.expires_at>clock_timestamp()
+          AND ((%s AND t.status='SUCCEEDED' AND p.credential_ref IS NOT NULL)
+            OR (t.status='FAILED' AND p.credential_ref IS NULL))
+        RETURNING p.credential_ref, p.ciphertext
+    """, (*principal.scope, task_id, include_authorized)).fetchone()
+    if row is None or (row[0] is not None and not cipher.credential_is_current(conn, principal, row[0])):
+        return None
+    return cipher.open_contact_reply(principal, task_id, row[1])

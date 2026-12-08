@@ -1,5 +1,6 @@
 """Send the fixed public help reply using the bound robot's application grant."""
 import json
+from uuid import uuid4
 
 import requests
 
@@ -27,6 +28,7 @@ class RobotReplies:
                  profile_enabled=False, model_enabled=False,
                  calendar_read_actor=None, calendar_write_actor=None,
                  todo_read_actors=(), todo_write_actor=None,
+                 contact_search_actors=(), group_search_actors=(), group_messages_actors=(),
                  document_actor=None, form_card_enabled=False):
         self.client_id = client_id
         self.client_secret = client_secret
@@ -38,6 +40,9 @@ class RobotReplies:
         self.calendar_write_actor = calendar_write_actor
         self.todo_read_actors = frozenset(a for a in todo_read_actors if isinstance(a, str) and a.strip())
         self.todo_write_actor = todo_write_actor
+        self.contact_search_actors = frozenset(a for a in contact_search_actors if isinstance(a, str) and a.strip())
+        self.group_search_actors = frozenset(group_search_actors)
+        self.group_messages_actors = frozenset(group_messages_actors)
         self.document_actor = document_actor
         self.form_card_enabled = form_card_enabled
 
@@ -71,10 +76,17 @@ class RobotReplies:
                 capabilities.append("• 查日程：如「我今天有什么日程」「下周安排」")
             if destination == self.calendar_write_actor:
                 has_write = True
-                if self.form_card_enabled:
+                can_invite = destination in self.contact_search_actors
+                if self.form_card_enabled and can_invite:
+                    capabilities.append(
+                        "• 管日程与约会：创建/修改/取消、批量操作及约同事开会（如「明天下午3点约李明开评审会」「明天日程延后1小时」）"
+                    )
+                elif self.form_card_enabled:
                     capabilities.append(
                         "• 管日程：创建、修改、取消及批量操作（如「明天下午3点建周会」「明天日程延后1小时」）"
                     )
+                elif can_invite:
+                    capabilities.append("• 管日程与约会：创建/修改/取消日程或约同事开会（如「明天下午3点约李明开评审会」）")
                 else:
                     capabilities.append("• 管日程：创建、修改或取消本人日程（如「明天下午3点建周会」）")
             if destination in self.todo_read_actors or destination == self.todo_write_actor:
@@ -82,6 +94,12 @@ class RobotReplies:
             if destination == self.todo_write_actor:
                 has_write = True
                 capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
+            if destination in self.contact_search_actors:
+                capabilities.append("• 找同事：如「帮我找李明」「查一下王芳在哪个部门」")
+            if destination in self.group_search_actors:
+                capabilities.append("• 找群：如「帮我找项目评审群」")
+            if destination in self.group_messages_actors:
+                capabilities.append("• 搜消息：如「找一下项目群上周关于评审的消息」「查张三昨天发的部署记录」")
         if self.authorization_enabled and destination == self.document_actor:
             capabilities.append("• 找文档：发送「找文档 <关键词>」")
 
@@ -133,6 +151,12 @@ class RobotReplies:
         return self._send_text("private", employee, message)
 
     def send_todo_read_result(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_contact_read_result(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_group_read_result(self, employee, message):
         return self._send_text("private", employee, message)
 
     def send_document_reply(self, employee, message):
@@ -289,6 +313,120 @@ class RobotReplies:
         except requests.RequestException:
             pass  # The platform may already have applied the update.
         return "UNKNOWN"
+
+    def start_ai_card(self, employee, *, out_track_id, template_id, content_key, initial_content,
+                      title: str = "Eureka") -> str:
+        """Create and deliver a DingTalk official AI streaming card in INPUTING state."""
+        if not all(isinstance(v, str) and v.strip() for v in (employee, out_track_id, template_id, content_key)):
+            raise ValueError("invalid AI card parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED"
+        order = ["msgTitle", content_key] if title else [content_key]
+        card_params = {
+            "config": json.dumps({"autoLayout": True}),
+            "flowStatus": "2",
+            content_key: str(initial_content),
+            "sys_full_json_obj": json.dumps({"order": order}, ensure_ascii=False),
+        }
+        if title:
+            card_params["msgTitle"] = title
+        body = {
+            "cardTemplateId": template_id,
+            "outTrackId": out_track_id,
+            "cardData": {
+                "cardParamMap": card_params,
+            },
+            "callbackType": "STREAM",
+            "imRobotOpenSpaceModel": {"supportForward": False},
+            "openSpaceId": f"dtv1.card//IM_ROBOT.{employee}",
+            "userIdType": 1,
+            "imRobotOpenDeliverModel": {
+                "spaceType": "IM_ROBOT",
+                "robotCode": self.robot_code,
+                "extension": {"dynamicSummary": "true"},
+            },
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/card/instances/createAndDeliver",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(2, 4),
+            )
+            if response.status_code in (400, 401, 403):
+                return "FAILED"
+            if response.status_code != 200:
+                return "UNKNOWN"
+            data = response.json()
+            if not isinstance(data, dict):
+                return "UNKNOWN"
+            result = data.get("result")
+            if isinstance(result, dict):
+                deliver_results = result.get("deliverResults")
+                if isinstance(deliver_results, list) and any(
+                    isinstance(entry, dict) and entry.get("success") is False
+                    for entry in deliver_results
+                ):
+                    return "FAILED"
+            return "ACCEPTED"
+        except (requests.RequestException, ValueError):
+            pass
+        return "UNKNOWN"
+
+    def stream_ai_card(self, *, out_track_id, content_key, content,
+                       is_finalize: bool = False, is_error: bool = False) -> str:
+        """Push a full Markdown streaming frame to an official DingTalk AI card."""
+        if not all(isinstance(v, str) and v.strip() for v in (out_track_id, content_key)):
+            raise ValueError("invalid AI card streaming parameters")
+        token = self._token()
+        if token is None:
+            return "FAILED"
+        body = {
+            "outTrackId": out_track_id,
+            "guid": str(uuid4()),
+            "key": content_key,
+            "content": str(content),
+            "isFull": True,
+            "isFinalize": bool(is_finalize),
+            "isError": bool(is_error),
+        }
+        try:
+            response = requests.put(
+                ORIGIN + "/v1.0/card/streaming",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(2, 4),
+            )
+            if response.status_code == 200:
+                return "ACCEPTED"
+            if response.status_code in (400, 401, 403, 404):
+                return "FAILED"
+        except requests.RequestException:
+            pass
+        return "UNKNOWN"
+
+    def finish_ai_card(self, *, out_track_id, content_key, content, failed: bool = False,
+                       title: str = "Eureka") -> str:
+        """Finalize an official DingTalk AI streaming card and transition flowStatus to FINISHED/FAILED."""
+        stream_status = self.stream_ai_card(
+            out_track_id=out_track_id,
+            content_key=content_key,
+            content=content,
+            is_finalize=True,
+            is_error=failed,
+        )
+        order = ["msgTitle", content_key] if title else [content_key]
+        card_params = {
+            "flowStatus": "5" if failed else "3",
+            content_key: str(content),
+            "sys_full_json_obj": json.dumps({"order": order}, ensure_ascii=False),
+        }
+        if title:
+            card_params["msgTitle"] = title
+        update_status = self.update_form_card(
+            out_track_id=out_track_id,
+            card_param_map=card_params,
+        )
+        return "ACCEPTED" if "ACCEPTED" in (stream_status, update_status) else stream_status
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

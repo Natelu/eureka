@@ -56,7 +56,15 @@
 {{- $secret := required "dwsMcp.secretName is required when dwsMcp.enabled is true" .Values.dwsMcp.secretName -}}
 - name: EUREKA_DWS_MCP_ENABLED
   value: "1"
-{{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" }}
+{{- if .Values.dwsMcp.groupSearchEnabled }}
+- name: EUREKA_DWS_MCP_GROUP_SEARCH_ENABLED
+  value: "1"
+{{- end }}
+{{- if .Values.dwsMcp.groupMessagesEnabled }}
+- name: EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED
+  value: "1"
+{{- end }}
+{{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" }}
 - name: {{ $key }}
   valueFrom:
     secretKeyRef:

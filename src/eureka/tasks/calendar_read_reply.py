@@ -26,11 +26,8 @@ def _event_sort_key(event):
     return datetime.combine(event.start, time.min, ZONE), 0
 
 
-def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher, *,
-                         date_range: tuple[date, date] | None = None, today: date | None = None):
-    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
+def format_calendar_reply(result, *, authorized: bool,
+                          date_range: tuple[date, date] | None = None, today: date | None = None) -> str:
     label, multi_day = _range_label(date_range, today)
     subject = f"{label}" if label == "今天" else f"{label} "
     if authorized:
@@ -53,7 +50,16 @@ def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher,
         lines = [f"{label}的日程读取缺少有效授权，请检查权限或发送 /authorize。"]
     else:
         lines = [f"暂时无法读取{label}的日程，请稍后重试。"]
-    sealed = cipher.seal_calendar_reply(principal, lease.task_id, "\n".join(lines))
+    return "\n".join(lines)
+
+
+def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher, *,
+                         date_range: tuple[date, date] | None = None, today: date | None = None):
+    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
+        conn, principal, credential_ref,
+    )
+    message = format_calendar_reply(result, authorized=authorized, date_range=date_range, today=today)
+    sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)

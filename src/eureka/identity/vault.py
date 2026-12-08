@@ -33,6 +33,12 @@ class CredentialCipher:
     def open_todo_reply(self, principal, task_id, ciphertext):
         return self._open("todo-read-reply", principal, task_id, ciphertext)
 
+    def seal_contact_reply(self, principal, task_id, message):
+        return self._seal("contact-read-reply", principal, task_id, message)
+
+    def open_contact_reply(self, principal, task_id, ciphertext):
+        return self._open("contact-read-reply", principal, task_id, ciphertext)
+
     def seal_mcp_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("mcp-oauth-state", principal, task_id, state)
 

@@ -1,5 +1,6 @@
 """Run the admitted self-profile check and enqueue a private evidence reply."""
 from dataclasses import dataclass, field
+import time
 from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
@@ -8,28 +9,56 @@ from eureka.agent.planner import (
 )
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
+from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
+from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
+from eureka.tasks.ai_card_stream import (
+    AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID,
+)
 from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selection
-from eureka.tasks.calendar_read_reply import stage_calendar_notice, stage_calendar_reply
+from eureka.tasks.calendar_read_reply import (
+    format_calendar_reply, stage_calendar_notice, stage_calendar_reply,
+)
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
+from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
+from eureka.tasks.group_messages_reply import (
+    format_group_messages_reply,
+    format_message_search_reply,
+    stage_group_messages_reply,
+    stage_message_search_reply,
+)
+from eureka.tasks.group_read_reply import format_group_reply, stage_group_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
-from eureka.tasks.todo_read_reply import stage_todo_reply
+from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_reply
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
     CALENDAR_TODAY_TOOL,
+    CONTACT_SEARCH_TOOL,
+    GROUP_MESSAGES_TOOL,
+    GROUP_SEARCH_TOOL,
+    MESSAGE_SEARCH_TOOL,
     SELF_PROFILE_TOOL,
     TODO_LIST_TOOL,
+    GroupMessagesOutcome,
+    MessageSearchOutcome,
     ReadResult,
     build_calendar_batch_create_spec,
     invoke,
     read_calendar_range,
+    read_group_messages,
     read_todo_list,
     read_today_calendar,
     resolve_active_delegated_token,
     resolve_calendar_modification,
+    resolve_meeting_proposal,
+    search_messages,
+    search_org_contacts,
+    search_visible_groups,
 )
+from eureka.tools.group_tools import is_group_lookup_request
+from eureka.workplace.entities import Resolution
 
 
 @dataclass(frozen=True)
@@ -61,17 +90,47 @@ class _TodoReadOutcome:
     is_done: bool | None = False
 
 
+@dataclass(frozen=True)
+class _ContactReadOutcome:
+    result: ContactSearchResult
+    credential_ref: UUID = field(repr=False)
+    query_name: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _GroupReadOutcome:
+    result: Resolution = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class _GroupMessagesOutcome:
+    outcome: GroupMessagesOutcome = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _MessageSearchOutcome:
+    outcome: MessageSearchOutcome = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+
+
 def process_profile_check(conn, tenant, installation, cipher):
     return _process(conn, tenant, installation, cipher, command="self_profile")
 
 
 def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
-                        todo_mcp=None, dws_mcp=None, form_card_enabled=False):
+                        todo_mcp=None, dws_mcp=None, form_card_enabled=False,
+                        ai_card_sender=None, ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
+                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
-                    todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled)
+                    todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
+                    ai_card_sender=ai_card_sender, ai_card_template_id=ai_card_template_id,
+                    ai_card_content_key=ai_card_content_key)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -120,17 +179,145 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
     return True
 
 
+def _finish_task_without_outbox(conn, lease, *, status: str, command: str) -> None:
+    _require_owner(conn, lease)
+    conn.execute("UPDATE tasks SET status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                 (status, *lease.key))
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    if command == "model_query":
+        conn.execute("""
+            DELETE FROM eureka_secrets.model_questions
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+        """, lease.key)
+
+
+def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AICardStreamReporter | None,
+                              *, command: str) -> bool:
+    """For pure read outcomes with an active AI card, overwrite the card in place after re-checking grant."""
+    if stream is None or not stream.started:
+        return False
+
+    if isinstance(result, _TodoReadOutcome):
+        with conn.transaction():
+            authorized = (result.result.status in {"ok", "no_match", "partial"}
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_todo_reply(result.result, authorized=authorized, is_done=result.is_done)
+        summary = "已查询待办" if authorized else "待办查询未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
+    if isinstance(result, _ContactReadOutcome):
+        with conn.transaction():
+            authorized = (result.result.status in {"resolved", "clarify", "no_match", "partial"}
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_contact_reply(result.result, authorized=authorized, query_name=result.query_name)
+        summary = "已查询通讯录" if authorized else "通讯录查询未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
+    if isinstance(result, _GroupReadOutcome):
+        with conn.transaction():
+            authorized = (result.enabled
+                          and result.result.status in {"resolved", "clarify", "no_match", "partial"}
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_group_reply(result.result, authorized=authorized, enabled=result.enabled)
+        summary = "已查询群聊" if authorized else "群聊查询未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
+    if isinstance(result, _GroupMessagesOutcome):
+        ok_statuses = {"ok", "no_match", "partial", "clarify_group", "group_partial", "group_not_found"}
+        with conn.transaction():
+            authorized = (result.outcome.status in ok_statuses
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_group_messages_reply(result.outcome, authorized=authorized)
+        summary = "已读取群历史消息" if authorized else "群历史消息读取未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
+    if isinstance(result, _MessageSearchOutcome):
+        ok_statuses = {"ok", "no_match", "partial", "clarify_group", "group_partial", "group_not_found"}
+        with conn.transaction():
+            authorized = (result.outcome.status in ok_statuses
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_message_search_reply(result.outcome, authorized=authorized)
+        summary = "已定位相关消息" if authorized else "消息搜索未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
+    if isinstance(result, tuple):
+        calendar, credential_ref, date_range = result
+        with conn.transaction():
+            authorized = (calendar.status in {"ok", "no_match", "partial"}
+                          and cipher.credential_is_current(conn, principal, credential_ref))
+        body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range)
+        summary = "已查询日程" if authorized else "日程查询未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
+    if isinstance(result, ReadResult):
+        status = result.check.status
+        with conn.transaction():
+            if status == "OK" and not cipher.credential_is_current(conn, principal, result.credential_ref):
+                status = "CredentialRevoked"
+        if status == "OK":
+            body, summary, ok = PROFILE_REPLIES["profile_ok_v1"], "已核验个人授权", True
+        elif status in {"PermissionDenied", "CredentialRevoked"}:
+            body, summary, ok = PROFILE_REPLIES["profile_denied_v1"], "个人授权核验未通过", False
+        else:
+            body, summary, ok = PROFILE_REPLIES["profile_unavailable_v1"], "个人授权核验暂不可用", False
+        if not stream.finish_with_result(summary, body, failed=(not ok)):
+            return False
+        with conn.transaction():
+            conn.execute("""
+                INSERT INTO self_profile_checks (tenant_id, installation_id, task_id, result_code)
+                VALUES (%s,%s,%s,%s)
+            """, (*lease.key, status))
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if ok else "FAILED", command=command)
+        return True
+
+    return False
+
+
 def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None,
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
-             dws_mcp=None, form_card_enabled=False):
+             dws_mcp=None, form_card_enabled=False, ai_card_sender=None,
+             ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
         return None
     try:
-        result = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-                       calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
-                       form_card_enabled=form_card_enabled)
+        result, stream = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
+                               calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
+                               form_card_enabled=form_card_enabled, ai_card_sender=ai_card_sender,
+                               ai_card_template_id=ai_card_template_id,
+                               ai_card_content_key=ai_card_content_key)
+        if stream is not None and stream.started:
+            with conn.transaction():
+                actor = profile_subject(conn, lease)
+                principal = Principal(tenant, installation, actor)
+            if _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream, command=command):
+                return lease.task_id
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
@@ -154,6 +341,36 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             if isinstance(result, _TodoReadOutcome):
                 stage_todo_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
                                  is_done=result.is_done)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
+            if isinstance(result, _ContactReadOutcome):
+                stage_contact_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
+                                    query_name=result.query_name)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
+            if isinstance(result, _GroupReadOutcome):
+                stage_group_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
+                                  enabled=result.enabled)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
+            if isinstance(result, _GroupMessagesOutcome):
+                stage_group_messages_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
+            if isinstance(result, _MessageSearchOutcome):
+                stage_message_search_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -195,8 +412,12 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
 
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-          calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None, form_card_enabled=False):
+          calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
+          form_card_enabled=False, ai_card_sender=None,
+          ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
+          ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
     tool = SELF_PROFILE_TOOL
+    stream: AICardStreamReporter | None = None
     if planner is not None:
         with conn.transaction():
             actor = profile_subject(conn, lease)
@@ -205,21 +426,27 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             try:
                 credential_ref, _ = resolve_active_delegated_token(conn, oauth, principal)
             except PermissionError:
-                return ReadResult(ProfileCheck("CredentialRevoked"))
+                return ReadResult(ProfileCheck("CredentialRevoked")), None
             except AuthorizationUnavailable:
-                return ReadResult(ProfileCheck("Transient"))
+                return ReadResult(ProfileCheck("Transient")), None
         else:
             try:
                 credential_ref, _ = cipher.active_credential(conn, principal)
             except PermissionError:
-                return ReadResult(ProfileCheck("CredentialRevoked"))
+                return ReadResult(ProfileCheck("CredentialRevoked")), None
         with conn.transaction():
             try:
                 question = question_cipher.take_question(conn, principal, lease.task_id)
             except PermissionError:
-                return ReadResult(ProfileCheck("InvalidArgument"))
+                return ReadResult(ProfileCheck("InvalidArgument")), None
         if question is None:
-            return ReadResult(ProfileCheck("InvalidArgument"))
+            return ReadResult(ProfileCheck("InvalidArgument")), None
+        started_at = time.monotonic()
+        stream = AICardStreamReporter(
+            ai_card_sender, actor, lease.task_id,
+            template_id=ai_card_template_id, content_key=ai_card_content_key,
+            started_at=started_at,
+        )
         try:
             calendar_enabled = oauth is not None and actor == calendar_actor
             calendar_write_enabled = (oauth is not None and calendar_pilot is not None
@@ -228,70 +455,148 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             todo_mcp_enabled = oauth is not None and todo_mcp is not None and actor == todo_mcp.actor
             dws_mcp_enabled = oauth is not None and dws_mcp is not None and dws_mcp.allows(principal)
             todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
+            contact_search_enabled = dws_mcp_enabled
+            group_search_enabled = dws_mcp_enabled and dws_mcp.allows_group_search(principal)
+            group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
+            if not group_search_enabled and is_group_lookup_request(question):
+                return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
+            meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
                 todo_read_enabled=todo_read_enabled,
                 todo_write_enabled=todo_write_enabled,
+                contact_search_enabled=contact_search_enabled,
+                group_search_enabled=group_search_enabled,
+                group_messages_enabled=group_messages_enabled,
+                meeting_invite_enabled=meeting_invite_enabled,
                 form_card_enabled=form_card_enabled,
             )
             if proposal is None:
-                return ReadResult(ProfileCheck("Unsupported"))
+                return ReadResult(ProfileCheck("Unsupported")), None
             if proposal.tool_id == CALENDAR_TODAY_TOOL:
                 if not calendar_enabled:
-                    return CalendarResult("denied"), credential_ref, None
-                return read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor), credential_ref, None
+                    return (CalendarResult("denied"), credential_ref, None), None
+                stream.start_step("查询本人主日历（今天）")
+                cal_res = read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor)
+                return (cal_res, credential_ref, None), stream
             if proposal.tool_id == CALENDAR_RANGE_TOOL:
                 date_range = (proposal.start_date, proposal.end_date)
                 if not calendar_enabled:
-                    return CalendarResult("denied"), credential_ref, date_range
-                return (
-                    read_calendar_range(conn, oauth, lease, proposal.start_date, proposal.end_date,
-                                        pilot_actor=calendar_actor),
-                    credential_ref, date_range,
+                    return (CalendarResult("denied"), credential_ref, date_range), None
+                span = (proposal.start_date.isoformat()
+                        if proposal.start_date == proposal.end_date
+                        else f"{proposal.start_date.isoformat()} 至 {proposal.end_date.isoformat()}")
+                stream.start_step(f"查询本人主日历（{span}）")
+                cal_res = read_calendar_range(
+                    conn, oauth, lease, proposal.start_date, proposal.end_date,
+                    pilot_actor=calendar_actor,
                 )
+                return (cal_res, credential_ref, date_range), stream
+            # Write flows go directly to FormCard / StandardCard without an extra top AI progress card.
             if proposal.tool_id == CALENDAR_PROPOSE_TOOL:
                 if not calendar_write_enabled or not proposal.calendar_request:
-                    return ReadResult(ProfileCheck("PermissionDenied"))
-                return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot)
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                if proposal.calendar_attendee_names:
+                    if not meeting_invite_enabled:
+                        return ReadResult(ProfileCheck("PermissionDenied")), None
+                    kind, content = resolve_meeting_proposal(
+                        conn, oauth, lease, proposal.calendar_request, proposal.calendar_attendee_names,
+                        pilot_actor=calendar_pilot.actor, dws_mcp=dws_mcp,
+                        form_card_enabled=form_card_enabled,
+                    )
+                    if kind == "proposal":
+                        return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None
+                    if kind == "batch":
+                        return _BatchHandoff(content, credential_ref, calendar_pilot), None
+                    return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
+                return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot), None
             if proposal.tool_id == CALENDAR_BATCH_CREATE_TOOL:
                 if not (calendar_write_enabled and form_card_enabled and proposal.calendar_batch_create):
-                    return ReadResult(ProfileCheck("PermissionDenied"))
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
                 spec = build_calendar_batch_create_spec(proposal.calendar_batch_create)
-                return _BatchHandoff(spec, credential_ref, calendar_pilot)
+                return _BatchHandoff(spec, credential_ref, calendar_pilot), None
             if proposal.tool_id in (CALENDAR_UPDATE_TOOL, CALENDAR_CANCEL_TOOL):
                 if not calendar_write_enabled or not proposal.calendar_modify:
-                    return ReadResult(ProfileCheck("PermissionDenied"))
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
                 kind, content = resolve_calendar_modification(
                     conn, oauth, lease, proposal.calendar_modify,
-                    pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled,
+                    pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled, dws_mcp=dws_mcp,
                 )
                 if kind == "proposal":
-                    return _WriteHandoff("calendar", content, credential_ref, calendar_pilot)
+                    return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None
                 if kind == "batch":
-                    return _BatchHandoff(content, credential_ref, calendar_pilot)
-                return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice"))
+                    return _BatchHandoff(content, credential_ref, calendar_pilot), None
+                return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
             if proposal.tool_id == TODO_LIST_TOOL:
                 if not todo_read_enabled:
-                    return _TodoReadOutcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done)
-                return _TodoReadOutcome(
-                    read_todo_list(
-                        conn, oauth, lease, is_done=proposal.todo_is_done,
-                        pilot_actor=todo_pilot.actor if todo_pilot else None,
-                        todo_mcp=todo_mcp if todo_mcp_enabled else None,
-                        dws_mcp=dws_mcp if dws_mcp_enabled else None,
-                    ),
-                    credential_ref, proposal.todo_is_done,
+                    return _TodoReadOutcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done), None
+                stream.start_step("查询本组织及个人待办")
+                todo_res = read_todo_list(
+                    conn, oauth, lease, is_done=proposal.todo_is_done,
+                    pilot_actor=todo_pilot.actor if todo_pilot else None,
+                    todo_mcp=todo_mcp if todo_mcp_enabled else None,
+                    dws_mcp=dws_mcp if dws_mcp_enabled else None,
                 )
+                return _TodoReadOutcome(todo_res, credential_ref, proposal.todo_is_done), stream
             if proposal.tool_id == TODO_PROPOSE_TOOL:
                 if not todo_write_enabled or not proposal.todo_subject:
-                    return ReadResult(ProfileCheck("PermissionDenied"))
-                return _WriteHandoff("todo", proposal.todo_subject, credential_ref, todo_pilot)
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                return _WriteHandoff("todo", proposal.todo_subject, credential_ref, todo_pilot), None
+            if proposal.tool_id == CONTACT_SEARCH_TOOL:
+                query_name = proposal.contact_query or ""
+                if not contact_search_enabled or not query_name:
+                    return _ContactReadOutcome(ContactSearchResult(Resolution("denied")), credential_ref, query_name), None
+                stream.start_step(f"查询本组织通讯录：{query_name}")
+                contact_res = search_org_contacts(
+                    conn, oauth, lease, query_name,
+                    dws_mcp=dws_mcp if dws_mcp_enabled else None,
+                )
+                return _ContactReadOutcome(contact_res, credential_ref, query_name), stream
+            if proposal.tool_id == GROUP_SEARCH_TOOL:
+                if not group_search_enabled or not proposal.group_query:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                stream.start_step("查询本组织内部群")
+                groups = search_visible_groups(conn, oauth, lease, proposal.group_query,
+                                               dws_mcp=dws_mcp, credential_ref=credential_ref)
+                return _GroupReadOutcome(groups, credential_ref), stream
+            if proposal.tool_id == GROUP_MESSAGES_TOOL:
+                if (not group_messages_enabled or not proposal.group_query
+                        or proposal.start_date is None or proposal.end_date is None):
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                span = (proposal.start_date.isoformat()
+                        if proposal.start_date == proposal.end_date
+                        else f"{proposal.start_date.isoformat()} 至 {proposal.end_date.isoformat()}")
+                stream.start_step(f"读取群历史消息：{proposal.group_query}（{span}）")
+                outcome = read_group_messages(
+                    conn, oauth, lease, proposal.group_query,
+                    proposal.start_date, proposal.end_date,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                return _GroupMessagesOutcome(outcome, credential_ref), stream
+            if proposal.tool_id == MESSAGE_SEARCH_TOOL:
+                if not group_messages_enabled or not proposal.message_keyword:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
+                stream.start_step(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」")
+                outcome = search_messages(
+                    conn, oauth, lease, proposal.message_keyword,
+                    group_name=proposal.group_query,
+                    sender_name=proposal.message_sender,
+                    start_date=proposal.start_date,
+                    end_date=proposal.end_date,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                return _MessageSearchOutcome(outcome, credential_ref), stream
             tool = proposal.tool_id
+            stream.start_step("核验个人授权状态")
         except PlanningFailed:
-            return ReadResult(ProfileCheck("Transient"))
+            return ReadResult(ProfileCheck("Transient")), None
+        profile_res = invoke(conn, lease, tool, {}, version=1,
+                             admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher)
+        return profile_res, stream
     return invoke(conn, lease, tool, {}, version=1,
-                  admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher)
+                  admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher), None
 
 
 def discard_expired_questions(conn, tenant, installation):
@@ -306,5 +611,9 @@ def discard_expired_questions(conn, tenant, installation):
         """, (tenant, installation))
         conn.execute("""
             DELETE FROM eureka_secrets.todo_read_replies
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
+        conn.execute("""
+            DELETE FROM eureka_secrets.contact_read_replies
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
         """, (tenant, installation))

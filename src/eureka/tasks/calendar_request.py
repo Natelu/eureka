@@ -10,10 +10,13 @@ TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?
 DATE_ONLY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 MAX_REMINDER_MINUTES = 40320
 MAX_ALL_DAY_SPAN = 14
+MAX_ATTENDEES = 10
+MAX_EVENT_ATTENDEES = 5000
 ALLOWED_JSON_KEYS = frozenset({
     "action", "event_id", "original_summary", "original_time_text", "original_location",
     "summary", "is_all_day", "start", "end", "time_zone",
     "start_date", "end_date", "description", "location", "reminder_minutes", "online_meeting",
+    "attendees", "freebusy_note", "meeting_guard",
 })
 VALID_ACTIONS = frozenset({"create", "update", "delete"})
 
@@ -33,6 +36,31 @@ def _multiline(value, *, max_len):
     return value.strip()
 
 
+def _parse_attendees(raw):
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_ATTENDEES:
+        raise ValueError("invalid calendar attendees")
+    seen: set[str] = set()
+    normalized: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict) or not set(item.keys()).issubset({"union_id", "name", "hint"}):
+            raise ValueError("invalid calendar attendee item")
+        uid = item.get("union_id")
+        if (not isinstance(uid, str) or not 1 <= len(uid) <= 512 or uid.strip() != uid
+                or any(ch.isspace() for ch in uid) or uid in (".", "..")):
+            raise ValueError("invalid calendar attendee union_id")
+        if uid in seen:
+            continue
+        seen.add(uid)
+        entry = {"union_id": uid, "name": _single_line(item.get("name"), max_len=60)}
+        if item.get("hint") not in (None, ""):
+            entry["hint"] = _single_line(item["hint"], max_len=100)
+        normalized.append(entry)
+    if not normalized:
+        raise ValueError("invalid calendar attendees")
+    normalized.sort(key=lambda a: a["union_id"])
+    return normalized
+
+
 def _parse_optional_fields(payload):
     extra = {}
     if "description" in payload and payload["description"] is not None:
@@ -49,6 +77,8 @@ def _parse_optional_fields(payload):
             raise ValueError("invalid calendar online meeting flag")
         if payload["online_meeting"]:
             extra["online_meeting"] = True
+    if "attendees" in payload and payload["attendees"] is not None:
+        extra["attendees"] = _parse_attendees(payload["attendees"])
     return extra
 
 
@@ -90,6 +120,15 @@ def _event_id(value):
     return value
 
 
+def parse_meeting_guard(value):
+    if (not isinstance(value, dict) or value.keys() != {"snapshot", "attendees", "count"}
+            or type(value["count"]) is not int or not 1 <= value["count"] < MAX_EVENT_ATTENDEES
+            or any(not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{64}", value[key])
+                   for key in ("snapshot", "attendees"))):
+        raise ValueError("invalid calendar meeting guard")
+    return dict(value)
+
+
 def _parse_json_request(request):
     try:
         payload = json.loads(request)
@@ -100,6 +139,11 @@ def _parse_json_request(request):
     action = payload.get("action", "create")
     if not isinstance(action, str) or action not in VALID_ACTIONS:
         raise ValueError("invalid calendar request")
+    guard = {}
+    if "meeting_guard" in payload:
+        if action == "create":
+            raise ValueError("meeting guard requires an existing event")
+        guard["meeting_guard"] = parse_meeting_guard(payload["meeting_guard"])
     preview = {}
     if payload.get("original_summary") is not None:
         preview["original_summary"] = _single_line(payload["original_summary"], max_len=120)
@@ -107,11 +151,13 @@ def _parse_json_request(request):
         preview["original_time_text"] = _single_line(payload["original_time_text"], max_len=120)
     if payload.get("original_location") is not None:
         preview["original_location"] = _single_line(payload["original_location"], max_len=120)
+    if payload.get("freebusy_note") is not None:
+        preview["freebusy_note"] = _single_line(payload["freebusy_note"], max_len=300)
     if action == "delete":
         event_id = _event_id(payload.get("event_id"))
         if "original_summary" not in preview:
             raise ValueError("invalid calendar delete request")
-        return {"action": "delete", "event_id": event_id, **preview}
+        return {"action": "delete", "event_id": event_id, **preview, **guard}
 
     event_id = None
     if action == "update":
@@ -124,11 +170,17 @@ def _parse_json_request(request):
     if type(is_all_day) is not bool:
         raise ValueError("invalid calendar request")
     extra = _parse_optional_fields(payload)
-    base = {"summary": summary, **extra}
+    if action != "create" and "attendees" in extra:
+        raise ValueError("attendees are only supported on calendar create")
+    base = {"summary": summary, **extra, **guard}
+    if "freebusy_note" in preview:
+        base["freebusy_note"] = preview["freebusy_note"]
     if action == "update":
         base["action"] = "update"
         base["event_id"] = event_id
-        base.update(preview)
+        for key in ("original_summary", "original_time_text", "original_location"):
+            if key in preview:
+                base[key] = preview[key]
     if is_all_day:
         if any(payload.get(k) is not None for k in ("start", "end", "time_zone")):
             raise ValueError("invalid calendar request")

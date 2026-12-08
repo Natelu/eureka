@@ -16,7 +16,9 @@ from eureka.tasks.confirmation_card import (
     VERIFIED_CARD_LABELS, ConfirmationMessage, build_pending_card, build_resolved_card,
     delete_confirmation_card, lock_result_card, register_confirmation_card,
 )
+from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
+from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 from eureka.tasks.todo_read_reply import TEMPLATE as TODO_READ_REPLY, take_todo_reply
@@ -37,7 +39,10 @@ def _deliver_write_result(conn, sender, card_callback, principal, task_id, comma
             card = None
         if card is not None:
             operation_id, spec = card
-            label = VERIFIED_CARD_LABELS.get(spec.tool, message) if message == CALENDAR_VERIFIED_REPLY else message
+            if message == CALENDAR_VERIFIED_REPLY and any(d.startswith("参会人：") for d in spec.details):
+                label = "会议日程已创建并发出邀请，已通过钉钉日历回查确认参会人名单。"
+            else:
+                label = VERIFIED_CARD_LABELS.get(spec.tool, message) if message == CALENDAR_VERIFIED_REPLY else message
             status = sender.update_confirmation_card(
                 card_biz_id=str(operation_id),
                 card_data=build_resolved_card(spec, status_label=label),
@@ -51,7 +56,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
                 dws_mcp_actors=None, document_pilot=None, oauth=None, calendar_read_actor=None,
-                card_callback=None, form_card_enabled=False):
+                card_callback=None, form_card_enabled=False, group_search_actors=(),
+                group_messages_actors=()):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -124,6 +130,26 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 message = None
             if message is not None:
                 status, receipt = sender.send_todo_read_result(destination, message)
+        elif (active and kind == "private" and template == CONTACT_READ_REPLY
+              and oauth is not None
+              and dws_mcp_actors is not None and destination in dws_mcp_actors):
+            try:
+                message = take_contact_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
+            except PermissionError:
+                message = None
+            if message is not None:
+                status, receipt = sender.send_contact_read_result(destination, message)
+        elif active and kind == "private" and template == GROUP_READ_REPLY and oauth is not None:
+            try:
+                message = take_contact_reply(
+                    conn, Principal(tenant, installation, destination), row[0], oauth.cipher,
+                    include_authorized=(destination in group_search_actors
+                                        or destination in group_messages_actors),
+                )
+            except PermissionError:
+                message = None
+            if message is not None:
+                status, receipt = sender.send_group_read_result(destination, message)
         elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:
             if destination == document_pilot.actor:
                 try:

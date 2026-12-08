@@ -13,6 +13,7 @@ from eureka.agent.planner import (
 )
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+from eureka.integrations.dingtalk.calendar_freebusy import AttendeeFreebusy, BusyInterval, FreebusyResult
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.tasks.batch_selection import (
     BatchOption, BatchSelectionSpec, FORM_CARD_TEMPLATE_ID,
@@ -259,8 +260,11 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
     details = {
         "evt-1": {"id": "evt-1", "summary": "架构评审", "attendees": [{"self": True}], "organizer": {"self": True},
                   "start": {"dateTime": "2026-12-04T10:00:00+08:00", "timeZone": "Asia/Shanghai"}},
-        "evt-2": {"id": "evt-2", "summary": "多人全员会", "attendees": [{"self": True}, {"self": False}],
-                  "organizer": {"self": True}},
+        "evt-2": {"id": "evt-2", "summary": "多人全员会", "isAllDay": False,
+                  "attendees": [{"self": True}, {"self": False, "id": "invited"}],
+                  "organizer": {"self": True},
+                  "start": {"dateTime": "2026-12-04T14:00:00+08:00", "timeZone": "Asia/Shanghai"},
+                  "end": {"dateTime": "2026-12-04T15:00:00+08:00", "timeZone": "Asia/Shanghai"}},
         "evt-3": {"id": "evt-3", "summary": "需求同步", "attendees": [{"self": True}], "organizer": {"self": True},
                   "start": {"dateTime": "2026-12-04T16:00:00+08:00", "timeZone": "Asia/Shanghai"}},
     }
@@ -291,7 +295,7 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
     )
     assert kind_off == "notice" and "架构评审" in text_off and "需求同步" in text_off
 
-    # With form_card_enabled -> batch cancel spec skipping evt-2 (multi-attendee)
+    # The organizer can cancel the multi-attendee meeting from the same selection card.
     kind_del, spec_del = resolve_calendar_modification(
         _FakeConn(), oauth, lease,
         {"action": "delete", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04"},
@@ -299,10 +303,63 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
     )
     assert kind_del == "batch" and isinstance(spec_del, BatchSelectionSpec)
     assert spec_del.kind == "calendar_delete" and spec_del.default_all is False
-    assert len(spec_del.items) == 2
-    assert "已自动跳过 1 条" in spec_del.description
+    assert len(spec_del.items) == 3
+    assert "取消通知" in spec_del.description
+    assert "另有 1 位参会人" in spec_del.items[1].label
+    assert parse_calendar_request(spec_del.items[1].request_json)["meeting_guard"]["count"] == 1
 
-    # Batch update with offset_minutes=+60 shifts both editable events by 1 hour
+    kind_shift, spec_shift = resolve_calendar_modification(
+        _FakeConn(), oauth, lease,
+        {"action": "update", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "offset_minutes": 60},
+        pilot_actor="A", form_card_enabled=True,
+    )
+    assert kind_shift == "batch" and len(spec_shift.items) == 3
+    meeting = parse_calendar_request(spec_shift.items[1].request_json)
+    assert meeting["meeting_guard"]["count"] == 1 and meeting["start"].hour == 15 and meeting["end"].hour == 16
+    assert "保留参会人" in spec_shift.description
+
+    details["evt-2"]["attendees"] = [
+        {"self": True},
+        {"self": False, "id": "invited", "displayName": "测试同事甲"},
+        {"self": False, "id": "free-invitee", "displayName": "测试同事乙"},
+    ]
+    fake_source.principal = principal
+    fake_source.access_token = "synthetic-token"
+    staff = Mock(return_value={"invited": "staff-1", "free-invitee": "staff-2"})
+    monkeypatch.setattr("eureka.tools.gateway_calendar.resolve_attendee_staff_ids", staff)
+    query = Mock(return_value=FreebusyResult("ok", (
+        AttendeeFreebusy("staff-1", "测试同事甲", "busy", (BusyInterval(
+            datetime(2026, 12, 4, 7, 30, tzinfo=timezone.utc), datetime(2026, 12, 4, 8, 0, tzinfo=timezone.utc),
+        ),)),
+        AttendeeFreebusy("staff-2", "测试同事乙", "free"),
+    )))
+    monkeypatch.setattr("eureka.tools.gateway.query_freebusy_dws_mcp", query)
+    kind_warn, spec_warn = resolve_calendar_modification(
+        _FakeConn(), oauth, lease,
+        {"action": "update", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "offset_minutes": 60},
+        pilot_actor="A", form_card_enabled=True, dws_mcp=Mock(allows=Mock(return_value=True)),
+    )
+    assert kind_warn == "batch"
+    warning = spec_warn.items[1]
+    assert warning.label.startswith("⚠️ ") and "测试同事甲" in warning.label and "测试同事乙" not in warning.label
+    assert "另有 1 人空闲" in parse_calendar_request(warning.request_json)["freebusy_note"]
+    assert query.call_args.kwargs["start"] == datetime(2026, 12, 4, 7, 0, tzinfo=timezone.utc)
+    assert query.call_args.kwargs["end"] == datetime(2026, 12, 4, 8, 0, tzinfo=timezone.utc)
+    assert staff.call_args.args[2] == ["invited", "free-invitee"]
+
+    query.return_value = FreebusyResult("ok", (
+        AttendeeFreebusy("staff-1", "测试同事甲", "free"), AttendeeFreebusy("staff-2", "测试同事乙", "free"),
+    ))
+    kind_free, spec_free = resolve_calendar_modification(
+        _FakeConn(), oauth, lease,
+        {"action": "update", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "offset_minutes": 60},
+        pilot_actor="A", form_card_enabled=True, dws_mcp=Mock(allows=Mock(return_value=True)),
+    )
+    assert kind_free == "batch"
+    assert spec_free.items[1].label.endswith("其他参会人有空") and "测试同事" not in spec_free.items[1].label
+    assert parse_calendar_request(spec_free.items[1].request_json)["freebusy_note"] == "已查忙闲：其他参会人在新时段均有空"
+
+    # A combined location change remains available for personal events.
     kind_upd, spec_upd = resolve_calendar_modification(
         _FakeConn(), oauth, lease,
         {"action": "update", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04",
@@ -314,6 +371,16 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
     req0 = parse_calendar_request(spec_upd.items[0].request_json)
     assert req0["start"].hour == 11 and req0["end"].hour == 12 and req0["location"] == "B会议室"
     assert "→ 11:00-12:00 B会议室" in spec_upd.items[0].label
+
+    details["evt-2"]["organizer"]["self"] = False
+    for action in ("delete", "update"):
+        status, spec = resolve_calendar_modification(
+            _FakeConn(), oauth, lease,
+            {"action": action, "target_start_date": "2026-12-04", "target_end_date": "2026-12-04",
+             "offset_minutes": 60},
+            pilot_actor="A", form_card_enabled=True,
+        )
+        assert status == "batch" and len(spec.items) == 2 and "已自动跳过 1 条" in spec.description
 
 
 def test_planner_advertises_batch_create_only_when_form_card_enabled(monkeypatch):

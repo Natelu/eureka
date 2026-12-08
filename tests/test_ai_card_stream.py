@@ -1,0 +1,140 @@
+"""Unit tests for single-card DingTalk Official AI Streaming Card in-place replacement."""
+import json
+from unittest.mock import Mock
+from uuid import uuid4
+
+import requests
+
+from eureka.integrations.dingtalk.reply import RobotReplies
+from eureka.tasks.ai_card_stream import (
+    AICardStreamReporter,
+    DEFAULT_AI_CARD_CONTENT_KEY,
+    DEFAULT_AI_CARD_TEMPLATE_ID,
+)
+
+
+def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_result():
+    events = []
+    sender = Mock()
+    sender.start_ai_card = lambda emp, **kw: events.append(("start", emp, kw)) or "ACCEPTED"
+    sender.stream_ai_card = lambda **kw: events.append(("stream", kw)) or "ACCEPTED"
+    sender.finish_ai_card = lambda **kw: events.append(("finish", kw)) or "ACCEPTED"
+
+    ticks = iter([11.4])
+    tid = uuid4()
+    rep = AICardStreamReporter(sender, "emp-1", tid, started_at=10.0, clock=lambda: next(ticks))
+
+    rep.start_step("查询本人主日历（2026-12-08）")
+    ok = rep.finish_with_result(
+        "已查询日程",
+        "2026-12-08 主日历的日程（北京时间）。\n• 15:00 周会",
+        failed=False,
+    )
+    assert ok is True
+    assert len(events) == 2
+
+    assert events[0][0] == "start"
+    assert events[0][1] == "emp-1"
+    assert events[0][2]["out_track_id"] == f"ai-{tid}"
+    assert events[0][2]["template_id"] == DEFAULT_AI_CARD_TEMPLATE_ID
+    assert events[0][2]["content_key"] == DEFAULT_AI_CARD_CONTENT_KEY
+    assert "- ● 查询本人主日历（2026-12-08）…" in events[0][2]["initial_content"]
+
+    assert events[1][0] == "finish"
+    assert events[1][1]["failed"] is False
+    final_md = events[1][1]["content"]
+    assert final_md.startswith("✓ 已查询日程 · 1.4s\n\n2026-12-08 主日历的日程（北京时间）。\n• 15:00 周会")
+    assert final_md.endswith("由 AI 代发")
+
+
+def test_ai_card_stream_reporter_handles_failures_fallback_and_noop():
+    # 1. finish_ai_card returns FAILED -> returns False so caller falls back to Outbox text
+    sender = Mock()
+    sender.start_ai_card = Mock(return_value="ACCEPTED")
+    sender.stream_ai_card = Mock(return_value="ACCEPTED")
+    sender.finish_ai_card = Mock(return_value="FAILED")
+
+    rep = AICardStreamReporter(sender, "emp-1", uuid4(), started_at=1.0, clock=lambda: 1.5)
+    rep.start_step("查询本组织通讯录：李明")
+    assert rep.finish_with_result("已查询通讯录", "结果正文") is False
+
+    # 2. Failed outcome renders ✕ summary
+    sender2 = Mock()
+    captured = {}
+    sender2.start_ai_card = Mock(return_value="ACCEPTED")
+    sender2.stream_ai_card = Mock(return_value="ACCEPTED")
+    sender2.finish_ai_card = lambda **kw: captured.update(kw) or "ACCEPTED"
+    rep2 = AICardStreamReporter(sender2, "emp-1", uuid4(), started_at=2.0, clock=lambda: 2.3)
+    rep2.start_step("查询本组织通讯录：李明")
+    assert rep2.finish_with_result("通讯录查询未完成", "通讯录查找缺少有效授权。", failed=True) is True
+    assert captured["failed"] is True
+    assert captured["content"].startswith("✕ 通讯录查询未完成 · 0.3s\n\n通讯录查找缺少有效授权。")
+
+    # 3. start_ai_card throws -> silently disabled, returns False
+    broken = Mock()
+    broken.start_ai_card = Mock(side_effect=RuntimeError("boom"))
+    broken.stream_ai_card = Mock()
+    broken.finish_ai_card = Mock()
+    rep3 = AICardStreamReporter(broken, "emp-1", uuid4())
+    rep3.start_step("查询日程")
+    assert rep3.finish_with_result("已查询日程", "正文") is False
+    broken.finish_ai_card.assert_not_called()
+
+    # 4. None sender -> no-op
+    noop = AICardStreamReporter(None, "emp-1", uuid4())
+    assert noop.enabled is False
+    noop.start_step("查询日程")
+    assert noop.finish_with_result("已查询日程", "正文") is False
+
+
+def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
+    calls = []
+
+    def fake_post(url, *, json=None, headers=None, timeout=None, allow_redirects=None):
+        if url.endswith("/v1.0/oauth2/accessToken"):
+            return Mock(status_code=200, json=lambda: {"accessToken": "app-tok"})
+        calls.append(("POST", url, json))
+        return Mock(status_code=200, json=lambda: {"success": True, "result": {"deliverResults": [{"success": True}]}})
+
+    def fake_put(url, *, json=None, headers=None, timeout=None, allow_redirects=None):
+        calls.append(("PUT", url, json))
+        return Mock(status_code=200)
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(requests, "put", fake_put)
+
+    replies = RobotReplies("cid", "csec", "bot-code")
+    assert replies.start_ai_card(
+        "emp-1",
+        out_track_id="ai-123",
+        template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
+        content_key="msgContent",
+        initial_content="- ● 查询日程…",
+    ) == "ACCEPTED"
+    assert replies.stream_ai_card(
+        out_track_id="ai-123", content_key="msgContent", content="- ● 查询中…",
+    ) == "ACCEPTED"
+    assert replies.finish_ai_card(
+        out_track_id="ai-123", content_key="msgContent", content="✓ 已查询日程 · 1.2s\n\n正文", failed=False,
+    ) == "ACCEPTED"
+
+    assert calls[0][0] == "POST" and calls[0][1].endswith("/v1.0/card/instances/createAndDeliver")
+    assert calls[0][2]["cardTemplateId"] == DEFAULT_AI_CARD_TEMPLATE_ID
+    init_map = calls[0][2]["cardData"]["cardParamMap"]
+    assert init_map["flowStatus"] == "2"
+    assert init_map["msgTitle"] == "Eureka"
+    assert json.loads(init_map["sys_full_json_obj"]) == {"order": ["msgTitle", "msgContent"]}
+    assert json.loads(init_map["config"]) == {"autoLayout": True}
+    assert calls[0][2]["openSpaceId"] == "dtv1.card//IM_ROBOT.emp-1"
+
+    assert calls[1][0] == "PUT" and calls[1][1].endswith("/v1.0/card/streaming")
+    assert calls[1][2]["key"] == "msgContent"
+    assert calls[1][2]["isFull"] is True and calls[1][2]["isFinalize"] is False and calls[1][2]["isError"] is False
+
+    assert calls[2][0] == "PUT" and calls[2][1].endswith("/v1.0/card/streaming")
+    assert calls[2][2]["isFinalize"] is True and calls[2][2]["isError"] is False
+    assert calls[3][0] == "PUT" and calls[3][1].endswith("/v1.0/card/instances")
+    finish_map = calls[3][2]["cardData"]["cardParamMap"]
+    assert finish_map["flowStatus"] == "3"
+    assert finish_map["msgTitle"] == "Eureka"
+    assert json.loads(finish_map["sys_full_json_obj"]) == {"order": ["msgTitle", "msgContent"]}

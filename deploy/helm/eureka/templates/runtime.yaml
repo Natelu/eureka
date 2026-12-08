@@ -107,6 +107,18 @@ spec:
             - name: EUREKA_CARD_CALLBACK_ENABLED
               value: "1"
             {{- end }}
+            {{- if and $.Values.aiCard $.Values.aiCard.enabled }}
+            - name: EUREKA_AI_CARD_ENABLED
+              value: "1"
+            {{- if $.Values.aiCard.templateId }}
+            - name: EUREKA_AI_CARD_TEMPLATE_ID
+              value: {{ $.Values.aiCard.templateId | quote }}
+            {{- end }}
+            {{- if $.Values.aiCard.contentKey }}
+            - name: EUREKA_AI_CARD_CONTENT_KEY
+              value: {{ $.Values.aiCard.contentKey | quote }}
+            {{- end }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if $.Values.model.askEnabled }}

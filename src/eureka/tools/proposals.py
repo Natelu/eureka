@@ -12,10 +12,15 @@ class ToolProposal:
     start_date: date | None = None
     end_date: date | None = None
     calendar_request: str | None = None
+    calendar_attendee_names: tuple[str, ...] = ()
     calendar_batch_create: tuple[str, ...] | None = None
     calendar_modify: dict | None = None
     todo_subject: str | None = None
     todo_is_done: bool | None = None
+    contact_query: str | None = None
+    group_query: str | None = None
+    message_keyword: str | None = None
+    message_sender: str | None = None
 
 
 @dataclass(frozen=True)

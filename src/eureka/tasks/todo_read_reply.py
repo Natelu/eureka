@@ -14,10 +14,7 @@ def _status_label(is_done: bool | None) -> str:
     return "全部"
 
 
-def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False):
-    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
+def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False) -> str:
     label = _status_label(is_done)
     coverage = getattr(result, "coverage", "org_only")
     personal_org = coverage in {"personal_org", "personal_org_delegated"}
@@ -56,7 +53,15 @@ def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, 
             lines = ["暂时无法读取你在本组织的待办，请稍后重试。"]
         else:
             lines = ["暂时无法读取你的企业待办，请稍后重试。"]
-    sealed = cipher.seal_todo_reply(principal, lease.task_id, "\n".join(lines))
+    return "\n".join(lines)
+
+
+def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False):
+    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
+        conn, principal, credential_ref,
+    )
+    message = format_todo_reply(result, authorized=authorized, is_done=is_done)
+    sealed = cipher.seal_todo_reply(principal, lease.task_id, message)
     conn.execute("""
         INSERT INTO eureka_secrets.todo_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)

@@ -16,6 +16,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_CANCEL_FUNCTION as CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL as CALENDAR_CANCEL_TOOL,
     CALENDAR_FUNCTION,
+    CALENDAR_MEETING_PROPOSE,
     CALENDAR_PROPOSE,
     CALENDAR_PROPOSE_FUNCTION as CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL as CALENDAR_PROPOSE_TOOL,
@@ -26,7 +27,19 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
-from eureka.tools.profile_tools import SELF_PROFILE
+from eureka.tools.group_tools import (
+    GROUP_MESSAGES,
+    GROUP_MESSAGES_FUNCTION as GROUP_MESSAGES_FUNCTION,
+    GROUP_SEARCH,
+    MESSAGE_SEARCH,
+    MESSAGE_SEARCH_FUNCTION as MESSAGE_SEARCH_FUNCTION,
+    direct_lookup_kind,
+)
+from eureka.tools.profile_tools import (
+    CONTACT_SEARCH,
+    CONTACT_SEARCH_FUNCTION as CONTACT_SEARCH_FUNCTION,
+    SELF_PROFILE,
+)
 from eureka.tools.proposals import ToolProposal as ToolProposal
 from eureka.tools.todo_tools import (
     TODO_LIST,
@@ -43,8 +56,9 @@ WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE,
-        CALENDAR_UPDATE, CALENDAR_CANCEL, TODO_LIST, TODO_PROPOSE,
+        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH,
+        CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
+        TODO_LIST, TODO_PROPOSE,
     )
 }
 
@@ -76,8 +90,13 @@ class ChatPlanner:
         return proposal.tool_id if proposal is not None else None
 
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
-                  todo_read_enabled=False, todo_write_enabled=False, form_card_enabled=False,
-                  today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
+                  todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
+                  meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
+                  form_card_enabled=False, today: date | None = None, now: datetime | None = None) -> ToolProposal | None:
+        lookup_kind = direct_lookup_kind(question)
+        if (lookup_kind == "group" and not group_search_enabled
+                or lookup_kind == "person" and not contact_search_enabled):
+            return None
         current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
         reference_day = today if type(today) is date else current_dt.date()
         time_note = (
@@ -87,10 +106,17 @@ class ChatPlanner:
                  f"({WEEKDAYS[reference_day.weekday()]})"
         )
         tools = [SELF_PROFILE]
+        if contact_search_enabled:
+            tools.append(CONTACT_SEARCH)
+        if group_search_enabled:
+            tools.append(GROUP_SEARCH)
+        if group_messages_enabled:
+            # Expose cohesive C08 keyword message search; keep C07 raw history internal for future summarization/loop.
+            tools.append(MESSAGE_SEARCH)
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
-            tools.append(CALENDAR_PROPOSE)
+            tools.append(CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE)
             if form_card_enabled:
                 tools.append(CALENDAR_BATCH_CREATE)
             tools.extend((CALENDAR_UPDATE, CALENDAR_CANCEL))
@@ -98,9 +124,13 @@ class ChatPlanner:
             tools.append(TODO_LIST)
         if todo_write_enabled:
             tools.append(TODO_PROPOSE)
+        if lookup_kind == "group":
+            tools = [GROUP_SEARCH]
+        elif lookup_kind == "person":
+            tools = [CONTACT_SEARCH]
 
         allowed_tools = {tool.name: tool.tool_id for tool in tools}
-        if calendar_enabled:
+        if calendar_enabled and lookup_kind is None:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
         batch_create_hint = (
@@ -108,6 +138,14 @@ class ChatPlanner:
             "propose_my_calendar_batch_create. "
             if (calendar_write_enabled and form_card_enabled)
             else ""
+        )
+        invite_rule = (
+            "To schedule a meeting inviting organization colleagues, call propose_my_calendar_event DIRECTLY with "
+            "`attendee_names` (do NOT call search_org_contacts first; the server resolves names, handles homonyms, "
+            "and checks freebusy). Do not call propose_my_todo when assigning other people, and do not create an event/todo "
+            "without required title/time. "
+            if (calendar_write_enabled and meeting_invite_enabled)
+            else "Do not call write tools when inviting/assigning other people, or when creating a new event/todo without required title/time. "
         )
         write_rule = (
             "You execute ONLY ONE tool call per message (there is no follow-up turn). "
@@ -117,15 +155,41 @@ class ChatPlanner:
             "propose_my_calendar_cancel DIRECTLY (never call list_my_calendar_events first, because the server looks up "
             "matching events and shows a selectable card — even when the user says '取消明天的会议', '把明天的日程都延后1小时', "
             "or '把明天的日程地点都改到A会议室' without an exact title). "
-            "Do not call write tools when inviting/assigning other people, or when creating a new event/todo without required title/time. "
-            if (calendar_write_enabled or todo_write_enabled)
+            f"{invite_rule}"
+            if (calendar_write_enabled or todo_write_enabled) and lookup_kind is None
             else "For write actions, do not call any tool. "
         )
+        other_person_rule = (
+            "You may call search_org_contacts to look up a colleague in the current organization directory by name; "
+            "for calendar, todo, or self-profile requests about another person, do not call any tool. "
+            if contact_search_enabled and lookup_kind != "group"
+            else "For requests about another person, do not call any tool. "
+        )
+        if group_messages_enabled and lookup_kind is None:
+            search_hint = (
+                "Use search_group_messages DIRECTLY whenever the user wants to find, locate, or search specific chat/group "
+                "messages by keyword, topic, sender, group, or date (NEVER call search_visible_groups or search_org_contacts "
+                "first — the server resolves group names and filters senders automatically). "
+                "Extract a concise keyword and omit group_name/sender_name/dates unless mentioned. "
+            )
+            group_rule = (
+                f"Use search_visible_groups ONLY if the user explicitly asks to find a group by name without searching messages. {search_hint}"
+                if group_search_enabled
+                else search_hint
+            )
+        elif group_search_enabled and lookup_kind != "person":
+            group_rule = (
+                "Use search_visible_groups if the user asks to find a group by name. "
+                "For requests to read, search, or summarize chat messages, do not call any tool. "
+            )
+        else:
+            group_rule = ""
         system_prompt = (
             "Select an available tool for the requester's own DingTalk data. "
             f"{time_note}. "
             f"{write_rule}"
-            "For requests about another person or other resources, do not call any tool. "
+            f"{other_person_rule}"
+            f"{group_rule}"
             "Do not answer with personal information."
         )
         try:
