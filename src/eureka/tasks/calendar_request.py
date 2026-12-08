@@ -11,11 +11,12 @@ DATE_ONLY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 MAX_REMINDER_MINUTES = 40320
 MAX_ALL_DAY_SPAN = 14
 MAX_ATTENDEES = 10
+MAX_EVENT_ATTENDEES = 5000
 ALLOWED_JSON_KEYS = frozenset({
     "action", "event_id", "original_summary", "original_time_text", "original_location",
     "summary", "is_all_day", "start", "end", "time_zone",
     "start_date", "end_date", "description", "location", "reminder_minutes", "online_meeting",
-    "attendees", "freebusy_note",
+    "attendees", "freebusy_note", "meeting_guard",
 })
 VALID_ACTIONS = frozenset({"create", "update", "delete"})
 
@@ -119,6 +120,15 @@ def _event_id(value):
     return value
 
 
+def parse_meeting_guard(value):
+    if (not isinstance(value, dict) or value.keys() != {"snapshot", "attendees", "count"}
+            or type(value["count"]) is not int or not 1 <= value["count"] < MAX_EVENT_ATTENDEES
+            or any(not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{64}", value[key])
+                   for key in ("snapshot", "attendees"))):
+        raise ValueError("invalid calendar meeting guard")
+    return dict(value)
+
+
 def _parse_json_request(request):
     try:
         payload = json.loads(request)
@@ -129,6 +139,11 @@ def _parse_json_request(request):
     action = payload.get("action", "create")
     if not isinstance(action, str) or action not in VALID_ACTIONS:
         raise ValueError("invalid calendar request")
+    guard = {}
+    if "meeting_guard" in payload:
+        if action == "create":
+            raise ValueError("meeting guard requires an existing event")
+        guard["meeting_guard"] = parse_meeting_guard(payload["meeting_guard"])
     preview = {}
     if payload.get("original_summary") is not None:
         preview["original_summary"] = _single_line(payload["original_summary"], max_len=120)
@@ -142,7 +157,7 @@ def _parse_json_request(request):
         event_id = _event_id(payload.get("event_id"))
         if "original_summary" not in preview:
             raise ValueError("invalid calendar delete request")
-        return {"action": "delete", "event_id": event_id, **preview}
+        return {"action": "delete", "event_id": event_id, **preview, **guard}
 
     event_id = None
     if action == "update":
@@ -157,7 +172,7 @@ def _parse_json_request(request):
     extra = _parse_optional_fields(payload)
     if action != "create" and "attendees" in extra:
         raise ValueError("attendees are only supported on calendar create")
-    base = {"summary": summary, **extra}
+    base = {"summary": summary, **extra, **guard}
     if "freebusy_note" in preview:
         base["freebusy_note"] = preview["freebusy_note"]
     if action == "update":

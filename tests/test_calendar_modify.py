@@ -14,8 +14,9 @@ from eureka.agent.planner import (
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult, OwnCalendarSource
 from eureka.integrations.dingtalk.calendar_write import (
-    _request_body, calendar_delete_plan, calendar_update_plan,
+    _request_body, calendar_delete_plan, calendar_meeting_guard, calendar_update_plan,
 )
+from eureka.tasks.batch_selection import BatchOption, _execute_single_calendar_item
 from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
 from eureka.tools.gateway import resolve_calendar_modification
 
@@ -213,3 +214,58 @@ def test_resolve_calendar_modification_matching_disambiguation_and_safety(monkey
             "action": "delete", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04",
         }, pilot_actor="A")
     assert kind == "proposal" and parse_calendar_request(payload)["event_id"] == "evt-1"
+
+
+@pytest.mark.parametrize("scenario", ["shift", "lost_attendee", "cancel", "changed", "not_organizer", "recurring"])
+def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeypatch, scenario):
+    original = {
+        "id": "evt-meeting", "summary": "测试评审会", "isAllDay": False,
+        "organizer": {"id": "union-a", "self": True},
+        "start": {"dateTime": "2026-12-04T10:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "end": {"dateTime": "2026-12-04T11:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "attendees": [{"id": "union-a", "self": True}, {"id": "union-b", "self": False}],
+    }
+    guard = calendar_meeting_guard(SOURCE, original)
+    assert guard is not None and guard["count"] == 1
+    action = "delete" if scenario == "cancel" else "update"
+    request = {"action": action, "event_id": original["id"], "meeting_guard": guard,
+               "original_summary": original["summary"], "original_time_text": "12-04 10:00-11:00"}
+    if action == "update":
+        request.update(summary=original["summary"], start="2026-12-04T11:00:00+08:00",
+                       end="2026-12-04T12:00:00+08:00", time_zone="Asia/Shanghai")
+    item = BatchOption("opt_1", "测试评审会", serialize_calendar_request(request))
+    snapshot = original.copy()
+    if scenario == "changed":
+        snapshot["attendees"] = original["attendees"] + [{"id": "union-c", "self": False}]
+    elif scenario == "not_organizer":
+        snapshot["organizer"] = {"id": "union-b", "self": False}
+    elif scenario == "recurring":
+        snapshot["seriesMasterId"] = "series-1"
+    updated = {**original,
+               "start": {**original["start"], "dateTime": request.get("start")},
+               "end": {**original["end"], "dateTime": request.get("end")}}
+    if scenario == "lost_attendee":
+        updated["attendees"] = original["attendees"][:1]
+    final = Mock(status_code=404) if action == "delete" else Mock(status_code=200, json=lambda: updated)
+    get = Mock(side_effect=[Mock(status_code=200, json=lambda: snapshot), final])
+    put = Mock(return_value=Mock(status_code=200, json=lambda: {"id": original["id"]}))
+    delete = Mock(return_value=Mock(status_code=204))
+    monkeypatch.setattr("requests.get", get)
+    monkeypatch.setattr("requests.put", put)
+    monkeypatch.setattr("requests.delete", delete)
+
+    status, _ = _execute_single_calendar_item(SOURCE, item)
+    if scenario in ("changed", "not_organizer", "recurring"):
+        assert status == "failed" and get.call_count == 1
+        put.assert_not_called()
+        delete.assert_not_called()
+    elif action == "delete":
+        assert status == "verified" and get.call_count == 2
+        delete.assert_called_once()
+        put.assert_not_called()
+    else:
+        assert status == ("unknown" if scenario == "lost_attendee" else "verified")
+        put.assert_called_once()
+        delete.assert_not_called()
+        assert set(put.call_args.kwargs["json"]) == {"id", "isAllDay", "start", "end"}
+        assert get.call_count == 2

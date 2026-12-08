@@ -2,16 +2,15 @@
 from dataclasses import dataclass
 import json
 from uuid import UUID, uuid4
-from zoneinfo import ZoneInfoNotFoundError
 
 import requests
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.calendar import _event
 from eureka.integrations.dingtalk.calendar_write import (
     CREATE_TOOL, DELETE_TOOL, UPDATE_TOOL, _provider_json, _provider_response,
     _request_body, _segment, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
+    fetch_calendar_event_detail, meeting_mutation_is_current, observed_calendar_plan,
 )
 from eureka.tasks.calendar_request import parse_calendar_request
 from eureka.tasks.leases import _lock_active_installation, _require_owner, claim, finish_with_reply
@@ -440,11 +439,17 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         req.pop(key, None)
 
     if action == "delete":
-        plan = calendar_delete_plan(source, event_id=req["event_id"])
+        plan = calendar_delete_plan(source, event_id=req["event_id"], meeting_guard=req.get("meeting_guard"))
+        if not meeting_mutation_is_current(source, plan):
+            return "failed", "会议详情已变更或无法核验，请重新发起"
         resp = _provider_response(requests.delete, source, plan.resource)
         if resp is None or resp.status_code not in (200, 204):
             return ("failed", "未提交") if (resp is not None and resp.status_code in (400, 401, 403, 404)) else ("unknown", "结果待核对")
+        if source.grant_is_current() is not True:
+            return "unknown", "已提交但授权失效，回查未确认"
         check = _provider_response(requests.get, source, plan.resource)
+        if source.grant_is_current() is not True:
+            return "unknown", "已提交但授权失效，回查未确认"
         if check is not None and check.status_code == 404:
             return "verified", "已取消并回查确认"
         if check is not None and check.status_code == 200:
@@ -459,10 +464,13 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
     if action == "update":
         plan = calendar_update_plan(source, **req)
         body = _request_body(source, plan)
+        if not meeting_mutation_is_current(source, plan):
+            return "failed", "会议详情已变更或无法核验，请重新发起"
         result = _provider_json(requests.put, source, plan.resource, json=body)
         if not isinstance(result, dict) or result.get("id") != req["event_id"]:
             return "unknown", "结果待核对"
-        detail = _provider_json(requests.get, source, plan.resource)
+        detail = (fetch_calendar_event_detail(source, req["event_id"]) if "meeting_guard" in plan.arguments
+                  else _provider_json(requests.get, source, plan.resource))
         if _verify_event_detail(source, plan, req["event_id"], detail):
             return "verified", "已修改并回查确认"
         return "unknown", "已提交但回查未确认"
@@ -485,50 +493,7 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
 
 
 def _verify_event_detail(source, plan, expected_id: str, body) -> bool:
-    expected_all_day = bool(plan.arguments.get("is_all_day", False))
-    if not isinstance(body, dict) or body.get("id") != expected_id or body.get("isAllDay") is not expected_all_day:
-        return False
-    attendees = body.get("attendees")
-    if (not isinstance(attendees, list) or any(not isinstance(a, dict) or a.get("self") is not True for a in attendees)
-            or body.get("recurrence") or body.get("seriesMasterId") or body.get("status") == "cancelled"):
-        return False
-    observed_optional = {}
-    if "description" in plan.arguments:
-        observed_optional["description"] = body.get("description")
-    if "location" in plan.arguments:
-        loc = body.get("location")
-        observed_optional["location"] = loc.get("displayName") if isinstance(loc, dict) else None
-    if "reminder_minutes" in plan.arguments:
-        reminders = body.get("reminders")
-        expected_minutes = plan.arguments["reminder_minutes"]
-        matched = None
-        if isinstance(reminders, list):
-            for entry in reminders:
-                if isinstance(entry, dict) and entry.get("method") == "dingtalk":
-                    raw_min = entry.get("minutes")
-                    if raw_min == expected_minutes or (isinstance(raw_min, str) and raw_min == str(expected_minutes)):
-                        matched = expected_minutes
-                        break
-        observed_optional["reminder_minutes"] = matched
-    if plan.arguments.get("online_meeting") is True:
-        meeting = body.get("onlineMeetingInfo")
-        observed_optional["online_meeting"] = isinstance(meeting, dict) and meeting.get("type") == "dingtalk"
-    try:
-        actual = _event(body)
-        builder = calendar_update_plan if plan.tool == UPDATE_TOOL else calendar_write_plan
-        extra_id = {"event_id": actual.ref} if plan.tool == UPDATE_TOOL else {}
-        if expected_all_day:
-            observed = builder(source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
-                               is_all_day=True, **observed_optional)
-        else:
-            zone = body["start"]["timeZone"]
-            if body["end"]["timeZone"] != zone:
-                return False
-            observed = builder(source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
-                               time_zone=zone, **observed_optional)
-    except (ValueError, TypeError, KeyError, OverflowError, ZoneInfoNotFoundError):
-        return False
-    return observed.digest() == plan.digest()
+    return observed_calendar_plan(source, plan, expected_id, body) == plan
 
 
 def _batch_action_label(kind: str) -> str:

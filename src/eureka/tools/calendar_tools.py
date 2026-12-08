@@ -390,9 +390,10 @@ def _parse_calendar_update(arguments) -> ToolProposal:
 CALENDAR_UPDATE = ModelTool(
     CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL,
-    "DIRECTLY prepare a confirmation or multi-select batch card to modify one or multiple existing single-person events "
-    "on the requester's own main calendar (the server automatically looks up matching events and lets the user pick/check "
-    "them if multiple match — NEVER call list_my_calendar_events first). Use whenever the user asks to reschedule, shift, "
+    "DIRECTLY prepare a confirmation or multi-select batch card to modify one or multiple existing events on the "
+    "requester's own main calendar, including time changes to nonrecurring meetings organized by the requester. "
+    "The server automatically looks up matching events and lets the user pick/check "
+    "them if multiple match. NEVER call list_my_calendar_events first. Use whenever the user asks to reschedule, shift, "
     "move, rename, or batch-update location/time/description of existing event(s), EVEN IF the user only gives a date or "
     "generic word like '会议'/'日程' without an exact title (omit target_summary in that case). Provide ONLY the fields "
     "the user explicitly wants to change. Use offset_minutes for relative time shifts (e.g. '都延后1小时' -> offset_minutes=60, "
@@ -426,9 +427,10 @@ CALENDAR_UPDATE = ModelTool(
 CALENDAR_CANCEL = ModelTool(
     CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL,
-    "DIRECTLY prepare a confirmation or multi-select batch card to cancel/delete one or multiple existing single-person events "
-    "on the requester's own main calendar (the server automatically looks up matching events and lets the user check items "
-    "if multiple match — NEVER call list_my_calendar_events first). Use whenever the user asks to cancel, delete, or batch-cancel "
+    "DIRECTLY prepare a confirmation or multi-select batch card to cancel/delete one or multiple events on the requester's "
+    "own main calendar, including nonrecurring meetings organized by the requester. The server automatically looks up "
+    "matching events and lets the user check items if multiple match. NEVER call list_my_calendar_events first. Use whenever "
+    "the user asks to cancel, delete, or batch-cancel "
     "existing calendar event(s), EVEN IF the user only specifies a date or generic word like '明天的会议'/'批量取消明天的日程' "
     "without an exact title (omit target_summary when no specific title is given).",
     {

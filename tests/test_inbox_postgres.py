@@ -3022,7 +3022,8 @@ def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
         assert conn.execute("SELECT count(*) FROM eureka_secrets.confirmation_cards").fetchone() == (0,)
 
 
-def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch):
+@pytest.mark.parametrize("meeting", [False, True])
+def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch, meeting):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
     from urllib.parse import urlsplit
@@ -3034,6 +3035,7 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch)
     from eureka.identity.authorization import Principal
     from eureka.identity.vault import CredentialCipher
     from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.calendar_write import calendar_meeting_guard
     from eureka.integrations.dingtalk.inbound import StreamBinding
     from eureka.tasks.calendar_jobs import process_calendar_write
     from eureka.tasks.calendar_request import serialize_calendar_request
@@ -3041,8 +3043,8 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch)
     from eureka.tasks.delivery import deliver_one
     from eureka.tasks.inbox import InboundEvent, receive
 
-    role = "fixture_calmod_runtime"
-    conn.execute("CREATE ROLE fixture_calmod_runtime LOGIN")
+    role = f"fixture_calmod_runtime_{int(meeting)}"
+    conn.execute(f"CREATE ROLE {role} LOGIN")
     grant_runtime(conn, role)
 
     card_cipher = CredentialCipher(b64encode(bytes(range(32))).decode())
@@ -3062,6 +3064,15 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch)
                  (ref, card_cipher.seal(principal, ref, "tok-a")))
     source = OwnCalendarSource(principal, "union-a", "primary-cal", "tok-a", lambda: True, ref)
 
+    old_event = {
+        "id": "evt-upd-1", "summary": "架构评审", "isAllDay": False,
+        "start": {"dateTime": "2026-12-04T10:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "end": {"dateTime": "2026-12-04T11:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "organizer": {"id": "union-a", "self": True},
+        "attendees": [{"self": True}, {"id": "union-guest", "self": False}],
+    }
+    old_delete_event = {**old_event, "id": "evt-del-1", "summary": "测试取消日程"}
+
     with psycopg.connect(database, user=role, autocommit=True) as runtime:
         # 1. Update flow: propose -> send card -> click confirm -> PUT + GET readback -> in-place verified card
         upd_req = serialize_calendar_request({
@@ -3069,12 +3080,12 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch)
             "event_id": "evt-upd-1",
             "original_summary": "架构评审",
             "original_time_text": "2026-12-04 10:00-11:00",
-            "summary": "架构评审V2",
+            "summary": "架构评审" if meeting else "架构评审V2",
             "is_all_day": False,
             "start": "2026-12-04T15:00:00+08:00",
             "end": "2026-12-04T16:00:00+08:00",
             "time_zone": "Asia/Shanghai",
-            "location": "A会议室",
+            **({"meeting_guard": calendar_meeting_guard(source, old_event)} if meeting else {"location": "A会议室"}),
         })
         upd_task = receive(runtime, InboundEvent("T", "I", "cal-upd-1", "A", "priv-a", "private", "calendar_write"),
                            calendar_request=upd_req, cipher=cal_cipher)
@@ -3087,24 +3098,31 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch)
         upd_kwargs = sender.send_confirmation_card.call_args.kwargs
         assert upd_kwargs["card_data"]["header"]["title"]["text"] == "请确认修改日程"
         assert "原时间：2026-12-04 10:00-11:00" in upd_kwargs["card_data"]["contents"][0]["text"]
+        if meeting:
+            assert "其他参会人：1 人" in upd_kwargs["card_data"]["contents"][0]["text"]
         upd_op = UUID(upd_kwargs["card_biz_id"])
         upd_token = urlsplit(upd_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
 
         assert handle_card_click(runtime, binding, upd_token, ParsedCardCallback("T", upd_op, "A", "confirm"), card_cipher).status == "confirmed"
         updated_body = {
-            "id": "evt-upd-1", "summary": "架构评审V2", "isAllDay": False,
+            "id": "evt-upd-1", "summary": "架构评审" if meeting else "架构评审V2", "isAllDay": False,
             "start": {"dateTime": "2026-12-04T15:00:00+08:00", "timeZone": "Asia/Shanghai"},
             "end": {"dateTime": "2026-12-04T16:00:00+08:00", "timeZone": "Asia/Shanghai"},
             "location": {"displayName": "A会议室"},
             "attendees": [{"self": True}],
         }
+        if meeting:
+            updated_body.update(organizer=old_event["organizer"], attendees=old_event["attendees"])
         put_mock = Mock(return_value=Mock(status_code=200, json=lambda: updated_body))
-        get_mock = Mock(return_value=Mock(status_code=200, json=lambda: updated_body))
+        reads = [Mock(status_code=200, json=lambda: updated_body)]
+        if meeting:
+            reads.insert(0, Mock(status_code=200, json=lambda: old_event))
+        get_mock = Mock(side_effect=reads)
         monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.put", put_mock)
         monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.get", get_mock)
         assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == upd_task
         put_mock.assert_called_once()
-        get_mock.assert_called_once()
+        assert get_mock.call_count == len(reads)
         assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (upd_op,)).fetchone() == ("VERIFIED",)
         assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
                            calendar_pilot_actor="A", card_callback=card_settings)
@@ -3117,6 +3135,7 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch)
             "event_id": "evt-del-1",
             "original_summary": "测试取消日程",
             "original_time_text": "2026-12-04 10:00-10:30",
+            **({"meeting_guard": calendar_meeting_guard(source, old_delete_event)} if meeting else {}),
         })
         del_task = receive(runtime, InboundEvent("T", "I", "cal-del-1", "A", "priv-a", "private", "calendar_write"),
                            calendar_request=del_req, cipher=cal_cipher)
@@ -3128,17 +3147,22 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch)
                            calendar_pilot_actor="A", card_callback=card_settings)
         del_kwargs = sender.send_confirmation_card.call_args.kwargs
         assert del_kwargs["card_data"]["header"]["title"]["text"] == "请确认取消日程"
+        if meeting:
+            assert "取消通知" in str(del_kwargs["card_data"])
         del_op = UUID(del_kwargs["card_biz_id"])
         del_token = urlsplit(del_kwargs["callback_url"]).path.rsplit("/", 1)[-1]
 
         assert handle_card_click(runtime, binding, del_token, ParsedCardCallback("T", del_op, "A", "confirm"), card_cipher).status == "confirmed"
         del_mock = Mock(return_value=Mock(status_code=204))
-        get_404 = Mock(return_value=Mock(status_code=404))
+        reads = [Mock(status_code=404)]
+        if meeting:
+            reads.insert(0, Mock(status_code=200, json=lambda: old_delete_event))
+        get_404 = Mock(side_effect=reads)
         monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.delete", del_mock)
         monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write.requests.get", get_404)
         assert process_calendar_write(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A") == del_task
         del_mock.assert_called_once()
-        get_404.assert_called_once()
+        assert get_404.call_count == len(reads)
         assert conn.execute("SELECT status FROM write_operations WHERE operation_id=%s", (del_op,)).fetchone() == ("VERIFIED",)
         assert deliver_one(runtime, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
                            calendar_pilot_actor="A", card_callback=card_settings)
@@ -3156,6 +3180,7 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
     from eureka.identity.authorization import Principal, revoke
     from eureka.identity.vault import CredentialCipher
     from eureka.integrations.dingtalk.calendar import OwnCalendarSource
+    from eureka.integrations.dingtalk.calendar_write import calendar_meeting_guard
     from eureka.integrations.dingtalk.inbound import StreamBinding
     from eureka.tasks.batch_selection import (
         BatchOption, BatchSelectionSpec, ParsedFormCallback,
@@ -3196,6 +3221,15 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
 
     with psycopg.connect(database, user=role, autocommit=True) as runtime:
         # 1. Batch cancel: 3 candidates -> deliver form card -> reject wrong user/tenant -> select ["0","2"] -> execute ONLY 0 & 2 -> in-place card result
+        meeting_detail = {
+            "id": "evt-0", "summary": "评审会", "isAllDay": False,
+            "organizer": {"id": source.calendar_user_id, "self": True},
+            "start": {"dateTime": "2026-12-04T10:00:00+08:00", "timeZone": "Asia/Shanghai"},
+            "end": {"dateTime": "2026-12-04T11:00:00+08:00", "timeZone": "Asia/Shanghai"},
+            "attendees": [{"id": source.calendar_user_id, "self": True}, {"id": "union-guest", "self": False}],
+        }
+        guard = calendar_meeting_guard(source, meeting_detail)
+        assert guard is not None
         del_spec = BatchSelectionSpec(
             kind="calendar_delete",
             title="批量取消日程（共 3 项）",
@@ -3205,6 +3239,7 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
                 BatchOption("0", "10:00-11:00 评审会", serialize_calendar_request({
                     "action": "delete", "event_id": "evt-0",
                     "original_summary": "评审会", "original_time_text": "10:00-11:00",
+                    "meeting_guard": guard,
                 })),
                 BatchOption("1", "14:00-15:00 保留会", serialize_calendar_request({
                     "action": "delete", "event_id": "evt-1",
@@ -3246,8 +3281,13 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
             deleted_urls.append(url)
             return Mock(status_code=204)
 
+        def fake_get(url, **kwargs):
+            if url.endswith("/evt-0") and url not in deleted_urls:
+                return Mock(status_code=200, json=lambda: meeting_detail)
+            return Mock(status_code=404)
+
         monkeypatch.setattr("eureka.tasks.batch_selection.requests.delete", fake_delete)
-        monkeypatch.setattr("eureka.tasks.batch_selection.requests.get", Mock(return_value=Mock(status_code=404)))
+        monkeypatch.setattr("eureka.tasks.batch_selection.requests.get", fake_get)
         batch_task = process_calendar_batch(runtime, "T", "I", cal_cipher, lambda _p, _pl: source, pilot_actor="A")
         assert batch_task is not None
         assert len(deleted_urls) == 2

@@ -24,6 +24,7 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         raise PermissionError("calendar confirmation requires the original private task")
     body = _request_body(source, plan)
     ctx = preview_context if isinstance(preview_context, dict) else {}
+    meeting_guard = plan.arguments.get("meeting_guard")
 
     if plan.tool == DELETE_TOOL:
         title = ctx.get("original_summary") or "未命名日程"
@@ -35,6 +36,8 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
             details.append(f"原时间：{ctx['original_time_text']}")
         if ctx.get("original_location"):
             details.append(f"地点：{ctx['original_location']}")
+        if meeting_guard:
+            details.append(f"其他参会人：{meeting_guard['count']} 人")
         spec = ConfirmationCardSpec(
             task_command=COMMAND,
             tool=DELETE_TOOL,
@@ -42,13 +45,14 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
             title="请确认取消日程",
             subject=title,
             details=tuple(details),
-            notice="将从本人主日历取消该单人日程（无其他参与人）。请在 5 分钟内确认。",
+            notice=("将取消该会议，钉钉会向参会人发送取消通知。请在 5 分钟内确认。" if meeting_guard
+                    else "将从本人主日历取消该单人日程。请在 5 分钟内确认。"),
             confirm_command=CONFIRM_COMMAND,
         )
         store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)
         return
 
-    title = body["summary"]
+    title = plan.arguments["summary"]
     if any(not character.isprintable() for character in title):
         raise ValueError("calendar title must be one printable line")
     offer = offer_write(conn, lease, plan, credential_ref, cipher)
@@ -93,7 +97,11 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
             details.append(f"忙闲核验：{ctx['freebusy_note']}")
     if is_update:
         card_title = "请确认修改日程"
-        card_notice = "仅修改本人主日历上的该单人日程。请在 5 分钟内确认。"
+        if meeting_guard:
+            details.append(f"其他参会人：{meeting_guard['count']} 人")
+            card_notice = "会议将在原日程上改期，保留原参会人。请在 5 分钟内确认。"
+        else:
+            card_notice = "仅修改本人主日历上的该单人日程。请在 5 分钟内确认。"
     elif plan_attendees:
         card_title = "请确认创建会议日程"
         card_notice = "确认后将创建日程并向上述参会人发送钉钉会议邀请。请在 5 分钟内确认。"

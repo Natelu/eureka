@@ -1,5 +1,7 @@
 """Candidate write adapter for a single private calendar event (timed or all-day)."""
 from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.parse import quote
 
@@ -8,6 +10,7 @@ import requests
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import _event
 from eureka.integrations.dingtalk.reply import ORIGIN
+from eureka.tasks.calendar_request import MAX_EVENT_ATTENDEES, parse_meeting_guard
 from eureka.tasks.leases import _require_owner, finish_with_reply
 from eureka.tasks.write_operations import (
     WritePlan, WriteReadback, record_write_readback, record_write_receipt, reserve_write, write_receipt_for_readback,
@@ -108,19 +111,27 @@ def calendar_write_plan(source, *, summary, start, end, time_zone=None, is_all_d
 
 
 def calendar_update_plan(source, *, event_id, summary, start, end, time_zone=None, is_all_day=False,
-                         description=None, location=None, reminder_minutes=None, online_meeting=False):
+                         description=None, location=None, reminder_minutes=None, online_meeting=False,
+                         meeting_guard=None):
     _segment(event_id)
     args = _build_event_arguments(
         summary=summary, start=start, end=end, time_zone=time_zone, is_all_day=is_all_day,
         description=description, location=location,
         reminder_minutes=reminder_minutes, online_meeting=online_meeting,
     )
+    if meeting_guard is not None:
+        if is_all_day or args.keys() & {"description", "location", "reminder_minutes", "online_meeting"}:
+            raise ValueError("an existing meeting update may only change its timed window")
+        args["meeting_guard"] = parse_meeting_guard(meeting_guard)
     return WritePlan(UPDATE_TOOL, PROVIDER, _event_resource(source, event_id), {"event_id": event_id, **args})
 
 
-def calendar_delete_plan(source, *, event_id):
+def calendar_delete_plan(source, *, event_id, meeting_guard=None):
     _segment(event_id)
-    return WritePlan(DELETE_TOOL, PROVIDER, _event_resource(source, event_id), {"event_id": event_id})
+    args = {"event_id": event_id}
+    if meeting_guard is not None:
+        args["meeting_guard"] = parse_meeting_guard(meeting_guard)
+    return WritePlan(DELETE_TOOL, PROVIDER, _event_resource(source, event_id), args)
 
 
 def _build_event_arguments(*, summary, start, end, time_zone=None, is_all_day=False,
@@ -157,7 +168,7 @@ def _build_event_arguments(*, summary, start, end, time_zone=None, is_all_day=Fa
 def _request_body(source, plan):
     if plan.tool == DELETE_TOOL:
         event_id = plan.arguments.get("event_id")
-        if calendar_delete_plan(source, event_id=event_id) != plan:
+        if calendar_delete_plan(source, event_id=event_id, meeting_guard=plan.arguments.get("meeting_guard")) != plan:
             raise ValueError("expected the exact confirmed calendar delete plan")
         return {"id": event_id}
     if plan.tool not in (CREATE_TOOL, UPDATE_TOOL):
@@ -195,7 +206,7 @@ def _request_body(source, plan):
         if plan.tool == UPDATE_TOOL:
             canonical = calendar_update_plan(
                 source, event_id=args["event_id"], summary=args["summary"],
-                start=start, end=end, time_zone=args["time_zone"], **optional,
+                start=start, end=end, time_zone=args["time_zone"], meeting_guard=args.get("meeting_guard"), **optional,
             )
         else:
             canonical = calendar_write_plan(
@@ -211,6 +222,8 @@ def _request_body(source, plan):
         }
     if plan.tool == UPDATE_TOOL:
         body["id"] = args["event_id"]
+        if "meeting_guard" in args:
+            del body["summary"]
     if "description" in args:
         body["description"] = args["description"]
     if "location" in args:
@@ -229,12 +242,66 @@ def fetch_calendar_event_detail(source, event_id):
     if source.grant_is_current() is not True:
         return None
     path = _event_resource(source, event_id)
-    body = _provider_json(requests.get, source, path)
+    body = _provider_json(requests.get, source, path, params={"maxAttendees": MAX_EVENT_ATTENDEES})
     if not isinstance(body, dict) or body.get("id") != event_id:
         return None
     if source.grant_is_current() is not True:
         return None
     return body
+
+
+def _attendee_ids(source, detail):
+    rows = detail.get("attendees")
+    if not isinstance(rows, list) or len(rows) >= MAX_EVENT_ATTENDEES:
+        return None
+    identities = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        uid = row.get("id")
+        if uid == source.calendar_user_id or (row.get("self") is True and uid is None):
+            continue
+        if (row.get("self") is True or not isinstance(uid, str) or not 1 <= len(uid) <= 512
+                or uid in (".", "..") or not uid.isprintable() or any(ch.isspace() for ch in uid)):
+            return None
+        identities.add(uid)
+    return sorted(identities)
+
+
+def _is_organizer(source, detail):
+    organizer = detail.get("organizer")
+    return (isinstance(organizer, dict) and organizer.get("self") is True
+            and organizer.get("id", source.calendar_user_id) == source.calendar_user_id)
+
+
+def _fingerprint(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def calendar_meeting_guard(source, detail):
+    """Capture a confirmed organizer's nonrecurring meeting using only compact fingerprints."""
+    if (not _is_organizer(source, detail) or detail.get("recurrence") or detail.get("seriesMasterId")
+            or detail.get("status") == "cancelled"):
+        return None
+    ids = _attendee_ids(source, detail)
+    if not ids:
+        return None
+    try:
+        event = _event(detail)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return None
+    attendees = _fingerprint(ids)
+    snapshot = _fingerprint([event.ref, event.summary, event.start.isoformat(), event.end.isoformat(),
+                             detail.get("updateTime"), attendees])
+    return {"snapshot": snapshot, "attendees": attendees, "count": len(ids)}
+
+
+def meeting_mutation_is_current(source, plan):
+    guard = plan.arguments.get("meeting_guard")
+    if guard is None:
+        return True
+    detail = fetch_calendar_event_detail(source, plan.arguments["event_id"])
+    return detail is not None and calendar_meeting_guard(source, detail) == guard
 
 
 def _matches_task(conn, lease, source):
@@ -267,6 +334,8 @@ def submit_calendar_write(conn, lease, source, plan):
     with conn.transaction():
         if not _matches_task(conn, lease, source):
             return None
+    if not meeting_mutation_is_current(source, plan):
+        return None
     operation_id = reserve_write(conn, lease, plan)
     if operation_id is None:
         return None
@@ -320,7 +389,7 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
                 deleted = False
         if not deleted:
             return False
-        observed = calendar_delete_plan(source, event_id=receipt)
+        observed = calendar_delete_plan(source, event_id=receipt, meeting_guard=plan.arguments.get("meeting_guard"))
         with conn.transaction():
             if not _matches_task(conn, lease, source) or not record_write_readback(
                 conn, lease, plan, operation_id, WriteReadback(receipt, observed),
@@ -329,29 +398,46 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
             finish_with_reply(conn, lease, template="calendar_verified_v1")
             return True
 
-    expected_all_day = bool(plan.arguments.get("is_all_day", False))
     detail_path = plan.resource if plan.tool == UPDATE_TOOL else plan.resource + "/" + _segment(receipt)
-    body = _provider_json(requests.get, source, detail_path)
-    if not isinstance(body, dict) or body.get("id") != receipt or body.get("isAllDay") is not expected_all_day:
+    body = (fetch_calendar_event_detail(source, receipt) if "meeting_guard" in plan.arguments
+            else _provider_json(requests.get, source, detail_path))
+    observed = observed_calendar_plan(source, plan, receipt, body)
+    if observed is None:
         return False
+    with conn.transaction():
+        if not _matches_task(conn, lease, source) or not record_write_readback(
+            conn, lease, plan, operation_id, WriteReadback(receipt, observed),
+        ):
+            return False
+        finish_with_reply(conn, lease, template="calendar_verified_v1")
+        return True
+
+
+def observed_calendar_plan(source, plan, receipt, body):
+    """Normalize independently retrieved create/update state for single and batch verification."""
+    expected_all_day = bool(plan.arguments.get("is_all_day", False))
+    if not isinstance(body, dict) or body.get("id") != receipt or body.get("isAllDay") is not expected_all_day:
+        return None
     attendees = body.get("attendees")
     expected_attendees = plan.arguments.get("attendees")
+    meeting_guard = plan.arguments.get("meeting_guard")
     if (not isinstance(attendees, list) or any(not isinstance(a, dict) for a in attendees)
             or body.get("recurrence") or body.get("seriesMasterId")
             or body.get("status") == "cancelled"):
-        return False
-    if expected_attendees:
-        expected_ids = {a["union_id"] for a in expected_attendees}
-        actual_invited_ids = {
-            a.get("id")
-            for a in attendees
-            if a.get("self") is not True and a.get("id") != source.calendar_user_id
-        }
-        if not all(isinstance(uid, str) and uid for uid in actual_invited_ids) or actual_invited_ids != expected_ids:
-            return False
+        return None
+    if meeting_guard:
+        ids = _attendee_ids(source, body)
+        if (not _is_organizer(source, body) or ids is None or len(ids) != meeting_guard["count"]
+                or _fingerprint(ids) != meeting_guard["attendees"]):
+            return None
+    elif expected_attendees:
+        if _attendee_ids(source, body) != sorted(a["union_id"] for a in expected_attendees):
+            return None
     elif any(a.get("self") is not True for a in attendees):
-        return False
+        return None
     observed_optional = {}
+    if meeting_guard:
+        observed_optional["meeting_guard"] = meeting_guard
     if expected_attendees:
         observed_optional["attendees"] = expected_attendees
     if "description" in plan.arguments:
@@ -387,17 +473,11 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
         else:
             zone = body["start"]["timeZone"]
             if body["end"]["timeZone"] != zone:
-                return False
+                return None
             observed = builder(
                 source, **extra_id, summary=actual.summary, start=actual.start, end=actual.end,
                 time_zone=zone, **observed_optional,
             )
     except (ValueError, TypeError, KeyError, OverflowError, ZoneInfoNotFoundError):
-        return False
-    with conn.transaction():
-        if not _matches_task(conn, lease, source) or not record_write_readback(
-            conn, lease, plan, operation_id, WriteReadback(actual.ref, observed),
-        ):
-            return False
-        finish_with_reply(conn, lease, template="calendar_verified_v1")
-        return True
+        return None
+    return observed

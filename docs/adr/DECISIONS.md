@@ -176,4 +176,6 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-07 E-007/C06/V2-006 增加默认关闭的 DWS IM 群搜索试点。`search_groups` 采用已验证的 `groupType=INTERNAL` 与 E-004 个人委托，前置检查组织 CLI 准入和钉钉返回的员工身份，分页前后校验委托。群结果还须有与当前租户匹配的 `corpId`。Gateway 保留 `openConversationId` 作为内部候选标识，单聊只展示群名与人数。响应不完整时标记 `partial`。OpenAPI 候选仍待个人委托和成员可见性验证。V2-006 保持 Conditional，C06 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-007/c06-group-search.md)
 
+2026-12-08 E-011/C13 在现有单条确认和批量选择中接入组织者改期、取消非重复多人会议。以经过核验的本人主日历为范围，将会议原状态与参会人集合的摘要绑定至确认草稿。执行前核对快照，改期提交部分字段并按原参会人集合与新时间回查，取消以组织者身份调用并核对取消状态。确认卡标明参会人数，取消文案说明钉钉会通知参会人。真实写入和参会人客户端送达仍待获准测试，C13 保持 `UNVERIFIED`。[钉钉修改日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093542) · [钉钉删除日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093541)
+
 
