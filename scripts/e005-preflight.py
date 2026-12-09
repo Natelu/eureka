@@ -64,12 +64,40 @@ def readiness(conn, scope):
     }
 
 
+def accepted_read_cards(conn, scope):
+    """Count only complete results accepted by DingTalk, never just configured users."""
+    rows = conn.execute("""
+        SELECT e.actor_ref, t.accepted_read_card
+        FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+        WHERE (t.tenant_id,t.installation_id)=(%s,%s)
+          AND e.conversation_kind='private' AND e.command='model_query'
+          AND t.status='SUCCEEDED' AND t.accepted_read_card IS NOT NULL
+          AND e.received_at >= clock_timestamp() - interval '2 hours'
+    """, scope)
+    employees = {"calendar": set(), "todo": set()}
+    for actor, kind in rows:
+        employees[kind].add(actor)
+    return {
+        "calendar_card_employees": len(employees["calendar"]),
+        "todo_card_employees": len(employees["todo"]),
+        "both_card_employees": len(employees["calendar"] & employees["todo"]),
+    }
+
+
 def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--read-card-evidence", action="store_true",
+                        help="include accepted read-card counts for requests received in the last two hours")
+    args = parser.parse_args()
     try:
         scope = (os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"])
         with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as conn:
             conn.execute("SET TRANSACTION READ ONLY")
             result = readiness(conn, scope)
+            if args.read_card_evidence:
+                result["read_card_evidence_2h"] = accepted_read_cards(conn, scope)
     except (ImportError, KeyError, ValueError, psycopg.Error) as exc:
         print(json.dumps({"error_type": type(exc).__name__}))
         return 1

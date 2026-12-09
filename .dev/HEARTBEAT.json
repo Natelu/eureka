@@ -1,10 +1,10 @@
 {
-  "checked_at": "2026-12-09T16:26:26+08:00",
+  "checked_at": "2026-12-09T16:30:39+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "Todo readback verifies personal scope; E-005 live coordination pending",
-  "last_tests": "470 passed",
+  "tasks": "Local E-005 read-card evidence implemented",
+  "last_tests": "470 regression tests and one focused calendar-card test passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
-  "current_probe": "eureka-dev Kubernetes API request timed out",
+  "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."
 }

@@ -189,10 +189,12 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
     return True
 
 
-def _finish_task_without_outbox(conn, lease, *, status: str, command: str) -> None:
+def _finish_task_without_outbox(conn, lease, *, status: str, command: str, accepted_read_card: str | None = None) -> None:
     _require_owner(conn, lease)
-    conn.execute("UPDATE tasks SET status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
-                 (status, *lease.key))
+    conn.execute("""
+        UPDATE tasks SET status=%s, accepted_read_card=%s
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, (status, accepted_read_card, *lease.key))
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
     if command == "model_query":
         conn.execute("""
@@ -227,7 +229,10 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
-            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+            _finish_task_without_outbox(
+                conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command,
+                accepted_read_card="todo" if authorized and result.result.status in {"ok", "no_match"} else None,
+            )
         return True
 
     if isinstance(result, _ContactReadOutcome):
@@ -293,7 +298,10 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             if command == "model_query":
                 store_calendar_context(conn, lease, principal, calendar, credential_ref, cipher, date_range)
-            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+            _finish_task_without_outbox(
+                conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command,
+                accepted_read_card="calendar" if authorized and calendar.status in {"ok", "no_match"} else None,
+            )
         return True
 
     if isinstance(result, ReadResult):
