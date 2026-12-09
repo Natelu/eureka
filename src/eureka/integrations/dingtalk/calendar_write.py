@@ -433,7 +433,8 @@ def observed_calendar_plan(source, plan, receipt, body):
     elif expected_attendees:
         if _attendee_ids(source, body) != sorted(a["union_id"] for a in expected_attendees):
             return None
-    elif any(a.get("self") is not True for a in attendees):
+    elif any(a.get("self") is not True or a.get("id") not in (None, source.calendar_user_id)
+             for a in attendees):
         return None
     observed_optional = {}
     if meeting_guard:
@@ -454,7 +455,8 @@ def observed_calendar_plan(source, plan, receipt, body):
                 if not isinstance(item, dict) or item.get("method") != "dingtalk":
                     continue
                 raw_min = item.get("minutes")
-                if raw_min == expected_minutes or (isinstance(raw_min, str) and raw_min == str(expected_minutes)):
+                if ((type(raw_min) is int and raw_min == expected_minutes)
+                        or (isinstance(raw_min, str) and raw_min == str(expected_minutes))):
                     matched = expected_minutes
                     break
         observed_optional["reminder_minutes"] = matched

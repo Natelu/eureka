@@ -299,3 +299,25 @@ def test_planner_meeting_invite_schema_gating(monkeypatch):
         if t["function"]["name"] == CALENDAR_PROPOSE_FUNCTION
     )
     assert "attendee_names" not in solo_schema["properties"]
+
+
+def test_calendar_readback_rejects_boolean_reminder_minutes():
+    from eureka.integrations.dingtalk.calendar_write import observed_calendar_plan
+
+    principal = Principal("tenant", "installation", "employee")
+    source = OwnCalendarSource(principal, "employee-union", "main", "fixture", lambda: True)
+    start = datetime(2026, 12, 9, 6, tzinfo=timezone.utc)
+    plan = calendar_write_plan(
+        source, summary="测试日程", start=start, end=start.replace(hour=7),
+        time_zone="Asia/Shanghai", reminder_minutes=1,
+    )
+    body = {
+        "id": "event", "summary": "测试日程", "isAllDay": False, "attendees": [],
+        "start": {"dateTime": "2026-12-09T14:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "end": {"dateTime": "2026-12-09T15:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "reminders": [{"method": "dingtalk", "minutes": True}],
+    }
+    observed = observed_calendar_plan(source, plan, "event", body)
+    assert observed is None or observed.arguments != plan.arguments
+    body["reminders"][0]["minutes"] = 1
+    assert observed_calendar_plan(source, plan, "event", body) == plan

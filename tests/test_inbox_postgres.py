@@ -1811,7 +1811,10 @@ def test_calendar_write_uses_confirmed_resource_and_separate_readback(conn, monk
         return
 
     details = kwargs["json"] | {"id": "fixture-event", "attendees": []}
-    for changes in ({"summary": "changed"}, {"attendees": [{"self": False}]}, {"id": "other"}):
+    for changes in (
+        {"summary": "changed"}, {"attendees": [{"self": False}]},
+        {"attendees": [{"self": True, "id": "other-user"}]}, {"id": "other"},
+    ):
         get.return_value = Mock(status_code=200, json=lambda: details | changes)
         assert not verify_calendar_write(conn, lease, source, plan, offer.operation_id)
     assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFYING",)
