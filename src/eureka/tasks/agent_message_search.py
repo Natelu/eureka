@@ -83,7 +83,17 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
         conn, lease, principal, cipher, credential_ref, 2,
         lambda: search(keyword, *first.date_range, expected_group_ref=first.group_ref),
     )
-    if reference is not None and second.status in {"no_match", "unavailable"}:
-        # Keep the first search evidence and mark the coverage as incomplete.
-        return replace(first, status="partial")
-    return second
+    if reference is None:
+        return second
+    if second.status in {"no_match", "unavailable"}:
+        return replace(first, status="partial", followup_keyword=keyword)
+    if second.status not in {"ok", "partial"}:
+        return second
+    if second.group_ref != first.group_ref or second.date_range != first.date_range:
+        return MessageSearchOutcome("unavailable")
+    # A message found by both queries is a single piece of evidence.
+    hits = {(hit.open_conversation_id, hit.open_message_id): hit for hit in (*first.hits, *second.hits)}
+    return replace(
+        first, status=second.status, followup_keyword=keyword,
+        hits=tuple(sorted(hits.values(), key=lambda hit: hit.occurred_at, reverse=True)),
+    )

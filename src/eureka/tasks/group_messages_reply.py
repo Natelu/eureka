@@ -126,7 +126,10 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
     shown = outcome.hits[:MAX_DISPLAYED_HITS]
     total = len(outcome.hits)
     count_hint = f"命中 {total} 条" if outcome.status == "ok" else f"已命中 {total} 条（部分结果）"
-    lines = [f"在 {label} 的{filter_desc}中搜索「{keyword}」（北京时间，{count_hint}）："]
+    terms = f"「{keyword}」"
+    if outcome.followup_keyword:
+        terms += f"，并按引用「{outcome.followup_keyword}」续查"
+    lines = [f"在 {label} 的{filter_desc}中搜索{terms}（北京时间，{count_hint}）："]
     for hit in shown:
         local = hit.occurred_at.astimezone(SHANGHAI)
         ts = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
@@ -137,7 +140,7 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
         lines.append(f"• {ts} {source_prefix}{hit.sender}：{hit.snippet}")
 
     if outcome.status == "partial":
-        lines.append("当前仅显示部分搜索结果（超出单次分页上限），可缩小时间范围或指定群名以更精准定位。")
+        lines.append("当前搜索结果不完整，可缩小时间范围或指定群名以更精准定位。")
     elif total > MAX_DISPLAYED_HITS:
         lines.append(f"仅展示最新的 {MAX_DISPLAYED_HITS} 条命中消息，可补充更具体的关键词或日期缩小范围。")
     return "\n".join(lines)

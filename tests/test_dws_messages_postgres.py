@@ -618,6 +618,9 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch):
                 if case in {"D01", "D02", "D06"}:
                     correct = all(text in result for text in ("批准测试方案", "异议：保留验证环节", "测试员工"))
                     assert correct == (case == "D01" or mode != "single")
+                    if case == "D02" and mode != "single":
+                        assert "待确认讨论编号 DEC-4821" in result
+                        assert "按引用「DEC-4821」续查" in result
                 elif case == "D03":
                     correct = "找到多个" in result
                     assert not tool_calls and correct

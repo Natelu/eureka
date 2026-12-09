@@ -59,6 +59,7 @@ class MessageSearchOutcome:
     hits: tuple[MessageSearchHit, ...] = field(default=(), repr=False)
     date_range: tuple[date, date] | None = None
     group_ref: str | None = field(default=None, repr=False)
+    followup_keyword: str = field(default="", repr=False)
 
 
 def read_group_messages(
