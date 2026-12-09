@@ -32,6 +32,9 @@ def test_stream_quote_rejects_nested_and_keeps_scope():
     ("找一下我今天的日程", "private"),
     ("找本群今天「张三的工资」", "private"),
     ("帮我把会议推迟一小时", "private"),
+    ("明天给群里所有人拉个会，下午3点，交流会", "group_attendees"),
+    ("邀请这个群的全体成员参加会议", "group_attendees"),
+    ("明天下午3点约李明开会", "private"),
     ("总结其他群今天的讨论", "private"),
 ])
 def test_group_scope_routes(question, action):

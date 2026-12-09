@@ -7,7 +7,7 @@ from uuid import UUID
 from eureka.agent.group_summary import MAX_EVIDENCE, evidence_time
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
-from eureka.tasks.group_intent import SENSITIVE, SHANGHAI, GroupRequest
+from eureka.tasks.group_intent import SENSITIVE, SHANGHAI, GroupRequest, group_attendees_prompt
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tools.gateway_group_interaction import read_group_interaction
@@ -82,6 +82,8 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
         message, credential = GROUP_NOTICE, None
     elif request.action == "resume_unavailable":
         message, credential = CONTINUE_UNAVAILABLE, None
+    elif request.action == "group_attendees":
+        message, credential = (group_attendees_prompt(request.question) if private else None), None
     elif request.action == "private" or (not private and request.group not in public_groups):
         message, credential = None, None
     else:

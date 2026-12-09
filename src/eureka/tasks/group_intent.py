@@ -20,6 +20,8 @@ SENSITIVE = re.compile(
     r"(?<!\d)\d{17}[\dXx](?!\d)|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})", re.I,
 )
 QUOTE = re.compile(r"(?:帮我)?总结(?:一下)?(?:我?引用的)?(?:这条(?:消息|讨论)?|这段(?:话|讨论)?|引用(?:的)?消息)?")
+WHOLE_GROUP = re.compile(r"(?:群里|群内|群中的|这个群|当前群|本群)(?:的)?(?:所有人|所有(?:群)?成员|全体(?:群)?成员|每个人|大家)|全群(?:成员|的人)?")
+MEETING = re.compile(r"会议|开会|拉(?:个|一个)会|约(?:个|一个)会|(?:创建|安排|新建|发起)日程|参会")
 
 
 @dataclass(frozen=True)
@@ -61,7 +63,18 @@ def parse_group_request(command, data, group, *, now=None):
     search = SEARCH.fullmatch(command)
     if search is not None and search[2].strip().isprintable():
         return _timed_request("search", group, search[1], search[2].strip(), now)
+    if WHOLE_GROUP.search(command) and MEETING.search(command):
+        return GroupRequest("group_attendees", group, question=command)
     return GroupRequest("private", group, question=command)
+
+
+def group_attendees_prompt(question):
+    example = WHOLE_GROUP.sub("【请填写参会人姓名】", question, count=1)
+    return (
+        "目前需要明确参会人姓名，才能为这场会议生成确认卡。\n\n"
+        "请把下方占位文字换成要邀请的同事姓名，再发给我。多人用顿号分隔。\n"
+        f"{example}"
+    )
 
 
 def _timed_request(action, group, window, question, now):

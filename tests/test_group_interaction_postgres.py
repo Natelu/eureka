@@ -94,6 +94,30 @@ def test_group_handoff_is_private_atomic_and_bound(conn, monkeypatch):
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (1,)
 
 
+def test_group_meeting_card_asks_for_named_attendees_without_dispatching_write(conn, monkeypatch):
+    reader = Mock(side_effect=AssertionError("group attendees must be clarified before accessing data"))
+    monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
+    question = "明天给群里所有人拉个会，下午3点，交流会"
+    task = _send(conn, "group-meeting", question)
+    assert _process(conn, public_groups={GROUP}) == task
+    sender = Mock()
+    sender.send_confirmation_card.return_value = ("ACCEPTED", "card-receipt")
+    assert deliver_one(conn, "T", "I", sender, group_cipher=CIPHER,
+                       card_callback=SimpleNamespace(callback_url="https://test.invalid/card"))
+    token = sender.send_confirmation_card.call_args.kwargs["callback_url"].rsplit("/", 1)[-1]
+    _send(conn, "dm-start", "/help", private=True)
+    assert accept_group_card(conn, BINDING, task, "A", token, CIPHER) == "queued"
+    private_task = _process(conn, public_groups={GROUP})
+    response = take_group_delivery(conn, "T", "I", private_task, "private", "A",
+                                   "group_interaction_v1", CIPHER, None, {GROUP})
+    assert "明确参会人姓名" in response[0]
+    assert "明天给【请填写参会人姓名】拉个会，下午3点，交流会" in response[0]
+    assert take_group_delivery(conn, "T", "I", private_task, "group", GROUP,
+                               "group_interaction_v1", CIPHER, None, {GROUP}) is None
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
 def test_group_card_keeps_first_contact_fallback_and_does_not_double_queue(conn):
     task = _send(conn, "group-card", "查我的待办")
     _process(conn)
