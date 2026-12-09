@@ -3,6 +3,7 @@ from datetime import datetime, time
 import json
 from zoneinfo import ZoneInfo
 
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_freebusy import (
@@ -148,7 +149,7 @@ def build_confirmed_meeting_request(
 
 def resolve_meeting_proposal(
     conn, oauth, lease, base_request_json: str, attendee_names: tuple[str, ...],
-    *, pilot_actor: str, dws_mcp, form_card_enabled: bool = False,
+    *, pilot_actor, dws_mcp, form_card_enabled: bool = False,
 ) -> tuple[str, object]:
     """Resolve meeting attendee names via C05, returning ('proposal'|'batch'|'notice', payload).
 
@@ -159,7 +160,7 @@ def resolve_meeting_proposal(
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
-    if (oauth is None or dws_mcp is None or not pilot_actor or principal.actor != pilot_actor
+    if (oauth is None or dws_mcp is None or not pilot_actor or not actor_admitted(principal.actor, pilot_actor)
             or not dws_mcp.allows(principal)):
         return "error", "创建带参会人的会议日程缺少所需权限，请检查个人授权后重试。"
 

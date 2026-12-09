@@ -8,6 +8,7 @@ import psycopg
 from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
 from dingtalk_stream.handlers import CallbackHandler
 
+from eureka.identity.admission import actor_admitted
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.identity.installations import is_active_installation
@@ -76,7 +77,7 @@ class FormCardCallbackHandler(CallbackHandler):
             return "ignored", "SKIPPED"
         if self.private_members is not None and parsed.user_id not in self.private_members:
             raise PermissionError("actor not in private members allowlist")
-        if self.calendar_pilot.actor is not None and parsed.user_id != self.calendar_pilot.actor:
+        if self.calendar_pilot.actor is not None and not actor_admitted(parsed.user_id, self.calendar_pilot.actor):
             raise PermissionError("actor does not match calendar pilot")
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
             outcome = handle_batch_form_callback(

@@ -145,7 +145,7 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
     actor, conversation, kind, command = _require_owner(conn, lease)
     if (kind != "private" or command != "model_query"
-            or actor != principal.actor or actor != handoff.pilot.actor):
+            or actor != principal.actor or not actor_admitted(actor, handoff.pilot.actor)):
         raise PermissionError("write proposal handoff requires the admitted private requester")
     if not cipher.credential_is_current(conn, principal, handoff.credential_ref):
         return False
@@ -478,8 +478,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
         try:
             calendar_enabled = oauth is not None and actor_admitted(actor, calendar_actor)
             calendar_write_enabled = (oauth is not None and calendar_pilot is not None
-                                      and actor == calendar_pilot.actor)
-            todo_write_enabled = oauth is not None and todo_pilot is not None and actor == todo_pilot.actor
+                                      and actor_admitted(actor, calendar_pilot.actor))
+            todo_write_enabled = oauth is not None and todo_pilot is not None and actor_admitted(actor, todo_pilot.actor)
             todo_mcp_enabled = oauth is not None and todo_mcp is not None and actor == todo_mcp.actor
             dws_mcp_enabled = oauth is not None and dws_mcp is not None and dws_mcp.allows(principal)
             todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled

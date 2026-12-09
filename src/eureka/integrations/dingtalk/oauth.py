@@ -22,11 +22,11 @@ def send_invitation(conn, principal, task_id, *, settings, sender, profile_enabl
     if profile_enabled:
         scopes.append(SELF_PROFILE_SCOPE)
     if (actor_admitted(principal.actor, calendar_read_actor)
-            or (calendar_write_actor is not None and principal.actor == calendar_write_actor)):
+            or actor_admitted(principal.actor, calendar_write_actor)):
         scopes.extend(("Calendar.Calendar.Read", "Calendar.Event.Read"))
-    if calendar_write_actor is not None and principal.actor == calendar_write_actor:
+    if actor_admitted(principal.actor, calendar_write_actor):
         scopes.append("Calendar.Event.Write")
-    if todo_write_actor is not None and principal.actor == todo_write_actor:
+    if actor_admitted(principal.actor, todo_write_actor):
         scopes.append("Todo.PersonalTodo.Write")
     query = urlencode({
         "client_id": settings.client_id,

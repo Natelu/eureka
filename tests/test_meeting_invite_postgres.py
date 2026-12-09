@@ -123,7 +123,7 @@ def _confirm_card_via_callback(database, binding, card_cb, sent_cards):
         f"/callbacks/dingtalk/card/{token}",
         json={
             "corpId": binding.tenant_id,
-            "userId": "A",
+            "userId": card["emp"],
             "outTrackId": card["card_biz_id"],
             "content": json.dumps({"cardPrivateData": {"actionIds": ["eureka_confirm"]}}),
         },
@@ -132,7 +132,8 @@ def _confirm_card_via_callback(database, binding, card_cb, sent_cards):
     assert updated_cards
 
 
-def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback(conn, database, monkeypatch):
+@pytest.mark.parametrize("employee", ["A", "B"])
+def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback(conn, database, monkeypatch, employee):
     import requests
 
     binding = StreamBinding("T", "I", "bot")
@@ -140,13 +141,13 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     q_cipher = _cipher(b"2")
     cal_cipher = _cipher(b"3")
     oauth = OAuthSettings(binding, REDIRECT, "app-id", "app-sec", database, oauth_cipher)
-    pilot = WritePilot("A", cal_cipher)
-    dws = DwsMcpSettings(binding, frozenset({"A"}))
+    pilot = WritePilot(frozenset({"B", "A"}), cal_cipher)
+    dws = DwsMcpSettings(binding, pilot.actor)
     card_cb = CardCallbackSettings(
         binding, "https://test.invalid/callbacks/dingtalk/card", "/callbacks/dingtalk/card",
         "app-id", "app-sec", database, cal_cipher,
     )
-    ref = _grant_actor(conn, ACTOR_A, oauth_cipher)
+    ref = _grant_actor(conn, Principal("T", "I", employee), oauth_cipher)
 
     # Mock calendar binding resolver so tests stay self-contained
     def fake_resolve_own_cal(db_conn, principal, cipher, cid, csec, *, admitted):
@@ -197,7 +198,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
             tool = json["params"]["name"]
             args = json["params"]["arguments"]
             if tool == "get_current_user_profile":
-                return _mcp_resp(req_id, {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+                return _mcp_resp(req_id, {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": employee}}]})
             if tool == "search_user_by_key_word":
                 kw = args["keyWord"]
                 return _mcp_resp(req_id, {"userId": ["s-liming"] if kw == "李明" else ["s-wangfang"]})
@@ -217,11 +218,11 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
             return _json_resp({"errcode": 0, "result": {"unionid": "u-liming" if sid == "s-liming" else "u-wangfang"}})
         if url == DEFAULT_CALENDAR_MCP_URL:
             assert json["params"]["name"] == "query_busy_status"
-            assert json["params"]["arguments"]["userIds"] == ["A", "s-liming", "s-wangfang"]
+            assert json["params"]["arguments"]["userIds"] == [employee, "s-liming", "s-wangfang"]
             return _mcp_resp(json["id"], {
                 "success": True,
                 "result": [
-                    {"userId": "A", "roomId": None, "error": None, "scheduleItems": []},
+                    {"userId": employee, "roomId": None, "error": None, "scheduleItems": []},
                     {"userId": "s-liming", "roomId": None, "error": None, "scheduleItems": []},
                     {"userId": "s-wangfang", "roomId": None, "error": None, "scheduleItems": []},
                 ],
@@ -263,7 +264,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     )
 
     # 1. Receive natural language meeting request -> NO extra top AI card above confirmation card!
-    task_id = receive(conn, InboundEvent("T", "I", "m-1", "A", "dm-A", "private", "model_query"),
+    task_id = receive(conn, InboundEvent("T", "I", "m-1", employee, f"dm-{employee}", "private", "model_query"),
                       question="明天下午3点约李明和王芳开项目评审会", cipher=q_cipher)
     assert process_model_query(
         conn, "T", "I", oauth_cipher, planner, q_cipher,
@@ -276,10 +277,10 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     assert run_calendar_pilot(conn, oauth, pilot) is not None
     assert deliver_one(
         conn, "T", "I", sender,
-        calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+        calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor=pilot.actor,
         oauth=oauth, card_callback=card_cb,
     ) is True
-    assert len(sent_cards) == 1
+    assert [card["emp"] for card in sent_cards] == [employee]
     card_md = json.dumps(sent_cards[0]["card_data"], ensure_ascii=False)
     assert "请确认创建会议日程" in card_md
     assert "李明（研发一部）" in card_md
@@ -306,7 +307,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     # Terminal delivery refreshes confirmation card in place with attendee-verified label
     assert deliver_one(
         conn, "T", "I", sender,
-        calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+        calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor=pilot.actor,
         oauth=oauth, card_callback=card_cb,
     ) is True
     assert len(updated_cards) == 1
@@ -321,7 +322,7 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     q_cipher = _cipher(b"5")
     cal_cipher = _cipher(b"6")
     oauth = OAuthSettings(binding, REDIRECT, "app-id", "app-sec", database, oauth_cipher)
-    pilot = WritePilot("A", cal_cipher)
+    pilot = WritePilot(frozenset({"B", "A"}), cal_cipher)
     dws = DwsMcpSettings(binding, frozenset({"A"}))
     card_cb = CardCallbackSettings(
         binding, "https://test.invalid/callbacks/dingtalk/card", "/callbacks/dingtalk/card",

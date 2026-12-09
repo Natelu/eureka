@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from psycopg.pq import TransactionStatus
 
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import (
     PROVIDER_TODO_MCP, mcp_grant_is_current, read_active_mcp_grant, update_refreshed_mcp_grant,
@@ -109,8 +110,8 @@ def read_todo_mcp_pilot(conn, todo_mcp, principal, *, is_done=False):
 
 def read_todo_pilot(conn, oauth, principal, *, is_done=False, pilot_actor):
     """Read the admitted employee's org todo list using their active delegated credential."""
-    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
-    if not pilot_actor or principal != expected:
+    if (principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
         return TodoListResult("denied")
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("todo read pilot requires its own transactions")
@@ -136,7 +137,8 @@ def run_todo_pilot(conn, oauth, pilot):
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
 
     def resolve(principal):
-        if principal != Principal(tenant, installation, pilot.actor):
+        if (principal.scope[:2] != (tenant, installation)
+                or not actor_admitted(principal.actor, pilot.actor)):
             return None
         resolve_union = gateway_dep("resolve_employee_union_id", resolve_employee_union_id)
         try:

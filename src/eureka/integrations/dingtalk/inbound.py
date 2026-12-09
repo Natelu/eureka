@@ -4,6 +4,7 @@ from uuid import UUID
 
 from psycopg import Connection
 
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_confirmation
@@ -75,7 +76,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         ), document_query=command.removeprefix(FIND_DOCUMENT + " "), cipher=document_pilot.cipher)
     if todo_confirmation_cipher is not None and command.startswith((PROPOSE_TODO + " ", CONFIRM_TODO + " ")):
         actor, conversation = data.get("senderStaffId"), data.get("conversationId")
-        if kind != "private" or not todo_pilot_actor or actor != todo_pilot_actor:
+        if kind != "private" or not todo_pilot_actor or not actor_admitted(actor, todo_pilot_actor):
             return None
         if not isinstance(conversation, str) or not conversation.strip():
             raise ValueError("missing todo conversation")
@@ -89,7 +90,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         ), todo_request=command.removeprefix(PROPOSE_TODO + " "), cipher=todo_confirmation_cipher)
     question = None
     if calendar_confirmation_cipher is not None and command.startswith(PROPOSE_COMMAND + " "):
-        if kind != "private" or not calendar_pilot_actor or data.get("senderStaffId") != calendar_pilot_actor:
+        if kind != "private" or not calendar_pilot_actor or not actor_admitted(data.get("senderStaffId"), calendar_pilot_actor):
             return None
         return receive(connection, InboundEvent(
             binding.tenant_id, binding.installation_id, data.get("msgId"),
@@ -99,7 +100,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         if kind != "private":
             return None
         actor, conversation = data.get("senderStaffId"), data.get("conversationId")
-        if calendar_pilot_actor and actor != calendar_pilot_actor:
+        if calendar_pilot_actor and not actor_admitted(actor, calendar_pilot_actor):
             return None
         if not all(isinstance(value, str) and value.strip() for value in (actor, conversation)):
             raise ValueError("missing calendar confirmation identity")

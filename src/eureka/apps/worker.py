@@ -6,6 +6,7 @@ from functools import partial
 
 import psycopg
 
+from eureka.identity.admission import actor_list
 from eureka.agent.planner import ChatPlanner
 from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
@@ -65,7 +66,7 @@ def main():
     if todo_mcp is not None:
         todo_read_actors.add(todo_mcp.actor)
     if todo_pilot is not None:
-        todo_read_actors.add(todo_pilot.actor)
+        todo_read_actors.update(actor_list(todo_pilot.actor))
     sender = RobotReplies(
         os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
         os.environ["DINGTALK_ROBOT_CODE"], authorization_enabled=oauth is not None,

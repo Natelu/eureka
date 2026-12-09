@@ -76,7 +76,7 @@ class RobotReplies:
         if nl_ready:
             if actor_admitted(destination, self.calendar_read_actor):
                 capabilities.append("• 查日程：如「我今天有什么日程」「下周安排」")
-            if destination == self.calendar_write_actor:
+            if actor_admitted(destination, self.calendar_write_actor):
                 has_write = True
                 can_invite = destination in self.contact_search_actors
                 if self.form_card_enabled and can_invite:
@@ -91,9 +91,9 @@ class RobotReplies:
                     capabilities.append("• 管日程与约会：创建/修改/取消日程或约同事开会（如「明天下午3点约李明开评审会」）")
                 else:
                     capabilities.append("• 管日程：创建、修改或取消本人日程（如「明天下午3点建周会」）")
-            if destination in self.todo_read_actors or destination == self.todo_write_actor:
+            if destination in self.todo_read_actors or actor_admitted(destination, self.todo_write_actor):
                 capabilities.append("• 查待办：如「我有什么未完成待办」「查看已完成待办」")
-            if destination == self.todo_write_actor:
+            if actor_admitted(destination, self.todo_write_actor):
                 has_write = True
                 capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
             if destination in self.contact_search_actors:

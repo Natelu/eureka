@@ -5,6 +5,8 @@ from uuid import UUID, uuid4
 
 from psycopg.pq import TransactionStatus
 
+from eureka.identity.admission import actor_list
+
 
 @dataclass(frozen=True)
 class LeasedJob:
@@ -57,13 +59,13 @@ def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
         JOIN tasks t USING (tenant_id, installation_id, task_id)
         JOIN event_inbox e USING (tenant_id, installation_id, event_key)
         WHERE j.tenant_id=%s AND j.installation_id=%s AND e.command=%s
-          AND (%s::text IS NULL OR e.actor_ref=%s)
+          AND (%s::text[] IS NULL OR e.actor_ref=ANY(%s::text[]))
           AND e.conversation_kind IN ('private', 'group') AND j.available_at<=clock_timestamp()
           AND (t.status='QUEUED' AND j.lease_token IS NULL
                OR t.status='RUNNING' AND j.lease_until<=clock_timestamp())
           AND (NOT %s OR NOT EXISTS ({busy}))
         ORDER BY j.available_at, j.task_id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
-    """, (tenant, installation, command, actor, actor, quota)).fetchone()
+    """, (tenant, installation, command, actor_list(actor), actor_list(actor), quota)).fetchone()
     if row is None:
         return None
     task_id, actor, conversation, kind = row

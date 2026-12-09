@@ -89,7 +89,7 @@ stringData:
 #   namespace: eureka-dev
 # type: Opaque
 # stringData:
-#   EUREKA_CALENDAR_PILOT_ACTOR: "<pilot-staff-id>"
+#   EUREKA_CALENDAR_PILOT_ACTORS: '["<approved-staff-1>","<approved-staff-2>"]'
 #   EUREKA_CALENDAR_PILOT_KEY: "<existing-base64-key>"
 #
 # ---
@@ -100,7 +100,7 @@ stringData:
 #   namespace: eureka-dev
 # type: Opaque
 # stringData:
-#   EUREKA_TODO_PILOT_ACTOR: "<pilot-staff-id>"
+#   EUREKA_TODO_PILOT_ACTORS: '["<approved-staff-1>","<approved-staff-2>"]'
 #   EUREKA_TODO_PILOT_KEY: "<existing-base64-key>"
 #
 # ---

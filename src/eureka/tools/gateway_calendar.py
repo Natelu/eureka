@@ -70,7 +70,8 @@ def run_calendar_pilot(conn, oauth, pilot):
     def resolve(principal, _plan):
         resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
         return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
-                          admitted=principal == Principal(tenant, installation, pilot.actor))
+                          admitted=(principal.scope[:2] == (tenant, installation)
+                                    and actor_admitted(principal.actor, pilot.actor)))
 
     return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
 
@@ -84,10 +85,12 @@ def run_calendar_batch_pilot(conn, oauth, pilot, *, dws_mcp=None, sender=None):
     def resolve(principal, _plan):
         resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
         return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
-                          admitted=principal == Principal(tenant, installation, pilot.actor))
+                          admitted=(principal.scope[:2] == (tenant, installation)
+                                    and actor_admitted(principal.actor, pilot.actor)))
 
     def handoff_meeting(db_conn, principal, base_request_json, combined_staff, *, on_step=None):
-        if principal != Principal(tenant, installation, pilot.actor):
+        if (principal.scope[:2] != (tenant, installation)
+                or not actor_admitted(principal.actor, pilot.actor)):
             return "notice", "当前员工未获得会议邀请试点授权。"
         return build_confirmed_meeting_request(
             db_conn, oauth, principal, base_request_json, combined_staff,
@@ -363,8 +366,8 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
-    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
-    if not pilot_actor or principal != expected:
+    if (principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
         return "denied", "当前未启用日程修改/取消试点，或缺少有效个人授权。"
     resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
     source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret, admitted=True)

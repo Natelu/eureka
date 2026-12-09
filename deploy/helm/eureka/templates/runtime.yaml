@@ -165,6 +165,8 @@ spec:
             {{- $suffixes := list "ACTOR" "KEY" }}
             {{- if eq $kind "document" }}
             {{- $suffixes = append $suffixes "WORKSPACE" }}
+            {{- else }}
+            {{- $suffixes = append $suffixes "ACTORS" }}
             {{- end }}
             {{- range $suffix := $suffixes }}
             {{- $key := printf "%s_%s" $prefix $suffix }}
@@ -173,6 +175,9 @@ spec:
                 secretKeyRef:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
+                  {{- if and (ne $kind "document") (ne $suffix "KEY") }}
+                  optional: true
+                  {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}

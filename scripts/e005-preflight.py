@@ -10,24 +10,19 @@ def enabled(name):
     return os.getenv(name) == "1"
 
 
-def calendar_roster():
-    legacy = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
-    raw = os.getenv("EUREKA_CALENDAR_READ_ACTORS")
-    if raw is None:
-        return {legacy} if legacy else set()
-    values = json.loads(raw)
-    if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
-        raise ValueError("invalid calendar roster")
-    return set(values)
+def roster(prefix):
+    from eureka.identity.admission import employee_roster
+
+    return employee_roster(os.getenv(prefix + "_ACTOR"), os.getenv(prefix + "_ACTORS"), prefix + "_ACTORS")
 
 
 def readiness(conn, scope):
     from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 
     dws = DwsMcpSettings.from_env()
-    calendar = calendar_roster()
-    writer = os.getenv("EUREKA_CALENDAR_PILOT_ACTOR") if enabled("EUREKA_CALENDAR_PILOT_ENABLED") else None
-    direct_todo = os.getenv("EUREKA_TODO_PILOT_ACTOR") if enabled("EUREKA_TODO_PILOT_ENABLED") else None
+    calendar = roster("EUREKA_CALENDAR_READ")
+    writer = roster("EUREKA_CALENDAR_PILOT") if enabled("EUREKA_CALENDAR_PILOT_ENABLED") else set()
+    direct_todo = roster("EUREKA_TODO_PILOT") if enabled("EUREKA_TODO_PILOT_ENABLED") else set()
     mcp_todo = os.getenv("EUREKA_TODO_MCP_ACTOR") if enabled("EUREKA_TODO_MCP_ENABLED") else None
     schema_ready, = conn.execute("""
         SELECT to_regclass('eureka_secrets.agent_model_steps') IS NOT NULL
@@ -45,7 +40,7 @@ def readiness(conn, scope):
     """, scope)}
     todo = set(dws.actors) if dws else set()
     if direct_todo:
-        todo.add(direct_todo)
+        todo.update(direct_todo)
     if mcp_todo and conn.execute("""
         SELECT 1 FROM mcp_grants g JOIN eureka_secrets.mcp_tokens s USING (credential_ref)
         WHERE (g.tenant_id,g.installation_id)=(%s,%s) AND g.actor_ref=%s
@@ -61,7 +56,9 @@ def readiness(conn, scope):
         "calendar_with_active_delegation": len(valid & calendar),
         "todo_with_active_delegation_and_channel": len(valid & todo),
         "calendar_and_todo_with_active_delegation": len(valid & calendar & todo),
-        "calendar_write_actor_has_active_delegation": writer in valid,
+        "calendar_write_actor_has_active_delegation": bool(writer & valid),
+        "calendar_write_with_active_delegation": len(writer & valid),
+        "todo_write_with_active_delegation": len(direct_todo & valid),
         "form_card_enabled": enabled("EUREKA_FORM_CARD_ENABLED"),
         "confirmation_card_enabled": enabled("EUREKA_CARD_CALLBACK_ENABLED"),
     }

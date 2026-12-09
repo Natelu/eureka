@@ -1,7 +1,7 @@
 """Persist the send intent before attempting a non-idempotent robot reply."""
 from psycopg.pq import TransactionStatus
 
-from eureka.identity.admission import actor_admitted
+from eureka.identity.admission import actor_admitted, actor_list
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
 from eureka.integrations.dingtalk.reply import (
@@ -72,13 +72,13 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             SELECT o.task_id, o.template FROM reply_outbox o
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
-              AND (o.template NOT IN (%s, %s, %s) OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
-              AND (o.template<>%s OR (%s AND o.destination_ref=%s))
+              AND (o.template NOT IN (%s, %s, %s) OR (%s AND (%s::text[] IS NULL OR o.destination_ref=ANY(%s::text[]))))
+              AND (o.template<>%s OR (%s AND o.destination_ref=ANY(%s::text[])))
               AND (o.template<>%s OR o.destination_ref=%s)
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
         """, (*scope, CALENDAR_CONFIRMATION, BATCH_SELECTION, BATCH_RESULT,
-              calendar_confirmation_cipher is not None, calendar_pilot_actor, calendar_pilot_actor,
-              TODO_CONFIRMATION, todo_confirmation_cipher is not None, todo_pilot_actor,
+              calendar_confirmation_cipher is not None, actor_list(calendar_pilot_actor), actor_list(calendar_pilot_actor),
+              TODO_CONFIRMATION, todo_confirmation_cipher is not None, actor_list(todo_pilot_actor),
               DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
         if row is None:
             return False
@@ -115,7 +115,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             status, receipt = sender.send_profile_result(destination, template)
         elif (active and kind == "private" and template == CALENDAR_READ_REPLY
               and oauth is not None and (actor_admitted(destination, calendar_read_actor)
-                                         or destination == calendar_pilot_actor)):
+                                         or actor_admitted(destination, calendar_pilot_actor))):
             try:
                 message = take_calendar_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
             except PermissionError:
@@ -124,7 +124,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 status, receipt = sender.send_calendar_read_result(destination, message)
         elif (active and kind == "private" and template == TODO_READ_REPLY
               and oauth is not None
-              and (destination in {todo_pilot_actor, todo_mcp_actor}
+              and (actor_admitted(destination, todo_pilot_actor) or destination == todo_mcp_actor
                    or (dws_mcp_actors is not None and destination in dws_mcp_actors))):
             try:
                 message = take_todo_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
