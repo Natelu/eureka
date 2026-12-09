@@ -47,3 +47,21 @@ def test_model_failure_is_classified_without_retry_or_provider_payload(monkeypat
     assert "private-provider-field" not in caplog.text
     if status != 200:
         response.json.assert_not_called()
+
+
+def test_model_rejects_declared_oversize_body_before_decoding(monkeypatch, caplog):
+    from eureka.agent.planner import MAX_MODEL_RESPONSE_BYTES
+
+    response = Mock(status_code=200, headers={"Content-Length": str(MAX_MODEL_RESPONSE_BYTES + 1)})
+
+    def post(*_args, hooks, **_kwargs):
+        return hooks["response"](response)
+
+    monkeypatch.setattr("requests.post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    with caplog.at_level(logging.INFO, logger="eureka.agent.planner"):
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("fixture question")
+    response.close.assert_called_once()
+    response.json.assert_not_called()
+    assert "outcome=response_too_large" in caplog.text

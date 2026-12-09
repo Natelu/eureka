@@ -248,7 +248,7 @@ def test_contact_search_denies_revocation_wrong_corp_and_unadmitted_actor(monkey
 def test_planner_contact_search_tool_gating_and_parsing(monkeypatch):
     captured = {}
 
-    def fake_post(url, *, headers, allow_redirects, timeout, json):
+    def fake_post(url, *, headers, allow_redirects, timeout, hooks, json):
         captured["body"] = json
         return Mock(status_code=200, json=lambda: {
             "choices": [{

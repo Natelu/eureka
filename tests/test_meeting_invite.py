@@ -248,7 +248,7 @@ def test_calendar_write_plan_and_request_body_with_attendees():
 def test_planner_meeting_invite_schema_gating(monkeypatch):
     captured = {}
 
-    def fake_post(url, *, headers, allow_redirects, timeout, json):
+    def fake_post(url, *, headers, allow_redirects, timeout, hooks, json):
         captured["body"] = json
         return Mock(status_code=200, json=lambda: {
             "choices": [{

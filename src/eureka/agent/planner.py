@@ -78,6 +78,11 @@ class PlanningFailed(Exception):
 MODEL_CONNECT_TIMEOUT_SECONDS = 3
 MODEL_READ_TIMEOUT_SECONDS = 25
 MODEL_DISPATCH_RESERVE_SECONDS = MODEL_CONNECT_TIMEOUT_SECONDS + MODEL_READ_TIMEOUT_SECONDS + 2
+MAX_MODEL_RESPONSE_BYTES = 64 * 1024
+
+
+class ModelResponseTooLarge(ValueError):
+    """A response exceeded the model transport byte budget."""
 
 
 class ChatPlanner:
@@ -300,7 +305,8 @@ class ChatPlanner:
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
-                allow_redirects=False, timeout=(MODEL_CONNECT_TIMEOUT_SECONDS, MODEL_READ_TIMEOUT_SECONDS), json={
+                allow_redirects=False, timeout=(MODEL_CONNECT_TIMEOUT_SECONDS, MODEL_READ_TIMEOUT_SECONDS),
+                hooks={"response": self._check_response_size}, json={
                     "model": self._model,
                     "messages": [
                         {"role": "system", "content": system_prompt},
@@ -311,6 +317,8 @@ class ChatPlanner:
                     "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
                 },
             )
+        except ModelResponseTooLarge:
+            outcome = "response_too_large"
         except requests.Timeout:
             outcome = "timeout"
         except requests.RequestException:
@@ -334,6 +342,15 @@ class ChatPlanner:
                 outcome = "unexpected_status"
         logger.info("agent_model phase=%s outcome=%s elapsed_ms=%d", phase, outcome, (monotonic() - started) * 1000)
         raise PlanningFailed("model tool selection unavailable")
+
+    @staticmethod
+    def _check_response_size(response, **_kwargs):
+        # This hook runs before Requests buffers the response body.
+        length = response.headers.get("Content-Length", "")
+        if length.isascii() and length.isdecimal() and (len(length) > 10 or int(length) > MAX_MODEL_RESPONSE_BYTES):
+            response.close()
+            raise ModelResponseTooLarge("model response too large")
+        return response
 
     @staticmethod
     def _record_model_response(body, phase, started):
