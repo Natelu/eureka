@@ -27,7 +27,11 @@ kind: Deployment
 metadata:
   name: {{ $.Release.Name }}-{{ $component }}
 spec:
+  {{- if eq $component "worker" }}
+  replicas: {{ $.Values.runtime.workerReplicas }}
+  {{- else }}
   replicas: 1
+  {{- end }}
   strategy:
     type: Recreate
   selector:
@@ -89,12 +93,23 @@ spec:
               value: "1"
             {{- end }}
             {{- if eq $component "worker" }}
+            {{- if $.Values.oauth.conditionalTodo }}
+            - name: EUREKA_CONDITIONAL_TODO_ENABLED
+              value: "1"
+            {{- end }}
             {{- if $.Values.oauth.calendarRead }}
             - name: EUREKA_CALENDAR_READ_ACTOR
               valueFrom:
                 secretKeyRef:
                   name: {{ required "oauth.calendarReadSecretName is required" $.Values.oauth.calendarReadSecretName | quote }}
                   key: EUREKA_CALENDAR_READ_ACTOR
+                  optional: true
+            - name: EUREKA_CALENDAR_READ_ACTORS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.oauth.calendarReadSecretName | quote }}
+                  key: EUREKA_CALENDAR_READ_ACTORS
+                  optional: true
             {{- end }}
             {{- include "eureka.oauthSecrets" $ | nindent 12 }}
             {{- if $.Values.todoMcp.enabled }}

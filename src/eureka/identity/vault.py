@@ -124,6 +124,27 @@ class CredentialCipher:
     def open_calendar_request(self, principal: Principal, task_id, ciphertext: bytes) -> str:
         return self._open("calendar-request", principal, task_id, ciphertext)
 
+    def open_question(self, principal: Principal, task_id, ciphertext: bytes) -> str:
+        return self._open("model-question", principal, task_id, ciphertext)
+
+    def seal_model_step(self, principal: Principal, task_id, step_no: int, value: str) -> bytes:
+        return self._seal(f"agent-model-step:{step_no}", principal, task_id, value)
+
+    def open_model_step(self, principal: Principal, task_id, step_no: int, ciphertext: bytes) -> str:
+        return self._open(f"agent-model-step:{step_no}", principal, task_id, ciphertext)
+
+    def seal_calendar_context(self, principal, task_id, payload):
+        return self._seal("calendar-context", principal, task_id, payload)
+
+    def open_calendar_context(self, principal, task_id, ciphertext):
+        return self._open("calendar-context", principal, task_id, ciphertext)
+
+    def seal_agent_observation(self, principal, task_id, step_no, value):
+        return self._seal(f"agent-observation:{step_no}", principal, task_id, value)
+
+    def open_agent_observation(self, principal, task_id, step_no, ciphertext):
+        return self._open(f"agent-observation:{step_no}", principal, task_id, ciphertext)
+
     def take_question(self, conn, principal: Principal, task_id):
         """Reserve the only model dispatch before leaving database transaction scope."""
         row = conn.execute("""
@@ -133,7 +154,7 @@ class CredentialCipher:
         """, (*principal.scope[:2], task_id)).fetchone()
         if row is None:
             return None
-        return self._open("model-question", principal, task_id, row[0])
+        return self.open_question(principal, task_id, row[0])
 
     def _seal(self, purpose, principal, reference, value):
         nonce = secrets.token_bytes(12)

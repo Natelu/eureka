@@ -685,3 +685,66 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 
 - IN_PROGRESS。更新[架构方案 §6.3](architecture.md#e005-multi-user-loop)，明确双员工只读、动态任务对照、卡片续办三个阶段的责任与验收条件。原生 Loop 和 LangGraph 的合成对照已有记录，V2-007 待真实场景复评。
 - 本轮交付为方案修订。多员工准入改造、运行时实现、真实并发及客户端证据待按阶段补齐。
+
+### 2026-12-08 E-005 双员工只读准入
+
+- IN_PROGRESS。日历只读名单贯穿 OAuth scope、帮助、模型工具展示、Gateway 和 Outbox。Worker 从现有日历只读 Secret 读取 `EUREKA_CALENDAR_READ_ACTORS` JSON 列表，兼容原单员工键。显式空列表关闭该能力。仍按任务主体使用本人委托；待办复用现有支持多员工的 DWS 准入。无新增迁移。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 439 项通过。新增临时 PostgreSQL 用例用两个连接并发处理同一安装的两条自然语言消息，校验各自委托、同名资源的回复隔离，以及 A 在投递前撤权时 B 仍收到结果。模型及日历数据为合成夹具。现有待办 A/B 隔离和撤权用例通过。`helm lint deploy/helm/eureka` 与 `git diff --check` 通过。
+- eureka-dev 只读核对时 Bot 和 Worker 就绪，Worker 配置引用单员工日历键，未配置员工列表或待办读取通道。双员工真机验收 BLOCKED，待配置两位获准且各自授权的测试员工及待办通道。未发布候选版本。回滚可恢复单员工名单或关闭日历读取开关。
+- 单步、固定流程与循环对照及卡片续办仍待实施。V2-007 保持 Pending。
+
+### 2026-12-08 E-005 模型选择检查点与对照样本
+
+- IN_PROGRESS。Alembic `0036_agent_model_steps` 新增短期加密模型步骤，由现有问题记录级联清理。Worker 在租约下原子登记首步，在事务外请求模型，校验工具参数后再持久化。接手时按当前工具清单重验已完成选择。请求已登记但无已验证回执时保留一次派发语义。写入继续由现有确认及账本执行。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 440 项通过。新增回归在模型步骤落盘后模拟 Worker 中断，替换租约后复用加密结果、完成 Gateway 与 Outbox，模型请求仅一次，完成时清理步骤。候选镜像未构建或发布。发布前执行迁移及运行角色赋权，应用回滚前向保留新增表。
+- [对照样本](evidence/E-005/comparison-cases.md)已登记 11 条合成用例及评分口径。模型续步、工具观察落盘、固定流程对照及实际耗时与成本仍待实施和采样。双员工真实配置阻塞同上一项。
+
+### 2026-12-08 E-005 群消息受控续步
+
+- IN_PROGRESS。Worker 试点开关 `dwsMcp.messageSearchFollowup` 默认关闭。启用既有 C08 群消息检索后，明确限定群的首次搜索完整且没有命中时，模型可提议一个不同的关键词或结束。二次 Gateway 调用沿用员工委托、已解析会话 ID、日期和发件人范围。重名、部分结果和权限失败沿用 C08 回复。二次模型输入只有请求、首个搜索词与完整空结果提示。
+- 加密持久化两步模型选择和搜索观察。结果已落盘时重用，派发未知时按上限收尾。工具观察额外绑定委托引用，继续使用时复核授权。已有问题记录过期或办结时级联清理。新增状态仍由尚待发布的 `0036_agent_model_steps` 引入。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 441 项通过。合成 C08 双步用例校验两次调用的群、员工、日期和发件人范围。新增接手用例在第二次模型选择后、第二次工具调用前模拟中断，由新数据库连接接手，复用首次工具结果和两次模型选择，无重复调用。`helm lint deploy/helm/eureka` 和 `git diff --check` 通过。
+- 本轮验证完整空结果后的换词补查。评审异议的证据综合、固定流程与单步对照测量、互动卡片选择及真实账号验收仍待完成。关闭开关可回到现有 C08 单步路径。未部署候选镜像。
+
+### 2026-12-08 E-005 单场会议选择与改期确认
+
+- IN_PROGRESS。已有日历修改工具增加单目标选择字段。命中多个候选时用原生表单卡选一场，选择只排队生成变更确认，继续使用既有写入账本和独立回查。部分日历结果要求缩小范围，多个选择或无有效选择要求重新选择。重复表单回调不覆盖已有卡片状态。Alembic `0037_calendar_target_selection` 增加候选卡类型。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 442 项通过。临时 PostgreSQL 从真实 Planner 和 Gateway 入口验证 A 的选会任务等待且无活动 Job，B 获得本人日历回复。关闭原连接后，用新连接对原卡验证错员工、多选、重复提交和一次变更确认，最终只发一次模拟 PUT，账本 VERIFIED 且回查时间与确认卡一致。钉钉、模型与外部日历响应为合成夹具。`helm lint deploy/helm/eureka`、`git diff --check` 通过。
+- 试点仍受当前日历写入准入及表单配置控制。候选版本未部署。真机需两位已授权员工、可用表单和明确获准写入的测试会议。跨轮“刚才那场”引用和三路对照尚未验收。回退镜像前先处理仍等待选择的新版卡，应用回退保留前向迁移。
+
+### 2026-12-08 E-005 跨轮引用本人日历结果
+
+- IN_PROGRESS。支持「把刚才那场会推迟半小时」等明确引用上一条日历结果的改期请求。Alembic `0038_calendar_context` 保存 5 分钟加密日期和对象引用，按企业、安装、员工、私聊和当前委托读取。Worker 将引用固定到本次任务，交给 Gateway 从本人日历重新核对。模型只收到日期范围，候选由服务端限制为原结果中的对象。多个候选继续使用选会卡与改期确认卡。过期、未投递、结果不完整或撤权时要求重新查询。撤权清理对应员工引用。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 442 项通过。扩展同一条临时 PostgreSQL 链路，先查询并投递 A 的日历，再验证换私聊、过期引用无法续办。随后从原私聊引用，排除后来出现的同名会议，在 B 并发查询后换连接接手原卡，重复选择及确认仍只有一次模拟 PUT 并独立回查。模型与钉钉接入使用合成回执。`git diff --check` 通过。
+- 候选镜像未部署，发布前须迁移和赋权。双员工真机仍缺获准的第二员工及测试会议。三种执行方式的对照测量待完成。
+
+### 2026-12-08 E-005 群消息三路对照
+
+- IN_PROGRESS。明确要求评审结果及异议时，受控循环可以根据完整首轮结果中的唯一 ADR/DEC 编号继续查证。模型只收到是否找到可用引用的状态，由服务端在原群、日期和发件人范围查证。回复仍基于 Gateway 返回的来源，试点开关默认关闭。
+- [群消息三路对照](evidence/E-005/comparison-cases.md#群消息首轮三路对照)覆盖 D01–D06。单步正确办成 1/3，固定流程和循环各 3/3，三种方式在其余 3 条均正确收尾。每套模型调用分别为 6、6、9。固定流程在该样本上办成率与循环相同，调用更少。真实 token 用量、费用和网络延迟未观测。日历、待办及固定条件任务的三路对照仍待执行。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 443 项通过，`git diff --check` 通过。未发布候选版本。真实授权与客户端验收依赖同前。V2-007 保持 Pending。
+
+### 2026-12-08 E-005 日历与待办固定条件流程及对照
+
+- IN_PROGRESS。固定流程仅在本人日历查明当天 12:00 至次日 00:00 完全空闲时查未完成待办，保留跨午间日程和部分结果语义。复用 Worker Gateway、短期加密检查点和原回复通道，待办继续按本人委托查询。部署开关 `oauth.conditionalTodo` 默认关闭。
+- [日历与待办三路对照](evidence/E-005/comparison-cases.md)覆盖 S01–S02、F01–F03。单步正确办成 2/4、正确收尾 0/1，固定流程和 Agent Loop 均为 4/4 与 1/1。每套模型调用分别为 5、5、6。固定流程使用更少模型调用。测试耗时来自本地 PostgreSQL、Worker 与模拟 Outbox，真实费用未测。
+- 全量 `uv run --locked --group integration --group runtime-poc pytest -q` 实测 444 项通过，Helm lint 与 `git diff --check` 通过。再次只读检查 eureka-dev 有就绪 Worker，仍只有单员工日历配置，待办通道、写入试点及表单开关均未启用。真实双员工验收 BLOCKED，未部署候选版本。
+- 真实模型探测使用 eureka-dev Worker 实际解释器及既有配置。单次合成日程选工具 HTTP 200，选中本人日程工具，耗时 1,011.70 ms，用量 712 token。未调用钉钉资源，证据见对照文档。费用与三路真实模型对照待测。
+
+### 2026-12-08 E-005 真实模型路由与用量采样
+
+- IN_PROGRESS。新增 `scripts/e005_model_probe.py`，使用 eureka-dev 已配置模型对候选 Planner 的合成输入采样。依据前两轮观测收窄明确群评审的工具清单及续步参数。最后一轮 8 个请求均 HTTP 200，条件组合和两类续步选中预期工具，群评审首轮调用参数仍与冻结夹具不一致。
+- [模型采样与用量估算](evidence/E-005/comparison-cases.md)记录模型耗时、输入及输出 token。按固定用例分支估算，循环比固定流程多 4 次模型请求及约 18.5% token。计价依据、真实数据和真机并发待验。
+- 全量 `uv run --locked --group integration --group runtime-poc pytest -q` 实测 444 项通过，`git diff --check` 通过。未访问真实办公数据，未部署候选版本。V2-007 保持 Pending。
+
+### 2026-12-08 E-005 并发配额与本地候选镜像
+
+- IN_PROGRESS。每个企业安装下每名员工同时持有至多一个有效 `model_query` 租约。领取前跳过已有活动查询的员工，事务内用员工作用域锁复核并发领取，等待卡片和已到期租约释放名额。Helm 新增 `runtime.workerReplicas`，默认 1，Bot 保持单实例。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 445 项通过。新增 PostgreSQL 用例覆盖 A 的多条排队请求、不同私聊共享配额、另一连接未提交的竞争领取、B 的任务先于 A 的积压任务办结，以及过期租约接手。Helm 渲染已核实 1 个 Bot、2 个 Worker；Helm lint 与 `git diff --check` 通过。现网负载及连接池容量待验。
+- 本地以工作树构建 Linux amd64 验证镜像，镜像内成功加载 API、Bot、Worker，Alembic head 为 `0038_calendar_context`，运行时无 LangGraph。该镜像用于本地校验，正式脚本要求从干净提交构建。未推送或部署。只读核对 eureka-dev 仍为 1 个就绪 Worker，双员工真机及原卡验收缺第二员工的独立授权和明确获准改期的测试会议。
+
+### 2026-12-08 E-005 真机预检和发布准备
+
+- IN_PROGRESS。复用 `main` 的 `4389475` 发布前升级与赋权实现及测试。候选镜像发布前由 Job 升到 `0038_calendar_context` 并向既有运行账号赋权。eureka-dev 服务端预演在当前释放配置上通过，显示数据库钩子及三个应用 Deployment 指向同一候选摘要。预演所用本地验证摘要尚未推送，未执行钩子或实际升级。
+- 全量 `uv run --locked --group integration --group runtime-poc pytest -q` 实测 447 项通过。补充运行角色针对新增会话、步骤表的权限断言后，发布定向套件 13 项通过，其中迁移 Job 在临时 PostgreSQL 从 `0028_todo_read_reply` 升级、测试赋权失败后重试，运行角色可清理会话和更新检查点且无改表权限。`git diff --check` 通过。
+- [双员工真机验收](evidence/E-005/live-acceptance.md)仍 BLOCKED。用只读预检在 eureka-dev 实测：安装有效，模型启用，有效个人委托 0，日历名单 1，待办及日历均已就绪的员工 0，表单卡与确认卡关闭，E-005 Schema 尚未安装。需要两位获准员工、配置的待办与卡片通道，以及允许 A 改期的测试会议。已记录按同一机器人验收和回滚步骤。

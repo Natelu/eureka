@@ -3,6 +3,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from time import monotonic
 from zoneinfo import ZoneInfo
 
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult, _event
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
@@ -51,8 +52,8 @@ def read_calendar_range(conn, oauth, lease, start_date, end_date, *, pilot_actor
 
 def read_calendar_pilot(conn, oauth, principal, dates, *, pilot_actor):
     """Read the approved employee's main calendar using their delegated credential."""
-    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
-    if not pilot_actor or principal != expected:
+    if (principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
         return CalendarResult("denied")
     resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
     source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
@@ -384,9 +385,15 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     if result.status == "unavailable":
         return "notice", "暂时无法读取本人主日历，请稍后重试。"
 
+    if spec.get("select_one") and result.status == "partial":
+        return "notice", "日程查询结果不完整，无法可靠地确定修改对象，请缩小日期范围后重试。"
+
     query = (spec.get("target_summary") or "").strip()
     generic_terms = frozenset({"会议", "日程", "安排", "活动", "约会", "那个会", "这个会", "所有日程", "全部日程", "所有会议", "全部会议", "event", "meeting"})
-    candidates = list(result.events)
+    allowed_refs = spec.get("context_refs")
+    candidates = [ev for ev in result.events if allowed_refs is None or ev.ref in allowed_refs]
+    if allowed_refs is not None and {ev.ref for ev in candidates} != set(allowed_refs):
+        return "notice", "刚才查询的日程已变更，请重新查询后再修改。"
     if query:
         query_cf = query.casefold()
         exact = [ev for ev in candidates if ev.summary.strip().casefold() == query_cf]
@@ -444,6 +451,14 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
             examined = f"检查了前 {MAX_BATCH_ITEMS} 条日程" if len(matches) > MAX_BATCH_ITEMS else "检查了匹配的日程"
             return "notice", (f"在 {span_label} {examined}，其中没有可执行本次操作的日程。多人会议须由本人组织、"
                               "核实参会人且为非重复日程，支持改期或取消。")
+        if spec.get("select_one"):
+            return "batch", BatchSelectionSpec(
+                kind="calendar_target",
+                title="请选择要修改的一场会议",
+                description="请只勾选一项。选定后将收到包含修改详情的确认卡片。",
+                field_label="会议",
+                items=tuple(options),
+            )
         if len(options) == 1:
             return "proposal", options[0].request_json
         action_verb = "取消" if spec["action"] == "delete" else "修改"

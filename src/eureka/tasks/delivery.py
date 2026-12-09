@@ -1,6 +1,7 @@
 """Persist the send intent before attempting a non-idempotent robot reply."""
 from psycopg.pq import TransactionStatus
 
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
 from eureka.integrations.dingtalk.reply import (
@@ -113,7 +114,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
         elif (active and kind == "private" and template == CALENDAR_READ_REPLY
-              and oauth is not None and destination in {calendar_read_actor, calendar_pilot_actor}):
+              and oauth is not None and (actor_admitted(destination, calendar_read_actor)
+                                         or destination == calendar_pilot_actor)):
             try:
                 message = take_calendar_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
             except PermissionError:

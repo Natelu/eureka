@@ -82,6 +82,8 @@ class FormCardCallbackHandler(CallbackHandler):
             outcome = handle_batch_form_callback(
                 connection, self.binding, parsed, self.calendar_pilot.cipher,
             )
+        if outcome.status.startswith("already_"):
+            return outcome.status, "SKIPPED"
         updated = self.sender.update_form_card(
             out_track_id=str(outcome.batch_id),
             card_param_map=outcome.card_params,

@@ -1,0 +1,144 @@
+"""Persist the dispatch and the validated tool selection under the task lease."""
+from functools import partial
+import json
+
+from eureka.agent.planner import PlanningFailed
+from eureka.tasks.leases import profile_subject
+
+
+def take_model_input(conn, lease, principal, cipher, credential_ref):
+    """Claim the first model step or recover its input after a worker restart."""
+    with conn.transaction():
+        if principal.scope[:2] != lease.key[:2] or profile_subject(conn, lease) != principal.actor:
+            raise PermissionError("model step requires the original requester")
+        row = conn.execute("""
+            SELECT q.ciphertext, s.result_ciphertext, s.step_no
+            FROM eureka_secrets.model_questions q
+            LEFT JOIN eureka_secrets.agent_model_steps s
+                ON (q.tenant_id, q.installation_id, q.task_id) = (s.tenant_id, s.installation_id, s.task_id)
+                AND s.step_no = 1
+            WHERE (q.tenant_id, q.installation_id, q.task_id) = (%s,%s,%s)
+              AND q.expires_at > clock_timestamp()
+        """, lease.key).fetchone()
+        if row is None:
+            return None, None
+        ciphertext, result, step_no = row
+        if step_no is None:
+            question = cipher.take_question(conn, principal, lease.task_id)
+            if question is None:
+                return None, None
+            conn.execute("""
+                INSERT INTO eureka_secrets.agent_model_steps
+                    (tenant_id, installation_id, task_id, step_no) VALUES (%s,%s,%s,1)
+            """, lease.key)
+        else:
+            if result is None:
+                # The previous model request may already have been billed.
+                return None, None
+            question = cipher.open_question(principal, lease.task_id, ciphertext)
+    return question, partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, 1, result)
+
+
+def take_followup(conn, lease, principal, cipher, credential_ref):
+    """Reserve the last dispatch; recover a completed decision without another model request."""
+    with conn.transaction():
+        if principal.scope[:2] != lease.key[:2] or profile_subject(conn, lease) != principal.actor:
+            raise PermissionError("model step requires the original requester")
+        if not cipher.credential_is_current(conn, principal, credential_ref):
+            raise PermissionError("model step requires the current delegation")
+        row = conn.execute("""
+            SELECT result_ciphertext FROM eureka_secrets.agent_model_steps
+            WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,2)
+        """, lease.key).fetchone()
+        if row is None:
+            inserted = conn.execute("""
+                INSERT INTO eureka_secrets.agent_model_steps (tenant_id, installation_id, task_id, step_no)
+                SELECT tenant_id, installation_id, task_id, 2 FROM eureka_secrets.model_questions
+                WHERE (tenant_id, installation_id, task_id) = (%s,%s,%s) AND expires_at > clock_timestamp()
+                RETURNING step_no
+            """, lease.key).fetchone()
+            if inserted is None:
+                return None
+            result = None
+        else:
+            result, = row
+            if result is None:
+                return None
+    return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, 2, result)
+
+
+def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse):
+    with conn.transaction():
+        if (profile_subject(conn, lease) != principal.actor
+                or not cipher.credential_is_current(conn, principal, credential_ref)):
+            raise PermissionError("model step requires the current delegation")
+    if result is not None:
+        saved = cipher.open_model_step(principal, lease.task_id, step_no, result)
+        return parse(json.loads(saved))
+    response = dispatch()
+    proposal = parse(response)
+    choice, = response["choices"]
+    # Persist only the gateway arguments that passed the tool parser.
+    calls = [
+        {"type": call["type"], "function": {key: call["function"][key] for key in ("name", "arguments")}}
+        for call in choice["message"].get("tool_calls", [])
+    ]
+    saved = {"choices": [{"finish_reason": choice["finish_reason"], "message": {"tool_calls": calls}}]}
+    encrypted = cipher.seal_model_step(principal, lease.task_id, step_no, json.dumps(saved))
+    with conn.transaction():
+        if profile_subject(conn, lease) != principal.actor:
+            raise PermissionError("model step requires the original requester")
+        updated = conn.execute("""
+            UPDATE eureka_secrets.agent_model_steps SET result_ciphertext=%s
+            WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,%s)
+              AND result_ciphertext IS NULL
+            RETURNING step_no
+        """, (encrypted, *lease.key, step_no)).fetchone()
+        if updated is None:
+            raise PlanningFailed("model step no longer available")
+    return proposal
+
+
+def checkpoint_observation(conn, lease, principal, cipher, credential_ref, step_no, call, *, encode, decode, failed):
+    with conn.transaction():
+        if profile_subject(conn, lease) != principal.actor:
+            raise PermissionError("agent observation requires the original requester")
+        if not cipher.credential_is_current(conn, principal, credential_ref):
+            return failed("denied")
+        row = conn.execute("""
+            SELECT observation_started, observation_ciphertext
+            FROM eureka_secrets.agent_model_steps
+            WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,%s)
+              AND result_ciphertext IS NOT NULL
+        """, (*lease.key, step_no)).fetchone()
+        if row is None:
+            return failed("unavailable")
+        started, ciphertext = row
+        if not started:
+            conn.execute("""
+                UPDATE eureka_secrets.agent_model_steps SET observation_started=true
+                WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,%s)
+            """, (*lease.key, step_no))
+    if started:
+        if ciphertext is None:
+            # An interrupted read may have used the remaining provider budget.
+            return failed("unavailable")
+        saved = json.loads(cipher.open_agent_observation(principal, lease.task_id, step_no, ciphertext))
+        if saved.pop("credential_ref") != str(credential_ref):
+            return failed("denied")
+        return decode(saved)
+    outcome = call()
+    observation = {**encode(outcome), "credential_ref": str(credential_ref)}
+    ciphertext = cipher.seal_agent_observation(
+        principal, lease.task_id, step_no, json.dumps(observation),
+    )
+    with conn.transaction():
+        if profile_subject(conn, lease) != principal.actor:
+            raise PermissionError("agent observation requires the original requester")
+        if not cipher.credential_is_current(conn, principal, credential_ref):
+            return failed("denied")
+        conn.execute("""
+            UPDATE eureka_secrets.agent_model_steps SET observation_ciphertext=%s
+            WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,%s)
+        """, (ciphertext, *lease.key, step_no))
+    return outcome

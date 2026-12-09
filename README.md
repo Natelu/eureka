@@ -59,6 +59,8 @@ colima start
 KUBE_CONTEXT := kubernetes-admin@kubernetes
 NAMESPACE := eureka-dev
 RELEASE_NAME := eureka-v2
+MIGRATION_SECRET_NAME := <本环境数据库所有者的 Secret 名>
+RUNTIME_DATABASE_ROLE := <本环境已有的数据库运行角色>
 ```
 
 核对部署目标与当前 Helm 配置一致，完成镜像仓库认证并检查开发环境：
@@ -113,7 +115,7 @@ make release APPLY=1     # 一键发布
 make status              # 查看远端状态
 ```
 
-完整发布流程：测试 → 构建 → 推送 → 部署 → Smoke Test。
+启用 Bot、Worker 或 OAuth 的环境在测试、构建和推送后，先用待发布镜像执行数据库前向迁移和运行角色赋权。两步成功后 Helm 才升级应用，随后执行 Smoke Test。每个环境配置自己的数据库所有者 Secret 和运行角色。
 
 也支持分步执行：
 

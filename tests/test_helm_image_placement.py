@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+from textwrap import dedent
 
 import pytest
 
@@ -22,11 +24,12 @@ def test_image_placement_applies_to_each_process_and_migration(tmp_path, mode):
         "IMAGE_DIGEST": "sha256:" + "a" * 64,
         "DEPLOY_VALUES": str(values),
         "MIGRATION_SECRET_NAME": "fixture-migration-db",
+        "RUNTIME_DATABASE_ROLE": "fixture_runtime",
         "IMAGE_PULL_SECRET_NAME": "fixture-read-only-registry" if mode != "default" else "",
         "PRELOADED_IMAGE_NODE": "fixture-local-node" if mode == "preloaded" else "",
         "APPLY": "0",
     }
-    expected = {"deploy": ("api", "bot", "worker"), "migrate": ("migrate",)}
+    expected = {"deploy": ("api", "bot", "worker", "migrate"), "migrate": ("migrate",)}
     for script, names in expected.items():
         rendered = subprocess.run([ROOT / "scripts" / f"{script}.sh"], env={**env, "APPLY": "template" if script == "deploy" else "0"}, text=True, check=True,
                                   capture_output=True, timeout=15).stdout
@@ -40,6 +43,84 @@ def test_image_placement_applies_to_each_process_and_migration(tmp_path, mode):
         assert rendered.count("imagePullPolicy: IfNotPresent") == (0 if mode == "preloaded" else len(names))
         assert rendered.count("imagePullPolicy: Never") == (len(names) if mode == "preloaded" else 0)
         assert rendered.count(f'image: "{env["IMAGE_REPOSITORY"]}@{env["IMAGE_DIGEST"]}"') == len(names)
+
+
+def _release_template(values, owner="", role=""):
+    return subprocess.run([ROOT / "scripts/deploy.sh"], env={
+        **os.environ, "APPLY": "template", "KUBE_CONTEXT": "fixture", "NAMESPACE": "fixture",
+        "RELEASE_NAME": "custom", "IMAGE_REPOSITORY": "registry.invalid/test",
+        "IMAGE_DIGEST": "sha256:" + "a" * 64, "DEPLOY_VALUES": str(values),
+        "MIGRATION_SECRET_NAME": owner, "RUNTIME_DATABASE_ROLE": role,
+    }, text=True, capture_output=True, timeout=15)
+
+
+def test_release_requires_migration_config_only_for_database_workloads(tmp_path):
+    values = tmp_path / "values.yaml"
+    values.write_text("{}")
+    result = _release_template(values)
+    assert result.returncode == 0 and "kind: Job" not in result.stdout
+    for workload in ("runtime: {worker: true}", "runtime: {bot: true}",
+                     "oauth: {enabled: true, secretName: fixture-oauth}"):
+        values.write_text(f"installationSecretName: fixture\n{workload}\n")
+        assert "migration.secretName is required" in _release_template(values).stderr
+        assert "migration.runtimeRole is required" in _release_template(values, "owner").stderr
+
+
+def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypatch):
+    import psycopg
+    from alembic import command
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    pgserver = pytest.importorskip("pgserver")
+    values = tmp_path / "values.yaml"
+    values.write_text("installationSecretName: fixture\nruntime: {worker: true}\n")
+    result = _release_template(values, "fixture-owner", "fixture_runtime")
+    assert result.returncode == 0, result.stderr
+    hook = next(doc for doc in result.stdout.split("\n---") if "kind: Job\n" in doc)
+    assert "name: custom-db-upgrade" in hook
+    assert "helm.sh/hook: pre-install,pre-upgrade" in hook
+    assert 'command: ["/bin/sh", "-ec"]' in hook
+    assert result.stdout.count('name: "fixture-owner"') == 1
+    assert 'name: "fixture-owner"' in hook and 'value: "fixture_runtime"' in hook
+    script = dedent(hook.split("            - |\n")[1].split("          env:")[0])
+    script = script.replace("/app/.venv/bin/", str(Path(sys.executable).parent) + "/")
+
+    server = pgserver.get_server(tmp_path / "db", cleanup_mode="stop")
+    try:
+        monkeypatch.setenv("DATABASE_URL", server.get_uri())
+        monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+        monkeypatch.setenv("EUREKA_DATABASE_RUNTIME_ROLE", "fixture_runtime")
+        config = Config("alembic.ini")
+        command.upgrade(config, "0028_todo_read_reply")
+        # Grant failure must fail the hook even when the upgrade succeeded.
+        failed = subprocess.run(["/bin/sh", "-ec", script], capture_output=True, text=True)
+        assert failed.returncode and "Runtime role is missing" in failed.stderr
+        with psycopg.connect(server.get_uri(), autocommit=True) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
+                ScriptDirectory.from_config(config).get_current_head(),
+            )
+            conn.execute("CREATE ROLE fixture_runtime LOGIN")
+            for _ in range(2):
+                subprocess.run(["/bin/sh", "-ec", script], check=True, capture_output=True)
+            conn.execute("SET ROLE fixture_runtime")
+            conn.execute("DELETE FROM eureka_secrets.contact_read_replies WHERE expires_at < now()")
+            conn.execute("DELETE FROM eureka_secrets.calendar_context WHERE expires_at < now()")
+            conn.execute("""
+                UPDATE eureka_secrets.agent_model_steps SET observation_started=true WHERE false
+            """)
+            conn.execute("""
+                UPDATE eureka_secrets.agent_model_steps SET calendar_context_task_id=NULL WHERE false
+            """)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                conn.execute("ALTER TABLE eureka_secrets.contact_read_replies ADD COLUMN extra text")
+        # A migration error must stop the job before grant_runtime starts.
+        monkeypatch.setenv("DATABASE_URL", "invalid")
+        failed = subprocess.run(["/bin/sh", "-ec", script], capture_output=True, text=True)
+        assert failed.returncode and "alembic" in failed.stderr
+        assert "Could not grant runtime" not in failed.stderr
+    finally:
+        server.cleanup()
 
 
 def test_registration_job_uses_only_the_approved_binding_and_database_refs(monkeypatch):

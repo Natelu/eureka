@@ -11,7 +11,13 @@ if [ "$digest_hex" = "$IMAGE_DIGEST" ] || [ "${#digest_hex}" -ne 64 ]; then
   exit 2
 fi
 release=${RELEASE_NAME:-eureka-v2}
-set -- "$release" deploy/helm/eureka --namespace "$NAMESPACE" --values deploy/helm/registry-pull.yaml --set-string "image.repository=$IMAGE_REPOSITORY" --set-string "image.digest=$IMAGE_DIGEST"
+set -- "$release" deploy/helm/eureka --namespace "$NAMESPACE" --values deploy/helm/registry-pull.yaml --set-string "image.repository=$IMAGE_REPOSITORY" --set-string "image.digest=$IMAGE_DIGEST" --set migration.beforeRollout=true
+if [ -n "${MIGRATION_SECRET_NAME:-}" ]; then
+  set -- "$@" --set-string "migration.secretName=$MIGRATION_SECRET_NAME"
+fi
+if [ -n "${RUNTIME_DATABASE_ROLE:-}" ]; then
+  set -- "$@" --set-string "migration.runtimeRole=$RUNTIME_DATABASE_ROLE"
+fi
 if [ -n "${PRELOADED_IMAGE_NODE:-}" ]; then
   set -- "$@" --set-string "image.preloadedNode=$PRELOADED_IMAGE_NODE"
 fi
@@ -34,7 +40,11 @@ set -o pipefail
 helm upgrade --install "$@" --dry-run=server --hide-secret -o json |
   python3 -c '
 import json, re, sys
-for doc in json.load(sys.stdin)["manifest"].split("\n---"):
+preview = json.load(sys.stdin)
+for hook in preview.get("hooks") or []:
+    if hook.get("kind") == "Job" and hook["name"].endswith("-db-upgrade"):
+        print(hook["name"], "upgrade database and grant runtime privileges before rollout")
+for doc in preview["manifest"].split("\n---"):
     if re.search(r"^kind: Deployment$", doc, re.M):
         name = re.search(r"^  name: (.+)$", doc, re.M)[1]
         images = re.findall(r"^ +image: (.+)$", doc, re.M)

@@ -1,12 +1,15 @@
 """Run the admitted self-profile check and enqueue a private evidence reply."""
 from dataclasses import dataclass, field
+from datetime import datetime
+from functools import partial
 import time
 from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL,
-    CALENDAR_UPDATE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
+    CALENDAR_UPDATE_TOOL, CALENDAR_ZONE, TODO_PROPOSE_TOOL, ChatPlanner, PlanningFailed,
 )
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
@@ -14,14 +17,18 @@ from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
+from eureka.tasks.agent_message_search import search_with_followup
+from eureka.tasks.agent_model_steps import take_model_input
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID,
 )
 from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selection
+from eureka.tasks.calendar_context import read_calendar_context, refers_to_calendar_query, store_calendar_context
 from eureka.tasks.calendar_read_reply import (
     format_calendar_reply, stage_calendar_notice, stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
+from eureka.tasks.conditional_todo import is_conditional_todo, run_conditional_todo
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply,
@@ -124,13 +131,14 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
                         todo_mcp=None, dws_mcp=None, form_card_enabled=False,
                         ai_card_sender=None, ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
+                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     ai_card_sender=ai_card_sender, ai_card_template_id=ai_card_template_id,
-                    ai_card_content_key=ai_card_content_key)
+                    ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
+                    conditional_todo_mode=conditional_todo_mode)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -196,6 +204,17 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
     """For pure read outcomes with an active AI card, overwrite the card in place after re-checking grant."""
     if stream is None or not stream.started:
         return False
+
+    if isinstance(result, _CalendarNoticeOutcome):
+        with conn.transaction():
+            current = cipher.credential_is_current(conn, principal, result.credential_ref)
+        body = result.message if current else "个人授权已失效，请重新授权后再试。"
+        ok = result.ok and current
+        if not stream.finish_with_result("日程与待办", body, failed=not ok):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if ok else "FAILED", command=command)
+        return True
 
     if isinstance(result, _TodoReadOutcome):
         with conn.transaction():
@@ -270,6 +289,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
+            if command == "model_query":
+                store_calendar_context(conn, lease, principal, calendar, credential_ref, cipher, date_range)
             _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
@@ -301,7 +322,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
              dws_mcp=None, form_card_enabled=False, ai_card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
@@ -311,7 +332,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                                calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                                form_card_enabled=form_card_enabled, ai_card_sender=ai_card_sender,
                                ai_card_template_id=ai_card_template_id,
-                               ai_card_content_key=ai_card_content_key)
+                               ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
+                               conditional_todo_mode=conditional_todo_mode)
         if stream is not None and stream.started:
             with conn.transaction():
                 actor = profile_subject(conn, lease)
@@ -378,6 +400,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 return lease.task_id
             if isinstance(result, tuple):
                 calendar, credential_ref, date_range = result
+                store_calendar_context(conn, lease, principal, calendar, credential_ref, cipher, date_range)
                 stage_calendar_reply(conn, lease, principal, calendar, credential_ref, cipher,
                                      date_range=date_range)
                 conn.execute("""
@@ -415,7 +438,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
           calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
           form_card_enabled=False, ai_card_sender=None,
           ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-          ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
+          ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
     tool = SELF_PROFILE_TOOL
     stream: AICardStreamReporter | None = None
     if planner is not None:
@@ -434,11 +457,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 credential_ref, _ = cipher.active_credential(conn, principal)
             except PermissionError:
                 return ReadResult(ProfileCheck("CredentialRevoked")), None
-        with conn.transaction():
-            try:
-                question = question_cipher.take_question(conn, principal, lease.task_id)
-            except PermissionError:
-                return ReadResult(ProfileCheck("InvalidArgument")), None
+        checkpoint = None
+        try:
+            if isinstance(planner, ChatPlanner):
+                question, checkpoint = take_model_input(conn, lease, principal, question_cipher, credential_ref)
+            else:
+                with conn.transaction():
+                    question = question_cipher.take_question(conn, principal, lease.task_id)
+        except PermissionError:
+            return ReadResult(ProfileCheck("InvalidArgument")), None
         if question is None:
             return ReadResult(ProfileCheck("InvalidArgument")), None
         started_at = time.monotonic()
@@ -448,7 +475,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             started_at=started_at,
         )
         try:
-            calendar_enabled = oauth is not None and actor == calendar_actor
+            calendar_enabled = oauth is not None and actor_admitted(actor, calendar_actor)
             calendar_write_enabled = (oauth is not None and calendar_pilot is not None
                                       and actor == calendar_pilot.actor)
             todo_write_enabled = oauth is not None and todo_pilot is not None and actor == todo_pilot.actor
@@ -461,6 +488,20 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if not group_search_enabled and is_group_lookup_request(question):
                 return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
+            context = None
+            if refers_to_calendar_query(question):
+                if not calendar_write_enabled:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                context = read_calendar_context(conn, lease, principal, credential_ref, cipher)
+                if context is None:
+                    notice = "找不到可引用的上一条日历结果，请先查询日程，或明确要修改的会议日期和名称。"
+                    return _CalendarNoticeOutcome(notice, credential_ref, ok=True), None
+            conditional = conditional_todo_mode and checkpoint is not None and is_conditional_todo(question)
+            if conditional and (not calendar_enabled or not (dws_mcp_enabled or todo_write_enabled)):
+                return _CalendarNoticeOutcome(
+                    "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
+                    credential_ref, ok=False,
+                ), None
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
@@ -471,15 +512,45 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 group_messages_enabled=group_messages_enabled,
                 meeting_invite_enabled=meeting_invite_enabled,
                 form_card_enabled=form_card_enabled,
+                **({"checkpoint": checkpoint} if checkpoint is not None else {}),
+                **({"calendar_context_dates": context["dates"]} if context is not None else {}),
+                **({"conditional_calendar": True} if conditional else {}),
             )
-            if proposal is None:
+            if proposal is None or (context is not None and proposal.tool_id != CALENDAR_UPDATE_TOOL):
                 return ReadResult(ProfileCheck("Unsupported")), None
+            if conditional:
+                day = datetime.now(CALENDAR_ZONE).date()
+                today_proposal = (proposal.tool_id == CALENDAR_TODAY_TOOL
+                                  or (proposal.tool_id == CALENDAR_RANGE_TOOL
+                                      and proposal.start_date == proposal.end_date == day))
+                if not today_proposal:
+                    return _CalendarNoticeOutcome(
+                        "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
+                        credential_ref, ok=False,
+                    ), None
+                def read_todos():
+                    return read_todo_list(
+                        conn, oauth, lease, is_done=False,
+                        pilot_actor=todo_pilot.actor if todo_pilot else None,
+                        dws_mcp=dws_mcp if dws_mcp_enabled else None,
+                    )
+
+                decide = (partial(planner.plan_conditional_todo, question)
+                          if conditional_todo_mode == "loop" else None)
+                stream.start_step("核对今天下午的本人日历")
+                message, ok = run_conditional_todo(
+                    conn, lease, principal, question_cipher, credential_ref, day=day,
+                    read_calendar=lambda: read_calendar_range(conn, oauth, lease, day, day, pilot_actor=calendar_actor),
+                    read_todos=read_todos, decide=decide, on_todo=lambda: stream.start_step("查询本人未完成待办"),
+                )
+                return _CalendarNoticeOutcome(message, credential_ref, ok=ok), stream
             if proposal.tool_id == CALENDAR_TODAY_TOOL:
                 if not calendar_enabled:
                     return (CalendarResult("denied"), credential_ref, None), None
                 stream.start_step("查询本人主日历（今天）")
+                day = datetime.now(CALENDAR_ZONE).date()
                 cal_res = read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor)
-                return (cal_res, credential_ref, None), stream
+                return (cal_res, credential_ref, (day, day)), stream
             if proposal.tool_id == CALENDAR_RANGE_TOOL:
                 date_range = (proposal.start_date, proposal.end_date)
                 if not calendar_enabled:
@@ -519,8 +590,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if proposal.tool_id in (CALENDAR_UPDATE_TOOL, CALENDAR_CANCEL_TOOL):
                 if not calendar_write_enabled or not proposal.calendar_modify:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
+                modification = proposal.calendar_modify
+                if context is not None:
+                    start_day, end_day = context["dates"]
+                    modification = {**modification, "target_start_date": start_day, "target_end_date": end_day,
+                                    "context_refs": context["refs"], "select_one": True}
+                    modification.pop("target_summary", None)
+                    modification.pop("target_start_time", None)
                 kind, content = resolve_calendar_modification(
-                    conn, oauth, lease, proposal.calendar_modify,
+                    conn, oauth, lease, modification,
                     pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled, dws_mcp=dws_mcp,
                 )
                 if kind == "proposal":
@@ -579,6 +657,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
                 stream.start_step(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」")
+                if message_search_followup and checkpoint is not None and proposal.group_query:
+                    outcome = search_with_followup(
+                        conn, lease, principal, question_cipher, credential_ref,
+                        planner=planner, question=question, proposal=proposal, oauth=oauth, dws_mcp=dws_mcp,
+                        on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
+                    )
+                    return _MessageSearchOutcome(outcome, credential_ref), stream
                 outcome = search_messages(
                     conn, oauth, lease, proposal.message_keyword,
                     group_name=proposal.group_query,
@@ -601,6 +686,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 
 def discard_expired_questions(conn, tenant, installation):
     with conn.transaction():
+        conn.execute("""
+            DELETE FROM eureka_secrets.calendar_context
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
+
         conn.execute("""
             DELETE FROM eureka_secrets.model_questions
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()

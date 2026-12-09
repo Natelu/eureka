@@ -6,6 +6,7 @@ from urllib.parse import quote, urlencode
 
 import requests
 
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal, pending_principal
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE
 from eureka.integrations.dingtalk.reply import ORIGIN
@@ -20,7 +21,7 @@ def send_invitation(conn, principal, task_id, *, settings, sender, profile_enabl
     scopes = ["openid", "corpid"]
     if profile_enabled:
         scopes.append(SELF_PROFILE_SCOPE)
-    if ((calendar_read_actor is not None and principal.actor == calendar_read_actor)
+    if (actor_admitted(principal.actor, calendar_read_actor)
             or (calendar_write_actor is not None and principal.actor == calendar_write_actor)):
         scopes.extend(("Calendar.Calendar.Read", "Calendar.Event.Read"))
     if calendar_write_actor is not None and principal.actor == calendar_write_actor:

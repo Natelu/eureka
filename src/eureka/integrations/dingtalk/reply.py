@@ -4,6 +4,8 @@ from uuid import uuid4
 
 import requests
 
+from eureka.identity.admission import actor_admitted
+
 ORIGIN = "https://api.dingtalk.com"
 AI_SIGNATURE = "由 AI 代发"
 PROFILE_REPLIES = {
@@ -72,7 +74,7 @@ class RobotReplies:
         capabilities: list[str] = []
         has_write = False
         if nl_ready:
-            if destination == self.calendar_read_actor:
+            if actor_admitted(destination, self.calendar_read_actor):
                 capabilities.append("• 查日程：如「我今天有什么日程」「下周安排」")
             if destination == self.calendar_write_actor:
                 has_write = True

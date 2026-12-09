@@ -1,0 +1,89 @@
+"""Bounded model-directed continuation of a scoped message search."""
+from dataclasses import asdict, replace
+from datetime import date, datetime
+import re
+
+from eureka.agent.planner import PlanningFailed
+from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
+from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
+from eureka.tools.gateway import MessageSearchOutcome, search_messages
+from eureka.workplace.entities import Candidate
+
+
+_DECISION_REF = re.compile(r"(?<![A-Za-z0-9-])(?:ADR|DEC)-[0-9]{1,8}(?![A-Za-z0-9-])")
+
+
+def _review_reference(question, first):
+    if (first.status != "ok" or "评审" not in question
+            or not any(term in question for term in ("不同意见", "异议", "反对"))):
+        return None
+    refs = {ref for hit in first.hits for ref in _DECISION_REF.findall(hit.snippet)}
+    return next(iter(refs)) if len(refs) == 1 else None
+
+
+def _decode_search(saved):
+    if saved["date_range"] is not None:
+        saved["date_range"] = tuple(date.fromisoformat(value) for value in saved["date_range"])
+    saved["group_candidates"] = tuple(Candidate(**item) for item in saved["group_candidates"])
+    saved["hits"] = tuple(
+        MessageSearchHit(**{**item, "occurred_at": datetime.fromisoformat(item["occurred_at"])})
+        for item in saved["hits"]
+    )
+    return MessageSearchOutcome(**saved)
+
+
+def _checkpoint_search(conn, lease, principal, cipher, credential_ref, step_no, call):
+    def encode(outcome):
+        payload = asdict(outcome)
+        if outcome.date_range is not None:
+            payload["date_range"] = [day.isoformat() for day in outcome.date_range]
+        for hit in payload["hits"]:
+            hit["occurred_at"] = hit["occurred_at"].isoformat()
+        return payload
+
+    return checkpoint_observation(
+        conn, lease, principal, cipher, credential_ref, step_no, call,
+        encode=encode, decode=_decode_search, failed=MessageSearchOutcome,
+    )
+
+def search_with_followup(conn, lease, principal, cipher, credential_ref, *, planner, question, proposal,
+                         oauth, dws_mcp, on_followup):
+    def search(keyword, start_date, end_date, expected_group_ref=None):
+        return search_messages(
+            conn, oauth, lease, keyword, group_name=proposal.group_query, sender_name=proposal.message_sender,
+            start_date=start_date, end_date=end_date, dws_mcp=dws_mcp, credential_ref=credential_ref,
+            expected_group_ref=expected_group_ref,
+        )
+
+    first = _checkpoint_search(
+        conn, lease, principal, cipher, credential_ref, 1,
+        lambda: search(proposal.message_keyword, proposal.start_date, proposal.end_date),
+    )
+    if not first.group_ref or not first.date_range:
+        return first
+    reference = _review_reference(question, first)
+    if first.status != "no_match" and reference is None:
+        return first
+    checkpoint = take_followup(conn, lease, principal, cipher, credential_ref)
+    if checkpoint is None:
+        return first
+    try:
+        next_step = planner.plan_message_search_followup(
+            question, previous_keyword=first.keyword, checkpoint=checkpoint, has_reference=reference is not None,
+        )
+    except PlanningFailed:
+        return first
+    if next_step is None:
+        return first
+    keyword = reference or next_step.message_keyword
+    if keyword.casefold() == first.keyword.casefold():
+        return first
+    on_followup()
+    second = _checkpoint_search(
+        conn, lease, principal, cipher, credential_ref, 2,
+        lambda: search(keyword, *first.date_range, expected_group_ref=first.group_ref),
+    )
+    if reference is not None and second.status in {"no_match", "unavailable"}:
+        # Keep the first search evidence and mark the coverage as incomplete.
+        return replace(first, status="partial")
+    return second

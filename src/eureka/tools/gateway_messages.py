@@ -58,6 +58,7 @@ class MessageSearchOutcome:
     group_candidates: tuple[Candidate, ...] = field(default=(), repr=False)
     hits: tuple[MessageSearchHit, ...] = field(default=(), repr=False)
     date_range: tuple[date, date] | None = None
+    group_ref: str | None = field(default=None, repr=False)
 
 
 def read_group_messages(
@@ -154,6 +155,7 @@ def search_messages(
     end_date: date | None = None,
     dws_mcp,
     credential_ref,
+    expected_group_ref: str | None = None,
 ) -> MessageSearchOutcome:
     """C08 Tool Gateway: locate chat messages by keyword with optional C06 group disambiguation & sender filter."""
     cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
@@ -234,6 +236,9 @@ def search_messages(
         resolved_group_id = group_res.candidates[0].ref
         resolved_group_label = group_res.candidates[0].label
 
+    if expected_group_ref is not None and resolved_group_id != expected_group_ref:
+        return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
+
     start_utc = datetime.combine(start_day, time.min, SHANGHAI).astimezone(timezone.utc)
     end_utc = datetime.combine(end_day + timedelta(days=1), time.min, SHANGHAI).astimezone(timezone.utc)
     res = search_messages_by_keyword_mcp(
@@ -258,5 +263,5 @@ def search_messages(
         )
     return MessageSearchOutcome(
         res.status, cleaned_kw, resolved_group_label or raw_group_label, cleaned_sender,
-        hits=res.hits, date_range=span,
+        hits=res.hits, date_range=span, group_ref=resolved_group_id,
     )

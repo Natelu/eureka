@@ -181,3 +181,7 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 2026-12-08 E-008/C08 消息定位检索基于实测通过的 DWS IM Messages MCP `search_messages_by_keyword` 实现，向模型收敛为单个高内聚只读工具 `search_group_messages`（支持关键词必填 + 可选群名经 C06 消歧 + 可选发件人过滤 + 可选最长 30 天时间窗），同时将裸的 C07「列出最近群历史」工具（`read_group_messages`）从模型工具列表收起、仅保留为内部数据通道供后续 E-009 群聊总结与受控 Agent Loop 补充上下文，减少工具路由冲突并贴合真实「定位指定消息」需求。复用 `dwsMcp.groupMessagesEnabled` 开关、单卡 AI 原位回复与 `group_read_v1` Outbox 降级，零新数据库迁移；真机与 A/B 非成员实测完成前 C08 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c08-message-search.md)
 
 
+
+### 2026-12-08 V2-007 模型选择的恢复边界
+
+E-005 先把已校验的模型工具选择持久化到现有问题记录下，沿用短期密文、任务租约和级联清理。接手重新校验选择与当前准入，未知的模型派发保留一次派发语义。此阶段只覆盖模型选择的恢复，后续应按步持久化工具观察并对照两种运行时。V2-007 保持 Pending。

@@ -295,6 +295,12 @@ def _revoke_locked(conn, principal):
           AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s
     """, principal.scope)
     conn.execute("""
+        DELETE FROM eureka_secrets.calendar_context p USING tasks t, event_inbox e
+        WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+          AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s
+    """, principal.scope)
+    conn.execute("""
         DELETE FROM eureka_secrets.calendar_read_replies p USING tasks t, event_inbox e
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
           AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)

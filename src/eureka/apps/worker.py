@@ -11,6 +11,7 @@ from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
+from eureka.identity.admission import calendar_read_admission
 from eureka.identity.authorization import issue_next_authorization, process_revocation
 from eureka.identity.installations import is_active_installation
 from eureka.identity.mcp_authorization import (
@@ -41,6 +42,8 @@ def main():
     database = os.environ["DATABASE_URL"]
     oauth = OAuthSettings.from_env()
     card_callback = CardCallbackSettings.from_env()
+    conditional_todo_mode = "fixed" if os.getenv("EUREKA_CONDITIONAL_TODO_ENABLED") == "1" else None
+    message_search_followup = os.getenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED") == "1"
     form_card_enabled = os.getenv("EUREKA_FORM_CARD_ENABLED") == "1"
     ai_card_enabled = os.getenv("EUREKA_AI_CARD_ENABLED") == "1"
     ai_card_template_id = os.getenv("EUREKA_AI_CARD_TEMPLATE_ID") or DEFAULT_AI_CARD_TEMPLATE_ID
@@ -53,7 +56,9 @@ def main():
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
-    calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
+    calendar_read_actor = calendar_read_admission(
+        os.getenv("EUREKA_CALENDAR_READ_ACTOR"), os.getenv("EUREKA_CALENDAR_READ_ACTORS"),
+    )
     todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
     group_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_search_enabled else ()
     group_messages_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_messages_enabled else ()
@@ -115,7 +120,8 @@ def main():
                         dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                         ai_card_sender=sender if ai_card_enabled else None,
                         ai_card_template_id=ai_card_template_id,
-                        ai_card_content_key=ai_card_content_key,
+                        ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
+                        conditional_todo_mode=conditional_todo_mode,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(

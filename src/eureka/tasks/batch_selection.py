@@ -23,7 +23,7 @@ FORM_CARD_TEMPLATE_ID = "c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema"
 FORM_FIELD_NAME = "selected_items"
 MAX_BATCH_ITEMS = 10
 AI_SIGNATURE = "由 AI 代发"
-VALID_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees"})
+VALID_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees", "calendar_target"})
 
 
 @dataclass(frozen=True)
@@ -395,6 +395,14 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         for idx in callback.selected_indices:
             if idx in valid_indices and idx not in selected:
                 selected.append(idx)
+        if spec.kind == "calendar_target" and (len(callback.selected_indices) != 1 or len(selected) != 1):
+            return BatchCallbackOutcome(
+                "invalid_selection", callback.batch_id,
+                build_form_card_update(
+                    card_status="pending", description="请选择一场会议后重新提交。", button_text="选定会议",
+                ),
+            )
+
         if not selected:
             conn.execute("UPDATE batch_selections SET status='CANCELLED' WHERE batch_id=%s", (callback.batch_id,))
             conn.execute("UPDATE tasks SET status='CANCELLED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
@@ -415,7 +423,9 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
         conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
         processing_desc = (
-            f"已选定 {len(selected)} 位参会人，正在查询忙闲并生成最终确认卡片…"
+            "已选定会议，正在生成变更确认卡片…"
+            if spec.kind == "calendar_target"
+            else f"已选定 {len(selected)} 位参会人，正在查询忙闲并生成最终确认卡片…"
             if spec.kind == "meeting_attendees"
             else f"已确认 {len(selected)} 项，正在逐条执行并回查结果…"
         )
@@ -502,10 +512,11 @@ def _batch_action_label(kind: str) -> str:
         "calendar_update": "批量修改日程",
         "calendar_delete": "批量取消日程",
         "meeting_attendees": "选择会议参会人",
+        "calendar_target": "选择要修改的会议",
     }.get(kind, "批量操作")
 
 
-def _handoff_meeting_confirmation(conn, lease, principal: Principal, batch_id: UUID,
+def _handoff_calendar_confirmation(conn, lease, principal: Principal, batch_id: UUID,
                                   request_json: str, cipher) -> None:
     actor, conversation, kind, command = _require_owner(conn, lease)
     if kind != "private" or command != COMMAND or actor != principal.actor:
@@ -570,6 +581,15 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
         selected_ids = json.loads(cipher.open_batch_payload(principal, batch_id, sealed_selected, part="selected"))
         by_index = {item.index: item for item in spec.items}
         selected_items = [by_index[idx] for idx in selected_ids if idx in by_index]
+        if kind == "calendar_target":
+            if len(selected_items) != 1:
+                _finish_batch(conn, lease, principal, batch_id,
+                              "无法确定选中的会议，请重新发起。", cipher, task_status="FAILED")
+            else:
+                _handoff_calendar_confirmation(conn, lease, principal, batch_id, selected_items[0].request_json, cipher)
+                _finish_batch(conn, lease, principal, batch_id,
+                              "已选定会议，请在确认卡片核对变更。", cipher, task_status="SUCCEEDED")
+            return lease.task_id
         # Commit RUNNING before leaving the DB transaction so crashes never re-dispatch writes.
         conn.execute("UPDATE batch_selections SET status='RUNNING' WHERE batch_id=%s", (batch_id,))
 
@@ -611,7 +631,7 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
             outcome_kind, payload = resolve_meeting_handoff(conn, principal, base_request_json, combined)
         with conn.transaction():
             if outcome_kind == "proposal":
-                _handoff_meeting_confirmation(conn, lease, principal, batch_id, payload, cipher)
+                _handoff_calendar_confirmation(conn, lease, principal, batch_id, payload, cipher)
                 chosen = "、".join(item.label for item in selected_items)
                 _finish_batch(
                     conn, lease, principal, batch_id,

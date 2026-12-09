@@ -74,7 +74,8 @@ stringData:
 #   namespace: eureka-dev
 # type: Opaque
 # stringData:
-#   EUREKA_CALENDAR_READ_ACTOR: "<calendar-pilot-staff-id>"
+#   EUREKA_CALENDAR_READ_ACTORS: '["<employee-a-staff-id>", "<employee-b-staff-id>"]'
+# 显式员工列表优先于旧版 EUREKA_CALENDAR_READ_ACTOR。
 #
 # 其他试点 Secret 参照 Helm values 绑定。日程写入 CALENDAR 与待办 TODO
 # 使用 EUREKA_<功能>_PILOT_ACTOR 和 EUREKA_<功能>_PILOT_KEY。
