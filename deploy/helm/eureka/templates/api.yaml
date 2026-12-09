@@ -47,6 +47,21 @@ spec:
             {{- if .Values.confirmationCard.enabled }}
             - name: EUREKA_CARD_CALLBACK_ENABLED
               value: "1"
+            {{- if .Values.groupInteraction.enabled }}
+            - name: EUREKA_GROUP_INTERACTION_ENABLED
+              value: "1"
+            - name: EUREKA_MODEL_QUESTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "model.questionSecretName is required" .Values.model.questionSecretName | quote }}
+                  key: EUREKA_MODEL_QUESTION_KEY
+            - name: EUREKA_PRIVATE_MEMBERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.installationSecretName | quote }}
+                  key: EUREKA_PRIVATE_MEMBERS
+                  optional: true
+            {{- end }}
             {{- end }}
           {{- end }}
           ports:

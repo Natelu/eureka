@@ -27,12 +27,12 @@ from eureka.tasks.group_messages_reply import format_unread_chats_reply
 from eureka.tasks.group_read_reply import format_group_reply
 from eureka.tasks.todo_read_reply import format_todo_reply
 from eureka.tools.calendar_tools import (
-    CALENDAR_BATCH_CREATE,
-    CALENDAR_CANCEL,
+    CALENDAR_MANAGE,
     CALENDAR_MEETING_PROPOSE,
+    CALENDAR_MEETING_PROPOSE_WITH_BATCH,
     CALENDAR_PROPOSE,
+    CALENDAR_PROPOSE_WITH_BATCH,
     CALENDAR_RANGE,
-    CALENDAR_UPDATE,
 )
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH
 from eureka.tools.gateway_calendar import read_calendar_range
@@ -54,10 +54,10 @@ from eureka.tools.gateway_messages import (
     search_messages,
 )
 from eureka.tools.gateway_todo import read_todo_list
-from eureka.tools.group_tools import GROUP_MESSAGES, GROUP_SEARCH, MESSAGE_SEARCH, MY_MENTIONS, UNREAD_CHATS
+from eureka.tools.group_tools import CHAT_INBOX, GROUP_MESSAGES, GROUP_SEARCH, MESSAGE_SEARCH, MY_MENTIONS, UNREAD_CHATS
 from eureka.tools.profile_tools import CONTACT_SEARCH
 from eureka.tools.proposals import ModelTool, ToolProposal
-from eureka.tools.todo_tools import TODO_LIST, TODO_PROPOSE
+from eureka.tools.todo_tools import TODO_LIST, TODO_MANAGE, TODO_PROPOSE, TODO_PROPOSE_WITH_BATCH
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 MAX_LABEL_CHARS = 30
@@ -151,6 +151,7 @@ class LoopToolContext:
     form_card_enabled: bool = False
     todo_read_enabled: bool = False
     todo_write_enabled: bool = False
+    todo_manage_enabled: bool = False
     contact_search_enabled: bool = False
     group_search_enabled: bool = False
     group_messages_enabled: bool = False
@@ -664,9 +665,15 @@ def build_registry(ctx: LoopToolContext) -> dict[str, LoopTool]:
         add(MESSAGE_SEARCH.name, READ, MESSAGE_SEARCH.function_schema(),
             lambda c, a: _run_message_search(c, a, mentions_only=False),
             lambda a: f"搜索消息：「{_short(a.get('keyword'))}」")
-        add(MY_MENTIONS.name, READ, MY_MENTIONS.function_schema(),
-            lambda c, a: _run_message_search(c, a, mentions_only=True), lambda a: "查询 @ 我的消息")
-        add(UNREAD_CHATS.name, READ, UNREAD_CHATS.function_schema(), _run_unread, lambda a: "查询未读会话")
+        add(CHAT_INBOX.name, READ, CHAT_INBOX.function_schema(),
+            lambda c, a: (
+                _run_message_search(c, {k: v for k, v in a.items() if k != "kind"}, mentions_only=True)
+                if isinstance(a, dict) and a.get("kind") == "mentions"
+                else _run_unread(c, {k: v for k, v in a.items() if k != "kind"})
+                if isinstance(a, dict) and a.get("kind") == "unread"
+                else _invalid("kind 必须为 mentions 或 unread")
+            ),
+            lambda a: "查询 @ 我的消息" if isinstance(a, dict) and a.get("kind") == "mentions" else "查询未读会话")
         add("fetch_messages", READ, FETCH_MESSAGES, _run_fetch_messages, lambda a: "读取消息详情")
         add("read_thread_replies", READ, THREAD_REPLIES, _run_thread_replies, lambda a: "读取话题回复")
     if ctx.doc_search_enabled:
@@ -688,16 +695,20 @@ def build_registry(ctx: LoopToolContext) -> dict[str, LoopTool]:
     if ctx.todo_read_enabled:
         add(TODO_LIST.name, READ, TODO_LIST.function_schema(), _run_todo, lambda a: "查询待办")
     if ctx.calendar_write_enabled:
-        propose = CALENDAR_MEETING_PROPOSE if ctx.meeting_invite_enabled else CALENDAR_PROPOSE
-        writes = [propose, CALENDAR_UPDATE, CALENDAR_CANCEL]
-        if ctx.form_card_enabled:
-            writes.append(CALENDAR_BATCH_CREATE)
-        for tool in writes:
+        if ctx.meeting_invite_enabled:
+            propose = CALENDAR_MEETING_PROPOSE_WITH_BATCH if ctx.form_card_enabled else CALENDAR_MEETING_PROPOSE
+        else:
+            propose = CALENDAR_PROPOSE_WITH_BATCH if ctx.form_card_enabled else CALENDAR_PROPOSE
+        for tool in (propose, CALENDAR_MANAGE):
             add(tool.name, WRITE, tool.function_schema(),
                 (lambda t: lambda c, a: _run_write(t, c, a))(tool), lambda a: "生成日程确认草稿")
     if ctx.todo_write_enabled:
-        add(TODO_PROPOSE.name, WRITE, TODO_PROPOSE.function_schema(),
-            lambda c, a: _run_write(TODO_PROPOSE, c, a), lambda a: "生成待办确认草稿")
+        todo_propose = TODO_PROPOSE_WITH_BATCH if ctx.form_card_enabled else TODO_PROPOSE
+        add(todo_propose.name, WRITE, todo_propose.function_schema(),
+            (lambda t: lambda c, a: _run_write(t, c, a))(todo_propose), lambda a: "生成待办确认草稿")
+        if ctx.todo_manage_enabled:
+            add(TODO_MANAGE.name, WRITE, TODO_MANAGE.function_schema(),
+                lambda c, a: _run_write(TODO_MANAGE, c, a), lambda a: "生成待办变更确认草稿")
     return {tool.name: tool for tool in tools}
 
 

@@ -134,6 +134,8 @@ E-003 首次 V2 真实联调只启用 Stream、Inbox 和公开帮助回复，允
 
 E-003 用户批准将已退役旧服务所用的 Eureka 测试机器人接入 V2。复用现有应用凭证，使用独立 V2 安装记录及数据库运行账号，维持一个 Stream 消费者。revision 12 已用实际客户端回复与服务端受理回执验证私聊；OAuth 与写入试点保持关闭，群聊仍按单独证据验收。
 
+C02 首版使用固定群流程。公开发布以受信的原群 ID、显式群准入和同群来源为前提。历史和搜索继续使用请求人的当前委托。引用及摘要按有限证据处理。个人任务在访问业务数据前转给原提问者，继续凭据绑定员工和安装，十分钟失效。
+
 E-004 回调优先复用现有 Eureka TLS 边缘代理及精确路径。只将回调转发至 V2 API，关闭该路径的访问日志，避免授权码和 state 进入日志。替代方案是新建独立边缘入口，需要额外 DNS、证书及端口配置。当前 Eureka 边缘代理位于 default，变更需与已批准的 eureka-dev 工作负载范围分别确认。实际路由及登记完成前保持 V2 OAuth 关闭。
 
 E-004 开发平台应用已与 V2 实际安装匹配。钉钉安全配置命令更新的是整组重定向 URL，应用详情没有白名单字段。新增回调前必须取得现有列表并保留有效登记，或在用户批准下明确替换范围。对公网回调还需确认访问日志和错误日志均不会留下授权查询参数。
@@ -191,5 +193,9 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 2026-12-08 E-008/C09+C10 文档侧沿用「对外工具零膨胀 + 对内补齐通道」策略：在现有 `SERVER_DOC` 上实测通过 `get_recent_list`、URL 直传 `get_document_info`/`get_document_content`、`format="jsonml"` 分层 `scope`（`outline`/`section`/`range`）、`list_nodes`、`list_doc_versions` 与 `list_permission`。模型侧仍只保持 `search_my_docs`（无词查询自动切至 `get_recent_list` 区分 `visited`/`edited`）与 `read_my_doc_content`（支持 `https://*.dingtalk.com` 链接直读跳过搜索 + 可选文档内确定性 `keyword` 片段提取）；`outline`/`section` 分层读与目录/版本/权限仅作为内部 Tool Gateway 通道留给后续受控 Agent Loop，零新权限、零新迁移。C09/C10 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md)
 
 2026-12-08 E-008/C10 为支持钉盘常见 PDF / Word（`.docx`）/ TXT / Markdown 文件正文读取与文档内检索，在现有 `SERVER_DOC` 实测通过 `download_file` 后引入纯 Python 轻依赖 `pypdf>=5,<7`（无 C 扩展、不写磁盘，兼容 K8s `readOnlyRootFilesystem: true` 与 `USER 65532`；`.docx`/`.txt`/`.md` 仅用 Python 标准库）。针对 Worker `192Mi` 内存上限实施硬护栏：单文件流式下载上限 `8 MB`、`fileSize` 预检超限直接拒绝、PDF 最多解析 `80` 页且达到字符预算即停、`.docx` 限制 `word/document.xml` 解压体积 `≤ 8 MB`，超大文件与扫描版图片 PDF 分别诚实返回 `file_too_large` 与 `empty_text`。C10 保持 `UNVERIFIED`。
+
+2026-12-09 E-012/C15/V2-006 完成待办写操作闭环并实施同域聚合控量：在 `alpha-eureka-dev` 只读实测 `SERVER_TODO`（29 个工具）确认 `update_todo_done_status`（`isDone` 为字符串 `"true"/"false"`）、`update_todo_task`（包裹 `TodoUpdateRequest`）、`delete_todo` 与 `get_todo_detail`（返回完整 `todoDetailModel`，非法 ID 返回 `bad taskId`；`query_todo_detail` 返回空对象不采用），均复用 E-004 委托与 CLI 准入（零新增 OpenAPI 权限）。为避免单步工具路由稀释，待办域仅维持 3 个顶层工具：`list_my_todos`（读）、原地升级 `propose_my_todo`（兼容单条 `subject` 与 `formCard` 2–10 条 `items` 批量创建，工具数 `+0`）、新增唯一聚合工具 `manage_my_todos`（通过 `action` 统一承接 `complete`/`reopen`/`update`/`delete` 单条与批量操作，工具数 `+1`）。执行侧统一接入既有单条 `StandardCard` 确认卡与原生多选表单卡（新增迁移 `0036_todo_batch_selections` 扩展 `batch_selections.kind` 并按域隔离 `todo_pilot.cipher` 与 `calendar_pilot.cipher`，支持仅启用待办试点独立运行），前置拦截外部系统集成待办（如 `HRM`）与多人协作待办的修改/删除，每次写入后独立调用 `get_todo_detail` 回查并在原卡片原位刷新对应终态文案。远端迁移部署与真机单聊验收前 C15 保持 `UNVERIFIED`，V2-006 保持 Conditional。
+
+2026-12-09 E-006/E-011/E-012 顶层工具面 P0+P1 收敛与写操作 Prompt 范式统一：为降低单步路由干扰并缩短系统提示词，将全功能开启时的顶层暴露工具从 **16 个压缩至 12 个**：(1) 日程写操作由 4 个合并为与待办完全对称的 2 个——批量创建并入 `propose_my_calendar_event`（互斥 `events` 数组），改期与取消合并为 `manage_my_calendar_events`（`action: "update"|"cancel"`），内部仍映射既有 `ToolProposal` 与确认/批量链路；(2) `check_my_directory_permission` 仅在无其他办公工具启用时作为诊断兜底暴露，常规模式由固定命令 `/whoami` 承担；(3) `list_my_mentions` 与 `list_unread_chats` 合并为 `check_my_chat_inbox`（`kind: "mentions"|"unread"`，严格互斥参数校验）；(4) `ChatPlanner` 系统提示词统一为对称的 `list_* / propose_* / manage_*` 范式，字符数降至 `< 1,100`。无数据库迁移，待与 C15 一并部署后用真实模型与真机复测路由准确率。
 
 

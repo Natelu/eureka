@@ -23,6 +23,8 @@ CALENDAR_UPDATE_FUNCTION = "propose_my_calendar_update"
 CALENDAR_UPDATE_TOOL = "workplace.calendar.propose_update"
 CALENDAR_CANCEL_FUNCTION = "propose_my_calendar_cancel"
 CALENDAR_CANCEL_TOOL = "workplace.calendar.propose_cancel"
+CALENDAR_MANAGE_FUNCTION = "manage_my_calendar_events"
+CALENDAR_MANAGE_TOOL = "workplace.calendar.manage_events"
 DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TIME_HM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 MAX_OFFSET_MINUTES = 7 * 24 * 60
@@ -47,8 +49,8 @@ CALENDAR_RANGE = ModelTool(
     CALENDAR_RANGE_TOOL,
     "Read-only query: list events in the current employee's main calendar for an inclusive Beijing date range "
     f"(YYYY-MM-DD, up to {MAX_CALENDAR_DAYS} days). Use the same start_date and end_date for a single day. "
-    "Use ONLY when the user wants to view/check their schedule; NEVER call this to look up an event before "
-    "modifying or cancelling it (call propose_my_calendar_update or propose_my_calendar_cancel directly instead).",
+    "Use ONLY to view/check schedule; NEVER call this before modifying or cancelling events "
+    "(call manage_my_calendar_events directly instead).",
     {
         "type": "object",
         "properties": {
@@ -157,7 +159,13 @@ def _parse_single_calendar_request(arguments) -> str:
 
 
 def _parse_calendar_proposal(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS):
+    if not isinstance(arguments, dict):
+        raise ValueError("unexpected calendar proposal arguments")
+    if "events" in arguments and arguments["events"] is not None:
+        if set(arguments.keys()) != {"events"}:
+            raise ValueError("calendar batch events cannot be combined with top-level event fields")
+        return _parse_calendar_batch_create(arguments)
+    if not set(arguments.keys()).issubset(ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS):
         raise ValueError("unexpected calendar proposal arguments")
     attendee_names = _parse_attendee_names(arguments.get("attendee_names"))
     event_args = {k: v for k, v in arguments.items() if k != "attendee_names"}
@@ -243,6 +251,57 @@ CALENDAR_MEETING_PROPOSE = ModelTool(
     "STRICT NO-GUESSING RULE: OMIT optional fields (attendee_names, description, location, reminder_minutes, online_meeting) "
     "unless the user EXPLICITLY mentions them.",
     _CALENDAR_MEETING_SCHEMA,
+    strict=False,
+    parse_arguments=_parse_calendar_proposal,
+)
+
+_CALENDAR_BATCH_EVENTS_PROPERTY = {
+    "type": "array",
+    "minItems": 2,
+    "maxItems": MAX_BATCH_ITEMS,
+    "items": _CALENDAR_EVENT_ITEM_SCHEMA,
+    "description": (
+        f"OPTIONAL. Use ONLY when creating 2 to {MAX_BATCH_ITEMS} single-person events in one request; "
+        "omit top-level event fields when setting `events`."
+    ),
+}
+
+CALENDAR_PROPOSE_WITH_BATCH = ModelTool(
+    CALENDAR_PROPOSE_FUNCTION,
+    CALENDAR_PROPOSE_TOOL,
+    "Prepare a confirmation card to create ONE single-person event or a native multi-select card to batch-create "
+    f"2 to {MAX_BATCH_ITEMS} single-person events on the requester's own main calendar (no other attendees). "
+    "For ONE event: provide `summary` + `is_all_day` + time/date fields and OMIT `events`. "
+    "For MULTIPLE events in one message: provide ONLY `events` and OMIT top-level fields. "
+    "Default 30 min duration if end time is omitted. STRICT NO-GUESSING RULE for optional fields.",
+    {
+        "type": "object",
+        "properties": {
+            **_CALENDAR_EVENT_ITEM_SCHEMA["properties"],
+            "events": _CALENDAR_BATCH_EVENTS_PROPERTY,
+        },
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_calendar_proposal,
+)
+
+CALENDAR_MEETING_PROPOSE_WITH_BATCH = ModelTool(
+    CALENDAR_PROPOSE_FUNCTION,
+    CALENDAR_PROPOSE_TOOL,
+    "Prepare a confirmation card to create ONE event (optionally inviting organization colleagues via `attendee_names`) "
+    f"or a native multi-select card to batch-create 2 to {MAX_BATCH_ITEMS} single-person events on the requester's main calendar. "
+    "For ONE event/meeting: fill top-level `summary` + `is_all_day` + time/date (and optional `attendee_names`) and OMIT `events`. "
+    "For MULTIPLE single-person events in one message: fill ONLY `events` and OMIT top-level fields. "
+    "Default 30 min duration if end time is omitted. STRICT NO-GUESSING RULE for optional fields.",
+    {
+        "type": "object",
+        "properties": {
+            **_CALENDAR_MEETING_SCHEMA["properties"],
+            "events": _CALENDAR_BATCH_EVENTS_PROPERTY,
+        },
+        "additionalProperties": False,
+    },
     strict=False,
     parse_arguments=_parse_calendar_proposal,
 )
@@ -446,4 +505,44 @@ CALENDAR_CANCEL = ModelTool(
     },
     strict=False,
     parse_arguments=_parse_calendar_cancel,
+)
+
+
+def _parse_calendar_manage(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict):
+        raise ValueError("unexpected calendar manage arguments")
+    action = arguments.get("action")
+    if action not in ("update", "cancel"):
+        raise ValueError("invalid calendar manage action")
+    rest = {k: v for k, v in arguments.items() if k != "action"}
+    if action == "cancel":
+        return _parse_calendar_cancel(rest)
+    return _parse_calendar_update(rest)
+
+
+CALENDAR_MANAGE = ModelTool(
+    CALENDAR_MANAGE_FUNCTION,
+    CALENDAR_MANAGE_TOOL,
+    "DIRECTLY prepare a confirmation or multi-select batch card to update (action='update') or cancel/delete "
+    "(action='cancel') one or multiple existing events on the requester's main calendar (including nonrecurring "
+    "meetings organized by the requester). NEVER call list_my_calendar_events first — the server finds matches and "
+    "shows a selectable card if multiple match. Omit target_summary for generic phrases like '明天的会议'/'所有日程'. "
+    "For action='update', provide ONLY the changed field(s): use offset_minutes for relative shifts (+60 延后1小时, "
+    "-30 提前30分钟), or new_start_at without new_end_at to keep original duration. "
+    "For action='cancel', omit all new_* and offset_minutes fields.",
+    {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["update", "cancel"],
+                "description": "'update' to reschedule/modify event(s), or 'cancel' to cancel/delete event(s).",
+            },
+            **CALENDAR_UPDATE.parameters["properties"],
+        },
+        "required": ["action", "target_start_date", "target_end_date"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_calendar_manage,
 )

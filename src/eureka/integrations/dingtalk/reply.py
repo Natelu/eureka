@@ -18,8 +18,8 @@ CALENDAR_OUTCOME_REPLIES = {
     "calendar_unknown_v1": "本次日程变更的执行结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
 }
 TODO_OUTCOME_REPLIES = {
-    "todo_failed_v1": "本次个人待办未提交创建。请检查个人授权和待办标题后重新发起。",
-    "todo_unknown_v1": "本次个人待办的创建结果无法确认。请先查看钉钉待办，再决定是否重新发起。",
+    "todo_failed_v1": "本次待办操作未提交执行。请检查个人授权和待办参数后重新发起。",
+    "todo_unknown_v1": "本次待办操作的执行结果无法确认。请先查看钉钉待办，再决定是否重新发起。",
 }
 
 
@@ -62,6 +62,9 @@ class RobotReplies:
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return None
 
+    def send_group_interaction(self, kind, destination, message):
+        return self._send_text(kind, destination, message)
+
     def send_help(self, kind, destination):
         if kind != "private":
             lines = ["Eureka 当前可用功能", "/help  查看帮助"]
@@ -94,7 +97,17 @@ class RobotReplies:
                 capabilities.append("• 查待办：如「我有什么未完成待办」「查看已完成待办」")
             if destination == self.todo_write_actor:
                 has_write = True
-                capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
+                can_manage = destination in self.contact_search_actors
+                if can_manage and self.form_card_enabled:
+                    capabilities.append(
+                        "• 建待办/管待办：创建、标记完成、修改、删除及批量操作（如「周五前提交周报」「把周报待办标记完成」）"
+                    )
+                elif can_manage:
+                    capabilities.append(
+                        "• 建待办/管待办：创建、标记完成、修改或删除本人待办（如「周五前提交周报」「把周报待办标记完成」）"
+                    )
+                else:
+                    capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
             if destination in self.contact_search_actors:
                 capabilities.append("• 找同事：如「帮我找李明」「查一下王芳在哪个部门」")
             if destination in self.group_search_actors:

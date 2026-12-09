@@ -26,7 +26,10 @@ GROUP_MESSAGES_FUNCTION = "read_group_messages"
 MESSAGE_SEARCH_FUNCTION = "search_group_messages"
 MY_MENTIONS_FUNCTION = "list_my_mentions"
 UNREAD_CHATS_FUNCTION = "list_unread_chats"
+CHAT_INBOX_FUNCTION = "check_my_chat_inbox"
+CHAT_INBOX_TOOL = "workplace.messages.check_inbox"
 _ALLOWED_UNREAD_CHATS_KEYS = frozenset({"count", "exclude_muted"})
+_ALLOWED_CHAT_INBOX_KEYS = frozenset({"kind", "group_name", "start_date", "end_date", "count", "exclude_muted"})
 _MESSAGE_SCOPE_PROPERTIES = {
     "group_name": {
         "type": "string",
@@ -178,12 +181,24 @@ def _parse_unread_chats_args(arguments) -> ToolProposal:
     )
 
 
+def _parse_chat_inbox_args(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or not arguments.keys() <= _ALLOWED_CHAT_INBOX_KEYS:
+        raise ValueError("unexpected chat inbox arguments")
+    kind = arguments.get("kind")
+    rest = {k: v for k, v in arguments.items() if k != "kind"}
+    if kind == "mentions":
+        return _parse_mentions_args(rest)
+    if kind == "unread":
+        return _parse_unread_chats_args(rest)
+    raise ValueError("invalid chat inbox kind")
+
+
 GROUP_SEARCH = ModelTool(
     "search_visible_groups",
     GROUP_SEARCH_TOOL,
     "Find an internal DingTalk group by name for the current requester, e.g. '帮我找项目评审群' or '找群：测试团队'. "
-    "Use only the group name or name keyword, not message content. For requests about messages or history, "
-    "use read_group_messages instead if available.",
+    "Use only the group name or name keyword, not message content. For searching messages or checking inbox updates, "
+    "use search_group_messages or check_my_chat_inbox instead if available.",
     {
         "type": "object",
         "properties": {"name": {"type": "string", "description": f"Group name or keyword, 1–{MAX_GROUP_NAME} characters."}},
@@ -290,4 +305,39 @@ UNREAD_CHATS = ModelTool(
     },
     strict=False,
     parse_arguments=_parse_unread_chats_args,
+)
+
+
+CHAT_INBOX = ModelTool(
+    CHAT_INBOX_FUNCTION,
+    CHAT_INBOX_TOOL,
+    "Read-only chat inbox check for the current requester. "
+    "Use kind='mentions' for messages that actually @mention the requester (e.g. '今天谁@了我', '测试群上周@我的消息'; "
+    f"optional group_name/start_date/end_date, defaults to last {DEFAULT_MENTION_DAYS} Beijing days; never infer @mentions of others). "
+    "Use kind='unread' to list conversations with unread messages (e.g. '我有哪些未读消息', '排除免打扰查未读群聊'; "
+    "optional count/exclude_muted; never marks chats read). "
+    "For keyword search across chat content (including literal '@'), use search_group_messages instead.",
+    {
+        "type": "object",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["mentions", "unread"],
+                "description": "'mentions' for @me messages, or 'unread' for unread conversations.",
+            },
+            **_MESSAGE_SCOPE_PROPERTIES,
+            "count": {
+                "type": "integer",
+                "description": f"OPTIONAL (kind='unread' only). Max unread conversations to return (1-{MAX_UNREAD_CHAT_COUNT}).",
+            },
+            "exclude_muted": {
+                "type": "boolean",
+                "description": "OPTIONAL (kind='unread' only). Set true ONLY if explicitly excluding muted/do-not-disturb chats.",
+            },
+        },
+        "required": ["kind"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_chat_inbox_args,
 )

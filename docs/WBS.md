@@ -349,6 +349,8 @@ Mock 与真实验证区分：
 
 - 批准后复用当前测试机器人，安装注册 Job `eureka-v2-register-9pxmm` 完成。Helm revision 12 启用 V2 Bot 和 Worker，API 与两者 rollout 以及 API 探针通过。构建提交仍为 `c21c441`，可回滚 Helm 至 API-only revision 11。
 - 本机钉钉 App 在 Eureka 单聊发送 `/help` 并实际看到 V2 回复。服务端单次 accepted，专用库中 1 条收件、1 个成功任务、1 个钉钉受理回执。C01 真实私聊收发已验证，E-003 保持 IN_PROGRESS（C02 群 @ 待验）。[客户端与服务端脱敏记录](evidence/E-003/client-2026-11-28.md)
+
+2026-12-09 E-003/C02 群 @ 处理（IN_PROGRESS）。Stream 识别群帮助、引用文字摘要、本群限时段检索和摘要。群内公开结果仅限显式准入群且材料须有同群来源。个人请求走同员工单次私聊接续，复用原模型工具路由和写前确认。短期加密载荷由迁移 `0035a_group_interaction` 提供，部署先迁移和运行角色授权，回滚应用时保留前向兼容迁移。隔离源码回归 36 项通过。alpha 前向迁移、运行角色新表授权、rollout、健康探针与真实模型合成摘要均通过。Revision 36（代码提交 fbd8da1）将公开结果限制于负责人确认的内部测试群。真机由负责人验证，本轮未发送客户端测试消息。群内用「群里所有人」约会时在私聊提示补姓名并保留原时间和主题。隔离回归 40 项通过，alpha Revision 39 已部署并通过健康探针，修复提交 37d303e。
 - OAuth 和写入试点未启用。现有 Secret 中没有 V2 OAuth 配置，仓库环境说明未列出 V2 回调路径，命名空间也未发现 Ingress。下一步验证专用 HTTPS 回调路由和钉钉登记，再在 Eureka 单聊测试授权与本人资料。
 
 ### E-004 公网 OAuth 回调路径核查
@@ -757,7 +759,7 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - [model_adapter.py](../src/eureka/agent/model_adapter.py)：DeepSeek / OpenAI 兼容多轮适配器，原生保存并回传历史 `assistant.reasoning_content` + `tool_calls`（含空串兜底防思考模式 `400`），限制单轮最多 `4` 个并行工具调用，强制 `store=False`；
   - [trajectory.py](../src/eureka/agent/trajectory.py)：内存 Append-Only 轨迹与保配对上下文压缩（压缩早期大观测值时不破坏 `tool_call_id` 与 `reasoning_content`），`audit()` 仅输出脱敏步数/工具名/停止原因；
   - [policy.py](../src/eureka/agent/policy.py)：`AgentLoopSettings`（支持 JSON 列表或逗号分隔白名单）、`LoopBudget`（`max_steps=6`、`max_tool_calls=10`、`max_wall_seconds=80s`、每步观测 `6000` 字 / 总观测 `24000` 字）、重复调用签名熔断、`<tool_result trust="untrusted_office_data">` 防注入边界封装，以及 `sanitize_final_answer` 仅保留工具实际返回过的 URL；
-  - [loop_tools.py](../src/eureka/agent/loop_tools.py)：静态能力注册表（`静态配置 ∩ 员工运行时授权`），统一过 Tool Gateway 并使用任务内不透明短句柄（`d1`/`h1`/`m1`）防模型伪造跨资源 ID；在 Loop 内解锁 `read_group_messages`、`fetch_messages`、`read_thread_replies`、`read_doc_by_ref`、`read_doc_outline`、`read_doc_section`、`list_doc_versions`、`list_doc_permissions`、`list_doc_folder`；写工具（`propose_*`）仅校验参数并立即返回终端 Handoff，绝不在 Loop 内执行写入；
+  - [loop_tools.py](../src/eureka/agent/loop_tools.py)：静态能力注册表（`静态配置 ∩ 员工运行时授权`），统一过 Tool Gateway 并使用任务内不透明短句柄（`d1`/`h1`/`m1`）防模型伪造跨资源 ID；在 Loop 内解锁 `read_group_messages`、`fetch_messages`、`read_thread_replies`、`read_doc_by_ref`、`read_doc_outline`、`read_doc_section`、`list_doc_versions`、`list_doc_permissions`、`list_doc_folder`；写工具（`propose_*` / `manage_*`）仅校验参数并立即返回终端 Handoff，绝不在 Loop 内执行写入；
   - [harness.py](../src/eureka/agent/harness.py)：有界多步执行引擎，每步模型调用前与工具调用前后重检 `credential_is_current()`，触发步数/工具数/时间预算时给模型 1 次禁工具收敛总结，并实时驱动 [ai_card_stream.py](../src/eureka/tasks/ai_card_stream.py) 单卡展示多步进度；
   - [profile_check.py](../src/eureka/tasks/profile_check.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[worker.py](../src/eureka/apps/worker.py) 与 Helm Chart（[values.yaml](../deploy/helm/eureka/values.yaml)、[runtime.yaml](../deploy/helm/eureka/templates/runtime.yaml)）：接入灰度路由、写提议复用既有 `_WriteHandoff`/`_BatchHandoff` 确认流水线、Outbox 加密回退（复用 `contact_read_replies` 零迁移，`/revoke` 自动清理）。
 - 本地验证：
@@ -770,6 +772,39 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - `api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），API `/health/live` 与 `/health/ready` 均返回 `200`，Bot 未注入任何 `EUREKA_AGENT_LOOP_*`（`bot_has_loop=False`）；
   - Worker 实测加载 `worker_loop_actors=3`，容器内以真实部署 DeepSeek 模型完成多轮工具调用冒烟（`steps=2, stop_reason=completed, has_time=True`，`reasoning_content` + `tool_calls` 往返无 400）。
   - 真机单聊验收（多步文档问答、群聊总结、跨源简报、读后转写确认卡）待实测；回滚命令：`helm rollback alpha-eureka-v2 32 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev` 或 `--set agentLoop.enabled=false`。
+
+### 2026-12-09 E-012/C15 待办写操作闭环与同域工具聚合
+
+- IN_PROGRESS。基于 `alpha-eureka-dev` 运行中 Worker 对 `SERVER_TODO`（29 个工具）的只读契约实测，完成待办「创建（单/批）、标记完成、重新打开、修改（标题/截止时间/优先级）、删除（单/批）」完整写操作闭环，并严格控制顶层模型工具数量。
+- 服务端只读契约探测（`alpha-eureka-dev`，零真实写入、零新增权限）：
+  - `SERVER_TODO` `tools/list` 确认存在 `update_todo_done_status`（`isDone` 为字符串 `"true"/"false"`）、`update_todo_task`（包裹在 `TodoUpdateRequest` 内）、`delete_todo` 与 `get_todo_detail`；
+  - 实测 `get_todo_detail` 返回完整 `result.todoDetailModel`（含 `taskId`、`subject`、`description`、`dueTime`、`priority`、`isDone`、`bizTag`、`source`、`tenantType`、`executorIds`、`participantIds`），非法 `taskId` 返回 `success=false, errorCode="500", errorMsg="bad taskId=..."`；`query_todo_detail` 返回空 `{}`（与官方 DWS CLI 已知问题一致，不采用）；
+  - 核实外部业务系统待办样本（`bizTag="hrm"`, `source="HRM"`, `tenantType="org"`）与个人创建待办样本（`bizTag="teambition"`, `tenantType="user"`）的特征差异，作为前置安全守卫依据。
+- 同域高内聚设计（待办域仅维持 3 个顶层工具，系统顶层工具净增仅 +1）：
+  - `list_my_todos`（读，不变）；
+  - `propose_my_todo`（原地升级，工具数 `+0`）：兼容原有单条 `subject` 创建，开启 `formCard` 时新增互斥 `items` 数组支持 2–10 条待办批量创建；
+  - `manage_my_todos`（新增唯一 1 个聚合工具，`workplace.todo.manage_tasks`）：通过 `action` 枚举统一承接 `complete`/`reopen`/`update`/`delete`，支持按关键词/状态/优先级/截止日期筛选；命中 1 条直出 `StandardCard` 确认卡，命中 2–10 条直出原生多选表单卡（关闭 `formCard` 时降级文本候选列表）。
+- 安全与可靠性实现：
+  - 新增适配器 [dws_todo_write.py](../src/eureka/integrations/dingtalk/dws_todo_write.py)，复用 `DwsMcpClient` 组织 CLI 准入、`verify_self_identity` 与每步 `grant_is_current()` 撤权检查；前置拦截外部业务系统集成待办（如 `HRM`）与多人协作待办的修改/删除；每次写入后独立调用 `get_todo_detail` 回查（删除操作要求严格回查到 `not_found`），并在原 `StandardCard` / 表单卡上原位刷新对应终态文案；
+  - 新增迁移 [0036_todo_batch_selections.py](../migrations/versions/0036_todo_batch_selections.py) 扩展 `batch_selections.kind` 支持 `todo_create`/`todo_complete`/`todo_update`/`todo_delete`；改造 [batch_selection.py](../src/eureka/tasks/batch_selection.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[bot.py](../src/eureka/apps/bot.py)、[worker.py](../src/eureka/apps/worker.py) 实现日程/待办批次按 `kind` 严格隔离各自 `cipher` 与 `pilot_actor`，支持仅启用待办试点独立运行；更新 [todo.py](../src/eureka/integrations/dingtalk/todo.py)、[todo_tools.py](../src/eureka/tools/todo_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[todo_confirmation.py](../src/eureka/tasks/todo_confirmation.py)、[todo_jobs.py](../src/eureka/tasks/todo_jobs.py)、[gateway_todo.py](../src/eureka/tools/gateway_todo.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[reply.py](../src/eureka/integrations/dingtalk/reply.py)。
+- 本地验证：
+  - 全量单元测试：`.venv\Scripts\pytest.exe --basetemp=<scratch> --ignore-glob="*_postgres.py" --ignore=tests/test_health.py -q` → `280 passed, 15 skipped`（含新增 [test_todo_write_lifecycle.py](../tests/test_todo_write_lifecycle.py) 8 项）；
+  - 临时 PostgreSQL 16 集成测试：`tests/test_todo_write_postgres.py` + `tests/test_meeting_invite_postgres.py` + `tests/test_dws_mcp_postgres.py` → `8 passed`（含迁移 `0036` 升降级、`StandardCard` 单条确认与原位刷卡、跨员工点击拦截、重复点击幂等、仅开待办试点运行多选表单卡、`RUNNING` 崩溃恢复不重发、`/revoke` 撤权零外部调用）；
+  - 核心回归：`tests/test_inbox_postgres.py -k "todo or batch or confirmation_card"` → `24 passed, 2 skipped`；
+  - Helm 校验：`helm lint deploy/helm/eureka` → `0 failed`。
+- 未验证项与部署说明：尚未构建镜像或部署到远端 `alpha-eureka-dev`；部署前须先使用同一不可变镜像执行前向迁移 `0036_todo_batch_selections`（无新增表，无需新增运行时 DB 角色权限），回滚应用时保留兼容的前向迁移；远端真机单聊单条与批量验收完成前 C15 保持 `UNVERIFIED`。
+
+### 2026-12-09 E-006/E-011/E-012 顶层工具面 P0+P1 合并与写操作 Prompt 范式统一
+
+- IN_PROGRESS。将全功能开启时的顶层暴露工具由 **16 个收敛至 12 个**，并统一对称写操作 Prompt 范式（零数据库迁移、零新增依赖）：
+  - **日程写 4→2（[calendar_tools.py](../src/eureka/tools/calendar_tools.py)）**：`propose_my_calendar_batch_create` 并入 `propose_my_calendar_event`（开启 `formCard` 时开放互斥 `events` 数组）；`propose_my_calendar_update` + `propose_my_calendar_cancel` 合并为 `manage_my_calendar_events`（`action: "update"|"cancel"`，与待办 `list_* / propose_* / manage_*` 三件套完全对称）；
+  - **隐藏冗余自检工具（[planner.py](../src/eureka/agent/planner.py)）**：`check_my_directory_permission` 仅在无其他办公工具启用时兜底暴露，常规模式由 `/whoami` 直接处理；
+  - **消息动态 2→1（[group_tools.py](../src/eureka/tools/group_tools.py)）**：`list_my_mentions` 与 `list_unread_chats` 合并为 `check_my_chat_inbox`（`kind: "mentions"|"unread"`，严格互斥参数校验，下游复用既有 `MY_MENTIONS_TOOL` / `UNREAD_CHATS_TOOL` 链路）；
+  - **精简系统提示词（[planner.py](../src/eureka/agent/planner.py)）**：统一写操作规则为对称的 `propose_* / manage_*` 范式，全开 `system_prompt` 长度压至 `< 1,100` 字符。
+- 本地验证：
+  - 单元测试（排除并发改动中的 `test_group_interaction.py` 与 POSIX `test_health.py`）：`281 passed, 15 skipped`（含 [test_todo_write_lifecycle.py](../tests/test_todo_write_lifecycle.py) 12 工具全表面断言、[test_batch_selection.py](../tests/test_batch_selection.py)、[test_calendar_modify.py](../tests/test_calendar_modify.py)、[test_dws_messages.py](../tests/test_dws_messages.py)）；
+  - 临时 PostgreSQL 16 集成回归：`tests/test_todo_write_postgres.py` + `tests/test_dws_messages_postgres.py` + `tests/test_meeting_invite_postgres.py` → **`10 passed`**。
+- 未验证项：尚未部署到 `alpha-eureka-dev` 用真实 LLM 与真机复测合并后 12 工具的路由准确率。
 
 
 

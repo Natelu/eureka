@@ -20,7 +20,8 @@ GRANTS = (
     "SELECT, INSERT, DELETE ON eureka_secrets.calendar_requests, eureka_secrets.todo_requests",
     "SELECT, INSERT, DELETE ON eureka_secrets.document_payloads",
     "SELECT, INSERT, DELETE ON eureka_secrets.calendar_read_replies, eureka_secrets.todo_read_replies, eureka_secrets.contact_read_replies",
-    "SELECT, INSERT, DELETE, UPDATE (dispatched_at) ON eureka_secrets.model_questions",
+    "SELECT, INSERT, DELETE, UPDATE (dispatched_at) ON eureka_secrets.model_questions, "
+    "eureka_secrets.group_interaction_payloads",
 )
 
 

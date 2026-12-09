@@ -7,8 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from eureka.agent.planner import (
-    CALENDAR_CANCEL_FUNCTION, CALENDAR_CANCEL_TOOL,
-    CALENDAR_UPDATE_FUNCTION, CALENDAR_UPDATE_TOOL,
+    CALENDAR_CANCEL_TOOL, CALENDAR_MANAGE_FUNCTION, CALENDAR_UPDATE_TOOL,
     ChatPlanner, PlanningFailed,
 )
 from eureka.identity.authorization import Principal
@@ -88,14 +87,15 @@ def test_planner_exposes_and_validates_calendar_update_and_cancel(monkeypatch):
     planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
 
     # Disabled when calendar_write_enabled=False
-    resp_cancel = _mock_model_tool_call(CALENDAR_CANCEL_FUNCTION, {
+    resp_cancel = _mock_model_tool_call(CALENDAR_MANAGE_FUNCTION, {
+        "action": "cancel",
         "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "target_summary": "测试日程",
     })
     monkeypatch.setattr("requests.post", Mock(return_value=resp_cancel))
     with pytest.raises(PlanningFailed):
         planner.plan_tool("取消明天测试日程", calendar_enabled=True, calendar_write_enabled=False)
 
-    # Enabled: cancel
+    # Enabled: cancel via unified manage_my_calendar_events
     proposal = planner.plan_tool("取消明天测试日程", calendar_enabled=True, calendar_write_enabled=True)
     assert proposal.tool_id == CALENDAR_CANCEL_TOOL
     assert proposal.calendar_modify == {
@@ -105,8 +105,18 @@ def test_planner_exposes_and_validates_calendar_update_and_cancel(monkeypatch):
         "target_summary": "测试日程",
     }
 
+    # Cancel rejects update-only fields
+    bad_cancel = _mock_model_tool_call(CALENDAR_MANAGE_FUNCTION, {
+        "action": "cancel",
+        "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "offset_minutes": 60,
+    })
+    monkeypatch.setattr("requests.post", Mock(return_value=bad_cancel))
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("取消明天日程", calendar_enabled=True, calendar_write_enabled=True)
+
     # Enabled: update with new_start_at only (duration preserved server-side)
-    resp_update = _mock_model_tool_call(CALENDAR_UPDATE_FUNCTION, {
+    resp_update = _mock_model_tool_call(CALENDAR_MANAGE_FUNCTION, {
+        "action": "update",
         "target_start_date": "2026-12-04",
         "target_end_date": "2026-12-04",
         "target_summary": "评审会",
@@ -123,7 +133,8 @@ def test_planner_exposes_and_validates_calendar_update_and_cancel(monkeypatch):
     assert update_prop.calendar_modify["new_location"] == "B会议室"
 
     # Reject update with zero changed fields
-    bad_update = _mock_model_tool_call(CALENDAR_UPDATE_FUNCTION, {
+    bad_update = _mock_model_tool_call(CALENDAR_MANAGE_FUNCTION, {
+        "action": "update",
         "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "target_summary": "评审会",
     })
     monkeypatch.setattr("requests.post", Mock(return_value=bad_update))

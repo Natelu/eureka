@@ -1,7 +1,10 @@
-"""Resume a confirmed personal todo task with a trusted delegated resolver."""
+"""Resume a confirmed personal todo create or mutation task with a trusted delegated resolver."""
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.dws_todo_write import (
+    is_dws_todo_mutation_plan, submit_dws_todo_mutation, verify_dws_todo_mutation,
+)
 from eureka.integrations.dingtalk.todo import (
     COMMAND, MAX_READBACK_ATTEMPTS, parse_todo_request, submit_personal_todo, verify_personal_todo,
 )
@@ -51,7 +54,8 @@ def _prepare(conn, lease, source, subject, cipher):
             _finish_unverified(conn, lease, None)
 
 
-def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, admitted, pilot_actor):
+def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, admitted, pilot_actor,
+                       resolve_dws_source=None):
     if admitted is not True or not pilot_actor:
         return None
     if conn.info.transaction_status != TransactionStatus.IDLE:
@@ -81,24 +85,36 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
             _finish_unverified(conn, lease, status)
             return lease.task_id
 
-    source = resolve_source(principal)
     if subject is not None:
+        is_mutation = subject.get("action") in ("complete", "reopen", "update", "delete")
+        source = (resolve_dws_source(principal) if resolve_dws_source is not None else None) if is_mutation else resolve_source(principal)
         _prepare(conn, lease, source, subject, cipher)
         return lease.task_id
+
     operation, plan = recovered
+    use_dws = is_dws_todo_mutation_plan(plan)
+    source = (resolve_dws_source(principal) if resolve_dws_source is not None else None) if use_dws else resolve_source(principal)
     if source is None:
         with conn.transaction():
             _finish_unverified(conn, lease, status)
         return lease.task_id
     if status == "CONFIRMED":
-        submit_personal_todo(conn, lease, source, plan, admitted=True)
+        if use_dws:
+            submit_dws_todo_mutation(conn, lease, source, plan, admitted=True)
+        else:
+            submit_personal_todo(conn, lease, source, plan, admitted=True)
         with conn.transaction():
             status, attempts = _operation_state(conn, lease)
             if status != "VERIFYING":
                 _finish_unverified(conn, lease, status)
                 return lease.task_id
 
-    if not verify_personal_todo(conn, lease, source, plan, operation, admitted=True):
+    verified = (
+        verify_dws_todo_mutation(conn, lease, source, plan, operation, admitted=True)
+        if use_dws
+        else verify_personal_todo(conn, lease, source, plan, operation, admitted=True)
+    )
+    if not verified:
         with conn.transaction():
             state, attempts_now = _operation_state(conn, lease)
             if state == "VERIFYING" and attempts < attempts_now < MAX_READBACK_ATTEMPTS:

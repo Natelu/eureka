@@ -25,6 +25,9 @@
 {{- if and .Values.formCard.enabled (not (and .Values.oauth.enabled .Values.calendarPilot.enabled)) }}
 {{- fail "formCard.enabled requires oauth.enabled and calendarPilot.enabled" }}
 {{- end }}
+{{- if and .Values.groupInteraction.enabled (not (and .Values.model.askEnabled .Values.runtime.bot .Values.runtime.worker)) }}
+{{- fail "groupInteraction.enabled requires model.askEnabled, runtime.bot and runtime.worker" }}
+{{- end }}
 {{- range $component := list "bot" "worker" }}
 {{- if index $.Values.runtime $component }}
 ---
@@ -125,6 +128,17 @@ spec:
               value: {{ $.Values.aiCard.contentKey | quote }}
             {{- end }}
             {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if $.Values.groupInteraction.enabled }}
+            - name: EUREKA_GROUP_INTERACTION_ENABLED
+              value: "1"
+            {{- if and (eq $component "worker") $.Values.groupInteraction.publicConversationsSecretName }}
+            - name: EUREKA_GROUP_PUBLIC_CONVERSATIONS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.groupInteraction.publicConversationsSecretName | quote }}
+                  key: EUREKA_GROUP_PUBLIC_CONVERSATIONS
             {{- end }}
             {{- end }}
             {{- if $.Values.model.askEnabled }}

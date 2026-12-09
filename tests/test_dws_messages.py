@@ -654,10 +654,12 @@ def test_c08_message_search_tool_parser_and_formatting():
 
 
 def test_mentions_tool_is_gated_and_cannot_accept_an_identity_or_keyword(monkeypatch):
+    from eureka.tools.group_tools import CHAT_INBOX
+
     reply = {
         "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function",
-            "function": {"name": MY_MENTIONS.name, "arguments": '{}'},
+            "function": {"name": CHAT_INBOX.name, "arguments": '{"kind":"mentions"}'},
         }]}}],
     }
     post = Mock(side_effect=lambda *a, **kw: _resp(reply))
@@ -669,13 +671,20 @@ def test_mentions_tool_is_gated_and_cannot_accept_an_identity_or_keyword(monkeyp
                 {"start_date": "2026-12-08", "end_date": "2026-12-07"}):
         with pytest.raises(ValueError):
             MY_MENTIONS.parse_arguments(bad)
+    for bad in ({"kind": "mentions", "exclude_muted": True}, {"kind": "unread", "group_name": "测试群"},
+                {"kind": "other"}):
+        with pytest.raises(ValueError):
+            CHAT_INBOX.parse_arguments(bad)
 
     proposal = planner.plan_tool("谁@了我", group_messages_enabled=True)
     assert proposal.tool_id == MY_MENTIONS_TOOL
     assert proposal.message_keyword is None and proposal.start_date is None
     tools = {schema["function"]["name"]: schema["function"] for schema in post.call_args.kwargs["json"]["tools"]}
-    assert set(tools[MY_MENTIONS.name]["parameters"]["properties"]) == {"group_name", "start_date", "end_date"}
+    assert set(tools[CHAT_INBOX.name]["parameters"]["properties"]) == {
+        "kind", "group_name", "start_date", "end_date", "count", "exclude_muted",
+    }
     assert MESSAGE_SEARCH.name in tools and GROUP_MESSAGES.name not in tools
+    assert MY_MENTIONS.name not in tools and UNREAD_CHATS.name not in tools
 
 
 @pytest.mark.parametrize("failure", [None, "wrong_user", "wrong_conversation", "revoked", "stalled", "empty"])
@@ -863,7 +872,9 @@ def test_c16_unread_chats_tool_parser_planner_gating_and_reply_formatting(monkey
         with pytest.raises(ValueError):
             UNREAD_CHATS.parse_arguments(bad)
 
-    # Planner gating
+    # Planner gating via unified check_my_chat_inbox
+    from eureka.tools.group_tools import CHAT_INBOX
+
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
     seen_tools: list[set[str]] = []
 
@@ -871,17 +882,17 @@ def test_c16_unread_chats_tool_parser_planner_gating_and_reply_formatting(monkey
         seen_tools.append({t["function"]["name"] for t in json["tools"]})
         return _resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function",
-            "function": {"name": UNREAD_CHATS.name, "arguments": '{"exclude_muted":true}'},
+            "function": {"name": CHAT_INBOX.name, "arguments": '{"kind":"unread","exclude_muted":true}'},
         }]}}]})
 
     monkeypatch.setattr("requests.post", fake_post)
     prop = planner.plan_tool("排除免打扰，我有哪些未读会话？", group_messages_enabled=True)
     assert prop is not None and prop.tool_id == UNREAD_CHATS_TOOL and prop.unread_exclude_muted is True
-    assert UNREAD_CHATS.name in seen_tools[-1]
+    assert CHAT_INBOX.name in seen_tools[-1] and UNREAD_CHATS.name not in seen_tools[-1]
 
     with pytest.raises(PlanningFailed):
         planner.plan_tool("我有哪些未读会话？", group_messages_enabled=False)
-    assert UNREAD_CHATS.name not in seen_tools[-1]
+    assert CHAT_INBOX.name not in seen_tools[-1]
 
     # Reply formatting: honest unread count, no cid leak, zero leak when unauthorized
     c1 = UnreadConversation("cid-secret-1", "研发讨论群", single_chat=False, unread_count=None, muted=False,

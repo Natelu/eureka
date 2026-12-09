@@ -17,6 +17,8 @@ class ToolProposal:
     calendar_modify: dict | None = None
     todo_subject: str | None = None
     todo_is_done: bool | None = None
+    todo_batch_create: tuple[str, ...] | None = None
+    todo_manage: dict | None = None
     contact_query: str | None = None
     group_query: str | None = None
     message_keyword: str | None = None

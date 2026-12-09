@@ -392,11 +392,13 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
 
 
 def test_planner_advertises_batch_create_only_when_form_card_enabled(monkeypatch):
+    from eureka.agent.planner import CALENDAR_MANAGE_FUNCTION, CALENDAR_PROPOSE_FUNCTION
+
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "k")
     captured = []
 
     def fake_post(_url, **kwargs):
-        captured.append([t["function"]["name"] for t in kwargs["json"]["tools"]])
+        captured.append({t["function"]["name"]: t["function"]["parameters"]["properties"] for t in kwargs["json"]["tools"]})
         return Mock(status_code=200, json=lambda: {
             "choices": [{"finish_reason": "stop", "message": {"content": ""}}],
         })
@@ -404,5 +406,8 @@ def test_planner_advertises_batch_create_only_when_form_card_enabled(monkeypatch
     monkeypatch.setattr("eureka.agent.planner.requests.post", fake_post)
     planner.plan_tool("帮我建两个日程", calendar_enabled=True, calendar_write_enabled=True, form_card_enabled=False)
     planner.plan_tool("帮我建两个日程", calendar_enabled=True, calendar_write_enabled=True, form_card_enabled=True)
-    assert CALENDAR_BATCH_CREATE_FUNCTION not in captured[0]
-    assert CALENDAR_BATCH_CREATE_FUNCTION in captured[1]
+    # Cohesive calendar surface: batch create is folded into propose_my_calendar_event (`events` property).
+    assert set(captured[0]) == {"list_my_calendar_events", CALENDAR_PROPOSE_FUNCTION, CALENDAR_MANAGE_FUNCTION}
+    assert set(captured[1]) == {"list_my_calendar_events", CALENDAR_PROPOSE_FUNCTION, CALENDAR_MANAGE_FUNCTION}
+    assert "events" not in captured[0][CALENDAR_PROPOSE_FUNCTION]
+    assert "events" in captured[1][CALENDAR_PROPOSE_FUNCTION]

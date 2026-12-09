@@ -9,6 +9,8 @@ from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, PROPOSE_COMMAND
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, VERB as FIND_DOCUMENT
+from eureka.tasks.group_intent import GroupRequest, parse_group_request, parse_resume
+from eureka.tasks.group_interaction import COMMAND as GROUP_INTERACTION, resume_group_request
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.todo_confirmation import (
     CONFIRM_COMMAND as CONFIRM_TODO, PROPOSE_COMMAND as PROPOSE_TODO, accept_todo_confirmation,
@@ -28,7 +30,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
                     calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                     todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None,
-                    todo_mcp_actor=None, private_members=None) -> UUID | None:
+                    todo_mcp_actor=None, private_members=None, group_interaction_enabled=False) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -65,6 +67,29 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if not isinstance(content, str):
         raise ValueError("unhandled command")
     command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
+    if group_interaction_enabled and model_cipher is not None:
+        actor, conversation = data.get("senderStaffId"), data.get("conversationId")
+        event = InboundEvent(binding.tenant_id, binding.installation_id, data.get("msgId"),
+                             actor, conversation, kind, GROUP_INTERACTION)
+        if kind == "group":
+            if command in ("", "/help", "帮助"):
+                request = GroupRequest("help", conversation)
+            elif private_members is not None and actor not in private_members:
+                return None
+            elif command.startswith("/") and not command.startswith("/ask "):
+                request = GroupRequest("private_command", conversation)
+            else:
+                request = parse_group_request(command.removeprefix("/ask "), data, conversation)
+            return receive(connection, event, group_payload=request, cipher=model_cipher)
+        resume = parse_resume(command)
+        if resume is not None:
+            if not authorization_enabled or not profile_enabled:
+                return None
+            if not all(isinstance(value, str) and value.strip() for value in (
+                event.event_key, event.actor_ref, event.conversation_ref,
+            )):
+                raise ValueError("missing private continuation identity")
+            return resume_group_request(connection, event, model_cipher, *resume)
     if document_pilot is not None and command.startswith(FIND_DOCUMENT + " "):
         actor = data.get("senderStaffId")
         if kind != "private" or actor != document_pilot.actor:
