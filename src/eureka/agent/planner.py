@@ -90,6 +90,23 @@ class ModelResponseDeadlineExceeded(Exception):
     """The model response exceeded its elapsed time budget."""
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value):
+    raise ValueError("non-finite JSON value")
+
+
+def _parse_model_json(raw):
+    return json.loads(raw, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
+
+
 class ChatPlanner:
     def __init__(self, url, model, key):
         address = urlsplit(url)
@@ -372,7 +389,7 @@ class ChatPlanner:
             raw.extend(chunk)
         if monotonic() >= deadline:
             raise ModelResponseDeadlineExceeded
-        return json.loads(raw)
+        return _parse_model_json(raw)
 
     @staticmethod
     def _record_model_response(body, phase, started):
@@ -408,7 +425,10 @@ def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
         name = function["name"]
         if name not in allowed_tools:
             raise ValueError
-        arguments = json.loads(function["arguments"])
+        serialized = function["arguments"]
+        if not isinstance(serialized, str):
+            raise ValueError
+        arguments = _parse_model_json(serialized)
         admitted = allowed_tools[name]
         tool = _TOOLS_BY_ID.get(admitted) if isinstance(admitted, str) else admitted
         tool_id = tool.tool_id if tool is not None else admitted
@@ -417,7 +437,7 @@ def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
         if arguments != {}:
             raise ValueError
         return ToolProposal(tool_id)
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         raise PlanningFailed("invalid model tool proposal") from None
 
 

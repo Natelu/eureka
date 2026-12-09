@@ -165,3 +165,15 @@ def test_deep_model_json_fails_without_crashing_worker(monkeypatch):
     with pytest.raises(PlanningFailed, match="model tool selection unavailable"):
         planner.plan_tool("fixture question")
     response.close.assert_called_once()
+
+
+@pytest.mark.parametrize("arguments", ['{"status":"done","status":"undone"}', '{"status":NaN}', {"status": "undone"}])
+def test_model_rejects_ambiguous_tool_arguments(arguments):
+    from eureka.agent.planner import parse_tool_proposal
+    from eureka.tools.todo_tools import TODO_LIST
+
+    body = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": TODO_LIST.name, "arguments": arguments},
+    }]}}]}
+    with pytest.raises(PlanningFailed, match="invalid model tool proposal"):
+        parse_tool_proposal(body, {TODO_LIST.name: TODO_LIST})

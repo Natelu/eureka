@@ -853,6 +853,7 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("valid", 1, "OK"),
     ("no_tool", 0, "Unsupported"),
     ("identity_injection", 0, "Transient"),
+    ("duplicate_tool_arguments", 0, "Transient"),
     ("unregistered_tool", 0, "Transient"),
     ("parallel_tools", 0, "Transient"),
     ("expired", 0, "InvalidArgument"),
@@ -934,6 +935,8 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         call["function"]["name"] = "list_my_calendar_today"
     if outcome == "identity_injection":
         call["function"]["arguments"] = '{"actor":"B","url":"https://fixture.invalid/"}'
+    elif outcome == "duplicate_tool_arguments":
+        call["function"]["arguments"] = '{"actor":"B","actor":"A"}'
     elif outcome == "unregistered_tool":
         call["function"]["name"] = "write_calendar"
     calls = [call, call] if outcome == "parallel_tools" else [call]
