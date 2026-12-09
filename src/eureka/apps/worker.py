@@ -128,6 +128,8 @@ def main():
                     group_task = group_enabled and process_group_interaction(
                         conn, tenant, installation, question_cipher, group_summarizer,
                         oauth=oauth, dws_mcp=dws_mcp, public_groups=public_groups,
+                        planner=planner, calendar_pilot=calendar_pilot,
+                        form_card_enabled=form_card_enabled,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     calendar_batch_task = (calendar_pilot or todo_pilot) and run_calendar_batch_pilot(

@@ -37,7 +37,12 @@ from eureka.tasks.group_messages_reply import (
     stage_message_search_reply,
     stage_unread_chats_reply,
 )
-from eureka.tasks.group_read_reply import format_group_reply, stage_group_reply
+from eureka.tasks.group_read_reply import (
+    format_group_detail_reply,
+    format_group_reply,
+    stage_group_detail_reply,
+    stage_group_reply,
+)
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_notice, stage_todo_reply
 from eureka.tools.gateway import (
@@ -46,6 +51,7 @@ from eureka.tools.gateway import (
     CONTACT_SEARCH_TOOL,
     DOC_READ_TOOL,
     DOC_SEARCH_TOOL,
+    GROUP_DETAIL_TOOL,
     GROUP_MESSAGES_TOOL,
     GROUP_SEARCH_TOOL,
     MESSAGE_SEARCH_TOOL,
@@ -55,6 +61,7 @@ from eureka.tools.gateway import (
     UNREAD_CHATS_TOOL,
     DocReadOutcome,
     DocSearchOutcome,
+    GroupDetailOutcome,
     GroupMessagesOutcome,
     MessageSearchOutcome,
     ReadResult,
@@ -64,12 +71,14 @@ from eureka.tools.gateway import (
     invoke,
     list_unread_chats,
     read_calendar_range,
+    read_group_detail,
     read_group_messages,
     read_my_doc_by_query,
     read_todo_list,
     read_today_calendar,
     resolve_active_delegated_token,
     resolve_calendar_modification,
+    resolve_group_meeting_proposal,
     resolve_meeting_proposal,
     resolve_todo_modification,
     search_messages,
@@ -129,6 +138,12 @@ class _GroupReadOutcome:
     result: Resolution = field(repr=False)
     credential_ref: UUID = field(repr=False)
     enabled: bool = True
+
+
+@dataclass(frozen=True)
+class _GroupDetailOutcome:
+    outcome: GroupDetailOutcome = field(repr=False)
+    credential_ref: UUID = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -273,6 +288,19 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = format_group_reply(result.result, authorized=authorized, enabled=result.enabled)
         summary = "已查询群聊" if authorized else "群聊查询未完成"
+        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+            return False
+        with conn.transaction():
+            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+        return True
+
+    if isinstance(result, _GroupDetailOutcome):
+        ok_statuses = {"ok", "partial", "clarify_group", "group_partial", "group_not_found"}
+        with conn.transaction():
+            authorized = (result.outcome.status in ok_statuses
+                          and cipher.credential_is_current(conn, principal, result.credential_ref))
+        body = format_group_detail_reply(result.outcome, authorized=authorized)
+        summary = "已查询群详情与成员" if authorized else "群详情查询未完成"
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
@@ -462,6 +490,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 """, lease.key)
                 return lease.task_id
+            if isinstance(result, _GroupDetailOutcome):
+                stage_group_detail_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, _GroupMessagesOutcome):
                 stage_group_messages_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
                 conn.execute("""
@@ -622,6 +657,21 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if proposal.tool_id == CALENDAR_PROPOSE_TOOL:
                 if not calendar_write_enabled or not proposal.calendar_request:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
+                if proposal.calendar_attendee_group_name:
+                    if not (meeting_invite_enabled and group_messages_enabled):
+                        return ReadResult(ProfileCheck("PermissionDenied")), None
+                    kind, content = resolve_group_meeting_proposal(
+                        conn, oauth, lease, proposal.calendar_request,
+                        group_name=proposal.calendar_attendee_group_name,
+                        extra_attendee_names=proposal.calendar_attendee_names,
+                        pilot_actor=calendar_pilot.actor, dws_mcp=dws_mcp,
+                        form_card_enabled=form_card_enabled,
+                    )
+                    if kind == "proposal":
+                        return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None
+                    if kind == "batch":
+                        return _BatchHandoff(content, credential_ref, calendar_pilot), None
+                    return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
                 if proposal.calendar_attendee_names:
                     if not meeting_invite_enabled:
                         return ReadResult(ProfileCheck("PermissionDenied")), None
@@ -705,6 +755,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 groups = search_visible_groups(conn, oauth, lease, proposal.group_query,
                                                dws_mcp=dws_mcp, credential_ref=credential_ref)
                 return _GroupReadOutcome(groups, credential_ref), stream
+            if proposal.tool_id == GROUP_DETAIL_TOOL:
+                if not group_messages_enabled or not proposal.group_query:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                stream.start_step(f"查询群详情与成员：{proposal.group_query}")
+                detail = read_group_detail(
+                    conn, oauth, lease, group_name=proposal.group_query,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                return _GroupDetailOutcome(detail, credential_ref), stream
             if proposal.tool_id == GROUP_MESSAGES_TOOL:
                 if (not group_messages_enabled or not proposal.group_query
                         or proposal.start_date is None or proposal.end_date is None):

@@ -786,6 +786,24 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 未验证项：尚未部署到 `alpha-eureka-dev` 用真实 LLM 与真机复测合并后 12 工具的路由准确率。
 
 
+### 2026-12-09 E-007/E-008/C02+C13 群详情、群成员读取与全群拉会闭环
+
+- IN_PROGRESS（`alpha-eureka-dev` 只读接口探测、本地代码、全量单测、临时 PostgreSQL 16 端到端集成测试及 Helm 校验均通过；零新增权限、零新增数据库迁移；远端镜像构建部署与真机群聊/单聊联调待批准后执行）。
+- 服务端只读探测（`alpha-eureka-dev`，[脱敏证据](evidence/E-008/c06-group-details.md)）：
+  - 实测 `SERVER_IM_MESSAGES / get_conversation_info`（`openConversationId`）返回 `result.conversationInfo`（含 `openConversationId`、`corpId`、`title`、`memberCount`、`ownerNick`、`singleChat`、`createAt`），校验租户与会话一致且拒绝单聊与非法 ID；
+  - 实测 `SERVER_IM_MESSAGES / get_group_members`（`openconversation_id`、`cursor`）返回 `list[]`（含 `openDingtalkId`、`memberEmpName`、`memberNick`、`memberRoleType`、`memberRoleDesc`），核实 `get_current_user_profile` 的 `openDingTalkId` 可与群成员精确匹配以排除发起人本人；
+  - 实测 `SERVER_CONTACT / get_user_id_by_open_dingtalk_id` 将全部 3 名群成员精确映射为本组织 `user_id`（`staffId`），非法 ID 返回失败关闭。
+- 实现变更：
+  - 新增 [dws_group_details.py](../src/eureka/integrations/dingtalk/dws_group_details.py)（`fetch_group_detail_mcp` 分页拉取群详情与成员、`resolve_group_member_staff_mcp` 排除本人并映射同组织 `staffId` 及部门提示，超 `MAX_ATTENDEES`/不完整/无法映射/跨组织均失败关闭，绝不静默遗漏成员）；
+  - 扩展 [gateway_groups.py](../src/eureka/tools/gateway_groups.py)（`read_group_detail` / `workplace.groups.read_detail`）、[gateway_meeting.py](../src/eureka/tools/gateway_meeting.py)（`resolve_group_meeting_proposal` 接续既有 C12 忙闲查询与 C03 确认卡生成）、[gateway.py](../src/eureka/tools/gateway.py) 与 [group_read_reply.py](../src/eureka/tasks/group_read_reply.py)（复用 `group_read_v1`，零新迁移）；
+  - 单步工具面零膨胀（仍保持 12 个顶层工具）：[group_tools.py](../src/eureka/tools/group_tools.py) 为 `search_visible_groups` 增加可选 `include_details=true` 并新增 Agent Loop 深查工具 `read_group_detail`；[calendar_tools.py](../src/eureka/tools/calendar_tools.py) 为 `propose_my_calendar_event` 增加可选 `attendee_group_name`；同步更新 [proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)（新增 `extract_meeting_request`）、[profile_check.py](../src/eureka/tasks/profile_check.py)、[loop_tools.py](../src/eureka/agent/loop_tools.py) 与 [harness.py](../src/eureka/agent/harness.py)；
+  - 群聊 `@Eureka` 全群拉会闭环：[group_intent.py](../src/eureka/tasks/group_intent.py) 补齐「拉会 / 开个会」匹配；[group_interaction.py](../src/eureka/tasks/group_interaction.py) 与 [worker.py](../src/eureka/apps/worker.py) 在群内仍只转私聊不泄露数据，转入私聊后绑定原群可信 `openConversationId` 自动解析全群成员、查询 C12 忙闲并原子交接至 `calendar_write` 生成私聊 `StandardCard` 确认卡（未开通 `dws_mcp`/`calendar_pilot` 时自动回落原手填姓名提示）。
+- 本地验证：
+  - 单元测试：`.venv\Scripts\python.exe -m pytest --basetemp=<scratch> --ignore-glob="*_postgres.py" --ignore=tests/test_health.py -q` → **`316 passed, 16 skipped`**（含新增 [test_dws_group_details.py](../tests/test_dws_group_details.py) 及 12 工具面回归）；
+  - 临时 PostgreSQL 16 集成测试（`$env:PYTHONUTF8='0'`）：[test_group_details_postgres.py](../tests/test_group_details_postgres.py) **`2 passed`**（覆盖群 `@Eureka` 全群拉会→私聊成员解析→C12 忙闲→确认卡投递，以及单聊查群详情/全群拉会与 `/revoke` 阻断）；叠加 `test_meeting_invite_postgres.py` + `test_group_interaction_postgres.py` + `test_dws_messages_postgres.py` + `test_agent_loop_postgres.py` **`18 passed`**（合计 `20 passed`）；
+  - Helm 校验：`helm lint deploy/helm/eureka` → `0 failed`。
+- 未验证项与部署说明：尚未构建镜像或部署到远端 `alpha-eureka-dev`；无新增迁移，部署时仅需滚动更新镜像（复用既有 `dwsMcp.groupMessagesEnabled`、`groupInteraction.enabled` 与 `calendarPilot.enabled`）；C02/C06/C13 在完成真机群聊与双员工验收前保持 `UNVERIFIED`。
+
 
 
 

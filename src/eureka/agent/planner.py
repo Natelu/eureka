@@ -42,6 +42,8 @@ from eureka.tools.group_tools import (
     CHAT_INBOX,
     CHAT_INBOX_FUNCTION as CHAT_INBOX_FUNCTION,
     CHAT_INBOX_TOOL as CHAT_INBOX_TOOL,
+    GROUP_DETAIL,
+    GROUP_DETAIL_FUNCTION as GROUP_DETAIL_FUNCTION,
     GROUP_MESSAGES,
     GROUP_MESSAGES_FUNCTION as GROUP_MESSAGES_FUNCTION,
     GROUP_SEARCH,
@@ -77,7 +79,7 @@ WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, CHAT_INBOX,
+        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_DETAIL, GROUP_MESSAGES, MESSAGE_SEARCH, CHAT_INBOX,
         MY_MENTIONS, UNREAD_CHATS, DOC_SEARCH, DOC_READ,
         CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
         CALENDAR_MANAGE, TODO_LIST, TODO_PROPOSE, TODO_MANAGE,
@@ -232,6 +234,46 @@ class ChatPlanner:
         except (requests.RequestException, ValueError):
             pass
         raise PlanningFailed("model tool selection unavailable")
+
+    def extract_meeting_request(
+        self, question: str, *, today: date | None = None, now: datetime | None = None,
+    ) -> str | None:
+        """Extract canonical calendar event fields (summary/time/options) for a server-resolved group meeting."""
+        current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
+        reference_day = today if type(today) is date else current_dt.date()
+        time_note = (
+            f"Current Beijing date (Asia/Shanghai): {reference_day.isoformat()} ({WEEKDAYS[reference_day.weekday()]})"
+            if type(today) is date
+            else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
+                 f"({WEEKDAYS[reference_day.weekday()]})"
+        )
+        system_prompt = (
+            f"{time_note}. Extract the meeting title, date/time, and any explicitly mentioned location/description/"
+            "reminder/online_meeting by calling propose_my_calendar_event. "
+            "Attendees are already resolved by the server from the group chat, so ignore attendee wording and "
+            "focus on extracting the event fields. If required start time or date is missing, call no tool."
+        )
+        allowed_tools = {CALENDAR_PROPOSE.name: CALENDAR_PROPOSE.tool_id}
+        try:
+            response = requests.post(
+                self._url, headers={"Authorization": f"Bearer {self._key}"},
+                allow_redirects=False, timeout=(3, 25), json={
+                    "model": self._model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": question},
+                    ],
+                    "tools": [CALENDAR_PROPOSE.function_schema()],
+                    "tool_choice": "auto", "parallel_tool_calls": False,
+                    "max_completion_tokens": 512, "store": False,
+                },
+            )
+            if response.status_code == 200:
+                proposal = parse_tool_proposal(response.json(), allowed_tools)
+                return proposal.calendar_request if proposal is not None else None
+        except (requests.RequestException, ValueError):
+            pass
+        raise PlanningFailed("meeting request extraction unavailable")
 
 
 def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:

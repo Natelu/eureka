@@ -2,17 +2,21 @@
 import hmac
 import json
 from dataclasses import replace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from eureka.agent.group_summary import MAX_EVIDENCE, evidence_time
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
+from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.group_intent import (
     SENSITIVE, SHANGHAI, GroupRequest, group_attendees_prompt, needs_group_attendee_names,
 )
 from eureka.tasks.inbox import InboundEvent, _receive
-from eureka.tasks.leases import claim, finish_with_reply
+from eureka.tasks.leases import _require_owner, claim, finish_with_reply
+from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.tools.gateway_group_interaction import read_group_interaction
+from eureka.tools.gateway_meeting import resolve_group_meeting_proposal
 
 COMMAND = "group_interaction"
 REPLY = "group_interaction_v1"
@@ -57,7 +61,8 @@ def _store(conn, principal, task_id, part, payload, cipher, *, credential=None):
 
 
 def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
-                              oauth=None, dws_mcp=None, public_groups=()):
+                              oauth=None, dws_mcp=None, public_groups=(),
+                              planner=None, calendar_pilot=None, form_card_enabled=False):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=COMMAND, seconds=180)
         if lease is None:
@@ -92,7 +97,15 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
     elif request.action == "group_attendees":
         if not private and _queue_group_meeting_in_private(conn, lease, principal, request, cipher):
             return lease.task_id
-        message, credential = (group_attendees_prompt(request.question) if private else None), None
+        if private and _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planner):
+            handled, message, credential = _handle_private_group_meeting(
+                conn, lease, principal, request, oauth, dws_mcp, calendar_pilot, planner,
+                form_card_enabled=form_card_enabled,
+            )
+            if handled:
+                return lease.task_id
+        else:
+            message, credential = (group_attendees_prompt(request.question) if private else None), None
     elif request.action == "private" or (not private and request.group not in public_groups):
         message, credential = None, None
     else:
@@ -125,6 +138,97 @@ def _queue_group_meeting_in_private(conn, lease, principal, request, cipher):
         _receive(conn, event, cipher=cipher, group_payload=request)
         _finish(conn, lease, principal, cipher, GROUP_MEETING_NOTICE)
     return True
+
+
+def _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planner) -> bool:
+    return bool(
+        oauth is not None
+        and dws_mcp is not None
+        and dws_mcp.allows_group_messages(principal)
+        and calendar_pilot is not None
+        and principal.actor == calendar_pilot.actor
+        and planner is not None
+    )
+
+
+def _handoff_group_calendar_proposal(conn, lease, principal, payload, credential_ref, oauth, calendar_pilot) -> bool:
+    with conn.transaction():
+        actor, conversation, kind, command = _require_owner(conn, lease)
+        if (kind != "private" or command != COMMAND
+                or actor != principal.actor or actor != calendar_pilot.actor):
+            raise PermissionError("group calendar handoff requires the admitted private requester")
+        if not oauth.cipher.credential_is_current(conn, principal, credential_ref):
+            return False
+        event_key = f"group-cal:{lease.task_id}"
+        inserted = conn.execute("""
+            INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
+                                     conversation_kind, command)
+            VALUES (%s,%s,%s,%s,%s,'private',%s)
+            ON CONFLICT DO NOTHING RETURNING event_key
+        """, (lease.tenant, lease.installation, event_key, actor, conversation, CALENDAR_COMMAND)).fetchone()
+        if inserted is not None:
+            child_task_id = uuid4()
+            conn.execute("""
+                INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
+                VALUES (%s,%s,%s,%s,'QUEUED')
+            """, (lease.tenant, lease.installation, event_key, child_task_id))
+            conn.execute("""
+                INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+            """, (lease.tenant, lease.installation, child_task_id))
+            sealed = calendar_pilot.cipher.seal_calendar_request(principal, child_task_id, payload)
+            conn.execute("""
+                INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
+                VALUES (%s,%s,%s,%s)
+            """, (lease.tenant, lease.installation, child_task_id, sealed))
+        conn.execute(
+            "UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+            lease.key,
+        )
+        conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+        conn.execute("""
+            DELETE FROM eureka_secrets.group_interaction_payloads
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND part='request'
+        """, lease.key)
+    return True
+
+
+def _handle_private_group_meeting(
+    conn, lease, principal, request, oauth, dws_mcp, calendar_pilot, planner, *, form_card_enabled=False,
+):
+    """Resolve the bound group's members in private and hand off to the calendar confirmation card."""
+    try:
+        credential_ref, _ = resolve_active_delegated_token(conn, oauth, principal)
+    except PermissionError:
+        return False, "需要有效的个人授权才能读取群成员并创建会议，请在私聊发送 /authorize 后重试。", None
+    except AuthorizationUnavailable:
+        return False, "钉钉授权服务暂时不可用，请稍后重试。", None
+
+    try:
+        base_request_json = planner.extract_meeting_request(request.question)
+    except PlanningFailed:
+        return False, "暂时无法解析会议时间和主题，请稍后重试。", credential_ref
+    if not base_request_json:
+        return (
+            False,
+            "已收到你在群里发起的全群会议请求，但缺少明确的会议时间或主题。"
+            "请在当前单聊补充时间与主题（例如：明天下午3点给该群所有人拉个交流会）。",
+            credential_ref,
+        )
+
+    kind, content = resolve_group_meeting_proposal(
+        conn, oauth, lease, base_request_json,
+        conversation_id=request.group,
+        pilot_actor=calendar_pilot.actor,
+        dws_mcp=dws_mcp,
+        form_card_enabled=form_card_enabled,
+    )
+    if kind == "proposal":
+        if _handoff_group_calendar_proposal(
+            conn, lease, principal, content, credential_ref, oauth, calendar_pilot,
+        ):
+            return True, None, None
+        return False, "授权已失效，请在私聊发送 /authorize 后重试。", None
+    return False, str(content), credential_ref
 
 
 def _format_result(request, material, summarizer):

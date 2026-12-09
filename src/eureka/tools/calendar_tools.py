@@ -3,6 +3,7 @@
 from datetime import date, datetime, timedelta
 import re
 
+from eureka.integrations.dingtalk.dws_groups import MAX_GROUP_NAME
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS
 from eureka.tasks.calendar_request import (
     MAX_ALL_DAY_SPAN, MAX_ATTENDEES, MAX_REMINDER_MINUTES, TIMESTAMP,
@@ -68,7 +69,9 @@ ALLOWED_CALENDAR_PROPOSE_KEYS = frozenset({
     "summary", "is_all_day", "start_at", "end_at", "start_date", "end_date",
     "location", "description", "reminder_minutes", "online_meeting",
 })
-ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS = ALLOWED_CALENDAR_PROPOSE_KEYS | frozenset({"attendee_names"})
+ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS = ALLOWED_CALENDAR_PROPOSE_KEYS | frozenset({
+    "attendee_names", "attendee_group_name",
+})
 
 
 def _parse_attendee_names(raw) -> tuple[str, ...]:
@@ -89,6 +92,17 @@ def _parse_attendee_names(raw) -> tuple[str, ...]:
             seen.add(key)
             names.append(cleaned)
     return tuple(names)
+
+
+def _parse_attendee_group_name(raw) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or "\n" in raw or "\r" in raw:
+        raise ValueError("invalid attendee_group_name")
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_GROUP_NAME or not cleaned.isprintable():
+        raise ValueError("invalid attendee_group_name")
+    return cleaned
 
 
 def _parse_single_calendar_request(arguments) -> str:
@@ -168,11 +182,16 @@ def _parse_calendar_proposal(arguments) -> ToolProposal:
     if not set(arguments.keys()).issubset(ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS):
         raise ValueError("unexpected calendar proposal arguments")
     attendee_names = _parse_attendee_names(arguments.get("attendee_names"))
-    event_args = {k: v for k, v in arguments.items() if k != "attendee_names"}
+    attendee_group_name = _parse_attendee_group_name(arguments.get("attendee_group_name"))
+    event_args = {
+        k: v for k, v in arguments.items()
+        if k not in ("attendee_names", "attendee_group_name")
+    }
     return ToolProposal(
         CALENDAR_PROPOSE_TOOL,
         calendar_request=_parse_single_calendar_request(event_args),
         calendar_attendee_names=attendee_names,
+        calendar_attendee_group_name=attendee_group_name,
     )
 
 
@@ -217,6 +236,13 @@ _CALENDAR_MEETING_SCHEMA = {
             "description": (
                 "OPTIONAL. Fill ONLY when the user explicitly asks to invite specific colleagues to this meeting "
                 "(e.g. '约李明和王芳明天下午3点开评审会' -> ['李明', '王芳']); otherwise OMIT."
+            ),
+        },
+        "attendee_group_name": {
+            "type": "string",
+            "description": (
+                "OPTIONAL. Fill ONLY when the user explicitly asks to invite ALL members of a named internal group "
+                "(e.g. '明天下午3点给机器人测试群的所有人拉个交流会' -> '机器人测试群'); otherwise OMIT."
             ),
         },
     },

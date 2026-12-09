@@ -12,7 +12,7 @@ from eureka.integrations.dingtalk.dws_messages import (
     MAX_SENDER_CHARS,
     MAX_UNREAD_CHAT_COUNT,
 )
-from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL
+from eureka.tools.gateway_groups import GROUP_DETAIL_TOOL, GROUP_SEARCH_TOOL
 from eureka.tools.gateway_messages import (
     GROUP_MESSAGES_TOOL,
     MESSAGE_SEARCH_TOOL,
@@ -22,6 +22,7 @@ from eureka.tools.gateway_messages import (
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 _DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+GROUP_DETAIL_FUNCTION = "read_group_detail"
 GROUP_MESSAGES_FUNCTION = "read_group_messages"
 MESSAGE_SEARCH_FUNCTION = "search_group_messages"
 MY_MENTIONS_FUNCTION = "list_my_mentions"
@@ -74,12 +75,27 @@ def is_group_lookup_request(question: str) -> bool:
 
 
 def _parse_group_search_args(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or arguments.keys() != {"name"}:
+    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset({"name", "include_details"}) or "name" not in arguments:
         raise ValueError("unexpected group search arguments")
     name = arguments["name"]
     if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= MAX_GROUP_NAME:
         raise ValueError("invalid group search name")
-    return ToolProposal(GROUP_SEARCH_TOOL, group_query=name.strip())
+    include_details = arguments.get("include_details", False)
+    if include_details is None:
+        include_details = False
+    if type(include_details) is not bool:
+        raise ValueError("invalid include_details flag")
+    tool_id = GROUP_DETAIL_TOOL if include_details else GROUP_SEARCH_TOOL
+    return ToolProposal(tool_id, group_query=name.strip())
+
+
+def _parse_group_detail_args(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or arguments.keys() != {"group_name"}:
+        raise ValueError("unexpected group detail arguments")
+    name = arguments["group_name"]
+    if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= MAX_GROUP_NAME:
+        raise ValueError("invalid group_name")
+    return ToolProposal(GROUP_DETAIL_TOOL, group_query=name.strip())
 
 
 def _parse_group_messages_args(arguments) -> ToolProposal:
@@ -197,15 +213,43 @@ GROUP_SEARCH = ModelTool(
     "search_visible_groups",
     GROUP_SEARCH_TOOL,
     "Find an internal DingTalk group by name for the current requester, e.g. '帮我找项目评审群' or '找群：测试团队'. "
+    "Set include_details=true ONLY when the user asks for group details, owner, or member list "
+    "(e.g. '机器人测试群有哪些人', '查一下项目群的群主和成员'). "
     "Use only the group name or name keyword, not message content. For searching messages or checking inbox updates, "
     "use search_group_messages or check_my_chat_inbox instead if available.",
     {
         "type": "object",
-        "properties": {"name": {"type": "string", "description": f"Group name or keyword, 1–{MAX_GROUP_NAME} characters."}},
+        "properties": {
+            "name": {"type": "string", "description": f"Group name or keyword, 1–{MAX_GROUP_NAME} characters."},
+            "include_details": {
+                "type": "boolean",
+                "description": "OPTIONAL. Set true ONLY to inspect group metadata (owner, count) and member list; otherwise omit.",
+            },
+        },
         "required": ["name"],
         "additionalProperties": False,
     },
+    strict=False,
     parse_arguments=_parse_group_search_args,
+)
+
+GROUP_DETAIL = ModelTool(
+    GROUP_DETAIL_FUNCTION,
+    GROUP_DETAIL_TOOL,
+    "Read metadata (title, owner, member count, creation time) and the member list (names and group roles) "
+    "of a specific internal DingTalk group visible to the requester, e.g. '机器人测试群有哪些人', '查一下项目评审群的群主和群成员'.",
+    {
+        "type": "object",
+        "properties": {
+            "group_name": {
+                "type": "string",
+                "description": f"Target internal group name or keyword, 1–{MAX_GROUP_NAME} characters.",
+            },
+        },
+        "required": ["group_name"],
+        "additionalProperties": False,
+    },
+    parse_arguments=_parse_group_detail_args,
 )
 
 GROUP_MESSAGES = ModelTool(

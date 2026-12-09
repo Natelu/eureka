@@ -50,7 +50,13 @@ from eureka.tools.gateway_documents import (
     search_document_pilot,
     search_my_docs,
 )
-from eureka.tools.gateway_groups import GROUP_SEARCH_TOOL, search_visible_groups
+from eureka.tools.gateway_groups import (
+    GROUP_DETAIL_TOOL,
+    GROUP_SEARCH_TOOL,
+    GroupDetailOutcome,
+    read_group_detail,
+    search_visible_groups,
+)
 from eureka.tools.gateway_messages import (
     GROUP_MESSAGES_TOOL,
     MESSAGE_MGET_TOOL,
@@ -71,6 +77,7 @@ from eureka.tools.gateway_messages import (
 )
 from eureka.tools.gateway_meeting import (
     build_confirmed_meeting_request,
+    resolve_group_meeting_proposal,
     resolve_meeting_proposal,
 )
 from eureka.tools.gateway_todo import (
@@ -97,8 +104,10 @@ __all__ = [
     "DOC_VERSIONS_TOOL",
     "DocReadOutcome",
     "DocSearchOutcome",
+    "GROUP_DETAIL_TOOL",
     "GROUP_MESSAGES_TOOL",
     "GROUP_SEARCH_TOOL",
+    "GroupDetailOutcome",
     "GroupMessagesOutcome",
     "MAX_CALENDAR_DAYS",
     "MESSAGE_MGET_TOOL",
@@ -129,6 +138,7 @@ __all__ = [
     "query_freebusy_dws_mcp",
     "read_calendar_pilot",
     "read_calendar_range",
+    "read_group_detail",
     "read_group_messages",
     "read_my_doc",
     "read_my_doc_by_query",
@@ -142,6 +152,7 @@ __all__ = [
     "resolve_active_delegated_token",
     "resolve_calendar_modification",
     "resolve_employee_union_id",
+    "resolve_group_meeting_proposal",
     "resolve_meeting_proposal",
     "resolve_own_calendar",
     "resolve_staff_union_ids",
