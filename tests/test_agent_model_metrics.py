@@ -1,7 +1,10 @@
 import logging
 from unittest.mock import Mock
 
-from eureka.agent.planner import ChatPlanner
+import pytest
+import requests
+
+from eureka.agent.planner import ChatPlanner, PlanningFailed
 
 
 def test_model_usage_logs_counts_without_request_or_provider_fields(monkeypatch, caplog):
@@ -18,3 +21,29 @@ def test_model_usage_logs_counts_without_request_or_provider_fields(monkeypatch,
     assert "prompt_tokens=128 completion_tokens=None" in caplog.text
     for private in ("private-question", "private-provider-field", "fixture-key", "model.invalid"):
         assert private not in caplog.text
+
+
+@pytest.mark.parametrize(("status", "error", "outcome"), [
+    (429, None, "rate_limited"),
+    (403, None, "access_denied"),
+    (503, None, "provider_error"),
+    (302, None, "unexpected_status"),
+    (200, None, "invalid_json"),
+    (None, requests.Timeout, "timeout"),
+    (None, requests.ConnectionError, "transport_error"),
+])
+def test_model_failure_is_classified_without_retry_or_provider_payload(monkeypatch, caplog, status, error, outcome):
+    response = Mock(status_code=status, json=Mock(side_effect=ValueError("private-provider-field")))
+    post = Mock(return_value=response)
+    if error is not None:
+        post.side_effect = error("private-provider-field")
+    monkeypatch.setattr("requests.post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    with caplog.at_level(logging.INFO, logger="eureka.agent.planner"):
+        with pytest.raises(PlanningFailed, match="model tool selection unavailable"):
+            planner.plan_tool("private-question")
+    post.assert_called_once()
+    assert f"phase=initial outcome={outcome}" in caplog.text
+    assert "private-provider-field" not in caplog.text
+    if status != 200:
+        response.json.assert_not_called()

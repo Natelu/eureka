@@ -311,23 +311,42 @@ class ChatPlanner:
                     "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
                 },
             )
+        except requests.Timeout:
+            outcome = "timeout"
+        except requests.RequestException:
+            outcome = "transport_error"
+        else:
             if response.status_code == 200:
-                body = response.json()
-                usage = body.get("usage") if isinstance(body, dict) else None
-                counts = {}
-                for key in ("prompt_tokens", "completion_tokens"):
-                    value = usage.get(key) if isinstance(usage, dict) else None
-                    counts[key] = value if type(value) is int and value >= 0 else None
-                logger.info(
-                    "agent_model phase=%s outcome=response elapsed_ms=%d prompt_tokens=%s completion_tokens=%s",
-                    phase, (monotonic() - started) * 1000, *counts.values(),
-                    extra={"agent_model_usage": counts},
-                )
-                return body
-        except (requests.RequestException, ValueError):
-            pass
-        logger.info("agent_model phase=%s outcome=unavailable elapsed_ms=%d", phase, (monotonic() - started) * 1000)
+                try:
+                    body = response.json()
+                except ValueError:
+                    outcome = "invalid_json"
+                else:
+                    self._record_model_response(body, phase, started)
+                    return body
+            elif response.status_code == 429:
+                outcome = "rate_limited"
+            elif response.status_code in (401, 403):
+                outcome = "access_denied"
+            elif 500 <= response.status_code < 600:
+                outcome = "provider_error"
+            else:
+                outcome = "unexpected_status"
+        logger.info("agent_model phase=%s outcome=%s elapsed_ms=%d", phase, outcome, (monotonic() - started) * 1000)
         raise PlanningFailed("model tool selection unavailable")
+
+    @staticmethod
+    def _record_model_response(body, phase, started):
+        usage = body.get("usage") if isinstance(body, dict) else None
+        counts = {}
+        for key in ("prompt_tokens", "completion_tokens"):
+            value = usage.get(key) if isinstance(usage, dict) else None
+            counts[key] = value if type(value) is int and value >= 0 else None
+        logger.info(
+            "agent_model phase=%s outcome=response elapsed_ms=%d prompt_tokens=%s completion_tokens=%s",
+            phase, (monotonic() - started) * 1000, *counts.values(),
+            extra={"agent_model_usage": counts},
+        )
 
 
 def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
