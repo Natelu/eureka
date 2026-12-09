@@ -302,7 +302,8 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     assert direct_lookup_kind("看看测试群今天的消息") is None
     assert direct_lookup_kind("查一下测试群聊天记录") is None
     assert is_group_lookup_request("看看测试群今天的历史消息") is False
-    assert is_group_lookup_request("帮我找测试评审群") is True
+    assert is_group_lookup_request("帮我找测试评审群") is False
+    assert is_group_lookup_request("找群：测试评审群") is True
 
     today = date(2026, 12, 8)
     parsed_single = GROUP_MESSAGES.parse_arguments({

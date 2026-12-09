@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import re
 from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
@@ -32,6 +33,52 @@ MAX_CONV_TITLE_CHARS = 60
 MAX_SNIPPET_CHARS = 200
 MAX_DETAIL_CONTENT_CHARS = 2000
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+_URL_RE = re.compile(r"https?://\S+", re.I)
+_FILE_EXT_RE = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|csv|zip|rar|7z|txt|md)\b", re.I)
+
+
+def _detect_msg_types(row: dict, snippet: str) -> frozenset[str]:
+    """Classify carrier types ('file', 'image', 'link') conservatively from DingTalk message payload."""
+    kinds: set[str] = set()
+    raw_type = str(row.get("msgType") or row.get("messageType") or row.get("contentType") or "").strip().lower()
+    if raw_type in ("file", "spacefile", "dingtalkfile", "doc", "attachment"):
+        kinds.add("file")
+    elif raw_type in ("image", "photo", "picture", "pic"):
+        kinds.add("image")
+    elif raw_type in ("link", "oa", "actioncard", "interactivecard"):
+        kinds.add("link")
+
+    raw_content = row.get("content")
+    parsed = None
+    if isinstance(raw_content, dict):
+        parsed = raw_content
+    elif isinstance(raw_content, str):
+        stripped = raw_content.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except ValueError:
+                parsed = None
+    if isinstance(parsed, dict):
+        lower_keys = {str(k).lower() for k in parsed.keys()}
+        if lower_keys & {"filename", "filetype", "filesize", "spaceid", "fileid", "downloadcode"}:
+            kinds.add("file")
+        if lower_keys & {"picurl", "photocontent", "image", "imageurl", "mediaid"} and not (lower_keys & {"filename"}):
+            kinds.add("image")
+        if lower_keys & {"url", "messageurl", "pcmessageurl", "linkurl", "link"}:
+            kinds.add("link")
+
+    if _URL_RE.search(snippet):
+        kinds.add("link")
+    if _FILE_EXT_RE.search(snippet):
+        kinds.add("file")
+    if "[图片]" in snippet:
+        kinds.add("image")
+    return frozenset(kinds)
 
 
 def _clean_text(value: str, *, max_len: int) -> str:
@@ -308,6 +355,7 @@ class MessageSearchHit:
     sender: str
     snippet: str
     thread_id: str = ""
+    msg_types: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -386,6 +434,7 @@ def _parse_message_search_page(
             else:
                 sender = "成员"
 
+            snippet = _extract_snippet(row.get("content"))
             hits.append(MessageSearchHit(
                 open_message_id=msg_id,
                 open_conversation_id=row_cid,
@@ -393,8 +442,9 @@ def _parse_message_search_page(
                 single_chat=single_chat,
                 occurred_at=occurred_at,
                 sender=sender,
-                snippet=_extract_snippet(row.get("content")),
+                snippet=snippet,
                 thread_id=_extract_thread_id(row),
+                msg_types=_detect_msg_types(row, snippet),
             ))
 
     has_more = page["hasMore"]
@@ -514,6 +564,157 @@ def query_message_hits_mcp(
     if isinstance(sender_name, str) and sender_name.strip():
         sender_cf = sender_name.strip().casefold()
         collected = [hit for hit in collected if sender_cf in hit.sender.casefold()]
+
+    collected.sort(key=lambda hit: hit.occurred_at, reverse=True)
+    if not collected:
+        return MessageSearchResult("no_match" if complete else "partial")
+    return MessageSearchResult("ok" if complete else "partial", tuple(collected))
+
+
+def list_group_history_hits_mcp(
+    *,
+    principal: Principal,
+    settings: DwsMcpSettings,
+    access_token: str,
+    resolved_group_id: str,
+    start_utc: datetime,
+    end_utc: datetime,
+    grant_is_current: Callable[[], bool],
+    sender_name: str | None = None,
+    msg_type: str = "all",
+    page_budget: int = MESSAGE_PAGE_BUDGET,
+) -> MessageSearchResult:
+    """Scan bounded group history (mark_as_read=false) for sender/msg_type queries without keywords."""
+    cid = _valid_identifier(resolved_group_id)
+    if (cid is None or start_utc.utcoffset() is None or end_utc.utcoffset() is None
+            or start_utc >= end_utc or page_budget < 1):
+        return MessageSearchResult("unavailable")
+    if msg_type not in ("all", "file", "image", "link"):
+        return MessageSearchResult("unavailable")
+    if not settings.allows_group_messages(principal) or not isinstance(access_token, str) or not access_token.strip():
+        return MessageSearchResult("denied")
+    if grant_is_current() is not True:
+        return MessageSearchResult("denied")
+
+    client = DwsMcpClient(settings)
+    admission = client.check_cli_admission(access_token)
+    if admission != "allowed":
+        return MessageSearchResult("denied" if admission == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return MessageSearchResult("denied")
+
+    identity = client.verify_self_identity(principal, access_token)
+    if identity != "verified":
+        return MessageSearchResult("denied" if identity == "denied" else "unavailable")
+    if grant_is_current() is not True:
+        return MessageSearchResult("denied")
+
+    start_ms = int(start_utc.timestamp() * 1000)
+    anchor_ms = int(end_utc.timestamp() * 1000)
+    seen_ids: set[str] = set()
+    collected: list[MessageSearchHit] = []
+    complete = False
+
+    for page_num in range(page_budget):
+        if grant_is_current() is not True:
+            return MessageSearchResult("denied")
+        anchor_local = datetime.fromtimestamp(anchor_ms / 1000.0, tz=SHANGHAI)
+        call_status, payloads = client.call_tool(
+            SERVER_IM_MESSAGES,
+            MCP_TOOL_LIST_MESSAGES,
+            {
+                "openconversation_id": cid,
+                "time": anchor_local.strftime("%Y-%m-%d %H:%M:%S"),
+                "limit": MESSAGE_PAGE_SIZE,
+                "forward": False,
+                "mark_as_read": False,
+            },
+            access_token,
+            request_id=2 + page_num,
+        )
+        if grant_is_current() is not True:
+            return MessageSearchResult("denied")
+        if call_status != "ok":
+            if call_status == "denied":
+                return MessageSearchResult("denied")
+            if collected:
+                complete = False
+                break
+            return MessageSearchResult("unavailable")
+
+        pages = [part for part in (payloads or ()) if isinstance(part.get("messages"), list)]
+        if len(pages) != 1:
+            return MessageSearchResult("unavailable")
+        page = pages[0]
+        rows = page["messages"]
+        if len(rows) > MESSAGE_PAGE_SIZE:
+            return MessageSearchResult("unavailable")
+
+        reached_start = False
+        for row in rows:
+            if not isinstance(row, dict):
+                return MessageSearchResult("unavailable")
+            msg_id = _extract_message_id(row)
+            if msg_id is None:
+                return MessageSearchResult("unavailable")
+            row_cid = row.get("openConversationId")
+            if isinstance(row_cid, str) and row_cid.strip() and row_cid != cid:
+                return MessageSearchResult("unavailable")
+            occurred_at = _parse_create_time_utc(row.get("createTime"))
+            if occurred_at is None:
+                return MessageSearchResult("unavailable")
+            if occurred_at < start_utc:
+                reached_start = True
+                continue
+            if occurred_at > end_utc:
+                continue
+            if msg_id in seen_ids:
+                continue
+            seen_ids.add(msg_id)
+            snippet = _extract_snippet(row.get("content"))
+            collected.append(MessageSearchHit(
+                open_message_id=msg_id,
+                open_conversation_id=cid,
+                conversation_title="本群",
+                single_chat=False,
+                occurred_at=occurred_at,
+                sender=_extract_sender(row),
+                snippet=snippet,
+                thread_id=_extract_thread_id(row),
+                msg_types=_detect_msg_types(row, snippet),
+            ))
+
+        has_more = page.get("hasMore")
+        if has_more is False or reached_start:
+            complete = True
+            break
+        if has_more is not True:
+            complete = False
+            break
+        raw_next = page.get("nextCursor")
+        if type(raw_next) is int and raw_next > 0:
+            next_ms = raw_next
+        elif isinstance(raw_next, str) and raw_next.isdigit() and int(raw_next) > 0:
+            next_ms = int(raw_next)
+        else:
+            complete = False
+            break
+        if next_ms < start_ms:
+            complete = True
+            break
+        if not rows or next_ms >= anchor_ms:
+            complete = False
+            break
+        anchor_ms = next_ms
+
+    if grant_is_current() is not True:
+        return MessageSearchResult("denied")
+
+    if isinstance(sender_name, str) and sender_name.strip():
+        sender_cf = sender_name.strip().casefold()
+        collected = [hit for hit in collected if sender_cf in hit.sender.casefold()]
+    if msg_type != "all":
+        collected = [hit for hit in collected if msg_type in hit.msg_types]
 
     collected.sort(key=lambda hit: hit.occurred_at, reverse=True)
     if not collected:

@@ -429,9 +429,9 @@ def test_planner_and_loop_expose_group_detail_and_group_meeting_without_bloating
     "明天下午3点拉大家开个会",
     "约全群成员周五上午10点开会",
 ])
-def test_group_intent_matches_whole_group_meeting_phrases(text):
+def test_group_intent_passes_whole_group_meeting_phrases_to_layer2_router(text):
     req = parse_group_request(text, {}, "cid-group")
-    assert req.action == "group_attendees" and req.group == "cid-group"
+    assert req.action == "route" and req.group == "cid-group" and req.question == text
 
 
 def test_format_group_detail_reply_hides_internal_ids_and_marks_partial():

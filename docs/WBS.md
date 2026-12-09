@@ -808,6 +808,19 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 容器内只读冒烟通过：真实模型验证 `extract_meeting_request=True`、「查群成员」命中 `workplace.groups.read_detail`、「给某群所有人拉会」命中 `workplace.calendar.propose_event` + `attendee_group_name`；`resolve_group_member_staff_mcp` 实测返回 `status=ok, total_other_members=2, resolved_count=2, all_have_staff_id=True`（零写入、脱敏输出）；
   - 待验证项与回滚：待负责人用钉钉群聊 `@Eureka` 全群拉会与单聊查群成员完成真机验收（C02/C06/C13 暂保持 `UNVERIFIED`）；回滚命令：`helm rollback alpha-eureka-v2 41 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
 
+### 2026-12-09 E-003/E-008/C02+C08 群聊 3 层结构化路由、全群开放与转私聊范围锁死
+
+- IN_PROGRESS（本地代码、全量单测、临时 PostgreSQL 16 端到端集成测试及 Helm 校验均通过；零新增依赖、零新增数据库迁移；即将构建并升级至 `alpha-eureka-dev`）。
+- 根因与改进：针对真机测试群发送「`@Eureka 搜本群关于柠檬的内容`」时因缺时间词落入 `private`、且转私聊丢弃 `request.group` 导致退化为全局搜索查出 `[单聊·...]` 消息的缺陷，并消除多条业务正则相互打架与误判冲突，按业界 3 层架构完成重构：
+  1. **第一层（确定性硬护栏，[group_intent.py](../src/eureka/tasks/group_intent.py)）**：彻底清除 12+ 条业务意图正则（`QUOTE_*`/`HISTORY`/`WHOLE_GROUP`/`MEETING*`/`GROUP_DETAIL_QUERY`/`TIME_EXPR` 等），仅保留空消息/超长（`>2048B`）、`/continue`（`RESUME`）、PII/合规红线（`SENSITIVE`）、`_DATE_RE` 及钉钉协议 `repliedMsg` 元数据提取；`SENSITIVE` 命中且指代本群时标记为 `bound_private` 立即转私聊并锁死原群 `openConversationId`；
+  2. **第二层（统一结构化路由器，[planner.py](../src/eureka/agent/planner.py) `route_group_request`）**：在 Worker 侧通过单次多工具 Function Calling（`tool_choice="required"`、`parallel_tool_calls=False`）统一路由 6 个扁平 Schema 工具：`summarize_quote`（仅在存在 `repliedMsg` 元数据时暴露）、`summarize_group_history`、`search_group_messages`（`GroupSearchSlots`：`keywords` 最多 3 词、`fallback_keyword` 自动去重、`sender_name`、`msg_type: all|file|image|link`、`start_date`/`end_date`、`sort_by: relevance|latest`）、`read_group_detail`、`schedule_group_meeting`（同 1 次调用顺带抽齐 `calendar_request`）、`handoff_to_private`（区分 `current_group` 与 `personal`）；
+  3. **第三层（受控分发与极简保守兜底，[group_interaction.py](../src/eureka/tasks/group_interaction.py) / [gateway_group_interaction.py](../src/eureka/tools/gateway_group_interaction.py) / [dws_messages.py](../src/eureka/integrations/dingtalk/dws_messages.py)）**：按 `GroupRouteDecision.intent` 干净分发；省略时间词默认北京时间**本周一 00:00 至当前**；放开所有群默认直出（`ALL_PUBLIC_GROUPS = "*"`，保留个人请求/全群拉会确认卡/敏感词转私聊）；多词检索支持 0 命中 `fallback_keyword` 扩大搜索、载体识别（`file`/`image`/`link`）与 `list_group_history_hits_mcp` 扫描，严格过滤 `trigger_message_id` 与全部 `single_chat`；LLM 异常/超时仅走 10 行保守兜底（有 `repliedMsg` 且含「总结」走 `quote`，否则诚实提示重试、绝不猜写操作）；
+  4. **精简单聊快捷路由（[group_tools.py](../src/eureka/tools/group_tools.py) `direct_lookup_kind`）**：移除脆弱的 `...群` 后缀猜测与排除词表，仅保留显式前缀标签（`找群：` / `找同事：`），自然语言统一交由单步 `ChatPlanner` 判断。
+- 本地验证：
+  - 全量单元测试：`312 passed, 16 skipped`（含 [test_group_interaction.py](../tests/test_group_interaction.py) 覆盖 3 层护栏、6 工具契约、无引用隐藏 `summarize_quote`、1 次调用抽取全群会议、`GroupSearchSlots` 校验、本周默认、全群放开、多词+备选词回退及 10 行保守兜底；[test_dws_groups.py](../tests/test_dws_groups.py) 与 [test_dws_messages.py](../tests/test_dws_messages.py) 覆盖精简 `direct_lookup_kind`）；
+  - 临时 PostgreSQL 16 集成测试（`$env:PYTHONUTF8='0'`，`test_group_interaction_postgres.py` + `test_group_details_postgres.py` + `test_dws_messages_postgres.py` + `test_dws_contacts_postgres.py` + `test_meeting_invite_postgres.py`）：**`23 passed`**；
+  - Helm 校验：`helm lint deploy/helm/eureka` → `0 failed`。
+
 
 
 

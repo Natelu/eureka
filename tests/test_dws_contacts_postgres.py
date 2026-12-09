@@ -308,7 +308,7 @@ def test_direct_group_lookup_when_disabled_replies_without_contact_or_model_call
     planner = Mock(spec=ChatPlanner)
     _grant_employee(conn, ACTOR_A, cipher, access="token-A")
     task_id = receive(conn, InboundEvent("T", "I", "disabled-group", "A", "dm-A", "private", "model_query"),
-                      question="帮我找 示例测试团队", cipher=question_cipher)
+                      question="找群：示例测试团队", cipher=question_cipher)
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws) == task_id
     planner.plan_tool.assert_not_called()
     sender = Mock()

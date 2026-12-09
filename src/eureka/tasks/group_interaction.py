@@ -10,13 +10,18 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.group_intent import (
-    SENSITIVE, SHANGHAI, GroupRequest, group_attendees_prompt, needs_group_attendee_names,
+    SENSITIVE, SHANGHAI, GroupRequest, GroupRouteDecision,
+    group_attendees_prompt, resolve_date_window,
 )
+from eureka.tasks.group_read_reply import format_group_detail_reply
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.tools.gateway_group_interaction import read_group_interaction
+from eureka.tools.gateway_groups import GroupDetailOutcome
 from eureka.tools.gateway_meeting import resolve_group_meeting_proposal
+
+ALL_PUBLIC_GROUPS = "*"
 
 COMMAND = "group_interaction"
 REPLY = "group_interaction_v1"
@@ -28,27 +33,41 @@ GROUP_MEETING_NOTICE = "请在与 Eureka 的单聊中查看会议请求。"
 GROUP_HELP = (
     "Eureka 群聊用法\n"
     "• 引用一条文字消息，再 @Eureka 说「总结这条消息」\n"
-    "• @Eureka 总结本群今天的讨论\n"
-    "• @Eureka 搜本群昨天「上线时间」\n"
+    "• @Eureka 总结本群讨论（默认本周，可指定今天/昨天/最近N天）\n"
+    "• @Eureka 搜本群关于某主题的内容（默认本周，支持发件人/文件/图片/链接）\n"
+    "• @Eureka 查本群有哪些人 / 给群里所有人明天下午3点拉个会\n"
     "个人查询和确认操作请在私聊继续。"
 )
 CONTINUE_UNAVAILABLE = "没有可接续的请求。若有多条待处理请求，请使用私聊卡片或通知里的完整命令。"
+ROUTER_BUSY = "服务暂时繁忙，请稍后重试，或在私聊中直接告诉我。"
+
+
+def _conservative_group_fallback(request: GroupRequest) -> GroupRouteDecision | None:
+    """10-line conservative fallback used ONLY when the Layer 2 LLM router is unavailable."""
+    has_quote = bool(request.quote or request.message_id)
+    if has_quote and "总结" in request.question:
+        return GroupRouteDecision("quote")
+    return None
 
 
 class GroupHandoffUnavailable(PermissionError):
     """The request has already been taken or is past its continuation window."""
 
 
+def _group_is_public(group: str, public_groups) -> bool:
+    return bool(public_groups) and (ALL_PUBLIC_GROUPS in public_groups or group in public_groups)
+
+
 def parse_public_groups(value):
-    if not value:
-        return frozenset()
+    if value is None or not str(value).strip() or str(value).strip() == ALL_PUBLIC_GROUPS:
+        return frozenset({ALL_PUBLIC_GROUPS})
     groups = json.loads(value)
     if not isinstance(groups, list) or any(
         not isinstance(item, str) or not 1 <= len(item) <= 256 or any(c.isspace() for c in item)
         for item in groups
     ):
         raise ValueError("invalid group interaction conversation policy")
-    return frozenset(groups)
+    return frozenset(groups) if groups else frozenset({ALL_PUBLIC_GROUPS})
 
 
 def _store(conn, principal, task_id, part, payload, cipher, *, credential=None):
@@ -84,6 +103,10 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
     if not private and request.group != lease.conversation:
         raise PermissionError("group request does not match its original conversation")
 
+    handoff_request = request
+    slots = None
+
+    # Layer 1 deterministic actions & hard guardrails (no LLM call)
     if request.action == "help":
         message, credential = GROUP_HELP, None
     elif request.action == "missing_quote":
@@ -94,36 +117,105 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
         message, credential = GROUP_NOTICE, None
     elif request.action == "resume_unavailable":
         message, credential = CONTINUE_UNAVAILABLE, None
-    elif request.action == "group_attendees":
-        if not private and _queue_group_meeting_in_private(conn, lease, principal, request, cipher):
-            return lease.task_id
-        if private and _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planner):
-            handled, message, credential = _handle_private_group_meeting(
-                conn, lease, principal, request, oauth, dws_mcp, calendar_pilot, planner,
-                form_card_enabled=form_card_enabled,
-            )
-            if handled:
-                return lease.task_id
-        else:
-            message, credential = (group_attendees_prompt(request.question) if private else None), None
-    elif request.action == "private" or (not private and request.group not in public_groups):
+    elif request.action == "private" or (not private and request.action == "bound_private"):
         message, credential = None, None
     else:
-        material = read_group_interaction(conn, oauth, dws_mcp, principal, request, private=private)
-        if not private and (
-            material.status in ("denied", "unconfirmed_quote")
-            or (request.action == "quote" and not material.evidence)
-            or any(SENSITIVE.search(item.content) for item in material.evidence)
-        ):
+        # Layer 2 structured routing (when action is 'route', or 'bound_private' resumed in DM)
+        if request.action in ("route", "bound_private"):
+            has_quote = bool(request.quote or request.message_id)
+            decision = None
+            if planner is not None:
+                try:
+                    decision = planner.route_group_request(request.question, has_quote=has_quote)
+                except PlanningFailed:
+                    decision = None
+            if decision is None:
+                decision = _conservative_group_fallback(request)
+            if decision is None:
+                if private and request.action == "bound_private":
+                    # Bound current-group DM resume: never drop request.group even if router is busy.
+                    request = replace(request, action="search")
+                else:
+                    with conn.transaction():
+                        _finish(conn, lease, principal, cipher, ROUTER_BUSY)
+                    return lease.task_id
+            elif decision.intent == "handoff_private":
+                if private and request.action == "bound_private":
+                    # Already resumed privately with bound group: search strictly inside request.group.
+                    request = replace(request, action="search")
+                    if planner is not None:
+                        try:
+                            slots = planner.extract_group_search_slots(request.question)
+                        except PlanningFailed:
+                            slots = None
+                else:
+                    target_action = "bound_private" if decision.handoff_scope == "current_group" else "private"
+                    handoff_request = replace(request, action=target_action)
+                    with conn.transaction():
+                        _finish(conn, lease, principal, cipher, None, handoff=handoff_request)
+                    return lease.task_id
+            elif decision.intent == "quote":
+                request = replace(request, action="quote")
+            elif decision.intent == "history":
+                start_iso, end_iso = "", ""
+                if decision.start_date is not None or decision.end_date is not None:
+                    start_dt, end_dt = resolve_date_window(decision.start_date, decision.end_date)
+                    start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
+                request = replace(request, action="history", start=start_iso, end=end_iso)
+            elif decision.intent == "search":
+                request = replace(request, action="search")
+                slots = decision.search_slots
+            elif decision.intent == "group_detail":
+                request = replace(request, action="group_detail")
+            elif decision.intent == "group_meeting":
+                request = replace(
+                    request,
+                    action="group_attendees",
+                    calendar_request=decision.calendar_request or request.calendar_request,
+                )
+            handoff_request = request
+
+        # Layer 3 controlled dispatcher
+        if request.action == "group_attendees":
+            if not private and _queue_group_meeting_in_private(conn, lease, principal, request, cipher):
+                return lease.task_id
+            if private and _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planner):
+                handled, message, credential = _handle_private_group_meeting(
+                    conn, lease, principal, request, oauth, dws_mcp, calendar_pilot, planner,
+                    form_card_enabled=form_card_enabled,
+                )
+                if handled:
+                    return lease.task_id
+            else:
+                message, credential = (group_attendees_prompt(request.question) if private else None), None
+        elif not private and not _group_is_public(request.group, public_groups):
             message, credential = None, None
         else:
-            message, credential = _format_result(request, material, summarizer), material.credential
+            if request.action == "search" and slots is None and planner is not None and request.question:
+                try:
+                    slots = planner.extract_group_search_slots(request.question)
+                except PlanningFailed:
+                    slots = None
+            read_kwargs = {"private": private}
+            if slots is not None:
+                read_kwargs["slots"] = slots
+            material = read_group_interaction(
+                conn, oauth, dws_mcp, principal, request, **read_kwargs,
+            )
+            if not private and (
+                material.status in ("denied", "unconfirmed_quote")
+                or (request.action == "quote" and not material.evidence)
+                or any(SENSITIVE.search(item.content) for item in material.evidence)
+            ):
+                message, credential = None, None
+            else:
+                message, credential = _format_result(request, material, summarizer), material.credential
 
     with conn.transaction():
         if credential is not None and not oauth.cipher.credential_is_current(conn, principal, credential):
             message = "授权已失效，请在私聊发送 /authorize 后重试。" if private else None
             credential = None
-        _finish(conn, lease, principal, cipher, message, credential=credential, handoff=request)
+        _finish(conn, lease, principal, cipher, message, credential=credential, handoff=handoff_request)
     return lease.task_id
 
 
@@ -203,10 +295,12 @@ def _handle_private_group_meeting(
     except AuthorizationUnavailable:
         return False, "钉钉授权服务暂时不可用，请稍后重试。", None
 
-    try:
-        base_request_json = planner.extract_meeting_request(request.question)
-    except PlanningFailed:
-        return False, "暂时无法解析会议时间和主题，请稍后重试。", credential_ref
+    base_request_json = request.calendar_request or None
+    if not base_request_json:
+        try:
+            base_request_json = planner.extract_meeting_request(request.question)
+        except PlanningFailed:
+            return False, "暂时无法解析会议时间和主题，请稍后重试。", credential_ref
     if not base_request_json:
         return (
             False,
@@ -232,12 +326,45 @@ def _handle_private_group_meeting(
 
 
 def _format_result(request, material, summarizer):
+    if request.action == "group_detail":
+        if material.status == "denied":
+            return "需要有效的个人授权才能查看本群信息与成员，请在私聊发送 /authorize 后重试。"
+        if material.status not in ("ok", "partial") or material.detail is None or material.detail.info is None:
+            return "暂时无法查询本群信息与成员，请稍后重试。"
+        outcome = GroupDetailOutcome(
+            status=material.status,
+            group_name=material.detail.info.title,
+            info=material.detail.info,
+            members=material.detail.members,
+            members_complete=material.detail.members_complete,
+        )
+        return format_group_detail_reply(outcome, authorized=True)
     if material.status == "denied":
         return "需要有效的个人授权才能读取这些消息，请在私聊发送 /authorize 后重试。"
     if material.status not in ("ok", "no_match", "partial"):
         return "暂时无法核实引用消息，请重新引用或转发文字原文。" if request.action == "quote" else (
             "暂时无法读取本群消息，请稍后重试。"
         )
+    if request.action in ("search", "bound_private"):
+        items = [item for item in material.evidence if item.content.strip()]
+        if not items:
+            span = f"（{material.span_label}）" if material.span_label else ""
+            return (f"本次未在已读取的本群消息{span}里找到结果，读取范围不完整。"
+                    if material.status == "partial" else f"本群{span}未找到符合条件的消息。")
+        limited = material.status == "partial" or len(items) > 8
+        shown = items[:8]
+        header = f"本群消息检索结果（{material.span_label}）" if material.span_label else "本群消息检索结果"
+        notes = []
+        if material.used_fallback:
+            orig = "、".join(material.searched_keywords) if material.searched_keywords else ""
+            if orig:
+                notes.append(f"未找到「{orig}」，已按「{material.used_fallback}」扩大搜索。")
+        lines = []
+        for item in shown:
+            who = f" {item.sender}：" if item.sender else "  "
+            lines.append(f"• {evidence_time(item, zone=SHANGHAI)}{who}{item.content[:240]}")
+        coverage = ["本次仅覆盖部分消息。"] if limited else []
+        return "\n\n".join([header, *notes, *lines, *coverage])
     evidence = sorted(
         (item for item in material.evidence if item.content.strip()),
         key=lambda item: (item.time is not None, item.time),
@@ -245,11 +372,8 @@ def _format_result(request, material, summarizer):
     if not evidence:
         return ("本次未在已读取的消息里找到结果，读取范围不完整。"
                 if material.status == "partial" else "这段时间未找到可用的文字消息。")
-    limited = material.status == "partial" or len(evidence) > (5 if request.action == "search" else MAX_EVIDENCE)
+    limited = material.status == "partial" or len(evidence) > MAX_EVIDENCE
     coverage = ["本次仅覆盖部分消息。"] if limited else []
-    if request.action == "search":
-        lines = [f"• {evidence_time(item, zone=SHANGHAI)}  {item.content[:240]}" for item in evidence[-5:]]
-        return "\n\n".join(["本群消息检索结果", *lines, *coverage])
     evidence = evidence[-MAX_EVIDENCE:]
     try:
         points = summarizer.summarize(evidence)
@@ -291,7 +415,7 @@ def _finish(conn, lease, principal, cipher, message, *, credential=None, handoff
             VALUES (%s,%s,%s,%s,'private',%s)
         """, (*lease.key, principal.actor, HANDOFF))
     else:
-        public_data = lease.kind == "group" and handoff is not None and handoff.action in ("quote", "history", "search")
+        public_data = lease.kind == "group" and handoff is not None and handoff.action in ("quote", "history", "search", "group_detail")
         reply = json.dumps({"text": message, "public_data": public_data}, ensure_ascii=False)
         _store(conn, principal, lease.task_id, "reply", reply, cipher, credential=credential)
         finish_with_reply(conn, lease, template=REPLY)
@@ -339,8 +463,6 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
         if event.conversation_ref is None:
             return None
         request = GroupRequest.decode(continuation["request"])
-        if request.action == "private" and needs_group_attendee_names(request.question):
-            request = replace(request, action="group_attendees")
         if request.action == "private":
             queued = _receive(conn, InboundEvent(
                 event.tenant_id, event.installation_id, event.event_key,
@@ -399,7 +521,7 @@ def take_group_delivery(conn, tenant, installation, task_id, kind, destination, 
             or sealed is None):
         return None
     reply = json.loads(cipher.open_group_payload(principal, task_id, "reply", sealed))
-    if kind == "group" and reply["public_data"] and group not in public_groups:
+    if kind == "group" and reply["public_data"] and not _group_is_public(group, public_groups):
         return (GROUP_NOTICE, None)
     if credential is not None and (not oauth or not oauth.cipher.credential_is_current(conn, principal, credential)):
         return ("授权已失效，请在私聊发送 /authorize 后重试。" if kind == "private" else GROUP_NOTICE, None)

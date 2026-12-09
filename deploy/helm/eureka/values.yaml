@@ -54,7 +54,7 @@ dwsMcp:
   secretName: ""
 groupInteraction:
   enabled: false
-  # Optional Secret with a JSON list of groups approved for public results.
+  # Optional Secret with a JSON list of groups allowed for public results; omit (or "*") to allow all groups.
   publicConversationsSecretName: ""
 confirmationCard:
   # Enable interactive confirmation cards with Confirm/Cancel buttons (requires /callbacks/dingtalk/card route).

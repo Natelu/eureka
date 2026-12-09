@@ -27,6 +27,7 @@ from eureka.integrations.dingtalk.dws_group_details import (
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.delivery import deliver_one
+from eureka.tasks.group_intent import GroupRouteDecision
 from eureka.tasks.group_interaction import process_group_interaction
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.profile_check import process_model_query
@@ -131,7 +132,11 @@ def test_group_at_bot_whole_group_meeting_resolves_members_and_creates_private_c
     cal_pilot = WritePilot(actor="A", cipher=CAL_CIPHER)
 
     planner = Mock()
-    planner.extract_meeting_request.return_value = "2026-12-10T15:00:00+08:00 2026-12-10T16:00:00+08:00 Asia/Shanghai 交流会"
+    planner.route_group_request.return_value = GroupRouteDecision(
+        "group_meeting",
+        calendar_request="2026-12-10T15:00:00+08:00 2026-12-10T16:00:00+08:00 Asia/Shanghai 交流会",
+    )
+    planner.extract_meeting_request.side_effect = AssertionError("Layer 2 already extracted calendar_request in 1 call")
 
     # Mock DWS MCP endpoints for group info, members, openDingtalkId -> staffId, user info
     monkeypatch.setattr("requests.get", lambda url, **kw: _admission_ok())

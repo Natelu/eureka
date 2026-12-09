@@ -107,29 +107,30 @@ def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monke
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
     args = json.dumps({"name": QUERY.name})
     enabled = False
-    assert planner.plan_tool("帮我找 示例测试团队", contact_search_enabled=True) is None
+    assert planner.plan_tool("找群：示例测试团队", contact_search_enabled=True) is None
     with pytest.raises(PlanningFailed):
         planner.plan_tool("帮我找李群", contact_search_enabled=True)
     enabled = True
-    proposal = planner.plan_tool("帮我找 示例测试团队", group_search_enabled=True,
+    proposal = planner.plan_tool("找群：示例测试团队", group_search_enabled=True,
                                  contact_search_enabled=True, calendar_enabled=True)
     assert (proposal.tool_id, proposal.group_query) == (GROUP_SEARCH.tool_id, QUERY.name)
     args = json.dumps({"name": QUERY.name, "corpId": "foreign"})
     with pytest.raises(PlanningFailed):
-        planner.plan_tool("帮我找测试评审群", group_search_enabled=True)
+        planner.plan_tool("找群：测试评审群", group_search_enabled=True)
 
 
 @pytest.mark.parametrize(("text", "expected"), [
-    ("帮我找 示例测试团队", True),
-    ("帮我找「示例测试团队」？", True),
-    ("帮我找项目评审群", True),
     ("找群 研发群", True),
     ("请搜索群聊：部门工作组", True),
+    ("找群：李群", True),
+    # Natural language without explicit '找群：' prefix flows to ChatPlanner LLM instead of regex heuristics
+    ("帮我找 示例测试团队", False),
+    ("帮我找「示例测试团队」？", False),
+    ("帮我找项目评审群", False),
     ("帮我找李群", False),
     ("帮我找欧阳群", False),
     ("帮我找同事：李群", False),
     ("找联系人 李群", False),
-    ("找群：李群", True),
     ("帮我找测试团队的同事", False),
     ("帮我找示例测试团队的消息", False),
     ("查一下我的日程", False),

@@ -1,4 +1,5 @@
 from base64 import b64encode
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,13 +13,16 @@ import psycopg
 import pytest
 
 from eureka.agent.group_summary import SummaryPoint
+from eureka.agent.planner import PlanningFailed
 from eureka.apps.card_callback import CardCallbackSettings, card_callback_router
 from eureka.identity.authorization import Principal
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.delivery import deliver_one
+from eureka.tasks.group_intent import GroupRequest, GroupRouteDecision, GroupSearchSlots
 from eureka.tasks.group_interaction import (
-    CONTINUE_ACTION, accept_group_card, process_group_interaction, take_group_delivery,
+    CONTINUE_ACTION, ROUTER_BUSY, accept_group_card, parse_public_groups,
+    process_group_interaction, take_group_delivery,
 )
 from eureka.tools.gateway_group_interaction import GroupEvidence, GroupMaterial
 
@@ -62,6 +66,12 @@ def _send(conn, event_key, content, *, actor="A", private=False, mention=True,
                            model_cipher=CIPHER, private_members={"A", "B"}, group_interaction_enabled=True)
 
 
+def _planner(decision: GroupRouteDecision):
+    mock = Mock()
+    mock.route_group_request.return_value = decision
+    return mock
+
+
 def _process(conn, **kwargs):
     return process_group_interaction(conn, "T", "I", CIPHER, kwargs.pop("summarizer", Mock()), **kwargs)
 
@@ -74,7 +84,8 @@ def test_group_handoff_is_private_atomic_and_bound(conn, monkeypatch):
     assert _send(conn, "disallowed", question, actor="C") is None
     task = _send(conn, "group-question", question)
     assert _send(conn, "group-question", question) == task
-    assert _process(conn) == task
+    planner = _planner(GroupRouteDecision("handoff_private", handoff_scope="personal"))
+    assert _process(conn, planner=planner) == task
     assert conn.execute("""
         SELECT conversation_kind,destination_ref,template FROM reply_outbox WHERE task_id=%s ORDER BY template
     """, (task,)).fetchall() == [
@@ -105,19 +116,25 @@ def test_group_meeting_card_asks_for_named_attendees_without_dispatching_write(c
     monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
     question = "明天给群里所有人拉个会，下午3点，交流会"
     task = _send(conn, "group-meeting", question)
-    assert _process(conn, public_groups={GROUP}) == task
+    planner = _planner(GroupRouteDecision("group_meeting", calendar_request=None))
+    assert _process(conn, public_groups={GROUP}, planner=planner) == task
     sender = Mock()
     sender.send_confirmation_card.return_value = ("ACCEPTED", "card-receipt")
-    assert deliver_one(conn, "T", "I", sender, group_cipher=CIPHER,
-                       card_callback=SimpleNamespace(callback_url="https://test.invalid/card"))
-    token = sender.send_confirmation_card.call_args.kwargs["callback_url"].rsplit("/", 1)[-1]
-    _send(conn, "dm-start", "/help", private=True)
-    assert accept_group_card(conn, BINDING, task, "A", token, CIPHER) == "queued"
-    private_task = _process(conn, public_groups={GROUP})
+    sender.send_group_interaction.return_value = ("ACCEPTED", "notice-receipt")
+    while deliver_one(conn, "T", "I", sender, group_cipher=CIPHER,
+                      card_callback=SimpleNamespace(callback_url="https://test.invalid/card")):
+        pass
+    sender.send_confirmation_card.assert_not_called()
+    private_handoffs = [
+        call.args[2] for call in sender.send_group_interaction.call_args_list
+        if call.args[:2] == ("private", "A")
+    ]
+    assert len(private_handoffs) == 1 and f"继续处理 {task}" in private_handoffs[0]
+    private_task = _send(conn, "private-resume-meeting", f"继续处理 {task}", private=True)
+    assert _process(conn, public_groups={GROUP}) == private_task
     response = take_group_delivery(conn, "T", "I", private_task, "private", "A",
                                    "group_interaction_v1", CIPHER, None, {GROUP})
     assert "明确参会人姓名" in response[0]
-    assert "明天给【请填写参会人姓名】拉个会，下午3点，交流会" in response[0]
     assert take_group_delivery(conn, "T", "I", private_task, "group", GROUP,
                                "group_interaction_v1", CIPHER, None, {GROUP}) is None
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
@@ -125,12 +142,15 @@ def test_group_meeting_card_asks_for_named_attendees_without_dispatching_write(c
 
 
 def test_group_card_keeps_first_contact_fallback_and_does_not_double_queue(conn):
+    # Layer 1 SENSITIVE ("我的待办") hands off immediately even without LLM planner
     task = _send(conn, "group-card", "查我的待办")
     _process(conn)
     sender = Mock()
     sender.send_confirmation_card.return_value = ("ACCEPTED", "card-receipt")
-    assert deliver_one(conn, "T", "I", sender, group_cipher=CIPHER,
-                       card_callback=SimpleNamespace(callback_url="https://test.invalid/card"))
+    sender.send_group_interaction.return_value = ("ACCEPTED", "notice-receipt")
+    while not sender.send_confirmation_card.called:
+        assert deliver_one(conn, "T", "I", sender, group_cipher=CIPHER,
+                           card_callback=SimpleNamespace(callback_url="https://test.invalid/card"))
     token = sender.send_confirmation_card.call_args.kwargs["callback_url"].rsplit("/", 1)[-1]
     assert accept_group_card(conn, BINDING, task, "A", token, CIPHER) == "private_message_required"
     with pytest.raises(PermissionError):
@@ -149,11 +169,14 @@ def test_group_card_keeps_first_contact_fallback_and_does_not_double_queue(conn)
 ])
 def test_group_card_callback_refreshes_original_card(conn, database, expire, state, text):
     task = _send(conn, "request", "我明天的日程")
-    _process(conn)
+    planner = _planner(GroupRouteDecision("handoff_private", handoff_scope="personal"))
+    _process(conn, planner=planner)
     sender = Mock()
     sender.send_confirmation_card.return_value = ("ACCEPTED", "card-receipt")
-    assert deliver_one(conn, "T", "I", sender, group_cipher=CIPHER,
-                       card_callback=SimpleNamespace(callback_url="https://test.invalid/card"))
+    sender.send_group_interaction.return_value = ("ACCEPTED", "notice-receipt")
+    while not sender.send_confirmation_card.called:
+        assert deliver_one(conn, "T", "I", sender, group_cipher=CIPHER,
+                           card_callback=SimpleNamespace(callback_url="https://test.invalid/card"))
     token = sender.send_confirmation_card.call_args.kwargs["callback_url"].rsplit("/", 1)[-1]
     _send(conn, "private-help", "/help", private=True)
     if expire:
@@ -178,17 +201,10 @@ def test_group_card_callback_refreshes_original_card(conn, database, expire, sta
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0 if expire else 1,)
 
 
-def test_old_meeting_handoff_keeps_private_clarification(conn):
-    from eureka.tasks.group_intent import GroupRequest
-
+def test_persisted_group_attendees_handoff_keeps_private_clarification(conn):
     task = _send(conn, "old-meeting", "明天给群里所有人拉个会，下午3点，交流会")
-    _process(conn)
-    principal = Principal("T", "I", "A")
-    old = GroupRequest("private", GROUP, question="明天给群里所有人拉个会，下午3点，交流会")
-    old_payload = json.dumps({"request": old.encode(), "token": "x" * 43})
-    sealed = CIPHER.seal_group_payload(principal, task, "handoff", old_payload)
-    conn.execute("UPDATE eureka_secrets.group_interaction_payloads SET ciphertext=%s WHERE task_id=%s",
-                 (sealed, task))
+    planner = _planner(GroupRouteDecision("group_meeting", calendar_request=None))
+    _process(conn, planner=planner)
     private = _send(conn, "private-resume", f"继续处理 {task}", private=True)
     assert _process(conn) == private
     reply = take_group_delivery(conn, "T", "I", private, "private", "A", "group_interaction_v1",
@@ -197,14 +213,18 @@ def test_old_meeting_handoff_keeps_private_clarification(conn):
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("question", ["总结本群今天的讨论", "搜索本群今天「上线」"])
-def test_fixed_group_result_public_policy_and_sensitive_fallback(conn, monkeypatch, question):
+@pytest.mark.parametrize(("question", "decision"), [
+    ("总结本群今天的讨论", GroupRouteDecision("history", start_date=date(2026, 12, 9), end_date=date(2026, 12, 9))),
+    ("搜索本群今天「上线」", GroupRouteDecision("search", search_slots=GroupSearchSlots(keywords=("上线",)))),
+])
+def test_fixed_group_result_public_policy_and_sensitive_fallback(conn, monkeypatch, question, decision):
     reader = Mock(return_value=GroupMaterial("partial", (GroupEvidence("周五上线"),)))
     monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
     summarizer = Mock()
     summarizer.summarize.return_value = (SummaryPoint("结论", "周五上线", (1,)),)
+    planner = _planner(decision)
     task = _send(conn, "public", question)
-    assert _process(conn, public_groups={GROUP}, summarizer=summarizer) == task
+    assert _process(conn, public_groups={GROUP}, summarizer=summarizer, planner=planner) == task
     assert reader.call_args.args[4].group == GROUP
     response = take_group_delivery(conn, "T", "I", task, "group", GROUP, "group_interaction_v1", CIPHER, None, {GROUP})
     assert "周五上线" in response[0] and "部分" in response[0]
@@ -212,18 +232,19 @@ def test_fixed_group_result_public_policy_and_sensitive_fallback(conn, monkeypat
     assert "周五上线" not in removed[0]
     reader.return_value = GroupMaterial("ok", (GroupEvidence("工资是测试隐私字段"),))
     task = _send(conn, "sensitive", question)
-    assert _process(conn, public_groups={GROUP}, summarizer=summarizer) == task
+    assert _process(conn, public_groups={GROUP}, summarizer=summarizer, planner=planner) == task
     assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s ORDER BY template", (task,)).fetchall() == [
         ("group_handoff_v1",), ("group_private_notice_v1",),
     ]
 
 
-def test_unapproved_group_summary_resumes_privately(conn, monkeypatch):
+def test_unapproved_group_summary_resumes_privately_even_via_conservative_fallback(conn, monkeypatch):
     reader = Mock(return_value=GroupMaterial("ok", (GroupEvidence("周五上线"),)))
     monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
     task = _send(conn, "quoted", "总结这条消息", text_extra={"isReplyMsg": True, "repliedMsg": {
         "msgId": "message-A", "content": {"text": "周五上线"},
     }})
+    # Even with planner=None, Layer 3 conservative fallback handles protocol quote + "总结" safely
     assert _process(conn) == task
     reader.assert_not_called()
     private_task = _send(conn, "resume", "继续处理", private=True)
@@ -235,3 +256,56 @@ def test_unapproved_group_summary_resumes_privately(conn, monkeypatch):
     response = take_group_delivery(conn, "T", "I", private_task, "private", "A", "group_interaction_v1", CIPHER, None, set())
     assert "周五上线 [1]" in response[0] and "出处" in response[0]
     assert take_group_delivery(conn, "T", "I", private_task, "group", GROUP, "group_interaction_v1", CIPHER, None, set()) is None
+
+
+def test_all_groups_natural_search_and_sensitive_bound_private_and_busy_fallback(conn, monkeypatch):
+    captured = []
+
+    def fake_reader(conn_, oauth_, dws_, principal_, request_, *, private, slots=None):
+        captured.append((request_.action, request_.group, private, slots))
+        return GroupMaterial(
+            "ok",
+            (GroupEvidence("订了六杯柠檬茶", sender="同事乙"),),
+            used_fallback="柠檬" if (slots and slots.fallback_keyword == "柠檬") else "",
+            searched_keywords=slots.keywords if slots else (),
+            span_label="2026-12-07 至 2026-12-09",
+        )
+
+    monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", fake_reader)
+    all_groups = parse_public_groups(None)
+
+    # 1. All-groups mode handles natural search directly in group via 1 Layer 2 call
+    planner = _planner(GroupRouteDecision(
+        "search",
+        search_slots=GroupSearchSlots(keywords=("柠檬水",), fallback_keyword="柠檬", sort_by="relevance"),
+    ))
+    t_pub = _send(conn, "natural-group-search", "搜本群关于柠檬水的内容")
+    assert _process(conn, public_groups=all_groups, planner=planner) == t_pub
+    assert captured[-1][0] == "search" and captured[-1][1] == GROUP and captured[-1][2] is False
+    reply = take_group_delivery(conn, "T", "I", t_pub, "group", GROUP, "group_interaction_v1", CIPHER, None, all_groups)
+    assert "订了六杯柠檬茶" in reply[0] and "已按「柠檬」扩大搜索" in reply[0]
+
+    # 2. Layer 1 SENSITIVE current-group query goes to DM AND preserves bound GROUP (never unbound model_query!)
+    planner.route_group_request.return_value = GroupRouteDecision(
+        "search", search_slots=GroupSearchSlots(keywords=("工资",), sort_by="latest"),
+    )
+    t_sens = _send(conn, "sensitive-group-search", "找本群今天「张三的工资」")
+    assert _process(conn, public_groups=all_groups, planner=planner) == t_sens
+    # Zero reads in group before DM resume
+    assert len(captured) == 1
+    priv_task = _send(conn, "resume-sensitive", f"继续处理 {t_sens}", private=True)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
+    assert _process(conn, public_groups=all_groups, planner=planner) == priv_task
+    assert captured[-1][0] == "search" and captured[-1][1] == GROUP and captured[-1][2] is True
+    dm_reply = take_group_delivery(conn, "T", "I", priv_task, "private", "A", "group_interaction_v1", CIPHER, None, all_groups)
+    assert "本群消息检索结果" in dm_reply[0] and "订了六杯柠檬茶" in dm_reply[0]
+
+    # 3. Layer 2 PlanningFailed on non-quote request returns honest busy message with zero reads/writes
+    failing_planner = Mock()
+    failing_planner.route_group_request.side_effect = PlanningFailed("timeout")
+    t_busy = _send(conn, "router-busy", "明天给群里所有人拉个会")
+    assert _process(conn, public_groups=all_groups, planner=failing_planner) == t_busy
+    assert len(captured) == 2
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+    busy_reply = take_group_delivery(conn, "T", "I", t_busy, "group", GROUP, "group_interaction_v1", CIPHER, None, all_groups)
+    assert busy_reply[0] == ROUTER_BUSY

@@ -50,7 +50,7 @@ _GROUP_LABEL = re.compile(r"群(?:聊|组)?[\s：:]+")
 
 
 def direct_lookup_kind(question: str) -> Literal["person", "group"] | None:
-    """Resolve explicit lookup types before applying group-name hints."""
+    """Honor only explicit lookup prefixes ('找群：xxx' / '找同事：xxx'); leave natural language to the LLM."""
     match = _LOOKUP.fullmatch(question.strip().rstrip("。？?！!").strip())
     if match is None:
         return None
@@ -58,14 +58,6 @@ def direct_lookup_kind(question: str) -> Literal["person", "group"] | None:
     if _PERSON_LABEL.match(target):
         return "person"
     if _GROUP_LABEL.match(target):
-        return "group"
-
-    target = target.strip("「」『』“”\"《》")
-    if "未读" in target:
-        return None
-    if target.endswith(("的消息", "聊天记录", "历史记录", "负责人", "的同事", "的成员", "群主", "群成员")):
-        return None
-    if target.endswith(("群聊", "群组", "团队")) or (len(target) >= 4 and target.endswith("群")):
         return "group"
     return None
 

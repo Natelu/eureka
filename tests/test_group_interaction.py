@@ -1,63 +1,195 @@
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from eureka.agent.group_summary import GroupSummarizer, parse_group_summary
-from eureka.tasks.group_intent import parse_group_request
-from eureka.tasks.group_interaction import CONTINUE_ACTION, group_continue_card, parse_group_click
+from eureka.agent.planner import ChatPlanner, PlanningFailed
+from eureka.integrations.dingtalk.dws_messages import MessageSearchHit, MessageSearchResult
+from eureka.tasks.group_intent import (
+    GroupRequest,
+    GroupRouteDecision,
+    GroupSearchSlots,
+    parse_group_request,
+    parse_group_route_decision,
+    parse_group_search_slots,
+    resolve_date_window,
+    resolve_slot_window,
+)
+from eureka.tasks.group_interaction import (
+    ALL_PUBLIC_GROUPS,
+    CONTINUE_ACTION,
+    _conservative_group_fallback,
+    group_continue_card,
+    parse_group_click,
+    parse_public_groups,
+)
 from eureka.tools.gateway_group_interaction import read_group_interaction
 
 
-def test_stream_quote_rejects_nested_and_keeps_scope():
-    event = {"text": {"isReplyMsg": True, "repliedMsg": {
+def test_layer1_ingress_extracts_quote_and_enforces_guardrails_only():
+    # Protocol quote metadata is extracted cleanly; nested quotes are ignored.
+    event = {"msgId": "m-trigger", "text": {"isReplyMsg": True, "repliedMsg": {
         "msgType": "text", "content": '{"text":"周五上线"}', "msgId": "message-A",
     }}}
-    result = parse_group_request("总结我引用的这条消息", event, "group-A")
-    assert result.action == "quote"
-    assert result.quote == "周五上线"
-    assert result.message_id == "message-A"
-    assert result.quote_group == ""
+    req = parse_group_request("总结一下", event, "group-A")
+    assert req.action == "route"
+    assert req.question == "总结一下"
+    assert req.quote == "周五上线"
+    assert req.message_id == "message-A"
+    assert req.quote_group == ""
+    assert req.trigger_message_id == "m-trigger"
+
     event["text"]["repliedMsg"]["content"] = {"text": "周五上线", "isReplyMsg": True}
-    assert parse_group_request("总结这条消息", event, "group-A").action == "missing_quote"
+    nested = parse_group_request("总结这条消息", event, "group-A")
+    assert nested.action == "route" and nested.quote == "" and nested.message_id == ""
+
+    # Empty & oversize guardrails
+    assert parse_group_request("   ", {}, "group-A").action == "help"
+    assert parse_group_request("x" * 2049, {}, "group-A").action == "oversize"
+
+    # Layer 1 PII/compliance redlines stay private immediately, keeping group binding for current-group refs
+    assert parse_group_request("查我的待办", {}, "group-A").action == "private"
+    assert parse_group_request("我的手机号 13800138000", {}, "group-A").action == "private"
+    bound = parse_group_request("找本群今天「张三的工资」", {}, "group-A")
+    assert bound.action == "bound_private" and bound.group == "group-A"
+    assert parse_group_request("查其他群里张三的工资", {}, "group-A").action == "private"
+
+    # Normal business intents are NOT regex-matched in Layer 1; all go to Layer 2 ('route')
+    for text in (
+        "总结本群今天的讨论",
+        "帮我总结一下今天本群的讨论",
+        "搜本群关于柠檬的内容",
+        "搜一下大家昨天开会的纪要",
+        "搜一下本群管理员昨天发的公告",
+        "本群有哪些人",
+        "明天下午3点给群里所有人拉个交流会",
+        "我明天有什么日程",
+        "帮我总结一下",
+        "写个年终总结",
+    ):
+        routed = parse_group_request(text, {}, "group-A")
+        assert routed.action == "route" and routed.group == "group-A" and routed.question == text
 
 
-@pytest.mark.parametrize("question,action", [
-    ("总结本群今天的讨论", "history"),
-    ("搜本群昨天「上线时间」", "search"),
-    ("总结这个群最近 3 小时的消息", "history"),
-    ("总结本群最近 99 小时的讨论", "private"),
-    ("找一下我今天的日程", "private"),
-    ("找本群今天「张三的工资」", "private"),
-    ("帮我把会议推迟一小时", "private"),
-    ("明天给群里所有人拉个会，下午3点，交流会", "group_attendees"),
-    ("邀请这个群的全体成员参加会议", "group_attendees"),
-    ("明天下午3点约李明开会", "private"),
-    ("总结其他群今天的讨论", "private"),
-])
-def test_group_scope_routes(question, action):
-    result = parse_group_request(question, {}, "group-A", now=datetime(2026, 12, 9, 9, tzinfo=timezone.utc))
-    assert result.action == action
-    assert result.group == "group-A"
-    if action == "history" or action == "search":
-        start, end = datetime.fromisoformat(result.start), datetime.fromisoformat(result.end)
-        assert 0 < (end - start).total_seconds() <= 86400
+def test_layer2_parse_group_route_decision_validates_all_six_tools():
+    # 1. summarize_quote requires callback has_quote=True
+    with pytest.raises(ValueError):
+        parse_group_route_decision("summarize_quote", {}, has_quote=False)
+    assert parse_group_route_decision("summarize_quote", {}, has_quote=True) == GroupRouteDecision(intent="quote")
+
+    # 2. summarize_group_history allows omitted dates (this week) or bounded <=14-day range
+    d_hist = parse_group_route_decision("summarize_group_history", {})
+    assert d_hist == GroupRouteDecision(intent="history", start_date=None, end_date=None)
+    d_hist_range = parse_group_route_decision(
+        "summarize_group_history", {"start_date": "2026-12-08", "end_date": "2026-12-09"},
+    )
+    assert d_hist_range.start_date == date(2026, 12, 8) and d_hist_range.end_date == date(2026, 12, 9)
+    with pytest.raises(ValueError):
+        parse_group_route_decision("summarize_group_history", {"start_date": "2026-11-01", "end_date": "2026-12-09"})
+
+    # 3. search_group_messages validates GroupSearchSlots
+    d_search = parse_group_route_decision("search_group_messages", {
+        "keywords": ["柠檬水"], "fallback_keyword": "柠檬", "msg_type": "all", "sort_by": "relevance",
+    })
+    assert d_search.intent == "search"
+    assert d_search.search_slots == GroupSearchSlots(keywords=("柠檬水",), fallback_keyword="柠檬")
+
+    # 4. read_group_detail
+    assert parse_group_route_decision("read_group_detail", {}) == GroupRouteDecision(intent="group_detail")
+    with pytest.raises(ValueError):
+        parse_group_route_decision("read_group_detail", {"extra": 1})
+
+    # 5. schedule_group_meeting: complete fields -> canonical calendar_request; partial/empty -> None (private clarify)
+    d_meet_full = parse_group_route_decision("schedule_group_meeting", {
+        "summary": "交流会",
+        "is_all_day": False,
+        "start_at": "2026-12-10T15:00:00+08:00",
+        "end_at": "2026-12-10T16:00:00+08:00",
+    })
+    assert d_meet_full.intent == "group_meeting" and d_meet_full.calendar_request
+    assert "2026-12-10T15:00:00+08:00" in d_meet_full.calendar_request and "交流会" in d_meet_full.calendar_request
+
+    d_meet_partial = parse_group_route_decision("schedule_group_meeting", {"summary": "交流会"})
+    assert d_meet_partial == GroupRouteDecision(intent="group_meeting", calendar_request=None)
+    assert parse_group_route_decision("schedule_group_meeting", {}) == GroupRouteDecision(
+        intent="group_meeting", calendar_request=None,
+    )
+    with pytest.raises(ValueError):
+        parse_group_route_decision("schedule_group_meeting", {"attendee_names": ["外人"]})
+
+    # 6. handoff_to_private
+    assert parse_group_route_decision("handoff_to_private", {"scope": "personal"}) == GroupRouteDecision(
+        intent="handoff_private", handoff_scope="personal",
+    )
+    assert parse_group_route_decision("handoff_to_private", {"scope": "current_group"}) == GroupRouteDecision(
+        intent="handoff_private", handoff_scope="current_group",
+    )
+    with pytest.raises(ValueError):
+        parse_group_route_decision("handoff_to_private", {"scope": "other"})
+
+
+def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypatch):
+    captured = []
+
+    def fake_post(url, **kw):
+        captured.append(kw["json"])
+        tool_names = [t["function"]["name"] for t in kw["json"]["tools"]]
+        if "summarize_quote" in tool_names:
+            call = {"name": "summarize_quote", "arguments": "{}"}
+        else:
+            call = {
+                "name": "search_group_messages",
+                "arguments": json.dumps({
+                    "keywords": ["放假公告"], "fallback_keyword": "公告",
+                    "msg_type": "all", "sort_by": "latest",
+                }, ensure_ascii=False),
+            }
+        return Mock(status_code=200, json=lambda: {
+            "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                {"type": "function", "function": call},
+            ]}}],
+        })
+
+    monkeypatch.setattr("requests.post", fake_post)
+    planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
+
+    d1 = planner.route_group_request("搜一下本群管理员昨天发的公告", has_quote=False)
+    assert "summarize_quote" not in [t["function"]["name"] for t in captured[0]["tools"]]
+    assert captured[0]["tool_choice"] == "required"
+    assert d1.intent == "search" and d1.search_slots.keywords == ("放假公告",)
+    assert d1.search_slots.fallback_keyword == "公告" and d1.search_slots.sort_by == "latest"
+
+    d2 = planner.route_group_request("帮我总结一下", has_quote=True)
+    assert "summarize_quote" in [t["function"]["name"] for t in captured[1]["tools"]]
+    assert d2 == GroupRouteDecision(intent="quote")
+
+    # Failure raises PlanningFailed
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=503)))
+    with pytest.raises(PlanningFailed):
+        planner.route_group_request("搜本群柠檬", has_quote=False)
+
+
+def test_layer3_conservative_fallback_never_guesses_writes():
+    quoted_req = GroupRequest("route", "group-A", question="帮我总结一下", quote="周五上线", message_id="m-1")
+    assert _conservative_group_fallback(quoted_req) == GroupRouteDecision("quote")
+    no_quote_req = GroupRequest("route", "group-A", question="帮我总结一下")
+    assert _conservative_group_fallback(no_quote_req) is None
+    meeting_req = GroupRequest("route", "group-A", question="明天给群里所有人拉个会")
+    assert _conservative_group_fallback(meeting_req) is None
 
 
 def test_quote_uses_proven_same_group_or_bound_read(monkeypatch):
     from eureka.tools import gateway_group_interaction as gateway
 
-    inbound = {"text": {"isReplyMsg": True, "repliedMsg": {
-        "content": {"text": "需要引用回查"}, "msgId": "message-A", "conversationId": "group-B",
-    }}}
-    request = parse_group_request("总结这条消息", inbound, "group-A")
+    request = GroupRequest("quote", "group-A", quote="需要引用回查", message_id="message-A", quote_group="group-B")
     assert read_group_interaction(None, None, None, None, request, private=False).status == "unconfirmed_quote"
     assert read_group_interaction(None, None, None, None, request, private=True).status == "ok"
 
-    inbound["text"]["repliedMsg"].pop("conversationId")
-    request = parse_group_request("总结这条消息", inbound, "group-A")
+    request = GroupRequest("quote", "group-A", quote="需要引用回查", message_id="message-A", quote_group="")
     conn = Mock(transaction=nullcontext)
     oauth = SimpleNamespace(cipher=Mock())
     oauth.cipher.credential_is_current.return_value = True
@@ -104,3 +236,99 @@ def test_group_button_is_unforwardable_and_requires_unambiguous_action():
     payload["content"]["cardPrivateData"]["actionIds"] = [CONTINUE_ACTION, "confirm"]
     with pytest.raises(ValueError):
         parse_group_click(payload)
+
+
+def test_group_search_slots_validation_and_this_week_default():
+    slots = parse_group_search_slots({
+        "keywords": ["柠檬", "柠檬", "下午茶"],
+        "fallback_keyword": "柠檬",
+        "sender_name": "张三",
+        "msg_type": "all",
+        "sort_by": "relevance",
+    })
+    assert slots.keywords == ("柠檬", "下午茶")
+    assert slots.fallback_keyword is None
+    assert slots.sender_name == "张三"
+
+    file_slots = parse_group_search_slots({"keywords": [], "msg_type": "file", "sort_by": "latest"})
+    assert file_slots.keywords == () and file_slots.msg_type == "file" and file_slots.sort_by == "latest"
+
+    with pytest.raises(ValueError):
+        parse_group_search_slots({"keywords": [], "msg_type": "all", "sort_by": "relevance"})
+
+    wed = datetime(2026, 12, 9, 7, 30, tzinfo=timezone.utc)  # Wed 15:30 Beijing
+    start, end = resolve_slot_window(file_slots, now=wed)
+    assert start.date().isoformat() == "2026-12-07" and start.hour == 0 and start.minute == 0
+    assert end.date().isoformat() == "2026-12-09" and end.hour == 15 and end.minute == 30
+
+    # resolve_date_window also defaults to this week
+    s2, e2 = resolve_date_window(None, None, now=wed)
+    assert (s2, e2) == (start, end)
+
+
+def test_parse_public_groups_allows_all_by_default():
+    assert parse_public_groups(None) == frozenset({ALL_PUBLIC_GROUPS})
+    assert parse_public_groups("") == frozenset({ALL_PUBLIC_GROUPS})
+    assert parse_public_groups("*") == frozenset({ALL_PUBLIC_GROUPS})
+    assert parse_public_groups('["*"]') == frozenset({ALL_PUBLIC_GROUPS})
+    assert parse_public_groups('["cid-1"]') == frozenset({"cid-1"})
+
+
+def test_gateway_group_search_slots_multi_keyword_fallback_and_excludes_dm_and_trigger(monkeypatch):
+    from eureka.tools import gateway_group_interaction as gateway
+
+    conn = Mock(transaction=nullcontext)
+    oauth = SimpleNamespace(cipher=Mock())
+    oauth.cipher.credential_is_current.return_value = True
+    principal = Mock()
+    settings = Mock()
+    settings.allows_group_messages.return_value = True
+    monkeypatch.setattr(gateway, "resolve_active_delegated_token", lambda *a: ("cred", "tok"))
+
+    now = datetime(2026, 12, 9, 7, 0, tzinfo=timezone.utc)
+    req = GroupRequest("search", "group-A", question="搜本群关于柠檬水的内容", trigger_message_id="m-trigger")
+    slots = GroupSearchSlots(keywords=("柠檬水",), fallback_keyword="柠檬", sort_by="relevance")
+
+    calls = []
+
+    def fake_query(**kw):
+        calls.append((kw["keyword"], kw["resolved_group_id"]))
+        if kw["keyword"] == "柠檬水":
+            return MessageSearchResult("no_match", ())
+        return MessageSearchResult("ok", (
+            MessageSearchHit("m-trigger", "group-A", "测试群", False, now, "甲", "搜本群关于柠檬水的内容"),
+            MessageSearchHit("m-dm", "dm-A", "单聊", True, now, "甲", "单聊里的柠檬"),
+            MessageSearchHit("m-hit", "group-A", "测试群", False, now, "乙", "订了六杯柠檬茶"),
+        ))
+
+    monkeypatch.setattr(gateway, "query_message_hits_mcp", fake_query)
+    mat = read_group_interaction(conn, oauth, settings, principal, req, private=False, slots=slots)
+    assert calls == [("柠檬水", "group-A"), ("柠檬", "group-A")]
+    assert mat.status == "ok" and mat.used_fallback == "柠檬"
+    assert [ev.content for ev in mat.evidence] == ["订了六杯柠檬茶"]
+
+
+def test_planner_extract_group_search_slots(monkeypatch):
+    planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
+    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {"tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": "extract_group_search",
+                    "arguments": json.dumps({
+                        "keywords": ["关于我们", "报错"],
+                        "fallback_keyword": "报错",
+                        "sender_name": None,
+                        "msg_type": "all",
+                        "sort_by": "latest",
+                    }, ensure_ascii=False),
+                },
+            }]},
+        }],
+    })))
+    slots = planner.extract_group_search_slots("搜本群最新关于「关于我们」页面报错的内容")
+    assert slots.keywords == ("关于我们", "报错")
+    assert slots.fallback_keyword is None
+    assert slots.sort_by == "latest"
