@@ -804,7 +804,12 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 本地验证：
   - 单元测试（排除并发改动中的 `test_group_interaction.py` 与 POSIX `test_health.py`）：`281 passed, 15 skipped`（含 [test_todo_write_lifecycle.py](../tests/test_todo_write_lifecycle.py) 12 工具全表面断言、[test_batch_selection.py](../tests/test_batch_selection.py)、[test_calendar_modify.py](../tests/test_calendar_modify.py)、[test_dws_messages.py](../tests/test_dws_messages.py)）；
   - 临时 PostgreSQL 16 集成回归：`tests/test_todo_write_postgres.py` + `tests/test_dws_messages_postgres.py` + `tests/test_meeting_invite_postgres.py` → **`10 passed`**。
-- 未验证项：尚未部署到 `alpha-eureka-dev` 用真实 LLM 与真机复测合并后 12 工具的路由准确率。
+- 合并与远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 40，`2026-12-09`）：
+  - 分别推送 `origin/codex/pre-agent-loop`（`6568508`）与 `origin/local-setup` 后，将 `codex/pre-agent-loop` 合并至 `local-setup`（合并提交 `0ce8229`），同步对齐 Agent Loop 工具注册表（[loop_tools.py](../src/eureka/agent/loop_tools.py)）与写提议 Handoff（[profile_check.py](../src/eureka/tasks/profile_check.py)）；合并后全量单元测试 `307 passed, 16 skipped`，合并 PostgreSQL 16 集成测试（`test_group_interaction_postgres.py` + `test_agent_loop_postgres.py` + `test_todo_write_postgres.py`）`12 passed`，`helm lint` `0 failed`；
+  - 基于 `0ce8229ba8bc04fc85efca56ea5d0dcf8eab5d9e` 构建并推送 `linux/amd64` 不可变镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:3d11a68864fbeb4c554efb9623f45f4dc420a63a2704a8591df7554cad68f402`；
+  - 使用同一不可变镜像执行前向迁移 Job `alpha-eureka-v2-migrate-3d11a68864fb`（`Complete`，`0035a_group_interaction -> 0036_todo_batch_selections`，无新增表/权限变更），随后 `helm upgrade alpha-eureka-v2 --reuse-values --set agentLoop.enabled=true --set-string agentLoop.secretName=alpha-eureka-agent-loop --atomic --wait` 升级至 Revision 40；
+  - 部署验收：`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），`/health/live` 与 `/health/ready` 均返回 `200`；Worker 内核实 `batch_selections_kind_check` 已含 `todo_create/todo_complete/todo_update/todo_delete`，`planner_configured=True`、`loop_enabled=True`（`loop_actor_count=3`、`loop_tool_count=21`、`loop_has_merged=True`）、`group_interaction/form_card/todo_pilot/dws_mcp/ai_card` 均为开启状态；Bot 隔离校验通过（`bot_has_dws=False`、`bot_has_loop=False`、`bot_has_todo_pilot=True`、`bot_has_form_card=True`、`bot_has_group=True`）；
+  - 待验证项与回滚：待在真机钉钉单聊实测待办单/批量写操作闭环（C15，完成前保持 `UNVERIFIED`）、12 工具路由与 Agent Loop 多步读写链路；回滚命令：`helm rollback alpha-eureka-v2 39 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（前向迁移 `0036` 向后兼容，回滚应用时保留）。
 
 
 
