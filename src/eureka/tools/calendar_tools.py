@@ -28,6 +28,16 @@ TIME_HM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 MAX_OFFSET_MINUTES = 7 * 24 * 60
 
 
+_CREATE_MEETING = re.compile(
+    r"^(?:请\s*)?(?:(?:麻烦|帮|给|替)我\s*)?(?:安排|预约|创建|组织|约)"
+    r"(?:[^。！!？?\n]{0,80})(?:会议|开会)"
+)
+
+
+def is_meeting_creation_request(question: str) -> bool:
+    return _CREATE_MEETING.match(question.strip()) is not None
+
+
 def _parse_calendar_dates(arguments) -> ToolProposal:
     if not isinstance(arguments, dict) or set(arguments.keys()) != {"start_date", "end_date"}:
         raise ValueError("unexpected calendar arguments")

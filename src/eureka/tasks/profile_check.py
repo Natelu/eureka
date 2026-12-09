@@ -64,6 +64,7 @@ from eureka.tools.gateway import (
     search_org_contacts,
     search_visible_groups,
 )
+from eureka.tools.calendar_tools import is_meeting_creation_request
 from eureka.tools.group_tools import is_group_lookup_request
 from eureka.workplace.entities import Resolution
 
@@ -488,6 +489,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if not group_search_enabled and is_group_lookup_request(question):
                 return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
+            if calendar_enabled and not calendar_write_enabled and is_meeting_creation_request(question):
+                return _CalendarNoticeOutcome(
+                    "你的试点目前只开通了日程查询，暂时不能预约会议。", credential_ref, ok=False,
+                ), None
             context = None
             if refers_to_calendar_query(question):
                 if not calendar_write_enabled:

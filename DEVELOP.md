@@ -47,6 +47,8 @@ make status                     # 查看远端状态
 
 可独立运行 `make build`、`make push`、`make deploy`（仅预览）、`make deploy APPLY=1`、`make smoke`。构建要求干净 Git 工作区，默认 Tag 由日期和提交 SHA 前 4 位组成，推送后记录仓库 Digest。部署失败沿用现有 Helm atomic 机制，后续步骤停止。
 
+在 `eureka-dev` 发布时可用 `DEPLOY_VALUES=deploy/eureka-dev.tools.yaml` 启用测试工具。准备日历写入、待办写入与 DWS 的试点 Secret 后发布，名单内员工再各自授权。文档试点需单独配置批准的知识库，独立待办 MCP 通道需另外注册客户端。
+
 ## 发布含数据库迁移的版本
 
 1. 核对目标 context、namespace、数据库所有者 Secret 引用与现有运行角色，并审阅待执行的迁移。也可在环境专用 Helm values 中设置 `migration.secretName` 和 `migration.runtimeRole`。

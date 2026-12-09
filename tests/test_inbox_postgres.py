@@ -860,6 +860,7 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("revoked_during_dispatch", 0, "CredentialRevoked"),
     ("calendar", 0, None),
     ("calendar_range", 0, None),
+    ("calendar_meeting_disabled", 0, None),
     ("calendar_checkpoint_restart", 0, None),
     ("calendar_revoked_before_delivery", 0, None),
     ("timeout", 0, "Transient"),
@@ -900,6 +901,8 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
                            dict(message, conversationType="2", isInAtList=True), **flags) is None
     if outcome == "no_tool" or outcome.startswith("calendar"):
         message["text"] = {"content": question}
+    if outcome == "calendar_meeting_disabled":
+        message["text"] = {"content": "帮我安排一个 下午 3 点与测试同事的会议 讨论测试主题"}
     task = accept_callback(conn, binding, BOT_TOPIC, message, **flags)
     assert accept_callback(conn, binding, BOT_TOPIC, message, **flags) == task
     ciphertext, = conn.execute("SELECT ciphertext FROM eureka_secrets.model_questions").fetchone()
@@ -948,6 +951,21 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         from types import SimpleNamespace
         from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
         from eureka.tasks.delivery import deliver_one
+
+        if outcome == "calendar_meeting_disabled":
+            oauth = SimpleNamespace(cipher=vault)
+            assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
+                                       oauth=oauth, calendar_actor="A") == task
+            model_http.assert_not_called()
+            office_http.assert_not_called()
+            assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+            sender = Mock()
+            sender.send_calendar_read_result.return_value = ("ACCEPTED", "fixture-receipt")
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+            sender.send_calendar_read_result.assert_called_once_with(
+                "A", "你的试点目前只开通了日程查询，暂时不能预约会议。",
+            )
+            return
 
         if outcome == "calendar_range":
             event = CalendarEvent(
