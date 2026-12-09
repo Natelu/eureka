@@ -17,6 +17,7 @@ from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileChec
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
 from eureka.tasks.agent_message_search import search_with_followup
+from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context
 from eureka.tasks.ai_card_stream import (
@@ -666,6 +667,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return _MessageSearchOutcome(outcome, credential_ref), stream
             tool = proposal.tool_id
             stream.start_step("核验个人授权状态")
+        except DelegationChanged:
+            return ReadResult(ProfileCheck("CredentialRevoked")), None
         except PlanningFailed:
             return ReadResult(ProfileCheck("Transient")), None
         profile_res = invoke(conn, lease, tool, {}, version=1,

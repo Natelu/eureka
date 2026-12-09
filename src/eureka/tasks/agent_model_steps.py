@@ -6,6 +6,10 @@ from eureka.agent.planner import PlanningFailed
 from eureka.tasks.leases import profile_subject
 
 
+class DelegationChanged(PermissionError):
+    """The task lost the delegation that authorized model planning."""
+
+
 def take_model_input(conn, lease, principal, cipher, credential_ref):
     """Claim the first model step or recover its input after a worker restart."""
     with conn.transaction():
@@ -69,12 +73,16 @@ def take_followup(conn, lease, principal, cipher, credential_ref):
 
 def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse):
     with conn.transaction():
-        if (profile_subject(conn, lease) != principal.actor
-                or not cipher.credential_is_current(conn, principal, credential_ref)):
-            raise PermissionError("model step requires the current delegation")
+        if profile_subject(conn, lease) != principal.actor:
+            raise PermissionError("model step requires the original requester")
+        if not cipher.credential_is_current(conn, principal, credential_ref):
+            raise DelegationChanged("model step requires the current delegation")
     if result is not None:
         saved = cipher.open_model_step(principal, lease.task_id, step_no, result)
-        return parse(json.loads(saved))
+        envelope = json.loads(saved)
+        if envelope.get("credential_ref") != str(credential_ref):
+            raise DelegationChanged("model checkpoint requires its original delegation")
+        return parse(envelope["response"])
     response = dispatch()
     proposal = parse(response)
     choice, = response["choices"]
@@ -84,10 +92,13 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         for call in choice["message"].get("tool_calls", [])
     ]
     saved = {"choices": [{"finish_reason": choice["finish_reason"], "message": {"tool_calls": calls}}]}
-    encrypted = cipher.seal_model_step(principal, lease.task_id, step_no, json.dumps(saved))
+    envelope = {"credential_ref": str(credential_ref), "response": saved}
+    encrypted = cipher.seal_model_step(principal, lease.task_id, step_no, json.dumps(envelope))
     with conn.transaction():
         if profile_subject(conn, lease) != principal.actor:
             raise PermissionError("model step requires the original requester")
+        if not cipher.credential_is_current(conn, principal, credential_ref):
+            raise DelegationChanged("model step requires the current delegation")
         updated = conn.execute("""
             UPDATE eureka_secrets.agent_model_steps SET result_ciphertext=%s
             WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,%s)
