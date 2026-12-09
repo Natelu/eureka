@@ -79,3 +79,25 @@ def test_model_stops_at_decoded_stream_limit_and_closes_response(monkeypatch, ca
     assert post.call_args.kwargs["stream"] is True
     response.close.assert_called_once()
     assert "outcome=response_too_large" in caplog.text
+
+
+def test_model_stops_reading_after_elapsed_budget(monkeypatch, caplog):
+    from eureka.agent.planner import MODEL_RESPONSE_BUDGET_SECONDS
+
+    clock = Mock(return_value=0)
+    monkeypatch.setattr("eureka.agent.planner.monotonic", clock)
+
+    def chunks():
+        yield b"{"
+        clock.return_value = MODEL_RESPONSE_BUDGET_SECONDS
+        yield b"}"
+        pytest.fail("response past the deadline must not consume another chunk")
+
+    response = Mock(status_code=200, headers={}, iter_content=Mock(return_value=chunks()))
+    monkeypatch.setattr("requests.post", Mock(return_value=response))
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    with caplog.at_level(logging.INFO, logger="eureka.agent.planner"):
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("fixture question")
+    response.close.assert_called_once()
+    assert "outcome=response_deadline_exceeded" in caplog.text

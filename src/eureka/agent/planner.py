@@ -77,12 +77,17 @@ class PlanningFailed(Exception):
 
 MODEL_CONNECT_TIMEOUT_SECONDS = 3
 MODEL_READ_TIMEOUT_SECONDS = 25
-MODEL_DISPATCH_RESERVE_SECONDS = MODEL_CONNECT_TIMEOUT_SECONDS + MODEL_READ_TIMEOUT_SECONDS + 2
+MODEL_RESPONSE_BUDGET_SECONDS = MODEL_CONNECT_TIMEOUT_SECONDS + MODEL_READ_TIMEOUT_SECONDS
+MODEL_DISPATCH_RESERVE_SECONDS = MODEL_RESPONSE_BUDGET_SECONDS + 2
 MAX_MODEL_RESPONSE_BYTES = 64 * 1024
 
 
 class ModelResponseTooLarge(ValueError):
     """A response exceeded the model transport byte budget."""
+
+
+class ModelResponseDeadlineExceeded(Exception):
+    """The model response exceeded its elapsed time budget."""
 
 
 class ChatPlanner:
@@ -302,6 +307,7 @@ class ChatPlanner:
 
     def _request_selection(self, question, system_prompt, tools, *, phase="initial"):
         started = monotonic()
+        deadline = started + MODEL_RESPONSE_BUDGET_SECONDS
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
@@ -319,13 +325,7 @@ class ChatPlanner:
             )
             try:
                 if response.status_code == 200:
-                    self._check_response_size(response)
-                    raw = bytearray()
-                    for chunk in response.iter_content(chunk_size=8192):
-                        if len(raw) + len(chunk) > MAX_MODEL_RESPONSE_BYTES:
-                            raise ModelResponseTooLarge("model response too large")
-                        raw.extend(chunk)
-                    body = json.loads(raw)
+                    body = self._read_response(response, deadline)
                     self._record_model_response(body, phase, started)
                     return body
                 if response.status_code == 429:
@@ -340,6 +340,8 @@ class ChatPlanner:
                 response.close()
         except ModelResponseTooLarge:
             outcome = "response_too_large"
+        except ModelResponseDeadlineExceeded:
+            outcome = "response_deadline_exceeded"
         except requests.Timeout:
             outcome = "timeout"
         except requests.RequestException:
@@ -350,10 +352,22 @@ class ChatPlanner:
         raise PlanningFailed("model tool selection unavailable")
 
     @staticmethod
-    def _check_response_size(response):
+    def _read_response(response, deadline):
         length = response.headers.get("Content-Length", "")
         if length.isascii() and length.isdecimal() and (len(length) > 10 or int(length) > MAX_MODEL_RESPONSE_BYTES):
             raise ModelResponseTooLarge("model response too large")
+        if monotonic() >= deadline:
+            raise ModelResponseDeadlineExceeded
+        raw = bytearray()
+        for chunk in response.iter_content(chunk_size=8192):
+            if monotonic() >= deadline:
+                raise ModelResponseDeadlineExceeded
+            if len(raw) + len(chunk) > MAX_MODEL_RESPONSE_BYTES:
+                raise ModelResponseTooLarge("model response too large")
+            raw.extend(chunk)
+        if monotonic() >= deadline:
+            raise ModelResponseDeadlineExceeded
+        return json.loads(raw)
 
     @staticmethod
     def _record_model_response(body, phase, started):
