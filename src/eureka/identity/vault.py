@@ -81,6 +81,12 @@ class CredentialCipher:
     def seal_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("oauth-state", principal, task_id, state)
 
+    def seal_group_payload(self, principal, task_id, part, value):
+        return self._seal(f"group-interaction-{part}", principal, task_id, value)
+
+    def open_group_payload(self, principal, task_id, part, ciphertext):
+        return self._open(f"group-interaction-{part}", principal, task_id, ciphertext)
+
     def seal_question(self, principal: Principal, task_id, question: str) -> bytes:
         return self._seal("model-question", principal, task_id, question)
 

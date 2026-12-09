@@ -7,6 +7,7 @@ from functools import partial
 import psycopg
 
 from eureka.agent.planner import ChatPlanner
+from eureka.agent.group_summary import GroupSummarizer
 from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
@@ -29,6 +30,7 @@ from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.document_jobs import discard_expired_document_payloads, process_document_search
 from eureka.tasks.help_reply import process_help
+from eureka.tasks.group_interaction import discard_group_payloads, parse_public_groups, process_group_interaction
 from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
 from eureka.tasks.todo_jobs import discard_expired_todo_requests
 from eureka.tasks.write_operations import discard_expired_write_plans
@@ -53,6 +55,9 @@ def main():
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
+    group_enabled = question_cipher is not None and os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1"
+    group_summarizer = GroupSummarizer.from_env() if group_enabled else None
+    public_groups = parse_public_groups(os.getenv("EUREKA_GROUP_PUBLIC_CONVERSATIONS")) if group_enabled else ()
     calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
     todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
     group_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_search_enabled else ()
@@ -99,6 +104,7 @@ def main():
                         discard_expired_write_plans(conn, tenant, installation)
                         discard_expired_batch_selections(conn, tenant, installation)
                         discard_expired_mcp_states(conn, tenant, installation)
+                        discard_group_payloads(conn, tenant, installation)
                         next_cleanup = time.monotonic() + 60
                     revoked = oauth and process_revocation(conn, tenant, installation)
                     task = process_help(conn, tenant, installation)
@@ -118,6 +124,10 @@ def main():
                         ai_card_sender=sender if ai_card_enabled else None,
                         ai_card_template_id=ai_card_template_id,
                         ai_card_content_key=ai_card_content_key,
+                    )
+                    group_task = group_enabled and process_group_interaction(
+                        conn, tenant, installation, question_cipher, group_summarizer,
+                        oauth=oauth, dws_mcp=dws_mcp, public_groups=public_groups,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(
@@ -141,11 +151,13 @@ def main():
                                        document_pilot=document_pilot, oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,
-                                       form_card_enabled=form_card_enabled)
+                                       form_card_enabled=form_card_enabled,
+                                       group_cipher=question_cipher if group_enabled else None,
+                                       public_groups=public_groups)
                     checked = verify_one(conn, tenant, installation, sender)
                     if task is None and not any((revoked, issued, issued_mcp, checked_profile, model_task,
                                                  calendar_task, calendar_batch_task, todo_task, document_task,
-                                                 sent, checked)):
+                                                 group_task, sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:
             logging.error("Worker database unavailable")

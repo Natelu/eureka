@@ -18,6 +18,10 @@ from eureka.tasks.confirmation_card import (
 )
 from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
+from eureka.tasks.group_interaction import (
+    HANDOFF as GROUP_HANDOFF, PRIVATE_NOTICE as GROUP_NOTICE, REPLY as GROUP_REPLY,
+    group_continue_card, take_group_delivery,
+)
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
@@ -57,7 +61,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
                 dws_mcp_actors=None, document_pilot=None, oauth=None, calendar_read_actor=None,
                 card_callback=None, form_card_enabled=False, group_search_actors=(),
-                group_messages_actors=(), doc_search_actors=()):
+                group_messages_actors=(), doc_search_actors=(), group_cipher=None, public_groups=()):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -102,6 +106,21 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         status, receipt = "FAILED", None
         if active and template == "help_v1":
             status, receipt = sender.send_help(kind, destination)
+        elif active and group_cipher is not None and template in (GROUP_HANDOFF, GROUP_NOTICE, GROUP_REPLY):
+            try:
+                delivery = take_group_delivery(conn, tenant, installation, row[0], kind, destination,
+                                               template, group_cipher, oauth, public_groups)
+            except PermissionError:
+                delivery = None
+            if delivery is not None:
+                message, token = delivery
+                if token is not None and card_callback is not None:
+                    status, receipt = sender.send_confirmation_card(
+                        destination, card_biz_id=str(row[0]), card_data=group_continue_card(message),
+                        callback_url=f"{card_callback.callback_url}/{token}",
+                    )
+                if status == "FAILED":
+                    status, receipt = sender.send_group_interaction(kind, destination, message)
         elif active and kind == "private" and template == "revoked_v1":
             bound = conn.execute("""
                 SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)

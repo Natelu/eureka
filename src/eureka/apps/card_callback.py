@@ -18,6 +18,8 @@ from eureka.tasks.confirmation_card import (
     build_resolved_card, handle_card_click, parse_dingtalk_card_callback,
 )
 
+from eureka.tasks.group_interaction import accept_group_card, parse_group_click
+
 logger = logging.getLogger(__name__)
 
 CARD_CALLBACK_PATH = "/callbacks/dingtalk/card"
@@ -101,7 +103,8 @@ def _safe_payload_shape(payload) -> str:
     return f"top={top_keys} content={content_keys}"
 
 
-def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
+def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
+                         group_cipher=None, group_private_members=None):
     router = APIRouter()
     updater = card_updater or RobotReplies(
         settings.client_id, settings.client_secret, settings.binding.robot_code,
@@ -123,6 +126,23 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
         except (UnicodeDecodeError, ValueError):
             logger.warning("card callback outcome=invalid reason=json_decode")
             return _json_response({"error": "bad_request"}, 400)
+        try:
+            group_click = parse_group_click(payload) if group_cipher is not None else None
+        except ValueError:
+            return _json_response({"error": "bad_request"}, 400)
+        if group_click is not None:
+            source_id, actor = group_click
+            if (payload.get("corpId") not in (None, settings.binding.tenant_id)
+                    or (group_private_members is not None and actor not in group_private_members)):
+                return _json_response({"error": "forbidden"}, 403)
+            try:
+                with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
+                    status = accept_group_card(conn, settings.binding, source_id, actor, token, group_cipher)
+            except PermissionError:
+                return _json_response({"error": "forbidden"}, 403)
+            except psycopg.Error:
+                return _json_response({"error": "unavailable"}, 503)
+            return _json_response({"status": status}, 200)
         try:
             parsed = parse_dingtalk_card_callback(payload)
         except ValueError as exc:

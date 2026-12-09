@@ -62,6 +62,9 @@ class RobotReplies:
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return None
 
+    def send_group_interaction(self, kind, destination, message):
+        return self._send_text(kind, destination, message)
+
     def send_help(self, kind, destination):
         if kind != "private":
             lines = ["Eureka 当前可用功能", "/help  查看帮助"]

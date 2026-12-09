@@ -22,11 +22,22 @@ class InboundEvent:
     command: str | None = None
 
 
-def receive(connection: Connection, event: InboundEvent, *, question=None, calendar_request=None, todo_request=None,
-            document_query=None, cipher=None) -> UUID:
+def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
+    return _receive(connection, event, **payload)
+
+
+def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None,
+             document_query=None, group_payload=None, cipher=None):
+    if (event.command == "group_interaction") != (group_payload is not None):
+        raise ValueError("unexpected group interaction payload")
+    if group_payload is not None and (
+        cipher is None or event.conversation_kind not in ("private", "group")
+        or (event.conversation_kind == "group" and group_payload.group != event.conversation_ref)
+    ):
+        raise ValueError("invalid group interaction")
     if (event.command == "model_query") != (question is not None):
         raise ValueError("unexpected task payload")
     if question is not None and (
@@ -102,6 +113,14 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
             connection.execute("""
                 INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)
+            """, (*installation, task_id, sealed))
+        if group_payload is not None:
+            principal = Principal(*installation, event.actor_ref)
+            sealed = cipher.seal_group_payload(principal, task_id, "request", group_payload.encode())
+            connection.execute("""
+                INSERT INTO eureka_secrets.group_interaction_payloads
+                  (tenant_id,installation_id,task_id,part,ciphertext)
+                VALUES (%s,%s,%s,'request',%s)
             """, (*installation, task_id, sealed))
         if document_query is not None:
             principal = Principal(*installation, event.actor_ref)

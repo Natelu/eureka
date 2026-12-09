@@ -1,4 +1,6 @@
 """Eureka API process. Process-health and optional DingTalk OAuth callback."""
+import os
+
 import psycopg
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -18,7 +20,15 @@ if todo_mcp_settings is not None:
     app.include_router(todo_mcp_oauth_router(todo_mcp_settings))
 card_callback_settings = CardCallbackSettings.from_env()
 if card_callback_settings is not None:
-    app.include_router(card_callback_router(card_callback_settings))
+    group_cipher = group_private_members = None
+    if os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1":
+        from eureka.apps.bot import parse_private_members
+        from eureka.identity.vault import CredentialCipher
+
+        group_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"])
+        group_private_members = parse_private_members(os.getenv("EUREKA_PRIVATE_MEMBERS"))
+    app.include_router(card_callback_router(card_callback_settings, group_cipher=group_cipher,
+                                           group_private_members=group_private_members))
 
 
 @app.get("/health/live")

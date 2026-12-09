@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
                  model_cipher=None, calendar_pilot=None, todo_pilot=None, document_pilot=None,
-                 todo_mcp_actor=None, private_members=None):
+                 todo_mcp_actor=None, private_members=None, group_interaction_enabled=False):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
@@ -34,6 +34,7 @@ class InboxHandler(CallbackHandler):
         self.document_pilot = document_pilot
         self.todo_mcp_actor = todo_mcp_actor
         self.private_members = private_members
+        self.group_interaction_enabled = group_interaction_enabled
 
     def persist(self, topic, data):
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
@@ -46,7 +47,8 @@ class InboxHandler(CallbackHandler):
                                    todo_pilot_actor=self.todo_pilot.actor if self.todo_pilot else None,
                                    document_pilot=self.document_pilot,
                                    todo_mcp_actor=self.todo_mcp_actor,
-                                   private_members=self.private_members)
+                                   private_members=self.private_members,
+                                   group_interaction_enabled=self.group_interaction_enabled)
 
     async def process(self, callback):
         try:
@@ -155,7 +157,8 @@ def main():
                            model_cipher=model_cipher, calendar_pilot=calendar_pilot,
                            todo_pilot=WritePilot.from_env("TODO"), document_pilot=DocumentPilot.from_env(),
                            todo_mcp_actor=todo_mcp_actor,
-                           private_members=private_members)
+                           private_members=private_members,
+                           group_interaction_enabled=os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1")
     client.register_callback_handler(BOT_TOPIC, handler)
     if os.getenv("EUREKA_FORM_CARD_ENABLED") == "1" and calendar_pilot is not None:
         sender = RobotReplies(

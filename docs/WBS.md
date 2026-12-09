@@ -349,6 +349,8 @@ Mock 与真实验证区分：
 
 - 批准后复用当前测试机器人，安装注册 Job `eureka-v2-register-9pxmm` 完成。Helm revision 12 启用 V2 Bot 和 Worker，API 与两者 rollout 以及 API 探针通过。构建提交仍为 `c21c441`，可回滚 Helm 至 API-only revision 11。
 - 本机钉钉 App 在 Eureka 单聊发送 `/help` 并实际看到 V2 回复。服务端单次 accepted，专用库中 1 条收件、1 个成功任务、1 个钉钉受理回执。C01 真实私聊收发已验证，E-003 保持 IN_PROGRESS（C02 群 @ 待验）。[客户端与服务端脱敏记录](evidence/E-003/client-2026-11-28.md)
+
+2026-12-09 E-003/C02 群 @ 处理（IN_PROGRESS）。Stream 识别群帮助、引用文字摘要、本群限时段检索和摘要。群内公开结果仅限显式准入群且材料须有同群来源。个人请求走同员工单次私聊接续，复用原模型工具路由和写前确认。短期加密载荷由迁移 `0035a_group_interaction` 提供，部署先迁移和运行角色授权，回滚应用时保留前向兼容迁移。已通过本地群路由、证据与临时 PostgreSQL 测试，真机群聊仍待验。
 - OAuth 和写入试点未启用。现有 Secret 中没有 V2 OAuth 配置，仓库环境说明未列出 V2 回调路径，命名空间也未发现 Ingress。下一步验证专用 HTTPS 回调路由和钉钉登记，再在 Eureka 单聊测试授权与本人资料。
 
 ### E-004 公网 OAuth 回调路径核查
