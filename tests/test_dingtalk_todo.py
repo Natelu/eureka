@@ -1,4 +1,6 @@
 """Exercise the fixed personal todo detail call with synthetic provider responses."""
+from model_http import streamed
+
 from unittest.mock import Mock
 
 import pytest
@@ -184,7 +186,7 @@ def test_planner_validates_todo_list_and_optional_create_fields_strictly(monkeyp
     from eureka.tools.gateway import TODO_LIST_TOOL
 
     def mock_reply(name, arguments):
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {"tool_calls": [{
@@ -192,7 +194,7 @@ def test_planner_validates_todo_list_and_optional_create_fields_strictly(monkeyp
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }]},
             }],
-        })
+        }))
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
 

@@ -1,4 +1,6 @@
 """C06 contract, tool gating, scope and pagination tests."""
+from model_http import streamed
+
 import json
 from unittest.mock import Mock
 
@@ -99,9 +101,9 @@ def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monke
         assert (GROUP_SEARCH.name in names) == enabled
         if enabled:
             assert names == {GROUP_SEARCH.name}
-        return Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        return streamed(Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": GROUP_SEARCH.name, "arguments": args},
-        }]}}]})
+        }]}}]}))
 
     monkeypatch.setattr(requests, "post", respond)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
@@ -141,11 +143,11 @@ def test_direct_group_intent_preserves_other_lookup_types(text, expected):
 def test_explicit_person_lookup_only_allows_contact_tool_even_if_name_ends_in_group(monkeypatch):
     def respond(*_, json=None, **kwargs):
         assert [tool["function"]["name"] for tool in json["tools"]] == [CONTACT_SEARCH.name]
-        return Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {
+        return streamed(Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {
             "tool_calls": [{"type": "function", "function": {
                 "name": CONTACT_SEARCH.name, "arguments": '{"name":"李群"}',
             }}],
-        }}]})
+        }}]}))
 
     post = Mock(side_effect=respond)
     monkeypatch.setattr(requests, "post", post)

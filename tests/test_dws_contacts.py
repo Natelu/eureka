@@ -1,4 +1,6 @@
 """Unit tests for C05 DWS Contact MCP search, disambiguation, and model tool parsing."""
+from model_http import streamed
+
 import json
 from unittest.mock import Mock
 
@@ -248,9 +250,9 @@ def test_contact_search_denies_revocation_wrong_corp_and_unadmitted_actor(monkey
 def test_planner_contact_search_tool_gating_and_parsing(monkeypatch):
     captured = {}
 
-    def fake_post(url, *, headers, allow_redirects, timeout, hooks, json):
+    def fake_post(url, *, headers, allow_redirects, timeout, stream, json):
         captured["body"] = json
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {
@@ -260,7 +262,7 @@ def test_planner_contact_search_tool_gating_and_parsing(monkeypatch):
                     }],
                 },
             }],
-        })
+        }))
 
     monkeypatch.setattr(requests, "post", fake_post)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")

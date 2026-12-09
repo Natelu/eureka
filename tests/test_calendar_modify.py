@@ -1,4 +1,6 @@
 """Unit tests for calendar update and cancel tools, request parsing, and event matching."""
+from model_http import streamed
+
 from datetime import date, datetime, timezone
 import json
 from types import SimpleNamespace
@@ -28,7 +30,7 @@ SOURCE = OwnCalendarSource(ACTOR, "union-a", "primary-cal", "tok-a", lambda: Tru
 
 
 def _mock_model_tool_call(name, arguments):
-    return Mock(status_code=200, json=lambda: {
+    return streamed(Mock(status_code=200, json=lambda: {
         "choices": [{
             "finish_reason": "tool_calls",
             "message": {"tool_calls": [{
@@ -36,7 +38,7 @@ def _mock_model_tool_call(name, arguments):
                 "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
             }]},
         }],
-    })
+    }))
 
 
 def test_calendar_update_and_delete_request_and_plan_roundtrip():

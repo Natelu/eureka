@@ -1,4 +1,6 @@
 """Unit tests for C12 freebusy query, unionId mapping, and C13 multi-attendee meeting plans."""
+from model_http import streamed
+
 import json
 from datetime import datetime, timezone
 from unittest.mock import Mock
@@ -248,9 +250,9 @@ def test_calendar_write_plan_and_request_body_with_attendees():
 def test_planner_meeting_invite_schema_gating(monkeypatch):
     captured = {}
 
-    def fake_post(url, *, headers, allow_redirects, timeout, hooks, json):
+    def fake_post(url, *, headers, allow_redirects, timeout, stream, json):
         captured["body"] = json
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {
@@ -268,7 +270,7 @@ def test_planner_meeting_invite_schema_gating(monkeypatch):
                     }],
                 },
             }],
-        })
+        }))
 
     monkeypatch.setattr(requests, "post", fake_post)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")

@@ -4,7 +4,8 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-from eureka.agent.planner import ChatPlanner, PlanningFailed
+from eureka.agent.planner import ChatPlanner, MAX_MODEL_RESPONSE_BYTES, PlanningFailed
+from model_http import streamed
 
 
 def test_model_usage_logs_counts_without_request_or_provider_fields(monkeypatch, caplog):
@@ -13,7 +14,7 @@ def test_model_usage_logs_counts_without_request_or_provider_fields(monkeypatch,
         "choices": [{"finish_reason": "stop", "message": {}}],
         "usage": {"prompt_tokens": 128, "completion_tokens": "private-provider-field"},
     }
-    monkeypatch.setattr("requests.post", Mock(return_value=response))
+    monkeypatch.setattr("requests.post", Mock(return_value=streamed(response)))
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
     with caplog.at_level(logging.INFO, logger="eureka.agent.planner"):
         assert planner.plan_tool("private-question") is None
@@ -33,7 +34,7 @@ def test_model_usage_logs_counts_without_request_or_provider_fields(monkeypatch,
     (None, requests.ConnectionError, "transport_error"),
 ])
 def test_model_failure_is_classified_without_retry_or_provider_payload(monkeypatch, caplog, status, error, outcome):
-    response = Mock(status_code=status, json=Mock(side_effect=ValueError("private-provider-field")))
+    response = Mock(status_code=status, headers={}, iter_content=Mock(return_value=iter([b"private-provider-field"])))
     post = Mock(return_value=response)
     if error is not None:
         post.side_effect = error("private-provider-field")
@@ -46,22 +47,35 @@ def test_model_failure_is_classified_without_retry_or_provider_payload(monkeypat
     assert f"phase=initial outcome={outcome}" in caplog.text
     assert "private-provider-field" not in caplog.text
     if status != 200:
-        response.json.assert_not_called()
+        response.iter_content.assert_not_called()
 
 
 def test_model_rejects_declared_oversize_body_before_decoding(monkeypatch, caplog):
-    from eureka.agent.planner import MAX_MODEL_RESPONSE_BYTES
-
     response = Mock(status_code=200, headers={"Content-Length": str(MAX_MODEL_RESPONSE_BYTES + 1)})
 
-    def post(*_args, hooks, **_kwargs):
-        return hooks["response"](response)
-
-    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("requests.post", Mock(return_value=response))
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
     with caplog.at_level(logging.INFO, logger="eureka.agent.planner"):
         with pytest.raises(PlanningFailed):
             planner.plan_tool("fixture question")
     response.close.assert_called_once()
-    response.json.assert_not_called()
+    response.iter_content.assert_not_called()
+    assert "outcome=response_too_large" in caplog.text
+
+
+def test_model_stops_at_decoded_stream_limit_and_closes_response(monkeypatch, caplog):
+    def chunks():
+        yield b"x" * MAX_MODEL_RESPONSE_BYTES
+        yield b"x"
+        pytest.fail("oversize response must stop without consuming the rest")
+
+    response = Mock(status_code=200, headers={}, iter_content=Mock(return_value=chunks()))
+    post = Mock(return_value=response)
+    monkeypatch.setattr("requests.post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    with caplog.at_level(logging.INFO, logger="eureka.agent.planner"):
+        with pytest.raises(PlanningFailed):
+            planner.plan_tool("fixture question")
+    assert post.call_args.kwargs["stream"] is True
+    response.close.assert_called_once()
     assert "outcome=response_too_large" in caplog.text

@@ -1,3 +1,5 @@
+from model_http import streamed
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
@@ -934,7 +936,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     candidate = {"finish_reason": "tool_calls", "message": {"tool_calls": calls}}
     if outcome == "no_tool":
         candidate = {"finish_reason": "stop", "message": {"content": "untrusted model text"}}
-    model_http = Mock(return_value=Mock(status_code=200, json=Mock(return_value={"choices": [candidate]})))
+    model_http = Mock(return_value=streamed(Mock(status_code=200, json=Mock(return_value={"choices": [candidate]}))))
     if outcome == "timeout":
         model_http.side_effect = requests.Timeout("do not disclose fixture key or URL")
     if outcome == "revoked_during_dispatch":
@@ -1129,7 +1131,7 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     def fake_model(*_a, **_kw):
         if scenario == "revoked_during_model":
             revoke(conn, principal)
-        return Mock(status_code=200, json=lambda: reply_json)
+        return streamed(Mock(status_code=200, json=lambda: reply_json))
 
     monkeypatch.setattr("requests.post", Mock(side_effect=fake_model))
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
@@ -1321,7 +1323,7 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch
                  if scenario == "todo_list_ok" else [])
         monkeypatch.setattr("eureka.tools.gateway.resolve_employee_union_id", Mock(return_value="union-a"))
         post = Mock(side_effect=[
-            Mock(status_code=200, json=lambda: model_reply),
+            streamed(Mock(status_code=200, json=lambda: model_reply)),
             Mock(status_code=200, json=lambda: {"todoCards": cards, "totalCount": len(cards)}),
         ])
         monkeypatch.setattr("requests.post", post)
@@ -1363,7 +1365,7 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch
             }),
         },
     }]}}]}
-    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: model_reply)))
+    monkeypatch.setattr("requests.post", Mock(return_value=streamed(Mock(status_code=200, json=lambda: model_reply))))
     assert process_model_query(
         conn, "T", "I", vault, planner, prompt_vault, oauth=oauth, todo_pilot=todo_pilot,
     ) == parent_task
@@ -1487,7 +1489,7 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
     model_reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
         {"type": "function", "function": {"name": TODO_LIST_FUNCTION, "arguments": json.dumps({"status": "undone"})}},
     ]}}]}
-    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: model_reply)))
+    monkeypatch.setattr("requests.post", Mock(return_value=streamed(Mock(status_code=200, json=lambda: model_reply))))
     assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
                                oauth=oauth, todo_mcp=mcp_settings) == t_before
     sender = Mock()
@@ -1552,7 +1554,7 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
         })}]},
     })
     monkeypatch.setattr("requests.post", Mock(side_effect=[
-        Mock(status_code=200, json=lambda: model_reply),
+        streamed(Mock(status_code=200, json=lambda: model_reply)),
         ref_ok, init_ok, notif_ok, cards_page,
     ]))
     assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
@@ -2739,12 +2741,12 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
 
         def select(_url, *, json, **_kwargs):
             assert "search_workspace_documents" in {tool["function"]["name"] for tool in json["tools"]}
-            return Mock(status_code=200, json=lambda: {"choices": [{
+            return streamed(Mock(status_code=200, json=lambda: {"choices": [{
                 "finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": "search_workspace_documents",
                                                      "arguments": '{"keyword":"synthetic keyword"}'},
                 }]},
-            }]})
+            }]}))
 
         monkeypatch.setattr("requests.post", select)
         planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
@@ -3527,9 +3529,9 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
 
     call = {"type": "function", "function": {"name": "list_my_calendar_today", "arguments": "{}"}}
     candidate = {"finish_reason": "tool_calls", "message": {"tool_calls": [call]}}
-    monkeypatch.setattr("requests.post", Mock(return_value=Mock(
+    monkeypatch.setattr("requests.post", Mock(return_value=streamed(Mock(
         status_code=200, json=Mock(return_value={"choices": [candidate]}),
-    )))
+    ))))
     both_in_provider = Barrier(2)
 
     def resolve(connection, principal, cipher, _client_id, _client_secret, *, admitted):
@@ -3667,9 +3669,9 @@ def test_single_meeting_selection_survives_worker_replacement_while_colleague_re
         else:
             name, arguments = "list_my_calendar_today", "{}"
         calls = [{"type": "function", "function": {"name": name, "arguments": arguments}}]
-        return Mock(status_code=200, json=lambda: {"choices": [
+        return streamed(Mock(status_code=200, json=lambda: {"choices": [
             {"finish_reason": "tool_calls", "message": {"tool_calls": calls}},
-        ]})
+        ]}))
 
     monkeypatch.setattr("requests.get", get_event)
     monkeypatch.setattr("requests.put", put_event)
@@ -3832,9 +3834,9 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch, caplog, mode
             name = "list_my_calendar_events"
             arguments = f'{{"start_date":"{day}","end_date":"{day}"}}'
         usage = followup_usage if len(model_calls) > 1 else initial_usage
-        return Mock(status_code=200, json=lambda: {"usage": usage, "choices": [{"finish_reason": "tool_calls", "message": {
+        return streamed(Mock(status_code=200, json=lambda: {"usage": usage, "choices": [{"finish_reason": "tool_calls", "message": {
             "tool_calls": [{"type": "function", "function": {"name": name, "arguments": arguments}}],
-        }}]})
+        }}]}))
 
     def calendar(_, _oauth, lease, start, end, *, pilot_actor):
         assert lease.actor == "A" and start == end == day and pilot_actor == "A"

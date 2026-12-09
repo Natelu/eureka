@@ -306,7 +306,7 @@ class ChatPlanner:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
                 allow_redirects=False, timeout=(MODEL_CONNECT_TIMEOUT_SECONDS, MODEL_READ_TIMEOUT_SECONDS),
-                hooks={"response": self._check_response_size}, json={
+                stream=True, json={
                     "model": self._model,
                     "messages": [
                         {"role": "system", "content": system_prompt},
@@ -317,40 +317,43 @@ class ChatPlanner:
                     "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
                 },
             )
+            try:
+                if response.status_code == 200:
+                    self._check_response_size(response)
+                    raw = bytearray()
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if len(raw) + len(chunk) > MAX_MODEL_RESPONSE_BYTES:
+                            raise ModelResponseTooLarge("model response too large")
+                        raw.extend(chunk)
+                    body = json.loads(raw)
+                    self._record_model_response(body, phase, started)
+                    return body
+                if response.status_code == 429:
+                    outcome = "rate_limited"
+                elif response.status_code in (401, 403):
+                    outcome = "access_denied"
+                elif 500 <= response.status_code < 600:
+                    outcome = "provider_error"
+                else:
+                    outcome = "unexpected_status"
+            finally:
+                response.close()
         except ModelResponseTooLarge:
             outcome = "response_too_large"
         except requests.Timeout:
             outcome = "timeout"
         except requests.RequestException:
             outcome = "transport_error"
-        else:
-            if response.status_code == 200:
-                try:
-                    body = response.json()
-                except ValueError:
-                    outcome = "invalid_json"
-                else:
-                    self._record_model_response(body, phase, started)
-                    return body
-            elif response.status_code == 429:
-                outcome = "rate_limited"
-            elif response.status_code in (401, 403):
-                outcome = "access_denied"
-            elif 500 <= response.status_code < 600:
-                outcome = "provider_error"
-            else:
-                outcome = "unexpected_status"
+        except ValueError:
+            outcome = "invalid_json"
         logger.info("agent_model phase=%s outcome=%s elapsed_ms=%d", phase, outcome, (monotonic() - started) * 1000)
         raise PlanningFailed("model tool selection unavailable")
 
     @staticmethod
-    def _check_response_size(response, **_kwargs):
-        # This hook runs before Requests buffers the response body.
+    def _check_response_size(response):
         length = response.headers.get("Content-Length", "")
         if length.isascii() and length.isdecimal() and (len(length) > 10 or int(length) > MAX_MODEL_RESPONSE_BYTES):
-            response.close()
             raise ModelResponseTooLarge("model response too large")
-        return response
 
     @staticmethod
     def _record_model_response(body, phase, started):

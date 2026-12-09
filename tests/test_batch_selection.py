@@ -1,4 +1,6 @@
 """Unit tests for native multi-select form cards, batch calendar tools, and multi-match routing."""
+from model_http import streamed
+
 from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
@@ -389,9 +391,9 @@ def test_planner_advertises_batch_create_only_when_form_card_enabled(monkeypatch
 
     def fake_post(_url, **kwargs):
         captured.append([t["function"]["name"] for t in kwargs["json"]["tools"]])
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{"finish_reason": "stop", "message": {"content": ""}}],
-        })
+        }))
 
     monkeypatch.setattr("eureka.agent.planner.requests.post", fake_post)
     planner.plan_tool("帮我建两个日程", calendar_enabled=True, calendar_write_enabled=True, form_card_enabled=False)

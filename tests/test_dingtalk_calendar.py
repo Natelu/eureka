@@ -1,3 +1,5 @@
+from model_http import streamed
+
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -109,7 +111,7 @@ def test_planner_supports_bounded_calendar_date_range_and_rejects_injection(monk
     from eureka.tools.gateway import CALENDAR_RANGE_TOOL
 
     def mock_reply(arguments, *, name=CALENDAR_RANGE_FUNCTION):
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {"tool_calls": [{
@@ -117,7 +119,7 @@ def test_planner_supports_bounded_calendar_date_range_and_rejects_injection(monk
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }]},
             }],
-        })
+        }))
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
     post = Mock(return_value=mock_reply({"start_date": "2026-12-02", "end_date": "2026-12-08"}))
@@ -200,7 +202,7 @@ def test_planner_validates_calendar_and_todo_write_proposals_strictly(monkeypatc
     )
 
     def mock_reply(name, arguments):
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {"tool_calls": [{
@@ -208,7 +210,7 @@ def test_planner_validates_calendar_and_todo_write_proposals_strictly(monkeypatc
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }]},
             }],
-        })
+        }))
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
 
@@ -266,7 +268,7 @@ def test_planner_and_request_support_tier2_calendar_options_without_guessing(mon
     from eureka.tasks.calendar_request import parse_calendar_request
 
     def mock_reply(arguments):
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {"tool_calls": [{
@@ -274,7 +276,7 @@ def test_planner_and_request_support_tier2_calendar_options_without_guessing(mon
                     "function": {"name": CALENDAR_PROPOSE_FUNCTION, "arguments": json.dumps(arguments)},
                 }]},
             }],
-        })
+        }))
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
 
