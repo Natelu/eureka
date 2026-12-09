@@ -23,7 +23,7 @@ class InboundEvent:
 
 
 def receive(connection: Connection, event: InboundEvent, *, question=None, calendar_request=None, todo_request=None,
-            document_query=None, cipher=None) -> UUID:
+            document_query=None, document_workspace=None, cipher=None) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
@@ -45,7 +45,8 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
     if (event.command == DOCUMENT_COMMAND) != (document_query is not None):
         raise ValueError("unexpected document task payload")
     if document_query is not None:
-        if event.conversation_kind != "private" or cipher is None:
+        if (event.conversation_kind != "private" or cipher is None
+                or not isinstance(document_workspace, str) or not document_workspace.strip()):
             raise ValueError("unexpected document query")
         validate_document_keyword(document_query)
     fields = (event.tenant_id, event.installation_id, event.event_key,
@@ -105,7 +106,7 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
             """, (*installation, task_id, sealed))
         if document_query is not None:
             principal = Principal(*installation, event.actor_ref)
-            sealed = cipher.seal_document_payload(principal, task_id, document_query)
+            sealed = cipher.seal_document_query(principal, task_id, document_query, workspace=document_workspace)
             connection.execute("""
                 INSERT INTO eureka_secrets.document_payloads (tenant_id, installation_id, task_id, reply, ciphertext)
                 VALUES (%s,%s,%s,false,%s)

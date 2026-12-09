@@ -470,7 +470,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
     stream: AICardStreamReporter | None = None
     if planner is not None:
         try:
-            execution = open_agent_context(conn, lease, cipher, planner, question_cipher, oauth)
+            execution = open_agent_context(
+                conn, lease, cipher, planner, question_cipher, oauth, document_pilot=document_pilot,
+            )
         except AgentContextError as exc:
             return ReadResult(ProfileCheck(str(exc))), None
         principal = execution.principal

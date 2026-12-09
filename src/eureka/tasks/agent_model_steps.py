@@ -5,13 +5,14 @@ import json
 from eureka.agent.budget import MAX_AGENT_STEPS
 from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 from eureka.tasks.leases import profile_subject
+from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
 
 
 class DelegationChanged(PermissionError):
     """The task lost the delegation that authorized model planning."""
 
 
-def take_model_input(conn, lease, principal, cipher, credential_ref):
+def take_model_input(conn, lease, principal, cipher, credential_ref, *, document_workspace=None):
     """Claim the first model step or recover its input after a worker restart."""
     with conn.transaction():
         if principal.scope[:2] != lease.key[:2] or profile_subject(conn, lease) != principal.actor:
@@ -41,7 +42,8 @@ def take_model_input(conn, lease, principal, cipher, credential_ref):
                 # The previous model request may already have been billed.
                 return None, None
             question = cipher.open_question(principal, lease.task_id, ciphertext)
-    return question, partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, 1, result)
+    return question, partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, 1, result,
+                             document_workspace=document_workspace)
 
 
 def take_followup(conn, lease, principal, cipher, credential_ref):
@@ -72,7 +74,8 @@ def take_followup(conn, lease, principal, cipher, credential_ref):
     return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, MAX_AGENT_STEPS, result)
 
 
-def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse):
+def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse,
+                               *, document_workspace=None):
     if type(step_no) is not int or not 1 <= step_no <= MAX_AGENT_STEPS:
         raise PlanningFailed("agent step budget exceeded")
     with conn.transaction():
@@ -94,7 +97,11 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         envelope = json.loads(saved)
         if envelope.get("credential_ref") != str(credential_ref):
             raise DelegationChanged("model checkpoint requires its original delegation")
-        return parse(envelope["response"])
+        proposal = parse(envelope["response"])
+        if (proposal is not None and proposal.tool_id == DOCUMENT_SEARCH_TOOL
+                and (not document_workspace or envelope.get("document_workspace") != document_workspace)):
+            raise PlanningFailed("document checkpoint workspace changed")
+        return proposal
     response = dispatch()
     proposal = parse(response)
     choice, = response["choices"]
@@ -105,6 +112,8 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
     ]
     saved = {"choices": [{"finish_reason": choice["finish_reason"], "message": {"tool_calls": calls}}]}
     envelope = {"credential_ref": str(credential_ref), "response": saved}
+    if proposal is not None and proposal.tool_id == DOCUMENT_SEARCH_TOOL:
+        envelope["document_workspace"] = document_workspace
     encrypted = cipher.seal_model_step(principal, lease.task_id, step_no, json.dumps(envelope))
     with conn.transaction():
         if profile_subject(conn, lease) != principal.actor:

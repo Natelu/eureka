@@ -61,3 +61,38 @@ def test_step_budget_rejects_model_and_tool_dispatch_before_io():
         checkpoint_observation(*args, dispatch, encode=Mock(), decode=Mock(), failed=Mock())
     conn.transaction.assert_not_called()
     dispatch.assert_not_called()
+
+
+def test_document_plan_cannot_resume_in_another_workspace(monkeypatch):
+    from eureka.agent.planner import PlanningFailed
+    from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
+    from eureka.tools.proposals import ToolProposal
+
+    principal = Principal("tenant", "installation", "employee")
+    monkeypatch.setattr("eureka.tasks.agent_model_steps.profile_subject", lambda *_: principal.actor)
+    cipher = Mock()
+    cipher.open_model_step.return_value = json.dumps({
+        "credential_ref": "grant", "document_workspace": "original", "response": {},
+    })
+    proposal = ToolProposal(DOCUMENT_SEARCH_TOOL, document_keyword="fixture")
+    dispatch = Mock()
+    args = (MagicMock(), Mock(), principal, cipher, "grant", 1, b"checkpoint", dispatch, Mock(return_value=proposal))
+    assert checkpoint_model_selection(*args, document_workspace="original") == proposal
+    with pytest.raises(PlanningFailed, match="workspace changed"):
+        checkpoint_model_selection(*args, document_workspace="replacement")
+    dispatch.assert_not_called()
+
+
+def test_queued_document_query_is_bound_to_original_workspace():
+    from base64 import b64encode
+    from uuid import uuid4
+
+    from eureka.identity.vault import CredentialCipher
+
+    cipher = CredentialCipher(b64encode(b"d" * 32).decode())
+    principal = Principal("tenant", "installation", "employee")
+    task_id = uuid4()
+    sealed = cipher.seal_document_query(principal, task_id, "fixture", workspace="original")
+    assert cipher.open_document_query(principal, task_id, sealed, workspace="original") == "fixture"
+    with pytest.raises(PermissionError):
+        cipher.open_document_query(principal, task_id, sealed, workspace="replacement")

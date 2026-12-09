@@ -23,7 +23,7 @@ class AgentContext:
     checkpoint: Callable | None = field(repr=False)
 
 
-def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth) -> AgentContext:
+def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, document_pilot=None) -> AgentContext:
     with conn.transaction():
         actor = profile_subject(conn, lease)
         principal = Principal(lease.tenant, lease.installation, actor)
@@ -42,7 +42,10 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth) -> 
     checkpoint = None
     try:
         if isinstance(planner, ChatPlanner):
-            question, checkpoint = take_model_input(conn, lease, principal, question_cipher, credential_ref)
+            workspace = document_pilot.workspace if document_pilot and actor == document_pilot.actor else None
+            question, checkpoint = take_model_input(
+                conn, lease, principal, question_cipher, credential_ref, document_workspace=workspace,
+            )
         else:
             with conn.transaction():
                 question = question_cipher.take_question(conn, principal, lease.task_id)

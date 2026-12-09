@@ -61,6 +61,12 @@ class CredentialCipher:
             raise ValueError("invalid mcp token kind")
         return self._open(f"mcp-{kind}-token", principal, credential_ref, ciphertext)
 
+    def seal_document_query(self, principal, task_id, text, *, workspace):
+        return self._seal(f"document-query:{workspace}", principal, task_id, text)
+
+    def open_document_query(self, principal, task_id, ciphertext, *, workspace):
+        return self._open(f"document-query:{workspace}", principal, task_id, ciphertext)
+
     def seal_document_payload(self, principal, task_id, text, *, workspace=None):
         purpose = f"document-reply:{workspace}" if workspace is not None else "document-query"
         return self._seal(purpose, principal, task_id, text)

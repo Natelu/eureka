@@ -73,7 +73,8 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         return receive(connection, InboundEvent(
             binding.tenant_id, binding.installation_id, data.get("msgId"),
             actor, data.get("conversationId"), kind, DOCUMENT_COMMAND,
-        ), document_query=command.removeprefix(FIND_DOCUMENT + " "), cipher=document_pilot.cipher)
+        ), document_query=command.removeprefix(FIND_DOCUMENT + " "),
+           document_workspace=document_pilot.workspace, cipher=document_pilot.cipher)
     if todo_confirmation_cipher is not None and command.startswith((PROPOSE_TODO + " ", CONFIRM_TODO + " ")):
         actor, conversation = data.get("senderStaffId"), data.get("conversationId")
         if kind != "private" or not todo_pilot_actor or not actor_admitted(actor, todo_pilot_actor):

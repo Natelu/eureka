@@ -55,7 +55,7 @@ def process_document_search(conn, oauth, pilot):
     result = SearchResult("denied" if grant is None else "unavailable")
     if draft is not None and grant is not None:
         try:
-            keyword = pilot.cipher.open_document_payload(principal, lease.task_id, draft[0])
+            keyword = pilot.cipher.open_document_query(principal, lease.task_id, draft[0], workspace=pilot.workspace)
             result = search_document_pilot(conn, oauth, principal, keyword, admitted=True,
                                            pilot_actor=pilot.actor, workspace=pilot.workspace)
         except (PermissionError, ValueError):
