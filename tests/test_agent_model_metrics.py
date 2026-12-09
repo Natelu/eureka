@@ -132,3 +132,36 @@ def test_fully_admitted_tools_fit_model_request_budget(monkeypatch):
         form_card_enabled=True, document_search_enabled=True,
     ) is None
     assert len(post.call_args.kwargs["json"]["tools"]) >= 10
+
+
+@pytest.mark.parametrize("over_budget", [False, True])
+def test_model_output_usage_must_fit_requested_limit(monkeypatch, caplog, over_budget):
+    from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS
+
+    response = streamed(Mock(status_code=200, json=lambda: {
+        "choices": [{"finish_reason": "stop", "message": {}}],
+        "usage": {"completion_tokens": MAX_MODEL_COMPLETION_TOKENS + int(over_budget)},
+    }))
+    post = Mock(return_value=response)
+    monkeypatch.setattr("requests.post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    with caplog.at_level(logging.INFO, logger="eureka.agent.planner"):
+        if over_budget:
+            with pytest.raises(PlanningFailed, match="exceeded the completion budget"):
+                planner.plan_tool("fixture question")
+        else:
+            assert planner.plan_tool("fixture question") is None
+    outcome = "completion_budget_exceeded" if over_budget else "response"
+    assert f"outcome={outcome}" in caplog.text
+    post.assert_called_once()
+    response.close.assert_called_once()
+
+
+def test_deep_model_json_fails_without_crashing_worker(monkeypatch):
+    response = Mock(status_code=200, headers={}, iter_content=Mock(return_value=iter([b"[]"])))
+    monkeypatch.setattr("requests.post", Mock(return_value=response))
+    monkeypatch.setattr("eureka.agent.planner.json.loads", Mock(side_effect=RecursionError))
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    with pytest.raises(PlanningFailed, match="model tool selection unavailable"):
+        planner.plan_tool("fixture question")
+    response.close.assert_called_once()

@@ -330,8 +330,9 @@ class ChatPlanner:
             try:
                 if response.status_code == 200:
                     body = self._read_response(response, deadline)
-                    self._record_model_response(body, phase, started)
-                    return body
+                    if self._record_model_response(body, phase, started):
+                        return body
+                    raise PlanningFailed("reported model output exceeded the completion budget")
                 if response.status_code == 429:
                     outcome = "rate_limited"
                 elif response.status_code in (401, 403):
@@ -350,7 +351,7 @@ class ChatPlanner:
             outcome = "timeout"
         except requests.RequestException:
             outcome = "transport_error"
-        except ValueError:
+        except (ValueError, RecursionError):
             outcome = "invalid_json"
         logger.info("agent_model phase=%s outcome=%s elapsed_ms=%d", phase, outcome, (monotonic() - started) * 1000)
         raise PlanningFailed("model tool selection unavailable")
@@ -380,11 +381,15 @@ class ChatPlanner:
         for key in ("prompt_tokens", "completion_tokens"):
             value = usage.get(key) if isinstance(usage, dict) else None
             counts[key] = value if type(value) is int and value >= 0 else None
+        completion = counts["completion_tokens"]
+        over_budget = completion is not None and completion > MAX_MODEL_COMPLETION_TOKENS
         logger.info(
-            "agent_model phase=%s outcome=response elapsed_ms=%d prompt_tokens=%s completion_tokens=%s",
-            phase, (monotonic() - started) * 1000, *counts.values(),
+            "agent_model phase=%s outcome=%s elapsed_ms=%d prompt_tokens=%s completion_tokens=%s",
+            phase, "completion_budget_exceeded" if over_budget else "response",
+            (monotonic() - started) * 1000, *counts.values(),
             extra={"agent_model_usage": counts},
         )
+        return not over_budget
 
 
 def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
