@@ -275,7 +275,7 @@ def _is_organizer(source, detail):
 
 
 def _fingerprint(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 
 
 def calendar_meeting_guard(source, detail):
@@ -291,8 +291,10 @@ def calendar_meeting_guard(source, detail):
     except (ValueError, TypeError, KeyError, OverflowError):
         return None
     attendees = _fingerprint(ids)
-    snapshot = _fingerprint([event.ref, event.summary, event.start.isoformat(), event.end.isoformat(),
-                             detail.get("updateTime"), attendees])
+    snapshot = _fingerprint([
+        event.ref, event.summary, event.start.isoformat(), event.end.isoformat(), attendees,
+        {key: detail.get(key) for key in ("updateTime", "description", "location", "reminders", "onlineMeetingInfo")},
+    ])
     return {"snapshot": snapshot, "attendees": attendees, "count": len(ids)}
 
 
