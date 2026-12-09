@@ -1,13 +1,15 @@
 """Process group requests and bind every handoff to the original employee."""
 import hmac
 import json
-import secrets
+from dataclasses import replace
 from uuid import UUID
 
 from eureka.agent.group_summary import MAX_EVIDENCE, evidence_time
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
-from eureka.tasks.group_intent import SENSITIVE, SHANGHAI, GroupRequest, group_attendees_prompt
+from eureka.tasks.group_intent import (
+    SENSITIVE, SHANGHAI, GroupRequest, group_attendees_prompt, needs_group_attendee_names,
+)
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import claim, finish_with_reply
 from eureka.tools.gateway_group_interaction import read_group_interaction
@@ -26,6 +28,10 @@ GROUP_HELP = (
     "个人查询和确认操作请在私聊继续。"
 )
 CONTINUE_UNAVAILABLE = "没有可接续的请求。若有多条待处理请求，请使用私聊卡片或通知里的完整命令。"
+
+
+class GroupHandoffUnavailable(PermissionError):
+    """The request has already been taken or is past its continuation window."""
 
 
 def parse_public_groups(value):
@@ -155,7 +161,8 @@ def _finish(conn, lease, principal, cipher, message, *, credential=None, handoff
         # The lease owns this group event. Only the original actor gets a private continuation.
         if lease.kind != "group" or handoff is None:
             raise PermissionError("handoff must originate in a group")
-        continuation = json.dumps({"request": handoff.encode(), "token": secrets.token_urlsafe(32)})
+        continuation = json.dumps({"request": handoff.encode(),
+                                   "token": cipher.group_card_token(principal, lease.task_id)})
         _store(conn, principal, lease.task_id, "handoff", continuation, cipher)
         finish_with_reply(conn, lease, template=PRIVATE_NOTICE)
         conn.execute("""
@@ -199,7 +206,7 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
         """, (*principal.scope, COMMAND, source_id, source_id)).fetchall()
         if len(rows) != 1:
             if card_token is not None:
-                raise PermissionError("handoff unavailable")
+                raise GroupHandoffUnavailable("handoff unavailable")
             previous = _existing_continuation(conn, event)
             if previous is not None:
                 return previous
@@ -212,6 +219,8 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
         if event.conversation_ref is None:
             return None
         request = GroupRequest.decode(continuation["request"])
+        if request.action == "private" and needs_group_attendee_names(request.question):
+            request = replace(request, action="group_attendees")
         if request.action == "private":
             queued = _receive(conn, InboundEvent(
                 event.tenant_id, event.installation_id, event.event_key,
@@ -226,7 +235,7 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
         return queued
 
 
-def _existing_continuation(conn, event):
+def _existing_continuation(conn, event, *, check_conversation=True):
     row = conn.execute("""
         SELECT t.task_id,e.actor_ref,e.conversation_ref,e.conversation_kind,e.command
         FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
@@ -234,7 +243,9 @@ def _existing_continuation(conn, event):
     """, (event.tenant_id, event.installation_id, event.event_key)).fetchone()
     if row is None:
         return None
-    if row[1:4] != (event.actor_ref, event.conversation_ref, "private") or row[4] not in (COMMAND, "model_query"):
+    _, actor, conversation, kind, command = row
+    if (actor != event.actor_ref or kind != "private" or command not in (COMMAND, "model_query")
+            or (check_conversation and conversation != event.conversation_ref)):
         raise PermissionError("conflicting continuation replay")
     return row[0]
 
@@ -280,19 +291,31 @@ def discard_group_payloads(conn, tenant, installation):
         """, (tenant, installation))
 
 
-def group_continue_card(message):
-    return {
-        "config": {"autoLayout": True, "enableForward": False},
-        "header": {"title": {"type": "text", "text": "继续处理群聊请求"}},
-        "contents": [
-            {"type": "markdown", "text": message, "id": "group_resume_message"},
-            {"type": "action", "id": "group_resume_actions", "actions": [
+def group_continue_card(message, *, pending=True):
+    contents = [{"type": "markdown", "text": message, "id": "group_resume_message"}]
+    if pending:
+        contents.append({
+            "type": "action", "id": "group_resume_actions", "actions": [
                 {"type": "button", "label": {"type": "text", "text": "继续处理", "id": "group_resume_label"},
                  "actionType": "request", "status": "primary", "id": CONTINUE_ACTION,
                  "params": {"action": CONTINUE_ACTION}},
-            ]},
-        ],
+            ],
+        })
+    return {
+        "config": {"autoLayout": True, "enableForward": False},
+        "header": {"title": {"type": "text", "text": "继续处理群聊请求"}},
+        "contents": contents,
     }
+
+
+def group_continue_feedback(status, source_id):
+    if status == "private_message_required":
+        text = f"请在当前单聊发送「继续处理 {source_id}」，即可接续这条群请求。"
+    elif status == "unavailable":
+        text = "这条请求已处理或已过期。需要继续时，请在群里重新 @Eureka 发起请求。"
+    else:
+        text = "已接续，请查看这条私聊里的处理结果。"
+    return group_continue_card(text, pending=False)
 
 
 def parse_group_click(payload):
@@ -329,14 +352,37 @@ def parse_group_click(payload):
 def accept_group_card(conn, binding, source_id, actor, token, cipher):
     if not isinstance(token, str) or len(token) != 43 or not token.isascii():
         raise PermissionError("invalid handoff callback token")
+    principal = Principal(binding.tenant_id, binding.installation_id, actor)
+    signed = hmac.compare_digest(cipher.group_card_token(principal, source_id), token)
     with conn.transaction():
+        bound = conn.execute("""
+            SELECT 1 FROM tasks t
+            JOIN event_inbox e USING (tenant_id,installation_id,event_key)
+            JOIN installations i USING (tenant_id,installation_id)
+            JOIN reply_outbox o USING (tenant_id,installation_id,task_id)
+            WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
+                AND e.actor_ref=%s AND e.conversation_kind='group' AND e.command=%s AND i.active
+                AND e.received_at > clock_timestamp()-interval '1 day'
+                AND o.template=%s AND o.conversation_kind='private' AND o.destination_ref=e.actor_ref
+                AND o.delivery_status IN ('SENDING','ACCEPTED','DELIVERED','UNKNOWN')
+        """, (*principal.scope[:2], source_id, actor, COMMAND, HANDOFF)).fetchone()
+        if bound is None:
+            raise PermissionError("invalid private continuation card")
         row = conn.execute("""
             SELECT conversation_ref FROM event_inbox
             WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND conversation_kind='private'
               AND event_key NOT LIKE 'group-card:%%'
             ORDER BY received_at DESC LIMIT 1
-        """, (binding.tenant_id, binding.installation_id, actor)).fetchone()
+        """, principal.scope).fetchone()
         event = InboundEvent(binding.tenant_id, binding.installation_id, f"group-card:{source_id}",
                              actor, row[0] if row else None, "private", COMMAND)
-        queued = resume_group_request(conn, event, cipher, source_id, card_token=token)
+        try:
+            queued = resume_group_request(conn, event, cipher, source_id, card_token=token)
+        except GroupHandoffUnavailable:
+            # A signed, actor-bound card still receives feedback after its question is removed.
+            # Old random tokens continue to work only while their encrypted request exists.
+            if not signed:
+                raise
+            prior = _existing_continuation(conn, event, check_conversation=False)
+            return "already_queued" if prior is not None else "unavailable"
     return "queued" if queued is not None else "private_message_required"

@@ -63,9 +63,13 @@ def parse_group_request(command, data, group, *, now=None):
     search = SEARCH.fullmatch(command)
     if search is not None and search[2].strip().isprintable():
         return _timed_request("search", group, search[1], search[2].strip(), now)
-    if WHOLE_GROUP.search(command) and MEETING.search(command):
+    if needs_group_attendee_names(command):
         return GroupRequest("group_attendees", group, question=command)
     return GroupRequest("private", group, question=command)
+
+
+def needs_group_attendee_names(question):
+    return bool(WHOLE_GROUP.search(question) and MEETING.search(question))
 
 
 def group_attendees_prompt(question):

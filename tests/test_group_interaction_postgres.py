@@ -2,18 +2,24 @@ from base64 import b64encode
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+import json
 
 from alembic import command
 from alembic.config import Config
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import psycopg
 import pytest
 
 from eureka.agent.group_summary import SummaryPoint
+from eureka.apps.card_callback import CardCallbackSettings, card_callback_router
 from eureka.identity.authorization import Principal
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.delivery import deliver_one
-from eureka.tasks.group_interaction import accept_group_card, process_group_interaction, take_group_delivery
+from eureka.tasks.group_interaction import (
+    CONTINUE_ACTION, accept_group_card, process_group_interaction, take_group_delivery,
+)
 from eureka.tools.gateway_group_interaction import GroupEvidence, GroupMaterial
 
 BINDING = StreamBinding("T", "I", "bot")
@@ -133,9 +139,62 @@ def test_group_card_keeps_first_contact_fallback_and_does_not_double_queue(conn)
     with pytest.raises(PermissionError):
         accept_group_card(conn, BINDING, task, "A", "x" * 43, CIPHER)
     assert accept_group_card(conn, BINDING, task, "A", token, CIPHER) == "queued"
-    with pytest.raises(PermissionError):
-        accept_group_card(conn, BINDING, task, "A", token, CIPHER)
+    assert accept_group_card(conn, BINDING, task, "A", token, CIPHER) == "already_queued"
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (1,)
+
+
+@pytest.mark.parametrize(("expire", "state", "text"), [
+    (False, "queued", "已接续"),
+    (True, "unavailable", "已过期"),
+])
+def test_group_card_callback_refreshes_original_card(conn, database, expire, state, text):
+    task = _send(conn, "request", "我明天的日程")
+    _process(conn)
+    sender = Mock()
+    sender.send_confirmation_card.return_value = ("ACCEPTED", "card-receipt")
+    assert deliver_one(conn, "T", "I", sender, group_cipher=CIPHER,
+                       card_callback=SimpleNamespace(callback_url="https://test.invalid/card"))
+    token = sender.send_confirmation_card.call_args.kwargs["callback_url"].rsplit("/", 1)[-1]
+    _send(conn, "private-help", "/help", private=True)
+    if expire:
+        conn.execute("DELETE FROM eureka_secrets.group_interaction_payloads WHERE task_id=%s", (task,))
+    settings = CardCallbackSettings(BINDING, "https://test.invalid/callbacks/dingtalk/card",
+                                    "/callbacks/dingtalk/card", "test-id", "test-key", database, CIPHER)
+    updater = Mock()
+    updater.update_confirmation_card.return_value = "ACCEPTED"
+    app = FastAPI()
+    app.include_router(card_callback_router(settings, card_updater=updater, group_cipher=CIPHER))
+    client = TestClient(app)
+    params = {"corpId": "T", "userId": "A", "outTrackId": str(task),
+              "content": {"cardPrivateData": {"actionIds": [CONTINUE_ACTION]}}}
+    url = f"/callbacks/dingtalk/card/{token}"
+    assert client.post(url, json={**params, "userId": "B"}).status_code == 403
+    updater.update_confirmation_card.assert_not_called()
+    assert client.post(url, json=params).json() == {"status": state}
+    assert updater.update_confirmation_card.call_args.kwargs["card_biz_id"] == str(task)
+    updated = updater.update_confirmation_card.call_args.kwargs["card_data"]
+    assert len(updated["contents"]) == 1 and text in updated["contents"][0]["text"]
+    assert client.post(url, json=params).json() == {"status": "unavailable" if expire else "already_queued"}
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0 if expire else 1,)
+
+
+def test_old_meeting_handoff_keeps_private_clarification(conn):
+    from eureka.tasks.group_intent import GroupRequest
+
+    task = _send(conn, "old-meeting", "明天给群里所有人拉个会，下午3点，交流会")
+    _process(conn)
+    principal = Principal("T", "I", "A")
+    old = GroupRequest("private", GROUP, question="明天给群里所有人拉个会，下午3点，交流会")
+    old_payload = json.dumps({"request": old.encode(), "token": "x" * 43})
+    sealed = CIPHER.seal_group_payload(principal, task, "handoff", old_payload)
+    conn.execute("UPDATE eureka_secrets.group_interaction_payloads SET ciphertext=%s WHERE task_id=%s",
+                 (sealed, task))
+    private = _send(conn, "private-resume", f"继续处理 {task}", private=True)
+    assert _process(conn) == private
+    reply = take_group_delivery(conn, "T", "I", private, "private", "A", "group_interaction_v1",
+                                CIPHER, None, ())
+    assert "明确参会人姓名" in reply[0]
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("question", ["总结本群今天的讨论", "搜索本群今天「上线」"])

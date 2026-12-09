@@ -18,7 +18,7 @@ from eureka.tasks.confirmation_card import (
     build_resolved_card, handle_card_click, parse_dingtalk_card_callback,
 )
 
-from eureka.tasks.group_interaction import accept_group_card, parse_group_click
+from eureka.tasks.group_interaction import accept_group_card, group_continue_feedback, parse_group_click
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +142,11 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
                 return _json_response({"error": "forbidden"}, 403)
             except psycopg.Error:
                 return _json_response({"error": "unavailable"}, 503)
+            updated = updater.update_confirmation_card(
+                card_biz_id=str(source_id),
+                card_data=group_continue_feedback(status, source_id),
+            ) == "ACCEPTED"
+            logger.info("group card callback outcome=%s card_updated=%s", status, updated)
             return _json_response({"status": status}, 200)
         try:
             parsed = parse_dingtalk_card_callback(payload)

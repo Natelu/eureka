@@ -2,6 +2,7 @@
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import secrets
 
@@ -20,6 +21,7 @@ class CredentialCipher:
         if len(key) != 32:
             raise ValueError("expected a 256-bit credential encryption key")
         self._cipher = AESGCM(key)
+        self._group_card_key = hmac.digest(key, b"eureka-group-card-key-v1", "sha256")
 
     def seal_calendar_reply(self, principal, task_id, message):
         return self._seal("calendar-read-reply", principal, task_id, message)
@@ -80,6 +82,10 @@ class CredentialCipher:
 
     def seal_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("oauth-state", principal, task_id, state)
+
+    def group_card_token(self, principal, task_id):
+        digest = hmac.digest(self._group_card_key, _binding("group-card-click", principal, task_id), "sha256")
+        return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
     def seal_group_payload(self, principal, task_id, part, value):
         return self._seal(f"group-interaction-{part}", principal, task_id, value)
