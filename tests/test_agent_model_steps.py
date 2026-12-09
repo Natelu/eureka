@@ -44,3 +44,20 @@ def test_model_dispatch_requires_remaining_lease_time(monkeypatch):
     assert conn.execute.call_args.args[1] == (MODEL_DISPATCH_RESERVE_SECONDS, *lease.key, lease.token)
     dispatch.assert_not_called()
     parse.assert_not_called()
+
+
+def test_step_budget_rejects_model_and_tool_dispatch_before_io():
+    from eureka.agent.budget import MAX_AGENT_STEPS
+    from eureka.agent.planner import PlanningFailed
+    from eureka.tasks.agent_model_steps import checkpoint_observation
+
+    conn = Mock()
+    principal = Principal("tenant", "installation", "employee")
+    args = (conn, Mock(), principal, Mock(), "grant", MAX_AGENT_STEPS + 1)
+    dispatch = Mock()
+    with pytest.raises(PlanningFailed, match="step budget exceeded"):
+        checkpoint_model_selection(*args, None, dispatch, Mock())
+    with pytest.raises(PlanningFailed, match="step budget exceeded"):
+        checkpoint_observation(*args, dispatch, encode=Mock(), decode=Mock(), failed=Mock())
+    conn.transaction.assert_not_called()
+    dispatch.assert_not_called()

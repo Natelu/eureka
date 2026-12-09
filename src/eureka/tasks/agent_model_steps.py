@@ -2,6 +2,7 @@
 from functools import partial
 import json
 
+from eureka.agent.budget import MAX_AGENT_STEPS
 from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 from eureka.tasks.leases import profile_subject
 
@@ -57,10 +58,10 @@ def take_followup(conn, lease, principal, cipher, credential_ref):
         if row is None:
             inserted = conn.execute("""
                 INSERT INTO eureka_secrets.agent_model_steps (tenant_id, installation_id, task_id, step_no)
-                SELECT tenant_id, installation_id, task_id, 2 FROM eureka_secrets.model_questions
+                SELECT tenant_id, installation_id, task_id, %s FROM eureka_secrets.model_questions
                 WHERE (tenant_id, installation_id, task_id) = (%s,%s,%s) AND expires_at > clock_timestamp()
                 RETURNING step_no
-            """, lease.key).fetchone()
+            """, (MAX_AGENT_STEPS, *lease.key)).fetchone()
             if inserted is None:
                 return None
             result = None
@@ -68,10 +69,12 @@ def take_followup(conn, lease, principal, cipher, credential_ref):
             result, = row
             if result is None:
                 return None
-    return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, 2, result)
+    return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, MAX_AGENT_STEPS, result)
 
 
 def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse):
+    if type(step_no) is not int or not 1 <= step_no <= MAX_AGENT_STEPS:
+        raise PlanningFailed("agent step budget exceeded")
     with conn.transaction():
         if profile_subject(conn, lease) != principal.actor:
             raise PermissionError("model step requires the original requester")
@@ -120,6 +123,8 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
 
 
 def checkpoint_observation(conn, lease, principal, cipher, credential_ref, step_no, call, *, encode, decode, failed):
+    if type(step_no) is not int or not 1 <= step_no <= MAX_AGENT_STEPS:
+        raise PlanningFailed("agent step budget exceeded")
     with conn.transaction():
         if profile_subject(conn, lease) != principal.actor:
             raise PermissionError("agent observation requires the original requester")

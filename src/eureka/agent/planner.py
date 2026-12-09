@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS
+
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE,
     CALENDAR_BATCH_CREATE_FUNCTION as CALENDAR_BATCH_CREATE_FUNCTION,
@@ -298,7 +300,7 @@ class ChatPlanner:
                     ],
                     "tools": [tool.function_schema() for tool in tools],
                     "tool_choice": "auto", "parallel_tool_calls": False,
-                    "max_completion_tokens": 1024, "store": False,
+                    "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
                 },
             )
             if response.status_code == 200:
