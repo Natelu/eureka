@@ -820,6 +820,18 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 全量单元测试：`312 passed, 16 skipped`（含 [test_group_interaction.py](../tests/test_group_interaction.py) 覆盖 3 层护栏、6 工具契约、无引用隐藏 `summarize_quote`、1 次调用抽取全群会议、`GroupSearchSlots` 校验、本周默认、全群放开、多词+备选词回退及 10 行保守兜底；[test_dws_groups.py](../tests/test_dws_groups.py) 与 [test_dws_messages.py](../tests/test_dws_messages.py) 覆盖精简 `direct_lookup_kind`）；
   - 临时 PostgreSQL 16 集成测试（`$env:PYTHONUTF8='0'`，`test_group_interaction_postgres.py` + `test_group_details_postgres.py` + `test_dws_messages_postgres.py` + `test_dws_contacts_postgres.py` + `test_meeting_invite_postgres.py`）：**`23 passed`**；
   - Helm 校验：`helm lint deploy/helm/eureka` → `0 failed`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 43，`2026-12-09`）：
+  - 基于提交 `3a4167dc19b87faa64e360c00076b044769d50fb` 构建并推送 `linux/amd64` 不可变镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:9ed381a29d7672526cb38aa5ee24deec353bd0494b1a7488239f22f8a84a59da`（零新增数据库迁移）；
+  - 通过 Helm `--reuse-values --set-string "groupInteraction.publicConversationsSecretName=" --atomic --wait` 升级至 Revision 43（清空旧的 1 群白名单 Secret 以默认放开所有群）；`api`/`bot`/`worker` 均 `1/1 Running`（`api` 首次冷启动因节点 CPU 限流触发两次 liveness 后稳定就绪），`/health/live` 与 `/health/ready` 均返回 `200`，Bot 隔离校验通过（`bot_has_dws=False, bot_has_model=False, bot_has_group=1`），Worker 核实 `public_groups=['*']`；
+  - Worker 容器内真实模型 3 层路由冒烟（8/8 全部精准命中，脱敏）：
+    - 省略时间搜本群 → `search`（`has_dates=(False, False)`，默认本周）；
+    - 「搜一下大家昨天开会的纪要」→ `search`（未误判全群拉会）；
+    - 「搜一下本群管理员昨天发的公告」→ `search`（未误判群详情）；
+    - 「帮我总结一下今天本群的讨论」→ `history`（未误判引用总结）；
+    - 「明天下午3点给群里所有人拉个交流会」→ `group_meeting`（`has_calendar_req=True`，单次调用抽齐会议字段）；
+    - 「本群有哪些人」→ `group_detail`；
+    - 「帮我总结一下」（`has_quote=True` → `quote`；`has_quote=False` → `handoff_private(scope='personal')`）；
+  - 待验证项与回滚：待负责人在真实钉钉群聊复测本群检索/总结/群详情/全群拉会与敏感词转私聊闭环（完成前 C02/C06/C08/C13 维持 `UNVERIFIED`）；回滚命令：`helm rollback alpha-eureka-v2 42 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
 
 
 
