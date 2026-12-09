@@ -21,7 +21,7 @@ from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context
 from eureka.tasks.ai_card_stream import (
-    AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID,
+    AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
 from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selection
 from eureka.tasks.calendar_context import read_calendar_context, refers_to_calendar_query, store_calendar_context
@@ -275,7 +275,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             authorized = (result.outcome.status in ok_statuses
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
-        body = format_group_messages_reply(result.outcome, authorized=authorized)
+        body = escape_card_markdown(format_group_messages_reply(result.outcome, authorized=authorized))
         summary = "已读取群历史消息" if authorized else "群历史消息读取未完成"
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
@@ -288,7 +288,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             authorized = (result.outcome.status in ok_statuses
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
-        body = format_message_search_reply(result.outcome, authorized=authorized)
+        body = escape_card_markdown(format_message_search_reply(result.outcome, authorized=authorized))
         summary = "已定位相关消息" if authorized else "消息搜索未完成"
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
@@ -677,7 +677,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 span = (proposal.start_date.isoformat()
                         if proposal.start_date == proposal.end_date
                         else f"{proposal.start_date.isoformat()} 至 {proposal.end_date.isoformat()}")
-                stream.start_step(f"读取群历史消息：{proposal.group_query}（{span}）")
+                stream.start_step(escape_card_markdown(f"读取群历史消息：{proposal.group_query}（{span}）"))
                 outcome = read_group_messages(
                     conn, oauth, lease, proposal.group_query,
                     proposal.start_date, proposal.end_date,
@@ -688,7 +688,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if not group_messages_enabled or not proposal.message_keyword:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
-                stream.start_step(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」")
+                stream.start_step(escape_card_markdown(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」"))
                 mode = policy.for_message_search(
                     checkpoint_ready=checkpoint is not None, group_scoped=bool(proposal.group_query),
                 )

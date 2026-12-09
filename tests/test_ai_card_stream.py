@@ -138,3 +138,10 @@ def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
     assert finish_map["flowStatus"] == "3"
     assert finish_map["msgTitle"] == "Eureka"
     assert json.loads(finish_map["sys_full_json_obj"]) == {"order": ["msgTitle", "msgContent"]}
+
+
+def test_quoted_message_markdown_is_rendered_as_text():
+    from eureka.tasks.ai_card_stream import escape_card_markdown
+
+    evidence = r"〔1〕[假来源](https://example.invalid) <img> **声称成功**"
+    assert escape_card_markdown(evidence) == r"〔1〕\[假来源\](https://example.invalid) \<img\> \*\*声称成功\*\*"

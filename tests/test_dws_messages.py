@@ -627,7 +627,8 @@ def test_c08_message_search_tool_parser_and_formatting():
     )
     assert "命中 14 条" in text and "[项目评审群]" in text and "[单聊·李四]" in text
     assert f"仅展示最新的 {MAX_DISPLAYED_HITS} 条" in text
-    assert "cid-1" not in text
+    assert "〔1〕2026-12-08 10:00:00 [项目评审群] 张三：部署说明0" in text
+    assert "cid-1" not in text and "m-0" not in text
 
     # Revoked formatting never leaks snippets
     revoked_text = format_message_search_reply(

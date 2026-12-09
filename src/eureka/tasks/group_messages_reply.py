@@ -84,7 +84,7 @@ def stage_group_messages_reply(conn, lease, principal, outcome, credential_ref, 
 
 
 def format_message_search_reply(outcome, *, authorized: bool, today: date | None = None) -> str:
-    label, multi_day = _span_label(outcome.date_range, today)
+    label, _ = _span_label(outcome.date_range, today)
     keyword = (outcome.keyword or "").strip()
     group_title = (outcome.group_name or "").strip()
     sender_filter = (outcome.sender_name or "").strip()
@@ -130,14 +130,14 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
     if outcome.followup_keyword:
         terms += f"，并按引用「{outcome.followup_keyword}」续查"
     lines = [f"在 {label} 的{filter_desc}中搜索{terms}（北京时间，{count_hint}）："]
-    for hit in shown:
+    for number, hit in enumerate(shown, start=1):
         local = hit.occurred_at.astimezone(SHANGHAI)
-        ts = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
+        ts = local.strftime("%Y-%m-%d %H:%M:%S")
         source_prefix = ""
         if not group_title:
             chat_label = f"单聊·{hit.conversation_title}" if hit.single_chat else hit.conversation_title
             source_prefix = f"[{chat_label}] "
-        lines.append(f"• {ts} {source_prefix}{hit.sender}：{hit.snippet}")
+        lines.append(f"• 〔{number}〕{ts} {source_prefix}{hit.sender}：{hit.snippet}")
 
     if outcome.status == "partial":
         lines.append("当前搜索结果不完整，可缩小时间范围或指定群名以更精准定位。")

@@ -410,7 +410,7 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
         oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == t1
     card1 = ai_cards.updates[-1][1]
-    assert "已定位相关消息" in card1 and "[项目评审群]" in card1 and "算力方案最终版已发文档" in card1
+    assert "已定位相关消息" in card1 and r"\[项目评审群\]" in card1 and "算力方案最终版已发文档" in card1
     assert "cid-review" not in card1
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (t1,)).fetchone()[0] == 0
 

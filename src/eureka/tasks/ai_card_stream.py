@@ -25,6 +25,14 @@ def render_loading_markdown(step_label: str) -> str:
     return f"- ● {cleaned}…\n\n{AI_SIGNATURE}"
 
 
+_MARKDOWN_ESCAPES = str.maketrans({char: "\\" + char for char in r"\`*_[]<>!~&#|"})
+
+
+def escape_card_markdown(text: str) -> str:
+    """Render provider-supplied text without honoring explicit markup."""
+    return text.translate(_MARKDOWN_ESCAPES)
+
+
 def render_result_markdown(*, summary_label: str, elapsed_s: float, body: str, failed: bool = False) -> str:
     icon = "✕" if failed else "✓"
     header = f"{icon} {summary_label.strip()} · {format_duration(elapsed_s)}"
