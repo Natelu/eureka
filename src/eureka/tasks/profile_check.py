@@ -1,6 +1,5 @@
 """Run the admitted self-profile check and enqueue a private evidence reply."""
 from dataclasses import dataclass, field
-from datetime import datetime
 import time
 from uuid import UUID, uuid4
 
@@ -524,7 +523,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 ), None
             document_enabled = oauth is not None and document_pilot is not None and actor == document_pilot.actor
             proposal = planner.plan_tool(
-                question, calendar_enabled=calendar_enabled,
+                question, now=execution.received_at, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
                 todo_read_enabled=todo_read_enabled,
                 todo_write_enabled=todo_write_enabled,
@@ -555,8 +554,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if not calendar_enabled:
                     return (CalendarResult("denied"), credential_ref, None), None
                 stream.start_step("查询本人主日历（今天）")
-                day = datetime.now(CALENDAR_ZONE).date()
-                cal_res = read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor)
+                day = execution.received_at.astimezone(CALENDAR_ZONE).date()
+                cal_res = read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor, day=day)
                 return (cal_res, credential_ref, (day, day)), stream
             if proposal.tool_id == CALENDAR_RANGE_TOOL:
                 date_range = (proposal.start_date, proposal.end_date)

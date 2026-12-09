@@ -864,6 +864,7 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("revoked_before_dispatch", 0, "CredentialRevoked"),
     ("revoked_during_dispatch", 0, "CredentialRevoked"),
     ("calendar", 0, None),
+    ("calendar_previous_day", 0, None),
     ("calendar_ai_card", 0, None),
     ("calendar_range", 0, None),
     ("calendar_meeting_disabled", 0, None),
@@ -915,6 +916,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     assert question.encode() not in ciphertext
     with pytest.raises(PermissionError), conn.transaction():
         vault.take_question(conn, principal, task)
+    if outcome == "calendar_previous_day":
+        conn.execute("""
+            UPDATE event_inbox SET received_at='2026-12-08 23:59:00+08' WHERE event_key='ask'
+        """)
     if outcome == "expired":
         conn.execute("UPDATE eureka_secrets.model_questions SET expires_at=clock_timestamp()")
     if outcome == "dispatched_before_restart":
@@ -1027,6 +1032,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
             return
         assert conn.execute("SELECT count(*) FROM eureka_secrets.agent_model_steps").fetchone() == (0,)
         read.assert_called_once()
+        if outcome == "calendar_previous_day":
+            assert read.call_args.kwargs["day"] == cal_date(2026, 12, 8)
+            model_prompt = model_http.call_args.kwargs["json"]["messages"][0]["content"]
+            assert "2026-12-08T23:59:00+08:00" in model_prompt
         if outcome == "calendar_range":
             assert read.call_args.args[3:5] == (cal_date(2026, 12, 2), cal_date(2026, 12, 4))
         sender = Mock()
@@ -1041,7 +1050,8 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
                 "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间）。\n• 12-02 10:00 项目周会",
             )
         else:
-            sender.send_calendar_read_result.assert_called_once_with("A", "今天主日历没有日程（北京时间）。")
+            date_label = "2026-12-08 " if outcome == "calendar_previous_day" else "今天"
+            sender.send_calendar_read_result.assert_called_once_with("A", f"{date_label}主日历没有日程（北京时间）。")
         assert not deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_read_replies").fetchone() == (0,)
         return

@@ -1,6 +1,7 @@
 """Open the authorized execution context for a leased Agent task."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from uuid import UUID
 
 from eureka.agent.budget import MIN_TOOL_DISPATCH_SECONDS
@@ -22,6 +23,7 @@ class AgentContext:
     credential_ref: UUID = field(repr=False)
     question: str = field(repr=False)
     checkpoint: Callable | None = field(repr=False)
+    received_at: datetime
 
 
 def require_tool_dispatch(conn, lease, execution: AgentContext, cipher):
@@ -38,6 +40,11 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, 
     with conn.transaction():
         actor = profile_subject(conn, lease)
         principal = Principal(lease.tenant, lease.installation, actor)
+        received_at, = conn.execute("""
+            SELECT e.received_at FROM tasks t
+            JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+            WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
+        """, lease.key).fetchone()
     if oauth is not None:
         try:
             credential_ref, _ = resolve_active_delegated_token(conn, oauth, principal)
@@ -64,4 +71,4 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, 
         raise AgentContextError("InvalidArgument") from None
     if question is None:
         raise AgentContextError("InvalidArgument") from None
-    return AgentContext(principal, credential_ref, question, checkpoint)
+    return AgentContext(principal, credential_ref, question, checkpoint, received_at)

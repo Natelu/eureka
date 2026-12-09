@@ -20,7 +20,7 @@ def is_conditional_todo(question):
 
 def execute_conditional_todo(conn, lease, execution, proposal, *, oauth, calendar_actor, todo_actor,
                              dws_mcp, question_cipher, planner, model_followup, stream):
-    day = datetime.now(CALENDAR_ZONE).date()
+    day = execution.received_at.astimezone(CALENDAR_ZONE).date()
     today_proposal = (proposal.tool_id == CALENDAR_TODAY_TOOL
                       or (proposal.tool_id == CALENDAR_RANGE_TOOL
                           and proposal.start_date == proposal.end_date == day))
@@ -35,11 +35,14 @@ def execute_conditional_todo(conn, lease, execution, proposal, *, oauth, calenda
 
     decide = partial(planner.plan_conditional_todo, execution.question) if model_followup else None
     stream.start_step("核对今天下午的本人日历")
-    return run_conditional_todo(
+    message, ok = run_conditional_todo(
         conn, lease, execution.principal, question_cipher, execution.credential_ref, day=day,
         read_calendar=calendar, read_todos=todos, decide=decide,
         on_todo=lambda: stream.start_step("查询本人未完成待办"),
     )
+    if day != datetime.now(CALENDAR_ZONE).date():
+        message = message.replace("今天下午", f"{day.isoformat()} 下午")
+    return message, ok
 
 
 def afternoon_status(result, day):

@@ -28,9 +28,10 @@ MAX_CALENDAR_DAYS = 14
 RESCHEDULE_BUSY_PREVIEW_SECONDS = 35
 
 
-def read_today_calendar(conn, oauth, lease, *, pilot_actor):
+def read_today_calendar(conn, oauth, lease, *, pilot_actor, day=None):
     """Use the private task's actor and a server-defined day for the calendar tool."""
-    day = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    if day is None:
+        day = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=pilot_actor)
 
 
