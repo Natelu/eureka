@@ -74,24 +74,31 @@ def run_calendar_pilot(conn, oauth, pilot):
     return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
 
 
-def run_calendar_batch_pilot(conn, oauth, pilot, *, dws_mcp=None, sender=None):
-    """Run one confirmed calendar batch selection job (including meeting attendee disambiguation)."""
+def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mcp=None, sender=None):
+    """Run one confirmed batch selection job (calendar, meeting attendees, or personal todos)."""
     from eureka.tools.gateway_meeting import build_confirmed_meeting_request
+    from eureka.tools.gateway_todo import make_todo_dws_resolver, make_todo_open_resolver
 
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
 
-    def resolve(principal, _plan):
-        resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
-        return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
-                          admitted=principal == Principal(tenant, installation, pilot.actor))
+    resolve_calendar = None
+    handoff_meeting = None
+    if pilot is not None:
+        def resolve_calendar(principal, _plan):
+            resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
+            return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
+                              admitted=principal == Principal(tenant, installation, pilot.actor))
 
-    def handoff_meeting(db_conn, principal, base_request_json, combined_staff, *, on_step=None):
-        if principal != Principal(tenant, installation, pilot.actor):
-            return "notice", "当前员工未获得会议邀请试点授权。"
-        return build_confirmed_meeting_request(
-            db_conn, oauth, principal, base_request_json, combined_staff,
-            dws_mcp=dws_mcp, on_step=on_step,
-        )
+        def handoff_meeting(db_conn, principal, base_request_json, combined_staff, *, on_step=None):
+            if principal != Principal(tenant, installation, pilot.actor):
+                return "notice", "当前员工未获得会议邀请试点授权。"
+            return build_confirmed_meeting_request(
+                db_conn, oauth, principal, base_request_json, combined_staff,
+                dws_mcp=dws_mcp, on_step=on_step,
+            )
+
+    resolve_todo_open = make_todo_open_resolver(conn, oauth, todo_pilot.actor) if todo_pilot is not None else None
+    resolve_todo_dws = make_todo_dws_resolver(conn, oauth, dws_mcp, todo_pilot.actor) if todo_pilot is not None else None
 
     on_batch_progress = None
     if sender is not None and callable(getattr(sender, "update_form_card", None)):
@@ -109,9 +116,16 @@ def run_calendar_batch_pilot(conn, oauth, pilot, *, dws_mcp=None, sender=None):
                 pass
 
     return process_calendar_batch(
-        conn, tenant, installation, pilot.cipher, resolve,
-        pilot_actor=pilot.actor, resolve_meeting_handoff=handoff_meeting,
+        conn, tenant, installation,
+        pilot.cipher if pilot is not None else None,
+        resolve_calendar,
+        pilot_actor=pilot.actor if pilot is not None else None,
+        resolve_meeting_handoff=handoff_meeting,
         on_batch_progress=on_batch_progress,
+        todo_cipher=todo_pilot.cipher if todo_pilot is not None else None,
+        todo_pilot_actor=todo_pilot.actor if todo_pilot is not None else None,
+        resolve_todo_open_source=resolve_todo_open,
+        resolve_todo_dws_source=resolve_todo_dws,
     )
 
 

@@ -130,11 +130,11 @@ def main():
                         oauth=oauth, dws_mcp=dws_mcp, public_groups=public_groups,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
-                    calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(
-                        conn, oauth, calendar_pilot, dws_mcp=dws_mcp,
+                    calendar_batch_task = (calendar_pilot or todo_pilot) and run_calendar_batch_pilot(
+                        conn, oauth, calendar_pilot, todo_pilot=todo_pilot, dws_mcp=dws_mcp,
                         sender=sender if form_card_enabled else None,
                     )
-                    todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)
+                    todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot, dws_mcp=dws_mcp)
                     document_task = document_pilot and process_document_search(conn, oauth, document_pilot)
                     sent = deliver_one(conn, tenant, installation, sender, invite=invite,
                                        todo_mcp_invite=todo_mcp_invite,

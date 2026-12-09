@@ -45,8 +45,10 @@ def _deliver_write_result(conn, sender, card_callback, principal, task_id, comma
             operation_id, spec = card
             if message == CALENDAR_VERIFIED_REPLY and any(d.startswith("参会人：") for d in spec.details):
                 label = "会议日程已创建并发出邀请，已通过钉钉日历回查确认参会人名单。"
+            elif message in (CALENDAR_VERIFIED_REPLY, TODO_VERIFIED_REPLY):
+                label = VERIFIED_CARD_LABELS.get(spec.tool, message)
             else:
-                label = VERIFIED_CARD_LABELS.get(spec.tool, message) if message == CALENDAR_VERIFIED_REPLY else message
+                label = message
             status = sender.update_confirmation_card(
                 card_biz_id=str(operation_id),
                 card_data=build_resolved_card(spec, status_label=label),
@@ -75,12 +77,18 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             SELECT o.task_id, o.template FROM reply_outbox o
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
-              AND (o.template NOT IN (%s, %s, %s) OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
+              AND (o.template <> %s OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
+              AND (o.template NOT IN (%s, %s)
+                   OR (%s AND (%s::text IS NULL OR o.destination_ref=%s))
+                   OR (%s AND o.destination_ref=%s))
               AND (o.template<>%s OR (%s AND o.destination_ref=%s))
               AND (o.template<>%s OR o.destination_ref=%s)
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
-        """, (*scope, CALENDAR_CONFIRMATION, BATCH_SELECTION, BATCH_RESULT,
+        """, (*scope, CALENDAR_CONFIRMATION,
               calendar_confirmation_cipher is not None, calendar_pilot_actor, calendar_pilot_actor,
+              BATCH_SELECTION, BATCH_RESULT,
+              calendar_confirmation_cipher is not None, calendar_pilot_actor, calendar_pilot_actor,
+              todo_confirmation_cipher is not None, todo_pilot_actor,
               TODO_CONFIRMATION, todo_confirmation_cipher is not None, todo_pilot_actor,
               DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
         if row is None:
@@ -201,10 +209,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 else:
                     text = parsed.to_fallback_text() if parsed is not None else raw_message
                     status, receipt = fallback_send(destination, text)
-        elif active and kind == "private" and template == BATCH_SELECTION and calendar_confirmation_cipher is not None:
+        elif (active and kind == "private" and template == BATCH_SELECTION
+              and (calendar_confirmation_cipher is not None or todo_confirmation_cipher is not None)):
             principal = Principal(tenant, installation, destination)
             try:
-                entry = take_batch_selection_card(conn, principal, row[0], calendar_confirmation_cipher)
+                entry = take_batch_selection_card(
+                    conn, principal, row[0], calendar_confirmation_cipher,
+                    todo_cipher=todo_confirmation_cipher,
+                )
             except (PermissionError, ValueError):
                 entry = None
             if entry is not None:
@@ -220,10 +232,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                         status, receipt = sender.send_batch_result_text(destination, spec.to_fallback_text())
                 else:
                     status, receipt = sender.send_batch_result_text(destination, spec.to_fallback_text())
-        elif active and kind == "private" and template == BATCH_RESULT and calendar_confirmation_cipher is not None:
+        elif (active and kind == "private" and template == BATCH_RESULT
+              and (calendar_confirmation_cipher is not None or todo_confirmation_cipher is not None)):
             principal = Principal(tenant, installation, destination)
             try:
-                entry = take_batch_result(conn, principal, row[0], calendar_confirmation_cipher)
+                entry = take_batch_result(
+                    conn, principal, row[0], calendar_confirmation_cipher,
+                    todo_cipher=todo_confirmation_cipher,
+                )
             except (PermissionError, ValueError):
                 entry = None
             if entry is not None:

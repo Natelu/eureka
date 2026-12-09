@@ -28,6 +28,11 @@ MAX_LIST_PAGES = 3
 PRIORITY_LABELS = {10: "较低", 20: "普通", 30: "紧急", 40: "非常紧急"}
 ALLOWED_PRIORITIES = frozenset(PRIORITY_LABELS)
 ALLOWED_REQUEST_KEYS = frozenset({"subject", "description", "due_time", "priority"})
+ALLOWED_MUTATION_ACTIONS = frozenset({"complete", "reopen", "update", "delete"})
+ALLOWED_MUTATION_REQUEST_KEYS = frozenset({
+    "action", "task_id", "subject", "due_time", "priority",
+    "original_subject", "original_due_time", "original_priority", "executor_count",
+})
 TIMESTAMP_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})")
 MIN_DUE_TIME_MS = int(datetime(2000, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
 MAX_DUE_TIME_MS = int(datetime(2100, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
@@ -246,6 +251,44 @@ def _validate_priority(value) -> int:
     return value
 
 
+def _parse_todo_mutation_request(payload: dict) -> dict:
+    action = payload.get("action")
+    if action not in ALLOWED_MUTATION_ACTIONS:
+        raise ValueError("invalid todo mutation action")
+    if not set(payload.keys()).issubset(ALLOWED_MUTATION_REQUEST_KEYS):
+        raise ValueError("unexpected todo mutation request fields")
+    task_id = payload.get("task_id")
+    if not _identifier(task_id):
+        raise ValueError("invalid todo task_id")
+    original_subject = payload.get("original_subject")
+    validate_todo_subject(original_subject)
+    parsed: dict = {"action": action, "task_id": task_id, "original_subject": original_subject}
+    if payload.get("original_due_time") is not None:
+        parsed["original_due_time"] = _validate_due_time(payload["original_due_time"])
+    if payload.get("original_priority") is not None:
+        parsed["original_priority"] = _validate_priority(payload["original_priority"])
+    if payload.get("executor_count") is not None:
+        cnt = payload["executor_count"]
+        if type(cnt) is not int or not 1 <= cnt <= 1000:
+            raise ValueError("invalid todo executor_count")
+        parsed["executor_count"] = cnt
+    if action == "update":
+        subject = payload.get("subject")
+        validate_todo_subject(subject)
+        parsed["subject"] = subject
+        if payload.get("due_time") is not None:
+            parsed["due_time"] = _validate_due_time(payload["due_time"])
+        if payload.get("priority") is not None:
+            parsed["priority"] = _validate_priority(payload["priority"])
+        if (subject == original_subject
+                and "due_time" not in parsed
+                and "priority" not in parsed):
+            raise ValueError("todo update requires at least one changed field")
+    elif any(payload.get(k) is not None for k in ("subject", "due_time", "priority")):
+        raise ValueError("unexpected update fields for non-update todo mutation")
+    return parsed
+
+
 def parse_todo_request(request: str) -> dict:
     """Parse either a legacy single-line subject or a structured JSON personal todo request."""
     if not isinstance(request, str) or not 1 <= len(request.encode()) <= 4096:
@@ -257,29 +300,41 @@ def parse_todo_request(request: str) -> dict:
         payload = json.loads(request)
     except ValueError:
         raise ValueError("invalid personal todo request") from None
-    if not isinstance(payload, dict) or not set(payload.keys()).issubset(ALLOWED_REQUEST_KEYS):
+    if not isinstance(payload, dict):
         raise ValueError("invalid personal todo request")
-    subject = payload.get("subject")
+    if "action" in payload and payload["action"] != "create":
+        return _parse_todo_mutation_request(payload)
+    create_payload = {k: v for k, v in payload.items() if k != "action"}
+    if not set(create_payload.keys()).issubset(ALLOWED_REQUEST_KEYS):
+        raise ValueError("invalid personal todo request")
+    subject = create_payload.get("subject")
     validate_todo_subject(subject)
     parsed: dict = {"subject": subject}
-    if payload.get("description") is not None:
-        parsed["description"] = _validate_description(payload["description"])
-    if payload.get("due_time") is not None:
-        parsed["due_time"] = _validate_due_time(payload["due_time"])
-    if payload.get("priority") is not None:
-        parsed["priority"] = _validate_priority(payload["priority"])
+    if create_payload.get("description") is not None:
+        parsed["description"] = _validate_description(create_payload["description"])
+    if create_payload.get("due_time") is not None:
+        parsed["due_time"] = _validate_due_time(create_payload["due_time"])
+    if create_payload.get("priority") is not None:
+        parsed["priority"] = _validate_priority(create_payload["priority"])
     return parsed
 
 
 def serialize_todo_request(payload: dict) -> str:
-    """Validate and serialize a personal todo request (plain subject if no optional fields)."""
-    if not isinstance(payload, dict) or not set(payload.keys()).issubset(ALLOWED_REQUEST_KEYS):
+    """Validate and serialize a personal todo create or mutation request."""
+    if not isinstance(payload, dict):
         raise ValueError("invalid personal todo request")
-    if set(payload.keys()) == {"subject"}:
-        subject = payload["subject"]
+    if "action" in payload and payload["action"] != "create":
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        parse_todo_request(text)
+        return text
+    create_payload = {k: v for k, v in payload.items() if k != "action"}
+    if not set(create_payload.keys()).issubset(ALLOWED_REQUEST_KEYS):
+        raise ValueError("invalid personal todo request")
+    if set(create_payload.keys()) == {"subject"}:
+        subject = create_payload["subject"]
         validate_todo_subject(subject)
         return subject
-    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    text = json.dumps(create_payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     parse_todo_request(text)
     return text
 

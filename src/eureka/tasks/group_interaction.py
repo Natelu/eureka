@@ -20,6 +20,7 @@ PRIVATE_NOTICE = "group_private_notice_v1"
 HANDOFF = "group_handoff_v1"
 CONTINUE_ACTION = "eureka_group_continue"
 GROUP_NOTICE = "请在与 Eureka 的单聊中发送「继续处理」。"
+GROUP_MEETING_NOTICE = "请在与 Eureka 的单聊中查看会议请求。"
 GROUP_HELP = (
     "Eureka 群聊用法\n"
     "• 引用一条文字消息，再 @Eureka 说「总结这条消息」\n"
@@ -89,6 +90,8 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
     elif request.action == "resume_unavailable":
         message, credential = CONTINUE_UNAVAILABLE, None
     elif request.action == "group_attendees":
+        if not private and _queue_group_meeting_in_private(conn, lease, principal, request, cipher):
+            return lease.task_id
         message, credential = (group_attendees_prompt(request.question) if private else None), None
     elif request.action == "private" or (not private and request.group not in public_groups):
         message, credential = None, None
@@ -109,6 +112,19 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             credential = None
         _finish(conn, lease, principal, cipher, message, credential=credential, handoff=request)
     return lease.task_id
+
+
+def _queue_group_meeting_in_private(conn, lease, principal, request, cipher):
+    # A recent direct conversation lets us move straight to the private meeting workflow.
+    with conn.transaction():
+        conversation = _private_conversation(conn, principal)
+        if conversation is None:
+            return False
+        event = InboundEvent(lease.tenant, lease.installation, f"group-meeting:{lease.task_id}",
+                             lease.actor, conversation, "private", COMMAND)
+        _receive(conn, event, cipher=cipher, group_payload=request)
+        _finish(conn, lease, principal, cipher, GROUP_MEETING_NOTICE)
+    return True
 
 
 def _format_result(request, material, summarizer):
@@ -270,8 +286,11 @@ def take_group_delivery(conn, tenant, installation, task_id, kind, destination, 
     if template == HANDOFF:
         if origin_kind != "group" or kind != "private" or destination != actor or sealed is None:
             return None
-        token = json.loads(cipher.open_group_payload(principal, task_id, "handoff", sealed))["token"]
-        return (f"请在这条私聊继续群里的请求。可发送「继续处理 {task_id}」。", token)
+        continuation = json.loads(cipher.open_group_payload(principal, task_id, "handoff", sealed))
+        request = GroupRequest.decode(continuation["request"])
+        text = f"请在这条私聊继续群里的请求。可发送「继续处理 {task_id}」。"
+        # Group meetings reserve the only card for the final calendar confirmation.
+        return text, None if request.action == "group_attendees" else continuation["token"]
     if ((kind, destination) != (origin_kind, actor if kind == "private" else group)
             or sealed is None):
         return None
@@ -368,14 +387,8 @@ def accept_group_card(conn, binding, source_id, actor, token, cipher):
         """, (*principal.scope[:2], source_id, actor, COMMAND, HANDOFF)).fetchone()
         if bound is None:
             raise PermissionError("invalid private continuation card")
-        row = conn.execute("""
-            SELECT conversation_ref FROM event_inbox
-            WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND conversation_kind='private'
-              AND event_key NOT LIKE 'group-card:%%'
-            ORDER BY received_at DESC LIMIT 1
-        """, principal.scope).fetchone()
         event = InboundEvent(binding.tenant_id, binding.installation_id, f"group-card:{source_id}",
-                             actor, row[0] if row else None, "private", COMMAND)
+                             actor, _private_conversation(conn, principal), "private", COMMAND)
         try:
             queued = resume_group_request(conn, event, cipher, source_id, card_token=token)
         except GroupHandoffUnavailable:
@@ -386,3 +399,14 @@ def accept_group_card(conn, binding, source_id, actor, token, cipher):
             prior = _existing_continuation(conn, event, check_conversation=False)
             return "already_queued" if prior is not None else "unavailable"
     return "queued" if queued is not None else "private_message_required"
+
+
+def _private_conversation(conn, principal):
+    row = conn.execute("""
+        SELECT conversation_ref FROM event_inbox
+        WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND conversation_kind='private'
+          AND event_key NOT LIKE 'group-card:%%' AND event_key NOT LIKE 'group-meeting:%%'
+          AND event_key NOT LIKE 'model-%%'
+        ORDER BY received_at DESC LIMIT 1
+    """, principal.scope).fetchone()
+    return row[0] if row else None

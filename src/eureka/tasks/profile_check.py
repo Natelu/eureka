@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL,
-    CALENDAR_UPDATE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
+    CALENDAR_UPDATE_TOOL, TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
 )
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
@@ -39,7 +39,7 @@ from eureka.tasks.group_messages_reply import (
 )
 from eureka.tasks.group_read_reply import format_group_reply, stage_group_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
-from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_reply
+from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_notice, stage_todo_reply
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
     CALENDAR_TODAY_TOOL,
@@ -60,6 +60,7 @@ from eureka.tools.gateway import (
     ReadResult,
     UnreadChatsOutcome,
     build_calendar_batch_create_spec,
+    build_todo_batch_create_spec,
     invoke,
     list_unread_chats,
     read_calendar_range,
@@ -70,6 +71,7 @@ from eureka.tools.gateway import (
     resolve_active_delegated_token,
     resolve_calendar_modification,
     resolve_meeting_proposal,
+    resolve_todo_modification,
     search_messages,
     search_my_docs,
     search_org_contacts,
@@ -106,6 +108,13 @@ class _TodoReadOutcome:
     result: TodoListResult
     credential_ref: UUID = field(repr=False)
     is_done: bool | None = False
+
+
+@dataclass(frozen=True)
+class _TodoNoticeOutcome:
+    message: str = field(repr=False)
+    credential_ref: UUID = field(repr=False)
+    ok: bool = True
 
 
 @dataclass(frozen=True)
@@ -429,6 +438,14 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 """, lease.key)
                 return lease.task_id
+            if isinstance(result, _TodoNoticeOutcome):
+                stage_todo_notice(conn, lease, principal, result.message, result.credential_ref, cipher,
+                                  ok=result.ok)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
             if isinstance(result, _ContactReadOutcome):
                 stage_contact_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
                                     query_name=result.query_name)
@@ -565,12 +582,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             doc_search_enabled = dws_mcp_enabled and dws_mcp.allows_doc_search(principal)
             if not group_search_enabled and is_group_lookup_request(question):
                 return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
+            todo_manage_enabled = todo_write_enabled and dws_mcp_enabled
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
                 todo_read_enabled=todo_read_enabled,
                 todo_write_enabled=todo_write_enabled,
+                todo_manage_enabled=todo_manage_enabled,
                 contact_search_enabled=contact_search_enabled,
                 group_search_enabled=group_search_enabled,
                 group_messages_enabled=group_messages_enabled,
@@ -646,9 +665,29 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 )
                 return _TodoReadOutcome(todo_res, credential_ref, proposal.todo_is_done), stream
             if proposal.tool_id == TODO_PROPOSE_TOOL:
-                if not todo_write_enabled or not proposal.todo_subject:
+                if not todo_write_enabled:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                if proposal.todo_batch_create:
+                    if not form_card_enabled:
+                        return ReadResult(ProfileCheck("PermissionDenied")), None
+                    spec = build_todo_batch_create_spec(proposal.todo_batch_create)
+                    return _BatchHandoff(spec, credential_ref, todo_pilot), None
+                if not proposal.todo_subject:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 return _WriteHandoff("todo", proposal.todo_subject, credential_ref, todo_pilot), None
+            if proposal.tool_id == TODO_MANAGE_TOOL:
+                if not todo_manage_enabled or not proposal.todo_manage:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                kind, content = resolve_todo_modification(
+                    conn, oauth, lease, proposal.todo_manage,
+                    pilot_actor=todo_pilot.actor, dws_mcp=dws_mcp,
+                    form_card_enabled=form_card_enabled,
+                )
+                if kind == "proposal":
+                    return _WriteHandoff("todo", content, credential_ref, todo_pilot), None
+                if kind == "batch":
+                    return _BatchHandoff(content, credential_ref, todo_pilot), None
+                return _TodoNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
             if proposal.tool_id == CONTACT_SEARCH_TOOL:
                 query_name = proposal.contact_query or ""
                 if not contact_search_enabled or not query_name:

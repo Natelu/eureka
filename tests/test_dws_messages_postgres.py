@@ -36,7 +36,7 @@ from eureka.tools.gateway_messages import (
     fetch_messages_by_ids,
     read_thread_replies,
 )
-from eureka.tools.group_tools import GROUP_MESSAGES, MESSAGE_SEARCH, MY_MENTIONS, UNREAD_CHATS
+from eureka.tools.group_tools import CHAT_INBOX, GROUP_MESSAGES, MESSAGE_SEARCH, MY_MENTIONS, UNREAD_CHATS
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
 ACTOR_A = Principal("T", "I", "A")
@@ -481,15 +481,15 @@ def test_c16_mentions_private_stream_personal_scope_and_revocation(conn, databas
     calls = []
 
     def model_response(question):
-        arguments = ({"group_name": "测试群", "start_date": yesterday.isoformat()}
-                     if "测试群" in question else {})
+        arguments = ({"kind": "mentions", "group_name": "测试群", "start_date": yesterday.isoformat()}
+                     if "测试群" in question else {"kind": "mentions"})
         return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-            "type": "function", "function": {"name": MY_MENTIONS.name, "arguments": json.dumps(arguments)},
+            "type": "function", "function": {"name": CHAT_INBOX.name, "arguments": json.dumps(arguments)},
         }]}}]})
 
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
-            assert MY_MENTIONS.name in {schema["function"]["name"] for schema in json["tools"]}
+            assert CHAT_INBOX.name in {schema["function"]["name"] for schema in json["tools"]}
             return model_response(json["messages"][-1]["content"])
         actor = headers["x-user-access-token"].removeprefix("token-")
         if url == DEFAULT_CONTACT_MCP_URL:
@@ -563,12 +563,12 @@ def test_c16_unread_chats_ai_card_isolation_exclude_muted_and_revocation(conn, d
 
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
-            assert UNREAD_CHATS.name in {schema["function"]["name"] for schema in json["tools"]}
+            assert CHAT_INBOX.name in {schema["function"]["name"] for schema in json["tools"]}
             q = json["messages"][-1]["content"]
-            args = {"exclude_muted": True} if "免打扰" in q else {}
+            args = {"kind": "unread", "exclude_muted": True} if "免打扰" in q else {"kind": "unread"}
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function",
-                "function": {"name": UNREAD_CHATS.name, "arguments": __import__("json").dumps(args)},
+                "function": {"name": CHAT_INBOX.name, "arguments": __import__("json").dumps(args)},
             }]}}]})
         actor = headers["x-user-access-token"].removeprefix("token-")
         if url == DEFAULT_CONTACT_MCP_URL:

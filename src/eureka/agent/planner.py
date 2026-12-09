@@ -16,10 +16,15 @@ from eureka.tools.calendar_tools import (
     CALENDAR_CANCEL_FUNCTION as CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL as CALENDAR_CANCEL_TOOL,
     CALENDAR_FUNCTION,
+    CALENDAR_MANAGE,
+    CALENDAR_MANAGE_FUNCTION as CALENDAR_MANAGE_FUNCTION,
+    CALENDAR_MANAGE_TOOL as CALENDAR_MANAGE_TOOL,
     CALENDAR_MEETING_PROPOSE,
+    CALENDAR_MEETING_PROPOSE_WITH_BATCH,
     CALENDAR_PROPOSE,
     CALENDAR_PROPOSE_FUNCTION as CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL as CALENDAR_PROPOSE_TOOL,
+    CALENDAR_PROPOSE_WITH_BATCH,
     CALENDAR_RANGE,
     CALENDAR_RANGE_FUNCTION as CALENDAR_RANGE_FUNCTION,
     CALENDAR_UPDATE,
@@ -34,6 +39,9 @@ from eureka.tools.doc_tools import (
 )
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
 from eureka.tools.group_tools import (
+    CHAT_INBOX,
+    CHAT_INBOX_FUNCTION as CHAT_INBOX_FUNCTION,
+    CHAT_INBOX_TOOL as CHAT_INBOX_TOOL,
     GROUP_MESSAGES,
     GROUP_MESSAGES_FUNCTION as GROUP_MESSAGES_FUNCTION,
     GROUP_SEARCH,
@@ -53,9 +61,13 @@ from eureka.tools.proposals import ToolProposal as ToolProposal
 from eureka.tools.todo_tools import (
     TODO_LIST,
     TODO_LIST_FUNCTION as TODO_LIST_FUNCTION,
+    TODO_MANAGE,
+    TODO_MANAGE_FUNCTION as TODO_MANAGE_FUNCTION,
+    TODO_MANAGE_TOOL as TODO_MANAGE_TOOL,
     TODO_PROPOSE,
     TODO_PROPOSE_FUNCTION as TODO_PROPOSE_FUNCTION,
     TODO_PROPOSE_TOOL as TODO_PROPOSE_TOOL,
+    TODO_PROPOSE_WITH_BATCH,
 )
 
 
@@ -65,10 +77,10 @@ WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, MY_MENTIONS,
-        UNREAD_CHATS, DOC_SEARCH, DOC_READ,
+        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, CHAT_INBOX,
+        MY_MENTIONS, UNREAD_CHATS, DOC_SEARCH, DOC_READ,
         CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
-        TODO_LIST, TODO_PROPOSE,
+        CALENDAR_MANAGE, TODO_LIST, TODO_PROPOSE, TODO_MANAGE,
     )
 }
 
@@ -100,7 +112,8 @@ class ChatPlanner:
         return proposal.tool_id if proposal is not None else None
 
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
-                  todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
+                  todo_read_enabled=False, todo_write_enabled=False, todo_manage_enabled=False,
+                  contact_search_enabled=False,
                   meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
                   doc_search_enabled=False, form_card_enabled=False, today: date | None = None,
                   now: datetime | None = None) -> ToolProposal | None:
@@ -116,112 +129,90 @@ class ChatPlanner:
             else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
                  f"({WEEKDAYS[reference_day.weekday()]})"
         )
-        tools = [SELF_PROFILE]
+
+        tools = []
         if contact_search_enabled:
             tools.append(CONTACT_SEARCH)
         if group_search_enabled:
             tools.append(GROUP_SEARCH)
         if group_messages_enabled:
-            # Expose cohesive C08 keyword message search, C16 @me mentions, and C16 unread chats;
-            # keep C07 raw history internal for future summarization/loop.
-            tools.extend((MESSAGE_SEARCH, MY_MENTIONS, UNREAD_CHATS))
+            # Cohesive chat surface: keyword search + unified inbox (@me / unread).
+            # Raw C07 history remains internal for future Agent Loop summarization.
+            tools.extend((MESSAGE_SEARCH, CHAT_INBOX))
         if doc_search_enabled:
             tools.extend((DOC_SEARCH, DOC_READ))
         if calendar_enabled:
             tools.append(CALENDAR_RANGE)
         if calendar_write_enabled:
-            tools.append(CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE)
-            if form_card_enabled:
-                tools.append(CALENDAR_BATCH_CREATE)
-            tools.extend((CALENDAR_UPDATE, CALENDAR_CANCEL))
+            if meeting_invite_enabled:
+                tools.append(CALENDAR_MEETING_PROPOSE_WITH_BATCH if form_card_enabled else CALENDAR_MEETING_PROPOSE)
+            else:
+                tools.append(CALENDAR_PROPOSE_WITH_BATCH if form_card_enabled else CALENDAR_PROPOSE)
+            tools.append(CALENDAR_MANAGE)
         if todo_read_enabled:
             tools.append(TODO_LIST)
         if todo_write_enabled:
-            tools.append(TODO_PROPOSE)
+            tools.append(TODO_PROPOSE_WITH_BATCH if form_card_enabled else TODO_PROPOSE)
+            if todo_manage_enabled:
+                tools.append(TODO_MANAGE)
+
         if lookup_kind == "group":
             tools = [GROUP_SEARCH]
         elif lookup_kind == "person":
             tools = [CONTACT_SEARCH]
+        elif not tools:
+            # Expose self-profile diagnostic tool only when no workplace tools are enabled;
+            # normal users can always run /whoami directly without spending an LLM tool slot.
+            tools = [SELF_PROFILE]
 
         allowed_tools = {tool.name: tool.tool_id for tool in tools}
         if calendar_enabled and lookup_kind is None:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
-        batch_create_hint = (
-            "To create 1 event call propose_my_calendar_event; to create 2-10 events in one request call "
-            "propose_my_calendar_batch_create. "
-            if (calendar_write_enabled and form_card_enabled)
-            else ""
-        )
-        invite_rule = (
-            "To schedule a meeting inviting organization colleagues, call propose_my_calendar_event DIRECTLY with "
-            "`attendee_names` (do NOT call search_org_contacts first; the server resolves names, handles homonyms, "
-            "and checks freebusy). Do not call propose_my_todo when assigning other people, and do not create an event/todo "
-            "without required title/time. "
-            if (calendar_write_enabled and meeting_invite_enabled)
-            else "Do not call write tools when inviting/assigning other people, or when creating a new event/todo without required title/time. "
-        )
-        write_rule = (
-            "You execute ONLY ONE tool call per message (there is no follow-up turn). "
-            "Write-proposal tools only generate a confirmation draft and never execute directly; "
-            f"{batch_create_hint}"
-            "for modifying or cancelling one or multiple existing calendar events, call propose_my_calendar_update or "
-            "propose_my_calendar_cancel DIRECTLY (never call list_my_calendar_events first, because the server looks up "
-            "matching events and shows a selectable card — even when the user says '取消明天的会议', '把明天的日程都延后1小时', "
-            "or '把明天的日程地点都改到A会议室' without an exact title). "
-            f"{invite_rule}"
-            if (calendar_write_enabled or todo_write_enabled) and lookup_kind is None
-            else "For write actions, do not call any tool. "
-        )
-        other_person_rule = (
-            "You may call search_org_contacts to look up a colleague in the current organization directory by name; "
-            "for calendar, todo, or self-profile requests about another person, do not call any tool. "
-            if contact_search_enabled and lookup_kind != "group"
-            else "For requests about another person, do not call any tool. "
-        )
-        if group_messages_enabled and lookup_kind is None:
-            search_hint = (
-                "For actual DingTalk @mentions of the requester (e.g. '今天谁@了我'), use list_my_mentions DIRECTLY. "
-                "For listing conversations that currently have unread messages (e.g. '我有哪些未读消息', '看看未读会话', "
-                "'排除免打扰查未读群聊'), use list_unread_chats DIRECTLY. "
-                "Do not use message tools to infer structured @mentions of other people. "
-                "For a literal search for text containing '@', use keyword search. "
-                "Otherwise use search_group_messages DIRECTLY to find specific chat/group "
-                "messages by keyword, topic, sender, group, or date (NEVER call search_visible_groups or search_org_contacts "
-                "first — the server resolves group names and filters senders automatically). "
-                "Extract a concise keyword and omit group_name/sender_name/dates unless mentioned. "
+
+        rules = [
+            "Select at most ONE tool for the requester's own DingTalk data; never output personal data.",
+            f"{time_note}.",
+        ]
+        if (calendar_write_enabled or todo_write_enabled) and lookup_kind is None:
+            write_parts = [
+                "Writes only draft confirmation/selection cards: use propose_* to create "
+                "(`events`/`items` for 2-10 batch when supported) and manage_* directly to "
+                "update/complete/reopen/cancel/delete (never call list_* first).",
+            ]
+            if calendar_write_enabled and meeting_invite_enabled:
+                write_parts.append("Pass attendee_names directly to propose_my_calendar_event.")
+            elif calendar_write_enabled:
+                write_parts.append("Do not invite other people to calendar events.")
+            if todo_write_enabled:
+                write_parts.append("Do not assign todos to other people; skip if required title/time is missing.")
+            rules.append(" ".join(write_parts))
+        else:
+            rules.append("For write actions, call no tool.")
+
+        if contact_search_enabled and lookup_kind != "group":
+            rules.append(
+                "Use search_org_contacts for colleagues; call no tool for another person's calendar/todo/profile."
             )
-            group_rule = (
-                f"Use search_visible_groups ONLY if the user explicitly asks to find a group by name without searching messages. {search_hint}"
-                if group_search_enabled
-                else search_hint
+        else:
+            rules.append("For requests about another person, call no tool.")
+
+        if group_messages_enabled and lookup_kind is None:
+            group_hint = "Use search_visible_groups only to find groups. " if group_search_enabled else ""
+            rules.append(
+                f"{group_hint}Use check_my_chat_inbox for @me (kind='mentions') or unread (kind='unread'); "
+                "use search_group_messages directly for keyword/sender search."
             )
         elif group_search_enabled and lookup_kind != "person":
-            group_rule = (
-                "Use search_visible_groups if the user asks to find a group by name. "
-                "For requests to read, search, or summarize chat messages, do not call any tool. "
-            )
-        else:
-            group_rule = ""
+            rules.append("Use search_visible_groups only to find groups, never for chat messages.")
+
         if doc_search_enabled and lookup_kind is None:
-            doc_rule = (
-                "Use search_my_docs when the user wants to find or list their visible DingTalk documents/files "
-                "(omit keyword for recently visited/edited docs, setting recent_mode='edited' when asking for edited docs). "
-                "Use read_my_doc_content DIRECTLY when the user asks to read, view, or search inside a specific "
-                "DingTalk document by title OR pasted alidocs.dingtalk.com URL (do NOT call search_my_docs first; "
-                "pass optional `keyword` to locate passages inside that document). "
+            rules.append(
+                "Use search_my_docs to find/list docs; use read_my_doc_content directly for a doc title, "
+                "alidocs.dingtalk.com URL, or in-doc keyword."
             )
-        else:
-            doc_rule = ""
-        system_prompt = (
-            "Select an available tool for the requester's own DingTalk data. "
-            f"{time_note}. "
-            f"{write_rule}"
-            f"{other_person_rule}"
-            f"{group_rule}"
-            f"{doc_rule}"
-            "Do not answer with personal information."
-        )
+
+        system_prompt = " ".join(rules)
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
@@ -248,29 +239,24 @@ def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
         allowed_tools = {FUNCTION: SELF_PROFILE.tool_id}
     try:
         choice, = body["choices"]
+        if choice.get("finish_reason") not in ("tool_calls", "stop"):
+            raise PlanningFailed("unexpected model completion reason")
         message = choice["message"]
-        calls = message.get("tool_calls", [])
-        if choice["finish_reason"] == "stop" and not calls:
+        calls = message.get("tool_calls") or []
+        if not calls:
             return None
         call, = calls
-        if choice["finish_reason"] != "tool_calls" or call["type"] != "function":
-            raise ValueError
         function = call["function"]
-        name = function["name"]
-        if name not in allowed_tools:
-            raise ValueError
-        arguments = json.loads(function["arguments"])
-        tool_id = allowed_tools[name]
+        if call.get("type") != "function" or function.get("name") not in allowed_tools:
+            raise PlanningFailed("unexpected tool proposal")
+        tool_id = allowed_tools[function["name"]]
+        raw = function.get("arguments", "{}")
+        arguments = json.loads(raw) if isinstance(raw, str) else raw
         tool = _TOOLS_BY_ID.get(tool_id)
         if tool is not None and tool.parse_arguments is not None:
             return tool.parse_arguments(arguments)
         if arguments != {}:
-            raise ValueError
-        return ToolProposal(tool_id)
-    except (AttributeError, KeyError, TypeError, ValueError):
+            raise PlanningFailed("unexpected tool arguments")
+    except (KeyError, TypeError, ValueError):
         raise PlanningFailed("invalid model tool proposal") from None
-
-
-def parse_tool_choice(body, allowed_tools=None):
-    proposal = parse_tool_proposal(body, allowed_tools)
-    return proposal.tool_id if proposal is not None else None
+    return ToolProposal(tool_id)

@@ -75,10 +75,14 @@ from eureka.tools.gateway_meeting import (
 )
 from eureka.tools.gateway_todo import (
     TODO_LIST_TOOL,
+    build_todo_batch_create_spec,
+    make_todo_dws_resolver,
+    make_todo_open_resolver,
     read_todo_dws_mcp_pilot,
     read_todo_list,
     read_todo_mcp_pilot,
     read_todo_pilot,
+    resolve_todo_modification,
     run_todo_pilot,
 )
 
@@ -111,6 +115,7 @@ __all__ = [
     "UnreadChatsOutcome",
     "build_calendar_batch_create_spec",
     "build_confirmed_meeting_request",
+    "build_todo_batch_create_spec",
     "fetch_calendar_event_detail",
     "fetch_messages_by_ids",
     "invoke",
@@ -118,6 +123,8 @@ __all__ = [
     "list_my_doc_permissions",
     "list_my_doc_versions",
     "list_unread_chats",
+    "make_todo_dws_resolver",
+    "make_todo_open_resolver",
     "profile_subject",
     "query_freebusy_dws_mcp",
     "read_calendar_pilot",
@@ -138,6 +145,7 @@ __all__ = [
     "resolve_meeting_proposal",
     "resolve_own_calendar",
     "resolve_staff_union_ids",
+    "resolve_todo_modification",
     "run_calendar_batch_pilot",
     "run_calendar_pilot",
     "run_todo_pilot",
