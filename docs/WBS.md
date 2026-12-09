@@ -748,3 +748,8 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - IN_PROGRESS。复用 `main` 的 `4389475` 发布前升级与赋权实现及测试。候选镜像发布前由 Job 升到 `0038_calendar_context` 并向既有运行账号赋权。eureka-dev 服务端预演在当前释放配置上通过，显示数据库钩子及三个应用 Deployment 指向同一候选摘要。预演所用本地验证摘要尚未推送，未执行钩子或实际升级。
 - 全量 `uv run --locked --group integration --group runtime-poc pytest -q` 实测 447 项通过。补充运行角色针对新增会话、步骤表的权限断言后，发布定向套件 13 项通过，其中迁移 Job 在临时 PostgreSQL 从 `0028_todo_read_reply` 升级、测试赋权失败后重试，运行角色可清理会话和更新检查点且无改表权限。`git diff --check` 通过。
 - [双员工真机验收](evidence/E-005/live-acceptance.md)仍 BLOCKED。用只读预检在 eureka-dev 实测：安装有效，模型启用，有效个人委托 0，日历名单 1，待办及日历均已就绪的员工 0，表单卡与确认卡关闭，E-005 Schema 尚未安装。需要两位获准员工、配置的待办与卡片通道，以及允许 A 改期的测试会议。已记录按同一机器人验收和回滚步骤。
+
+### 2026-12-09 E-005 eureka-dev 候选发布
+
+- IN_PROGRESS。候选代码提交 `394d85e` 从干净工作树通过 `make build` 构建 Linux amd64，`make push` 发布 `20261209-394d`，摘要 `sha256:7c7858a4b60c65b09b6889327ffe6a606d14d82e875daf6b7f2c8f29b452c9d2`。仅在批准的 `kubernetes-admin@kubernetes / eureka-dev` 发布，通过服务端预演后执行迁移和赋权钩子，Job 完成。Helm `eureka-v2` revision 24 为 deployed，API 1/1、Bot 1/1、Worker 2/2，`make smoke` 的存活和就绪检查均通过。回滚目标为 revision 23，保留已应用的数据库迁移。
+- 发布后用新 Worker 运行 `scripts/e005-preflight.py`。候选 Schema 已存在，安装和模型已启用，有效员工委托 0，日历名单 1，同时具备日历与待办的员工 0，写入试点、表单卡和最终确认卡未启用。只部署运行时，未开展真实办公写入。双员工客户端验收与原卡重启续办仍 BLOCKED，依赖两位测试员工各自授权和一场获准改期的测试会议。详见 [验收步骤](evidence/E-005/live-acceptance.md)。
