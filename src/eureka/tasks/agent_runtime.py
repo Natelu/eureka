@@ -3,10 +3,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from eureka.agent.planner import ChatPlanner
+from eureka.agent.budget import MIN_TOOL_DISPATCH_SECONDS
+from eureka.agent.planner import ChatPlanner, PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
-from eureka.tasks.agent_model_steps import take_model_input
+from eureka.tasks.agent_model_steps import DelegationChanged, has_dispatch_time, take_model_input
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway import resolve_active_delegated_token
 
@@ -21,6 +22,16 @@ class AgentContext:
     credential_ref: UUID = field(repr=False)
     question: str = field(repr=False)
     checkpoint: Callable | None = field(repr=False)
+
+
+def require_tool_dispatch(conn, lease, execution: AgentContext, cipher):
+    with conn.transaction():
+        if profile_subject(conn, lease) != execution.principal.actor:
+            raise PermissionError("tool dispatch requires the original requester")
+        if not cipher.credential_is_current(conn, execution.principal, execution.credential_ref):
+            raise DelegationChanged("tool dispatch requires the current delegation")
+        if not has_dispatch_time(conn, lease, MIN_TOOL_DISPATCH_SECONDS):
+            raise PlanningFailed("insufficient task time for tool dispatch")
 
 
 def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, document_pilot=None) -> AgentContext:

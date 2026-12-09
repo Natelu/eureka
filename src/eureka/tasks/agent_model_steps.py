@@ -74,7 +74,7 @@ def take_followup(conn, lease, principal, cipher, credential_ref):
     return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, MAX_AGENT_STEPS, result)
 
 
-def _has_dispatch_time(conn, lease, minimum_seconds):
+def has_dispatch_time(conn, lease, minimum_seconds):
     """Use the earlier of the current lease and the original request expiry."""
     enough_time, = conn.execute("""
         SELECT EXISTS (
@@ -97,7 +97,7 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             raise PermissionError("model step requires the original requester")
         if not cipher.credential_is_current(conn, principal, credential_ref):
             raise DelegationChanged("model step requires the current delegation")
-        if result is None and not _has_dispatch_time(conn, lease, MODEL_DISPATCH_RESERVE_SECONDS):
+        if result is None and not has_dispatch_time(conn, lease, MODEL_DISPATCH_RESERVE_SECONDS):
             raise PlanningFailed("insufficient task lease time for model dispatch")
     if result is not None:
         saved = cipher.open_model_step(principal, lease.task_id, step_no, result)
@@ -156,7 +156,7 @@ def checkpoint_observation(conn, lease, principal, cipher, credential_ref, step_
             return failed("unavailable")
         started, ciphertext = row
         if not started:
-            if not _has_dispatch_time(conn, lease, MIN_TOOL_DISPATCH_SECONDS):
+            if not has_dispatch_time(conn, lease, MIN_TOOL_DISPATCH_SECONDS):
                 return failed("unavailable")
             conn.execute("""
                 UPDATE eureka_secrets.agent_model_steps SET observation_started=true

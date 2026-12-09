@@ -19,7 +19,7 @@ from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListR
 from eureka.tasks.agent_message_search import search_with_followup
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
-from eureka.tasks.agent_runtime import AgentContextError, open_agent_context
+from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
@@ -542,6 +542,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             )
             if proposal is None or (context is not None and proposal.tool_id != CALENDAR_UPDATE_TOOL):
                 return ReadResult(ProfileCheck("Unsupported")), None
+            if proposal.tool_id == MESSAGE_SEARCH_TOOL:
+                mode = policy.for_message_search(
+                    checkpoint_ready=checkpoint is not None, group_scoped=bool(proposal.group_query),
+                )
+            if mode is ExecutionMode.SINGLE_STEP:
+                require_tool_dispatch(conn, lease, execution, cipher)
             if conditional:
                 day = datetime.now(CALENDAR_ZONE).date()
                 today_proposal = (proposal.tool_id == CALENDAR_TODAY_TOOL
@@ -689,9 +695,6 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
                 stream.start_step(escape_card_markdown(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」"))
-                mode = policy.for_message_search(
-                    checkpoint_ready=checkpoint is not None, group_scoped=bool(proposal.group_query),
-                )
                 if mode is ExecutionMode.BOUNDED_LOOP:
                     outcome = search_with_followup(
                         conn, lease, principal, question_cipher, credential_ref,

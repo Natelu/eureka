@@ -857,6 +857,7 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("parallel_tools", 0, "Transient"),
     ("expired", 0, "InvalidArgument"),
     ("insufficient_request_time", 0, "Transient"),
+    ("expired_after_model", 0, "Transient"),
     ("dispatched_before_restart", 0, "InvalidArgument"),
     ("expired_grant", 0, "CredentialRevoked"),
     ("revoked_before_dispatch", 0, "CredentialRevoked"),
@@ -948,6 +949,12 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
             return model_http.return_value
 
         model_http.side_effect = revoke_during_request
+    if outcome == "expired_after_model":
+        def expire_during_request(*_args, **_kwargs):
+            conn.execute("UPDATE eureka_secrets.model_questions SET expires_at=clock_timestamp()")
+            return model_http.return_value
+
+        model_http.side_effect = expire_during_request
     office_http = Mock(return_value=Mock(status_code=200, json=Mock(return_value={"unionId": "synthetic"})))
     monkeypatch.setattr("requests.post", model_http)
     monkeypatch.setattr("requests.get", office_http)
