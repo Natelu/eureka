@@ -31,6 +31,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_FUNCTION as CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
+from eureka.tools.document_tools import DOCUMENT_SEARCH
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
 from eureka.tools.group_tools import (
     GROUP_MESSAGES,
@@ -65,7 +66,7 @@ _TOOLS_BY_ID = {
     for tool in (
         SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH,
         CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
-        TODO_LIST, TODO_PROPOSE,
+        TODO_LIST, TODO_PROPOSE, DOCUMENT_SEARCH,
     )
 }
 
@@ -105,7 +106,7 @@ class ChatPlanner:
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
                   meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None, checkpoint=None, calendar_context_dates=None,
-                  conditional_calendar=False) -> ToolProposal | None:
+                  conditional_calendar=False, document_search_enabled=False) -> ToolProposal | None:
         lookup_kind = direct_lookup_kind(question)
         if (lookup_kind == "group" and not group_search_enabled
                 or lookup_kind == "person" and not contact_search_enabled):
@@ -119,6 +120,8 @@ class ChatPlanner:
                  f"({WEEKDAYS[reference_day.weekday()]})"
         )
         tools = [SELF_PROFILE]
+        if document_search_enabled:
+            tools.append(DOCUMENT_SEARCH)
         if contact_search_enabled:
             tools.append(CONTACT_SEARCH)
         if group_search_enabled:

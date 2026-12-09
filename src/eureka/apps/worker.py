@@ -124,7 +124,7 @@ def main():
                         ai_card_sender=sender if ai_card_enabled else None,
                         ai_card_template_id=ai_card_template_id,
                         ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
-                        conditional_todo_mode=conditional_todo_mode,
+                        conditional_todo_mode=conditional_todo_mode, document_pilot=document_pilot,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
                     calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(

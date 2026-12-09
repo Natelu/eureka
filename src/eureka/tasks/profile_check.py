@@ -31,6 +31,8 @@ from eureka.tasks.calendar_read_reply import (
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.conditional_todo import run_conditional_todo
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
+from eureka.tasks.document_jobs import stage_document_reply
+from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply,
     format_message_search_reply,
@@ -60,6 +62,7 @@ from eureka.tools.gateway import (
     read_today_calendar,
     resolve_calendar_modification,
     resolve_meeting_proposal,
+    search_document_pilot,
     search_messages,
     search_org_contacts,
     search_visible_groups,
@@ -68,6 +71,7 @@ from eureka.tools.calendar_tools import is_meeting_creation_request
 from eureka.tools.group_tools import is_group_lookup_request
 from eureka.tools.todo_tools import is_todo_status_change_request
 from eureka.workplace.entities import Resolution
+from eureka.workplace.retrieval import SearchResult
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,12 @@ class _OfficeNoticeOutcome:
     message: str = field(repr=False)
     credential_ref: UUID = field(repr=False)
     ok: bool = True
+
+
+@dataclass(frozen=True)
+class _DocumentReadOutcome:
+    result: SearchResult = field(repr=False)
+    credential_ref: UUID = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -133,14 +143,14 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
                         todo_mcp=None, dws_mcp=None, form_card_enabled=False,
                         ai_card_sender=None, ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
+                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None, document_pilot=None):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     ai_card_sender=ai_card_sender, ai_card_template_id=ai_card_template_id,
                     ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
-                    conditional_todo_mode=conditional_todo_mode)
+                    conditional_todo_mode=conditional_todo_mode, document_pilot=document_pilot)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -332,7 +342,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
              dws_mcp=None, form_card_enabled=False, ai_card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None, document_pilot=None):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
     if lease is None:
@@ -343,7 +353,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                                form_card_enabled=form_card_enabled, ai_card_sender=ai_card_sender,
                                ai_card_template_id=ai_card_template_id,
                                ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
-                               conditional_todo_mode=conditional_todo_mode)
+                               conditional_todo_mode=conditional_todo_mode, document_pilot=document_pilot)
         if stream is not None and stream.started:
             with conn.transaction():
                 actor = profile_subject(conn, lease)
@@ -365,6 +375,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             if isinstance(result, _OfficeNoticeOutcome):
                 stage_calendar_notice(conn, lease, principal, result.message, result.credential_ref, cipher,
                                       ok=result.ok)
+                conn.execute("""
+                    DELETE FROM eureka_secrets.model_questions
+                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                """, lease.key)
+                return lease.task_id
+            if isinstance(result, _DocumentReadOutcome):
+                stage_document_reply(conn, lease, principal, document_pilot, oauth, result.result, result.credential_ref)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -448,7 +465,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
           calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
           form_card_enabled=False, ai_card_sender=None,
           ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-          ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
+          ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None, document_pilot=None):
     tool = SELF_PROFILE_TOOL
     stream: AICardStreamReporter | None = None
     if planner is not None:
@@ -505,6 +522,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
                     credential_ref, ok=False,
                 ), None
+            document_enabled = oauth is not None and document_pilot is not None and actor == document_pilot.actor
             proposal = planner.plan_tool(
                 question, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,
@@ -515,6 +533,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 group_messages_enabled=group_messages_enabled,
                 meeting_invite_enabled=meeting_invite_enabled,
                 form_card_enabled=form_card_enabled,
+                **({"document_search_enabled": True} if document_enabled else {}),
                 **({"checkpoint": checkpoint} if checkpoint is not None else {}),
                 **({"calendar_context_dates": context["dates"]} if context is not None else {}),
                 **({"conditional_calendar": True} if conditional else {}),
@@ -609,6 +628,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if kind == "batch":
                     return _BatchHandoff(content, credential_ref, calendar_pilot), None
                 return _OfficeNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
+            if proposal.tool_id == DOCUMENT_SEARCH_TOOL:
+                if not document_enabled or not proposal.document_keyword:
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+                result = search_document_pilot(
+                    conn, oauth, principal, proposal.document_keyword, admitted=True,
+                    pilot_actor=document_pilot.actor, workspace=document_pilot.workspace,
+                )
+                return _DocumentReadOutcome(result, credential_ref), None
             if proposal.tool_id == TODO_LIST_TOOL:
                 if not todo_read_enabled:
                     return _TodoReadOutcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done), None

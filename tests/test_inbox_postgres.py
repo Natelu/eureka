@@ -2683,13 +2683,15 @@ def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(con
         assert get.call_count == 5
 
 
+@pytest.mark.parametrize("model_route", [False, True])
 @pytest.mark.parametrize("scenario", ["ok", "acl_changed", "revoked", "different_workspace", "wrong_destination", "no_grant"])
-def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, database, monkeypatch, scenario):
+def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, database, monkeypatch, scenario, model_route):
     from base64 import b64encode
     from dataclasses import replace
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    from eureka.agent.planner import ChatPlanner
     from eureka.apps.bot import InboxHandler
     from eureka.apps.document_pilot import DocumentPilot
     from eureka.identity.authorization import revoke
@@ -2697,6 +2699,7 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding
     from eureka.tasks.delivery import deliver_one
     from eureka.tasks.document_jobs import process_document_search
+    from eureka.tasks.profile_check import process_model_query
     from eureka.workplace.retrieval import Evidence, SearchResult, SearchScope
 
     actor, _, _ = _stage_write(conn)
@@ -2704,22 +2707,54 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
     pilot = DocumentPilot("A", "fixture-workspace", CredentialCipher(b64encode(b"P" * 32).decode()))
     binding = StreamBinding("T", "I", "bot")
     oauth = SimpleNamespace(binding=binding, cipher=oauth_cipher, client_id="fixture", client_secret="fixture")
-    handler = InboxHandler(binding, database, authorization_enabled=True, document_pilot=pilot)
+    handler = InboxHandler(binding, database, authorization_enabled=True, document_pilot=pilot,
+                           profile_enabled=model_route, model_cipher=pilot.cipher if model_route else None)
     callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
                     senderId="sender", chatbotUserId="bot-user", senderStaffId="A", msgId="doc-query",
                     conversationId="private", msgtype="text", text={"content": "/find-doc synthetic keyword"})
-    assert handler.persist(BOT_TOPIC, dict(callback, senderStaffId="B")) is None
-    assert handler.persist(BOT_TOPIC, dict(callback, conversationType="2", isInAtList=True)) is None
+    if not model_route:
+        assert handler.persist(BOT_TOPIC, dict(callback, senderStaffId="B")) is None
+    else:
+        callback["text"]["content"] = "帮我找知识库里关于 synthetic keyword 的文档"
+    if model_route:
+        with pytest.raises(ValueError, match="unhandled command"):
+            handler.persist(BOT_TOPIC, dict(callback, conversationType="2", isInAtList=True))
+    else:
+        assert handler.persist(BOT_TOPIC, dict(callback, conversationType="2", isInAtList=True)) is None
     task = handler.persist(BOT_TOPIC, callback)
     assert handler.persist(BOT_TOPIC, callback) == task
-    row = conn.execute("SELECT reply,ciphertext FROM eureka_secrets.document_payloads").fetchone()
-    assert row[0] is False and b"synthetic keyword" not in row[1]
+    if not model_route:
+        row = conn.execute("SELECT reply,ciphertext FROM eureka_secrets.document_payloads").fetchone()
+        assert row[0] is False and b"synthetic keyword" not in row[1]
     if scenario == "no_grant":
         revoke(conn, actor)
     item = Evidence(SearchScope("T", "I", "document", pilot.workspace), "node-a", title="Synthetic document")
     query = Mock(return_value=SearchResult("partial", (item,)))
     monkeypatch.setattr("eureka.tasks.document_jobs.search_document_pilot", query)
-    assert process_document_search(conn, oauth, pilot) == task
+    if model_route:
+        monkeypatch.setattr("eureka.tasks.profile_check.search_document_pilot", query)
+
+        def select(_url, *, json, **_kwargs):
+            assert "search_workspace_documents" in {tool["function"]["name"] for tool in json["tools"]}
+            return Mock(status_code=200, json=lambda: {"choices": [{
+                "finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "search_workspace_documents",
+                                                     "arguments": '{"keyword":"synthetic keyword"}'},
+                }]},
+            }]})
+
+        monkeypatch.setattr("requests.post", select)
+        planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+        assert process_model_query(conn, "T", "I", oauth_cipher, planner, pilot.cipher,
+                                   oauth=oauth, document_pilot=pilot) == task
+        if scenario == "no_grant":
+            query.assert_not_called()
+            assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (
+                "profile_denied_v1",
+            )
+            return
+    else:
+        assert process_document_search(conn, oauth, pilot) == task
     if scenario == "no_grant":
         query.assert_not_called()
     else:

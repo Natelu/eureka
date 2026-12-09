@@ -68,22 +68,26 @@ def process_document_search(conn, oauth, pilot):
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND NOT reply
             RETURNING expires_at>clock_timestamp()
         """, lease.key).fetchone()
-        credential_ref = None
-        if result.status in ("ok", "no_match", "partial"):
-            if row != (True,) or grant is None or not oauth.cipher.credential_is_current(conn, principal, grant[0]):
-                result = SearchResult("denied")
-            else:
-                credential_ref = grant[0]
-        payload = json.dumps([result.status, [[item.resource_ref, item.title] for item in result.items]])
-        sealed = pilot.cipher.seal_document_payload(principal, lease.task_id, payload,
-                                                  workspace=pilot.workspace)
-        conn.execute("""
-            INSERT INTO eureka_secrets.document_payloads
-                (tenant_id, installation_id, task_id, reply, credential_ref, ciphertext)
-            VALUES (%s,%s,%s,true,%s,%s)
-        """, (*lease.key, credential_ref, sealed))
-        finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if credential_ref else "FAILED")
+        stage_document_reply(conn, lease, principal, pilot, oauth, result,
+                             grant[0] if row == (True,) and grant else None)
     return lease.task_id
+
+
+def stage_document_reply(conn, lease, principal, pilot, oauth, result, credential_ref):
+    if result.status in ("ok", "no_match", "partial"):
+        if credential_ref is None or not oauth.cipher.credential_is_current(conn, principal, credential_ref):
+            result = SearchResult("denied")
+            credential_ref = None
+    else:
+        credential_ref = None
+    payload = json.dumps([result.status, [[item.resource_ref, item.title] for item in result.items]])
+    sealed = pilot.cipher.seal_document_payload(principal, lease.task_id, payload, workspace=pilot.workspace)
+    conn.execute("""
+        INSERT INTO eureka_secrets.document_payloads
+            (tenant_id, installation_id, task_id, reply, credential_ref, ciphertext)
+        VALUES (%s,%s,%s,true,%s,%s)
+    """, (*lease.key, credential_ref, sealed))
+    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if credential_ref else "FAILED")
 
 
 def take_document_reply(conn, principal, task_id, pilot, oauth):
@@ -92,7 +96,7 @@ def take_document_reply(conn, principal, task_id, pilot, oauth):
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
           AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
           AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s AND p.task_id=%s
-          AND e.command=%s AND e.conversation_kind='private' AND p.reply AND p.expires_at>clock_timestamp()
+          AND e.command IN (%s, 'model_query') AND e.conversation_kind='private' AND p.reply AND p.expires_at>clock_timestamp()
           AND ((t.status='SUCCEEDED' AND p.credential_ref IS NOT NULL)
             OR (t.status='FAILED' AND p.credential_ref IS NULL))
         RETURNING p.credential_ref, p.ciphertext

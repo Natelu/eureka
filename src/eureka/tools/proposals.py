@@ -21,6 +21,7 @@ class ToolProposal:
     group_query: str | None = None
     message_keyword: str | None = None
     message_sender: str | None = None
+    document_keyword: str | None = None
 
 
 @dataclass(frozen=True)
