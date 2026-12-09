@@ -311,13 +311,14 @@ class ChatPlanner:
             if response.status_code == 200:
                 body = response.json()
                 usage = body.get("usage") if isinstance(body, dict) else None
-                counts = []
+                counts = {}
                 for key in ("prompt_tokens", "completion_tokens"):
                     value = usage.get(key) if isinstance(usage, dict) else None
-                    counts.append(value if type(value) is int and value >= 0 else None)
+                    counts[key] = value if type(value) is int and value >= 0 else None
                 logger.info(
                     "agent_model phase=%s outcome=response elapsed_ms=%d prompt_tokens=%s completion_tokens=%s",
-                    phase, (monotonic() - started) * 1000, *counts,
+                    phase, (monotonic() - started) * 1000, *counts.values(),
+                    extra={"agent_model_usage": counts},
                 )
                 return body
         except (requests.RequestException, ValueError):

@@ -3736,7 +3736,7 @@ def test_single_meeting_selection_survives_worker_replacement_while_colleague_re
         assert "回查确认" in str(sender.update_confirmation_card.call_args.kwargs["card_data"])
 
 
-def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch):
+def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch, caplog, model_usage):
     from base64 import b64encode
     from datetime import datetime, time, timedelta, timezone
     import json
@@ -3769,6 +3769,8 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch):
     eleven = datetime.combine(day, time(11, 30), CALENDAR_ZONE)
     crossing_noon = CalendarEvent("event-A", eleven, eleven + timedelta(hours=1), "跨午间的测试会")
     model_calls, tool_calls = [], []
+    initial_usage = {"prompt_tokens": 1200, "completion_tokens": 100}
+    followup_usage = {"prompt_tokens": 400, "completion_tokens": 50}
 
     def request(_url, *, json, **kwargs):
         model_calls.append(json)
@@ -3777,7 +3779,8 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch):
         else:
             name = "list_my_calendar_events"
             arguments = f'{{"start_date":"{day}","end_date":"{day}"}}'
-        return Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {
+        usage = followup_usage if len(model_calls) > 1 else initial_usage
+        return Mock(status_code=200, json=lambda: {"usage": usage, "choices": [{"finish_reason": "tool_calls", "message": {
             "tool_calls": [{"type": "function", "function": {"name": name, "arguments": arguments}}],
         }}]})
 
@@ -3811,6 +3814,7 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch):
         for case, question in cases.items():
             times = []
             for repeat in range(3):
+                caplog.clear()
                 model_calls.clear()
                 tool_calls.clear()
                 task = receive(conn, InboundEvent("T", "I", f"{mode}-{case}-{repeat}", "A", "dm-A", "private", "model_query"),
@@ -3842,9 +3846,11 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch):
                 if case == "F01" and mode != "single":
                     assert tool_calls == ["calendar", "todo"]
                     assert len(model_calls) == (2 if mode == "loop" else 1)
+                expected_usage = [initial_usage, followup_usage][:len(model_calls)]
+                assert model_usage() == expected_usage
             measurements[mode][case] = {
                 "correct": correct, "model_calls": len(model_calls), "tool_calls": len(tool_calls),
-                "median_worker_outbox_ms": round(median(times), 2), "token_usage": None,
+                "median_worker_outbox_ms": round(median(times), 2), "fixture_token_usage": {key: sum(row[key] for row in model_usage()) for key in initial_usage},
             }
     print(json.dumps(measurements, sort_keys=True))
 

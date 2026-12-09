@@ -513,7 +513,7 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
     assert delivered == []
 
 
-def test_e005_three_way_message_search_comparison(conn, database, monkeypatch):
+def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, caplog, model_usage):
     """Measure the same scoped search tasks through the Worker in three execution modes."""
     from statistics import median
     from time import perf_counter
@@ -531,6 +531,8 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch):
     sample_date = datetime.now(SHANGHAI).date().isoformat()
     question = "找试点群最近的评审结论，有不同意见就列出处。"
     model_calls, tool_calls = [], []
+    initial_usage = {"prompt_tokens": 1200, "completion_tokens": 100}
+    followup_usage = {"prompt_tokens": 400, "completion_tokens": 50}
 
     def selection(**arguments):
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -543,10 +545,10 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch):
             if "one recognized decision reference" in json["messages"][0]["content"]:
                 assert "DEC-4821" not in str(json["messages"])
                 assert "访问其他群" not in str(json["messages"])
-                return _json_resp(selection(keyword="decision-reference"))
+                return _json_resp(selection(keyword="decision-reference") | {"usage": followup_usage})
             if "zero results" in json["messages"][0]["content"]:
-                return _json_resp(selection(keyword="评审"))
-            return _json_resp(selection(keyword="评审结论", group_name="试点群"))
+                return _json_resp(selection(keyword="评审") | {"usage": followup_usage})
+            return _json_resp(selection(keyword="评审结论", group_name="试点群") | {"usage": initial_usage})
         assert headers["x-user-access-token"] == "synthetic-A"
         if url == DEFAULT_CONTACT_MCP_URL:
             return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
@@ -603,6 +605,7 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch):
             samples = []
             for repeat in range(3):
                 cards = _FakeAICardSender()
+                caplog.clear()
                 model_calls.clear()
                 tool_calls.clear()
                 task = receive(conn, InboundEvent("T", "I", f"bench-{mode}-{case}-{repeat}",
@@ -633,8 +636,10 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch):
                 if len(tool_calls) == 2:
                     assert {**tool_calls[0], "keyword": tool_calls[1]["keyword"]} == tool_calls[1]
                 assert len(model_calls) <= 2 and len(tool_calls) <= 2
+                expected_usage = [initial_usage, followup_usage][:len(model_calls)]
+                assert model_usage() == expected_usage
             measurements[mode][case] = {
                 "correct": correct, "model_calls": len(model_calls), "search_calls": len(tool_calls),
-                "median_worker_ms": round(median(samples), 2), "token_usage": None,
+                "median_worker_ms": round(median(samples), 2), "fixture_token_usage": {key: sum(row[key] for row in model_usage()) for key in initial_usage},
             }
     print(json.dumps(measurements, sort_keys=True))
