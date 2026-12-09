@@ -1,10 +1,10 @@
 {
-  "checked_at": "2026-11-30T16:38:27+08:00",
+  "checked_at": "2026-12-09T16:04:50+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-010 awaits pilot OAuth consent; E-006 awaits approved model configuration",
-  "last_tests": "286 tests passed for e5740f1",
-  "last_deployment": "revision 16; API, Bot and Worker each have one ready replica",
-  "current_probe": "Calendar probe found no current pilot grant",
+  "tasks": "Agent Runtime context extracted; E-005 live coordination pending",
+  "last_tests": "449 passed",
+  "last_deployment": "Last recorded: revision 26; this change not deployed",
+  "current_probe": "eureka-dev Kubernetes API request timed out",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."
 }

@@ -7,18 +7,17 @@ from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL,
-    CALENDAR_UPDATE_TOOL, CALENDAR_ZONE, TODO_PROPOSE_TOOL, ChatPlanner, PlanningFailed,
+    CALENDAR_UPDATE_TOOL, CALENDAR_ZONE, TODO_PROPOSE_TOOL, PlanningFailed,
 )
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
-from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
 from eureka.tasks.agent_message_search import search_with_followup
-from eureka.tasks.agent_model_steps import take_model_input
+from eureka.tasks.agent_runtime import AgentContextError, open_agent_context
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID,
 )
@@ -57,7 +56,6 @@ from eureka.tools.gateway import (
     read_group_messages,
     read_todo_list,
     read_today_calendar,
-    resolve_active_delegated_token,
     resolve_calendar_modification,
     resolve_meeting_proposal,
     search_messages,
@@ -443,32 +441,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
     tool = SELF_PROFILE_TOOL
     stream: AICardStreamReporter | None = None
     if planner is not None:
-        with conn.transaction():
-            actor = profile_subject(conn, lease)
-            principal = Principal(lease.tenant, lease.installation, actor)
-        if oauth is not None:
-            try:
-                credential_ref, _ = resolve_active_delegated_token(conn, oauth, principal)
-            except PermissionError:
-                return ReadResult(ProfileCheck("CredentialRevoked")), None
-            except AuthorizationUnavailable:
-                return ReadResult(ProfileCheck("Transient")), None
-        else:
-            try:
-                credential_ref, _ = cipher.active_credential(conn, principal)
-            except PermissionError:
-                return ReadResult(ProfileCheck("CredentialRevoked")), None
-        checkpoint = None
         try:
-            if isinstance(planner, ChatPlanner):
-                question, checkpoint = take_model_input(conn, lease, principal, question_cipher, credential_ref)
-            else:
-                with conn.transaction():
-                    question = question_cipher.take_question(conn, principal, lease.task_id)
-        except PermissionError:
-            return ReadResult(ProfileCheck("InvalidArgument")), None
-        if question is None:
-            return ReadResult(ProfileCheck("InvalidArgument")), None
+            execution = open_agent_context(conn, lease, cipher, planner, question_cipher, oauth)
+        except AgentContextError as exc:
+            return ReadResult(ProfileCheck(str(exc))), None
+        principal = execution.principal
+        actor = principal.actor
+        credential_ref = execution.credential_ref
+        question, checkpoint = execution.question, execution.checkpoint
         started_at = time.monotonic()
         stream = AICardStreamReporter(
             ai_card_sender, actor, lease.task_id,
