@@ -856,6 +856,7 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("unregistered_tool", 0, "Transient"),
     ("parallel_tools", 0, "Transient"),
     ("expired", 0, "InvalidArgument"),
+    ("insufficient_request_time", 0, "Transient"),
     ("dispatched_before_restart", 0, "InvalidArgument"),
     ("expired_grant", 0, "CredentialRevoked"),
     ("revoked_before_dispatch", 0, "CredentialRevoked"),
@@ -917,6 +918,8 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     if outcome == "dispatched_before_restart":
         with conn.transaction():
             assert prompt_vault.take_question(conn, principal, task) == question
+    if outcome == "insufficient_request_time":
+        conn.execute("UPDATE eureka_secrets.model_questions SET expires_at=clock_timestamp()+interval '10 seconds'")
     if outcome == "expired_grant":
         conn.execute("UPDATE personal_grants SET expires_at=clock_timestamp()")
     if outcome == "revoked_before_dispatch":
@@ -1035,7 +1038,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     assert process_model_query(conn, "T", "I", vault, planner, prompt_vault) == task
     assert process_model_query(conn, "T", "I", vault, planner, prompt_vault) is None
     assert model_http.call_count == (0 if outcome in {
-        "expired", "dispatched_before_restart", "expired_grant", "revoked_before_dispatch",
+        "expired", "dispatched_before_restart", "expired_grant", "revoked_before_dispatch", "insufficient_request_time",
     } else 1)
     assert office_http.call_count == expected_calls
     if model_http.call_count:

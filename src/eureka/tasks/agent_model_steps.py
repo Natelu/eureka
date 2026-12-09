@@ -2,7 +2,7 @@
 from functools import partial
 import json
 
-from eureka.agent.budget import MAX_AGENT_STEPS
+from eureka.agent.budget import MAX_AGENT_STEPS, MIN_TOOL_DISPATCH_SECONDS
 from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 from eureka.tasks.leases import profile_subject
 from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
@@ -74,6 +74,20 @@ def take_followup(conn, lease, principal, cipher, credential_ref):
     return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, MAX_AGENT_STEPS, result)
 
 
+def _has_dispatch_time(conn, lease, minimum_seconds):
+    """Use the earlier of the current lease and the original request expiry."""
+    enough_time, = conn.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM jobs j
+            JOIN eureka_secrets.model_questions q USING (tenant_id, installation_id, task_id)
+            WHERE (j.tenant_id, j.installation_id, j.task_id) = (%s,%s,%s)
+              AND j.lease_token = %s
+              AND LEAST(j.lease_until, q.expires_at) >= clock_timestamp() + %s * interval '1 second'
+        )
+    """, (*lease.key, lease.token, minimum_seconds)).fetchone()
+    return enough_time
+
+
 def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse,
                                *, document_workspace=None):
     if type(step_no) is not int or not 1 <= step_no <= MAX_AGENT_STEPS:
@@ -83,15 +97,8 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             raise PermissionError("model step requires the original requester")
         if not cipher.credential_is_current(conn, principal, credential_ref):
             raise DelegationChanged("model step requires the current delegation")
-        if result is None:
-            enough_time, = conn.execute("""
-                SELECT lease_until >= clock_timestamp() + %s * interval '1 second'
-                FROM jobs
-                WHERE (tenant_id, installation_id, task_id) = (%s,%s,%s)
-                  AND lease_token = %s
-            """, (MODEL_DISPATCH_RESERVE_SECONDS, *lease.key, lease.token)).fetchone()
-            if not enough_time:
-                raise PlanningFailed("insufficient task lease time for model dispatch")
+        if result is None and not _has_dispatch_time(conn, lease, MODEL_DISPATCH_RESERVE_SECONDS):
+            raise PlanningFailed("insufficient task lease time for model dispatch")
     if result is not None:
         saved = cipher.open_model_step(principal, lease.task_id, step_no, result)
         envelope = json.loads(saved)
@@ -149,6 +156,8 @@ def checkpoint_observation(conn, lease, principal, cipher, credential_ref, step_
             return failed("unavailable")
         started, ciphertext = row
         if not started:
+            if not _has_dispatch_time(conn, lease, MIN_TOOL_DISPATCH_SECONDS):
+                return failed("unavailable")
             conn.execute("""
                 UPDATE eureka_secrets.agent_model_steps SET observation_started=true
                 WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,%s)

@@ -41,7 +41,7 @@ def test_model_dispatch_requires_remaining_lease_time(monkeypatch):
     parse = Mock()
     with pytest.raises(PlanningFailed, match="insufficient task lease time"):
         checkpoint_model_selection(conn, lease, principal, Mock(), "grant", 2, None, dispatch, parse)
-    assert conn.execute.call_args.args[1] == (MODEL_DISPATCH_RESERVE_SECONDS, *lease.key, lease.token)
+    assert conn.execute.call_args.args[1] == (*lease.key, lease.token, MODEL_DISPATCH_RESERVE_SECONDS)
     dispatch.assert_not_called()
     parse.assert_not_called()
 
@@ -96,3 +96,22 @@ def test_queued_document_query_is_bound_to_original_workspace():
     assert cipher.open_document_query(principal, task_id, sealed, workspace="original") == "fixture"
     with pytest.raises(PermissionError):
         cipher.open_document_query(principal, task_id, sealed, workspace="replacement")
+
+
+def test_unstarted_tool_observation_respects_request_deadline(monkeypatch):
+    from eureka.agent.budget import MIN_TOOL_DISPATCH_SECONDS
+    from eureka.tasks.agent_model_steps import checkpoint_observation
+
+    principal = Principal("tenant", "installation", "employee")
+    monkeypatch.setattr("eureka.tasks.agent_model_steps.profile_subject", lambda *_: principal.actor)
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.side_effect = [(False, None), (False,)]
+    lease = Mock(key=("tenant", "installation", "task"))
+    call = Mock()
+    assert checkpoint_observation(
+        conn, lease, principal, Mock(), "grant", 2, call,
+        encode=Mock(), decode=Mock(), failed=lambda status: status,
+    ) == "unavailable"
+    assert conn.execute.call_count == 2
+    assert conn.execute.call_args.args[1] == (*lease.key, lease.token, MIN_TOOL_DISPATCH_SECONDS)
+    call.assert_not_called()
