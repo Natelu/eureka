@@ -1,8 +1,8 @@
 {
-  "checked_at": "2026-12-09T16:17:36+08:00",
+  "checked_at": "2026-12-09T16:19:35+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "Model dispatch lease reserve enforced; E-005 live coordination pending",
+  "tasks": "Model proposals validated against the admitted tool variant; E-005 live coordination pending",
   "last_tests": "461 passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "eureka-dev Kubernetes API request timed out",

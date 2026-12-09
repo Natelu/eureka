@@ -226,6 +226,12 @@ _CALENDAR_MEETING_SCHEMA = {
     "additionalProperties": False,
 }
 
+def _parse_solo_calendar_proposal(arguments):
+    if isinstance(arguments, dict) and "attendee_names" in arguments:
+        raise ValueError("attendees require the meeting tool variant")
+    return _parse_calendar_proposal(arguments)
+
+
 CALENDAR_PROPOSE = ModelTool(
     CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL,
@@ -238,7 +244,7 @@ CALENDAR_PROPOSE = ModelTool(
     "never add a default reminder, and never enable online_meeting unless explicitly requested.",
     _CALENDAR_EVENT_ITEM_SCHEMA,
     strict=False,
-    parse_arguments=_parse_calendar_proposal,
+    parse_arguments=_parse_solo_calendar_proposal,
 )
 
 CALENDAR_MEETING_PROPOSE = ModelTool(

@@ -58,7 +58,7 @@ _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
         SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH,
-        CALENDAR_RANGE, CALENDAR_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
+        CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
         TODO_LIST, TODO_PROPOSE,
     )
 }
@@ -142,7 +142,7 @@ class ChatPlanner:
             tools = [MESSAGE_SEARCH]
         if conditional_calendar:
             tools = [CALENDAR_RANGE] if calendar_enabled else []
-        allowed_tools = {tool.name: tool.tool_id for tool in tools}
+        allowed_tools = {tool.name: tool for tool in tools}
         if calendar_enabled and lookup_kind is None and not scoped_review:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
@@ -251,7 +251,7 @@ class ChatPlanner:
         )
 
         def parse(body):
-            proposal = parse_tool_proposal(body, {MESSAGE_SEARCH.name: MESSAGE_SEARCH.tool_id})
+            proposal = parse_tool_proposal(body, {MESSAGE_SEARCH.name: followup})
             if proposal is not None and any((
                 proposal.group_query, proposal.message_sender, proposal.start_date, proposal.end_date,
             )):
@@ -275,7 +275,7 @@ class ChatPlanner:
 
     def plan_conditional_todo(self, question, *, checkpoint):
         def parse(body):
-            return parse_tool_proposal(body, {TODO_LIST.name: TODO_LIST.tool_id})
+            return parse_tool_proposal(body, {TODO_LIST.name: TODO_LIST})
 
         def dispatch():
             return self._request_selection(
@@ -325,8 +325,9 @@ def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
         if name not in allowed_tools:
             raise ValueError
         arguments = json.loads(function["arguments"])
-        tool_id = allowed_tools[name]
-        tool = _TOOLS_BY_ID.get(tool_id)
+        admitted = allowed_tools[name]
+        tool = _TOOLS_BY_ID.get(admitted) if isinstance(admitted, str) else admitted
+        tool_id = tool.tool_id if tool is not None else admitted
         if tool is not None and tool.parse_arguments is not None:
             return tool.parse_arguments(arguments)
         if arguments != {}:

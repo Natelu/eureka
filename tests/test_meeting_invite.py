@@ -287,10 +287,13 @@ def test_planner_meeting_invite_schema_gating(monkeypatch):
     assert "attendee_names" in propose_schema["properties"]
 
     # When meeting_invite_enabled=False, schema does NOT advertise attendee_names
-    planner.plan_tool(
-        "明天下午3点建周会",
-        calendar_write_enabled=True, meeting_invite_enabled=False,
-    )
+    from eureka.agent.planner import PlanningFailed
+
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool(
+            "明天下午3点建周会",
+            calendar_write_enabled=True, meeting_invite_enabled=False,
+        )
     solo_schema = next(
         t["function"]["parameters"] for t in captured["body"]["tools"]
         if t["function"]["name"] == CALENDAR_PROPOSE_FUNCTION
