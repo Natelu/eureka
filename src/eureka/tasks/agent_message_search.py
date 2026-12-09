@@ -3,7 +3,7 @@ from dataclasses import asdict, replace
 from datetime import date, datetime
 import re
 
-from eureka.agent.planner import PlanningFailed
+from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed
 from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
 from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.agent_policy import ExecutionMode
@@ -56,29 +56,31 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
     )
     if mode is ExecutionMode.SINGLE_STEP:
         require_tool_dispatch(conn, lease, execution, cipher)
+    reference_day = execution.received_at.astimezone(CALENDAR_ZONE).date()
     scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
     stream.start_step(escape_card_markdown(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」"))
     if mode is ExecutionMode.BOUNDED_LOOP:
         return search_with_followup(
             conn, lease, execution.principal, question_cipher, execution.credential_ref,
             planner=planner, question=execution.question, proposal=proposal, oauth=oauth, dws_mcp=dws_mcp,
+            reference_day=reference_day,
             on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
         )
     return search_messages(
         conn, oauth, lease, proposal.message_keyword,
         group_name=proposal.group_query, sender_name=proposal.message_sender,
         start_date=proposal.start_date, end_date=proposal.end_date,
-        dws_mcp=dws_mcp, credential_ref=execution.credential_ref,
+        dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
     )
 
 
 def search_with_followup(conn, lease, principal, cipher, credential_ref, *, planner, question, proposal,
-                         oauth, dws_mcp, on_followup):
+                         oauth, dws_mcp, on_followup, reference_day=None):
     def search(keyword, start_date, end_date, expected_group_ref=None):
         return search_messages(
             conn, oauth, lease, keyword, group_name=proposal.group_query, sender_name=proposal.message_sender,
             start_date=start_date, end_date=end_date, dws_mcp=dws_mcp, credential_ref=credential_ref,
-            expected_group_ref=expected_group_ref,
+            expected_group_ref=expected_group_ref, reference_day=reference_day,
         )
 
     first = _checkpoint_search(

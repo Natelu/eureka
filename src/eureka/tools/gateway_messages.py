@@ -157,6 +157,7 @@ def search_messages(
     dws_mcp,
     credential_ref,
     expected_group_ref: str | None = None,
+    reference_day: date | None = None,
 ) -> MessageSearchOutcome:
     """C08 Tool Gateway: locate chat messages by keyword with optional C06 group disambiguation & sender filter."""
     cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
@@ -167,10 +168,11 @@ def search_messages(
     if cleaned_sender and (len(cleaned_sender) > MAX_SENDER_CHARS or not all(ch.isprintable() for ch in cleaned_sender)):
         raise ValueError("invalid message search sender_name")
 
-    today = datetime.now(SHANGHAI).date()
     if start_date is None and end_date is None:
-        end_day = today
-        start_day = today - timedelta(days=DEFAULT_SEARCH_DAYS - 1)
+        if reference_day is not None and type(reference_day) is not date:
+            raise ValueError("invalid message search reference day")
+        end_day = reference_day if reference_day is not None else datetime.now(SHANGHAI).date()
+        start_day = end_day - timedelta(days=DEFAULT_SEARCH_DAYS - 1)
     elif start_date is not None and end_date is not None:
         if type(start_date) is not date or type(end_date) is not date:
             raise ValueError("invalid message search date range")

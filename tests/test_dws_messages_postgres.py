@@ -414,6 +414,21 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
     assert "cid-review" not in card1
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (t1,)).fetchone()[0] == 0
 
+    received_day = datetime.now(SHANGHAI).date() - timedelta(days=1)
+    deferred = receive(
+        conn, InboundEvent("T", "I", "c08-cross-midnight", "A", "dm-A", "private", "model_query"),
+        question="帮我找一下关于算力方案的消息", cipher=question_cipher,
+    )
+    conn.execute("UPDATE event_inbox SET received_at=%s WHERE event_key='c08-cross-midnight'",
+                 (datetime.combine(received_day, datetime.min.time(), SHANGHAI),))
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == deferred
+    expected_end = datetime.combine(received_day + timedelta(days=1), datetime.min.time(), SHANGHAI)
+    assert search_calls[-1][1]["endTime"] == int(expected_end.timestamp() * 1000)
+    assert "没有找到" in ai_cards.updates[-1][1]
+    assert "算力方案最终版已发文档" not in ai_cards.updates[-1][1]
+
     # 2. Scoped group + sender search -> passes openConversationId and filters to 张三 only
     model_response_args = {"keyword": "算力方案", "group_name": "项目评审群", "sender_name": "张三"}
     t2 = receive(conn, InboundEvent("T", "I", "c08-a2", "A", "dm-A", "private", "model_query"),

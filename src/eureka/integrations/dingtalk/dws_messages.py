@@ -321,7 +321,7 @@ def _parse_keyword_search_page(
             occurred_at = _parse_create_time_utc(row.get("createTime"))
             if occurred_at is None:
                 return "unavailable", [], False, None
-            if occurred_at < start_utc or occurred_at > end_utc:
+            if occurred_at < start_utc or occurred_at >= end_utc:
                 continue
 
             raw_sender = row.get("sender")
