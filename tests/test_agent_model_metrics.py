@@ -101,3 +101,34 @@ def test_model_stops_reading_after_elapsed_budget(monkeypatch, caplog):
             planner.plan_tool("fixture question")
     response.close.assert_called_once()
     assert "outcome=response_deadline_exceeded" in caplog.text
+
+
+def test_model_request_budget_includes_tool_definitions(monkeypatch, caplog):
+    from eureka.agent.budget import MAX_MODEL_REQUEST_BYTES
+
+    tool = Mock()
+    tool.function_schema.return_value = {"description": "x" * MAX_MODEL_REQUEST_BYTES}
+    post = Mock()
+    monkeypatch.setattr("requests.post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    with caplog.at_level(logging.INFO, logger="eureka.agent.planner"):
+        with pytest.raises(PlanningFailed, match="input size budget"):
+            planner._request_selection("fixture question", "fixture prompt", [tool])
+    assert "outcome=request_too_large" in caplog.text
+    post.assert_not_called()
+
+
+def test_fully_admitted_tools_fit_model_request_budget(monkeypatch):
+    response = streamed(Mock(status_code=200, json=lambda: {
+        "choices": [{"finish_reason": "stop", "message": {}}],
+    }))
+    post = Mock(return_value=response)
+    monkeypatch.setattr("requests.post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    assert planner.plan_tool(
+        "测试" * 341, calendar_enabled=True, calendar_write_enabled=True,
+        todo_read_enabled=True, todo_write_enabled=True, contact_search_enabled=True,
+        meeting_invite_enabled=True, group_search_enabled=True, group_messages_enabled=True,
+        form_card_enabled=True, document_search_enabled=True,
+    ) is None
+    assert len(post.call_args.kwargs["json"]["tools"]) >= 10

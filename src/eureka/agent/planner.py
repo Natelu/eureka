@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS
+from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES
 
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE,
@@ -306,22 +306,26 @@ class ChatPlanner:
         return checkpoint(dispatch, parse)
 
     def _request_selection(self, question, system_prompt, tools, *, phase="initial"):
+        payload = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": question},
+            ],
+            "tools": [tool.function_schema() for tool in tools],
+            "tool_choice": "auto", "parallel_tool_calls": False,
+            "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
+        }
+        if len(json.dumps(payload, ensure_ascii=True)) > MAX_MODEL_REQUEST_BYTES:
+            logger.info("agent_model phase=%s outcome=request_too_large", phase)
+            raise PlanningFailed("model request exceeded the input size budget")
         started = monotonic()
         deadline = started + MODEL_RESPONSE_BUDGET_SECONDS
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
                 allow_redirects=False, timeout=(MODEL_CONNECT_TIMEOUT_SECONDS, MODEL_READ_TIMEOUT_SECONDS),
-                stream=True, json={
-                    "model": self._model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": question},
-                    ],
-                    "tools": [tool.function_schema() for tool in tools],
-                    "tool_choice": "auto", "parallel_tool_calls": False,
-                    "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
-                },
+                stream=True, json=payload,
             )
             try:
                 if response.status_code == 200:
