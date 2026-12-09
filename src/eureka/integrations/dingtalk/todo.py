@@ -101,8 +101,8 @@ class OwnTodoSource:
         participants_ok = participants in ([], [self.union_id])
         tenant_id = body.get("tenantId")
         tenant_ok = (
-            (body.get("tenantType") == "user" and tenant_id == self.union_id)
-            or tenant_id in (None, "", actor.tenant)
+            tenant_id == self.union_id if body.get("tenantType") == "user"
+            else tenant_id in (None, "", actor.tenant)
         )
         if (body.get("id") != receipt or body.get("subject") != expected_subject
                 or body.get("creatorId") != self.union_id or body.get("executorIds") != [self.union_id]
@@ -133,7 +133,7 @@ class OwnTodoSource:
         """Read bounded organization todo cards visible to this exact delegated principal."""
         if actor != self.principal or self.grant_is_current() is not True:
             return TodoListResult("denied")
-        if (is_done not in (None, True, False)
+        if ((is_done is not None and type(is_done) is not bool)
                 or not all(_identifier(value) for value in (*actor.scope, self.union_id))
                 or not isinstance(self.access_token, str) or not self.access_token.strip()):
             return TodoListResult("unavailable")

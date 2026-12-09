@@ -18,6 +18,8 @@ from eureka.integrations.dingtalk.todo import OwnTodoSource
     ({"participantIds": ["fixture/user", "other"]}, "mismatch"),
     ({"tenantId": "other"}, "mismatch"),
     ({"tenantType": "user", "tenantId": "other"}, "mismatch"),
+    ({"tenantType": "user", "tenantId": "T"}, "mismatch"),
+    ({"tenantType": "user", "tenantId": None}, "mismatch"),
     ({"done": 0}, "mismatch"),
 ])
 def test_todo_readback_checks_identity_and_observed_fields(monkeypatch, changes, status):
