@@ -802,7 +802,11 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - 单元测试：`.venv\Scripts\python.exe -m pytest --basetemp=<scratch> --ignore-glob="*_postgres.py" --ignore=tests/test_health.py -q` → **`316 passed, 16 skipped`**（含新增 [test_dws_group_details.py](../tests/test_dws_group_details.py) 及 12 工具面回归）；
   - 临时 PostgreSQL 16 集成测试（`$env:PYTHONUTF8='0'`）：[test_group_details_postgres.py](../tests/test_group_details_postgres.py) **`2 passed`**（覆盖群 `@Eureka` 全群拉会→私聊成员解析→C12 忙闲→确认卡投递，以及单聊查群详情/全群拉会与 `/revoke` 阻断）；叠加 `test_meeting_invite_postgres.py` + `test_group_interaction_postgres.py` + `test_dws_messages_postgres.py` + `test_agent_loop_postgres.py` **`18 passed`**（合计 `20 passed`）；
   - Helm 校验：`helm lint deploy/helm/eureka` → `0 failed`。
-- 未验证项与部署说明：尚未构建镜像或部署到远端 `alpha-eureka-dev`；无新增迁移，部署时仅需滚动更新镜像（复用既有 `dwsMcp.groupMessagesEnabled`、`groupInteraction.enabled` 与 `calendarPilot.enabled`）；C02/C06/C13 在完成真机群聊与双员工验收前保持 `UNVERIFIED`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 42，`2026-12-09`）：
+  - 基于提交 `5b57b18ff997a56e971c80ab66b2c1835d30cd16` 构建并推送 `linux/amd64` 不可变镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:4c5c7203464c0966191539c1af37ea8cf5167de56e86672e95da51e38cde857e`（零新增数据库迁移）；
+  - 通过 Helm `--reuse-values --atomic --wait` 升级至 Revision 42；`api`/`bot`/`worker` 均 `1/1 Running`，API `/health/live` 与 `/health/ready` 均返回 `200`，Bot 隔离校验通过（`bot_has_dws=False, bot_has_group=True`），Worker 已加载 `group_interaction=True, group_messages=True, group_search=True, cal_pilot=True, cal_actor_in_dws=True`；
+  - 容器内只读冒烟通过：真实模型验证 `extract_meeting_request=True`、「查群成员」命中 `workplace.groups.read_detail`、「给某群所有人拉会」命中 `workplace.calendar.propose_event` + `attendee_group_name`；`resolve_group_member_staff_mcp` 实测返回 `status=ok, total_other_members=2, resolved_count=2, all_have_staff_id=True`（零写入、脱敏输出）；
+  - 待验证项与回滚：待负责人用钉钉群聊 `@Eureka` 全群拉会与单聊查群成员完成真机验收（C02/C06/C13 暂保持 `UNVERIFIED`）；回滚命令：`helm rollback alpha-eureka-v2 41 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
 
 
 
