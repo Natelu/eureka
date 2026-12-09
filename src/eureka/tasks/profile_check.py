@@ -16,7 +16,7 @@ from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
-from eureka.tasks.agent_message_search import search_with_followup
+from eureka.tasks.agent_message_search import execute_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
@@ -63,7 +63,6 @@ from eureka.tools.gateway import (
     resolve_calendar_modification,
     resolve_meeting_proposal,
     search_document_pilot,
-    search_messages,
     search_org_contacts,
     search_visible_groups,
 )
@@ -542,11 +541,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             )
             if proposal is None or (context is not None and proposal.tool_id != CALENDAR_UPDATE_TOOL):
                 return ReadResult(ProfileCheck("Unsupported")), None
-            if proposal.tool_id == MESSAGE_SEARCH_TOOL:
-                mode = policy.for_message_search(
-                    checkpoint_ready=checkpoint is not None, group_scoped=bool(proposal.group_query),
-                )
-            if mode is ExecutionMode.SINGLE_STEP:
+            if mode is ExecutionMode.SINGLE_STEP and proposal.tool_id != MESSAGE_SEARCH_TOOL:
                 require_tool_dispatch(conn, lease, execution, cipher)
             if conditional:
                 day = datetime.now(CALENDAR_ZONE).date()
@@ -693,22 +688,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if proposal.tool_id == MESSAGE_SEARCH_TOOL:
                 if not group_messages_enabled or not proposal.message_keyword:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
-                scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
-                stream.start_step(escape_card_markdown(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」"))
-                if mode is ExecutionMode.BOUNDED_LOOP:
-                    outcome = search_with_followup(
-                        conn, lease, principal, question_cipher, credential_ref,
-                        planner=planner, question=question, proposal=proposal, oauth=oauth, dws_mcp=dws_mcp,
-                        on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
-                    )
-                    return _MessageSearchOutcome(outcome, credential_ref), stream
-                outcome = search_messages(
-                    conn, oauth, lease, proposal.message_keyword,
-                    group_name=proposal.group_query,
-                    sender_name=proposal.message_sender,
-                    start_date=proposal.start_date,
-                    end_date=proposal.end_date,
-                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                outcome = execute_message_search(
+                    conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
+                    cipher=cipher, question_cipher=question_cipher, planner=planner, policy=policy, stream=stream,
                 )
                 return _MessageSearchOutcome(outcome, credential_ref), stream
             tool = proposal.tool_id
