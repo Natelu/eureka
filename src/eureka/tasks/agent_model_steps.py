@@ -2,7 +2,7 @@
 from functools import partial
 import json
 
-from eureka.agent.planner import PlanningFailed
+from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 from eureka.tasks.leases import profile_subject
 
 
@@ -77,6 +77,15 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             raise PermissionError("model step requires the original requester")
         if not cipher.credential_is_current(conn, principal, credential_ref):
             raise DelegationChanged("model step requires the current delegation")
+        if result is None:
+            enough_time, = conn.execute("""
+                SELECT lease_until >= clock_timestamp() + %s * interval '1 second'
+                FROM jobs
+                WHERE (tenant_id, installation_id, task_id) = (%s,%s,%s)
+                  AND lease_token = %s
+            """, (MODEL_DISPATCH_RESERVE_SECONDS, *lease.key, lease.token)).fetchone()
+            if not enough_time:
+                raise PlanningFailed("insufficient task lease time for model dispatch")
     if result is not None:
         saved = cipher.open_model_step(principal, lease.task_id, step_no, result)
         envelope = json.loads(saved)

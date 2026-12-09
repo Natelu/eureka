@@ -68,6 +68,11 @@ class PlanningFailed(Exception):
     """The model could not produce a validated tool proposal."""
 
 
+MODEL_CONNECT_TIMEOUT_SECONDS = 3
+MODEL_READ_TIMEOUT_SECONDS = 25
+MODEL_DISPATCH_RESERVE_SECONDS = MODEL_CONNECT_TIMEOUT_SECONDS + MODEL_READ_TIMEOUT_SECONDS + 2
+
+
 class ChatPlanner:
     def __init__(self, url, model, key):
         address = urlsplit(url)
@@ -285,7 +290,7 @@ class ChatPlanner:
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
-                allow_redirects=False, timeout=(3, 25), json={
+                allow_redirects=False, timeout=(MODEL_CONNECT_TIMEOUT_SECONDS, MODEL_READ_TIMEOUT_SECONDS), json={
                     "model": self._model,
                     "messages": [
                         {"role": "system", "content": system_prompt},
