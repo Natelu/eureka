@@ -3,7 +3,9 @@
 from dataclasses import replace
 from datetime import date, datetime
 import json
+import logging
 import os
+from time import monotonic
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -52,6 +54,8 @@ from eureka.tools.todo_tools import (
     TODO_PROPOSE_TOOL as TODO_PROPOSE_TOOL,
 )
 
+
+logger = logging.getLogger(__name__)
 
 FUNCTION = SELF_PROFILE.name
 CALENDAR_ZONE = ZoneInfo("Asia/Shanghai")
@@ -271,7 +275,7 @@ class ChatPlanner:
         )
 
         def dispatch():
-            return self._request_selection(context, instruction, [followup])
+            return self._request_selection(context, instruction, [followup], phase="message_followup")
 
         return checkpoint(dispatch, parse)
 
@@ -283,12 +287,13 @@ class ChatPlanner:
             return self._request_selection(
                 question, "The user's afternoon calendar query is complete and found no events. "
                 "If the request calls for unfinished todos under this condition, call list_my_todos "
-                "with status undone. Otherwise stop.", [TODO_LIST],
+                "with status undone. Otherwise stop.", [TODO_LIST], phase="todo_followup",
             )
 
         return checkpoint(dispatch, parse)
 
-    def _request_selection(self, question, system_prompt, tools):
+    def _request_selection(self, question, system_prompt, tools, *, phase="initial"):
+        started = monotonic()
         try:
             response = requests.post(
                 self._url, headers={"Authorization": f"Bearer {self._key}"},
@@ -304,9 +309,20 @@ class ChatPlanner:
                 },
             )
             if response.status_code == 200:
-                return response.json()
+                body = response.json()
+                usage = body.get("usage") if isinstance(body, dict) else None
+                counts = []
+                for key in ("prompt_tokens", "completion_tokens"):
+                    value = usage.get(key) if isinstance(usage, dict) else None
+                    counts.append(value if type(value) is int and value >= 0 else None)
+                logger.info(
+                    "agent_model phase=%s outcome=response elapsed_ms=%d prompt_tokens=%s completion_tokens=%s",
+                    phase, (monotonic() - started) * 1000, *counts,
+                )
+                return body
         except (requests.RequestException, ValueError):
             pass
+        logger.info("agent_model phase=%s outcome=unavailable elapsed_ms=%d", phase, (monotonic() - started) * 1000)
         raise PlanningFailed("model tool selection unavailable")
 
 

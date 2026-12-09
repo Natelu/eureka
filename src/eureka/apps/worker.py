@@ -38,6 +38,8 @@ from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot, r
 
 
 def main():
+    logging.basicConfig()
+    logging.getLogger(ChatPlanner.__module__).setLevel(logging.INFO)
     tenant = os.environ["DINGTALK_TENANT_ID"]
     installation = os.environ["DINGTALK_INSTALLATION_ID"]
     database = os.environ["DATABASE_URL"]
