@@ -66,6 +66,7 @@ from eureka.tools.gateway import (
 )
 from eureka.tools.calendar_tools import is_meeting_creation_request
 from eureka.tools.group_tools import is_group_lookup_request
+from eureka.tools.todo_tools import is_todo_status_change_request
 from eureka.workplace.entities import Resolution
 
 
@@ -85,7 +86,7 @@ class _BatchHandoff:
 
 
 @dataclass(frozen=True)
-class _CalendarNoticeOutcome:
+class _OfficeNoticeOutcome:
     message: str = field(repr=False)
     credential_ref: UUID = field(repr=False)
     ok: bool = True
@@ -206,7 +207,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
     if stream is None or not stream.started:
         return False
 
-    if isinstance(result, _CalendarNoticeOutcome):
+    if isinstance(result, _OfficeNoticeOutcome):
         with conn.transaction():
             current = cipher.credential_is_current(conn, principal, result.credential_ref)
         body = result.message if current else "个人授权已失效，请重新授权后再试。"
@@ -353,7 +354,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                                          result.spec, result.pilot.cipher):
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
-            if isinstance(result, _CalendarNoticeOutcome):
+            if isinstance(result, _OfficeNoticeOutcome):
                 stage_calendar_notice(conn, lease, principal, result.message, result.credential_ref, cipher,
                                       ok=result.ok)
                 conn.execute("""
@@ -470,9 +471,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
             if not group_search_enabled and is_group_lookup_request(question):
                 return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
+            if is_todo_status_change_request(question):
+                return _OfficeNoticeOutcome(
+                    "暂时无法通过 Eureka 修改待办完成状态，请在钉钉待办中操作。",
+                    credential_ref, ok=False,
+                ), None
             meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
             if calendar_enabled and not calendar_write_enabled and is_meeting_creation_request(question):
-                return _CalendarNoticeOutcome(
+                return _OfficeNoticeOutcome(
                     "你的试点目前只开通了日程查询，暂时不能预约会议。", credential_ref, ok=False,
                 ), None
             context = None
@@ -482,12 +488,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 context = read_calendar_context(conn, lease, principal, credential_ref, cipher)
                 if context is None:
                     notice = "找不到可引用的上一条日历结果，请先查询日程，或明确要修改的会议日期和名称。"
-                    return _CalendarNoticeOutcome(notice, credential_ref, ok=True), None
+                    return _OfficeNoticeOutcome(notice, credential_ref, ok=True), None
             policy = ExecutionPolicy(conditional_todo_mode, message_search_followup)
             mode = policy.for_question(question, checkpoint_ready=checkpoint is not None)
             conditional = mode is not ExecutionMode.SINGLE_STEP
             if conditional and (not calendar_enabled or not (dws_mcp_enabled or todo_write_enabled)):
-                return _CalendarNoticeOutcome(
+                return _OfficeNoticeOutcome(
                     "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
                     credential_ref, ok=False,
                 ), None
@@ -513,7 +519,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                   or (proposal.tool_id == CALENDAR_RANGE_TOOL
                                       and proposal.start_date == proposal.end_date == day))
                 if not today_proposal:
-                    return _CalendarNoticeOutcome(
+                    return _OfficeNoticeOutcome(
                         "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
                         credential_ref, ok=False,
                     ), None
@@ -532,7 +538,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     read_calendar=lambda: read_calendar_range(conn, oauth, lease, day, day, pilot_actor=calendar_actor),
                     read_todos=read_todos, decide=decide, on_todo=lambda: stream.start_step("查询本人未完成待办"),
                 )
-                return _CalendarNoticeOutcome(message, credential_ref, ok=ok), stream
+                return _OfficeNoticeOutcome(message, credential_ref, ok=ok), stream
             if proposal.tool_id == CALENDAR_TODAY_TOOL:
                 if not calendar_enabled:
                     return (CalendarResult("denied"), credential_ref, None), None
@@ -569,7 +575,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None
                     if kind == "batch":
                         return _BatchHandoff(content, credential_ref, calendar_pilot), None
-                    return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
+                    return _OfficeNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
                 return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot), None
             if proposal.tool_id == CALENDAR_BATCH_CREATE_TOOL:
                 if not (calendar_write_enabled and form_card_enabled and proposal.calendar_batch_create):
@@ -594,7 +600,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None
                 if kind == "batch":
                     return _BatchHandoff(content, credential_ref, calendar_pilot), None
-                return _CalendarNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
+                return _OfficeNoticeOutcome(content, credential_ref, ok=(kind == "notice")), None
             if proposal.tool_id == TODO_LIST_TOOL:
                 if not todo_read_enabled:
                     return _TodoReadOutcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done), None
