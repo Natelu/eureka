@@ -1,10 +1,10 @@
 {
-  "checked_at": "2026-12-09T16:04:50+08:00",
+  "checked_at": "2026-12-09T16:12:31+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "Agent Runtime context extracted; E-005 live coordination pending",
-  "last_tests": "449 passed",
+  "tasks": "Worker execution mode policy integrated; E-005 live coordination pending",
+  "last_tests": "457 passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
-  "current_probe": "eureka-dev Kubernetes API request timed out",
+  "current_probe": "eureka-dev Kubernetes API timed out again",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."
 }

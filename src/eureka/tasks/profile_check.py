@@ -17,6 +17,7 @@ from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileChec
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
 from eureka.tasks.agent_message_search import search_with_followup
+from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID,
@@ -27,7 +28,7 @@ from eureka.tasks.calendar_read_reply import (
     format_calendar_reply, stage_calendar_notice, stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
-from eureka.tasks.conditional_todo import is_conditional_todo, run_conditional_todo
+from eureka.tasks.conditional_todo import run_conditional_todo
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply,
@@ -481,7 +482,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if context is None:
                     notice = "找不到可引用的上一条日历结果，请先查询日程，或明确要修改的会议日期和名称。"
                     return _CalendarNoticeOutcome(notice, credential_ref, ok=True), None
-            conditional = conditional_todo_mode and checkpoint is not None and is_conditional_todo(question)
+            policy = ExecutionPolicy(conditional_todo_mode, message_search_followup)
+            mode = policy.for_question(question, checkpoint_ready=checkpoint is not None)
+            conditional = mode is not ExecutionMode.SINGLE_STEP
             if conditional and (not calendar_enabled or not (dws_mcp_enabled or todo_write_enabled)):
                 return _CalendarNoticeOutcome(
                     "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
@@ -521,7 +524,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     )
 
                 decide = (partial(planner.plan_conditional_todo, question)
-                          if conditional_todo_mode == "loop" else None)
+                          if mode is ExecutionMode.BOUNDED_LOOP else None)
                 stream.start_step("核对今天下午的本人日历")
                 message, ok = run_conditional_todo(
                     conn, lease, principal, question_cipher, credential_ref, day=day,
@@ -642,7 +645,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
                 stream.start_step(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」")
-                if message_search_followup and checkpoint is not None and proposal.group_query:
+                mode = policy.for_message_search(
+                    checkpoint_ready=checkpoint is not None, group_scoped=bool(proposal.group_query),
+                )
+                if mode is ExecutionMode.BOUNDED_LOOP:
                     outcome = search_with_followup(
                         conn, lease, principal, question_cipher, credential_ref,
                         planner=planner, question=question, proposal=proposal, oauth=oauth, dws_mcp=dws_mcp,

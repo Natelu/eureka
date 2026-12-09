@@ -778,3 +778,5 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 ### Agent Runtime 上下文提取
 
 - IN_PROGRESS。将任务所有权校验、个人委托解析、加密问句和可恢复模型检查点统一封装在 `tasks/agent_runtime.py`，由现有 Worker 入口使用。保留 Gateway 和个人授权边界，无数据库变更。449 项回归通过。集群 API 请求超时，本次未部署。后续继续统一执行模式、预算及工具注册。
+
+- E-005 Runtime IN_PROGRESS。Worker 已通过统一策略为普通请求、条件待办与群消息续搜选择执行模式。增加 8 个策略用例，457 项回归通过。测试 K8s API 复查仍超时，本轮未部署。仍需统一工具注册、累计预算和实际效果评测。[模式契约](adr/DECISIONS.md#e-005-执行模式选择契约集成候选)
