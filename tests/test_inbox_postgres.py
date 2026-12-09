@@ -3869,6 +3869,8 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch, caplog, mode
     monkeypatch.setattr("requests.post", request)
     monkeypatch.setattr("eureka.tasks.profile_check.read_calendar_range", calendar)
     monkeypatch.setattr("eureka.tasks.profile_check.read_todo_list", todos)
+    monkeypatch.setattr("eureka.tasks.conditional_todo.read_calendar_range", calendar)
+    monkeypatch.setattr("eureka.tasks.conditional_todo.read_todo_list", todos)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
     measurements = {}
     cases = {

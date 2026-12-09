@@ -1,7 +1,6 @@
 """Run the admitted self-profile check and enqueue a private evidence reply."""
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import partial
 import time
 from uuid import UUID, uuid4
 
@@ -29,7 +28,7 @@ from eureka.tasks.calendar_read_reply import (
     format_calendar_reply, stage_calendar_notice, stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
-from eureka.tasks.conditional_todo import run_conditional_todo
+from eureka.tasks.conditional_todo import execute_conditional_todo
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
 from eureka.tasks.document_jobs import stage_document_reply
 from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
@@ -544,29 +543,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if mode is ExecutionMode.SINGLE_STEP and proposal.tool_id != MESSAGE_SEARCH_TOOL:
                 require_tool_dispatch(conn, lease, execution, cipher)
             if conditional:
-                day = datetime.now(CALENDAR_ZONE).date()
-                today_proposal = (proposal.tool_id == CALENDAR_TODAY_TOOL
-                                  or (proposal.tool_id == CALENDAR_RANGE_TOOL
-                                      and proposal.start_date == proposal.end_date == day))
-                if not today_proposal:
-                    return _OfficeNoticeOutcome(
-                        "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
-                        credential_ref, ok=False,
-                    ), None
-                def read_todos():
-                    return read_todo_list(
-                        conn, oauth, lease, is_done=False,
-                        pilot_actor=todo_pilot.actor if todo_pilot else None,
-                        dws_mcp=dws_mcp if dws_mcp_enabled else None,
-                    )
-
-                decide = (partial(planner.plan_conditional_todo, question)
-                          if mode is ExecutionMode.BOUNDED_LOOP else None)
-                stream.start_step("核对今天下午的本人日历")
-                message, ok = run_conditional_todo(
-                    conn, lease, principal, question_cipher, credential_ref, day=day,
-                    read_calendar=lambda: read_calendar_range(conn, oauth, lease, day, day, pilot_actor=calendar_actor),
-                    read_todos=read_todos, decide=decide, on_todo=lambda: stream.start_step("查询本人未完成待办"),
+                message, ok = execute_conditional_todo(
+                    conn, lease, execution, proposal, oauth=oauth, calendar_actor=calendar_actor,
+                    todo_actor=todo_pilot.actor if todo_pilot else None,
+                    dws_mcp=dws_mcp if dws_mcp_enabled else None,
+                    question_cipher=question_cipher, planner=planner,
+                    model_followup=mode is ExecutionMode.BOUNDED_LOOP, stream=stream,
                 )
                 return _OfficeNoticeOutcome(message, credential_ref, ok=ok), stream
             if proposal.tool_id == CALENDAR_TODAY_TOOL:

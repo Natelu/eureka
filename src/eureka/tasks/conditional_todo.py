@@ -1,10 +1,12 @@
 """Look up unfinished todos only after confirming a free afternoon."""
 from datetime import datetime, time, timedelta
+from functools import partial
 import re
 
 from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed, parse_tool_proposal
 from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.todo_read_reply import format_todo_reply
+from eureka.tools.gateway import CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, read_calendar_range, read_todo_list
 from eureka.tools.todo_tools import TODO_LIST
 
 _REQUEST = re.compile(r"(?:请|帮我)?(?:查(?:一下|看)?(?:我|本人)?(?:今天)?下午(?:的日程)?[，, ]*)?"
@@ -14,6 +16,30 @@ _REQUEST = re.compile(r"(?:请|帮我)?(?:查(?:一下|看)?(?:我|本人)?(?:�
 
 def is_conditional_todo(question):
     return _REQUEST.fullmatch(question.strip()) is not None
+
+
+def execute_conditional_todo(conn, lease, execution, proposal, *, oauth, calendar_actor, todo_actor,
+                             dws_mcp, question_cipher, planner, model_followup, stream):
+    day = datetime.now(CALENDAR_ZONE).date()
+    today_proposal = (proposal.tool_id == CALENDAR_TODAY_TOOL
+                      or (proposal.tool_id == CALENDAR_RANGE_TOOL
+                          and proposal.start_date == proposal.end_date == day))
+    if not today_proposal:
+        return "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。", False
+
+    def calendar():
+        return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=calendar_actor)
+
+    def todos():
+        return read_todo_list(conn, oauth, lease, is_done=False, pilot_actor=todo_actor, dws_mcp=dws_mcp)
+
+    decide = partial(planner.plan_conditional_todo, execution.question) if model_followup else None
+    stream.start_step("核对今天下午的本人日历")
+    return run_conditional_todo(
+        conn, lease, execution.principal, question_cipher, execution.credential_ref, day=day,
+        read_calendar=calendar, read_todos=todos, decide=decide,
+        on_todo=lambda: stream.start_step("查询本人未完成待办"),
+    )
 
 
 def afternoon_status(result, day):
