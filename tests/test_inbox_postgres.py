@@ -3720,6 +3720,20 @@ def test_single_meeting_selection_survives_worker_replacement_while_colleague_re
         assert "找不到可引用" in sender.send_calendar_read_result.call_args.args[1]
         conn.execute("UPDATE eureka_secrets.calendar_context SET expires_at=%s WHERE task_id=%s", (expiry, a_read))
 
+        # A newer result delivered after the follow-up was received must never fall back to the older result.
+        latest = receive(conn, InboundEvent("T", "I", "a-latest", "A", "private-a", "private", "model_query"),
+                         question="查12月8日的日历", cipher=cipher)
+        assert process_query(original_worker) == latest
+        early_reference = receive(
+            conn, InboundEvent("T", "I", "a-early-reference", "A", "private-a", "private", "model_query"),
+            question="把刚才那场会推迟半小时", cipher=cipher,
+        )
+        assert deliver(original_worker)
+        assert process_query(original_worker) == early_reference
+        assert deliver(original_worker)
+        assert "找不到可引用" in sender.send_calendar_read_result.call_args.args[1]
+        sender.send_form_card.assert_not_called()
+
         # A newly visible event with the same title is outside the displayed result.
         events += (CalendarEvent("other-meeting", start, start + timedelta(hours=1), "架构评审"),)
         a = receive(conn, InboundEvent("T", "I", "a-select", "A", "private-a", "private", "model_query"),

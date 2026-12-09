@@ -283,9 +283,10 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 pass
         if pending_card is None:
             conn.execute("""
-                UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s
+                UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s,
+                    accepted_at=CASE WHEN %s IN ('ACCEPTED', 'DELIVERED') THEN clock_timestamp() END
                 WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
-            """, (status, receipt, *key))
+            """, (status, receipt, status, *key))
     if pending_card is not None:
         # confirmation_cards is already committed so immediate button clicks succeed cleanly.
         destination, operation_id, parsed, token, fallback_send = pending_card
@@ -301,9 +302,10 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             status, receipt = fallback_send(destination, parsed.to_fallback_text())
         with conn.transaction():
             conn.execute("""
-                UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s
+                UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s,
+                    accepted_at=CASE WHEN %s IN ('ACCEPTED', 'DELIVERED') THEN clock_timestamp() END
                 WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
-            """, (status, receipt, *key))
+            """, (status, receipt, status, *key))
     return True
 
 

@@ -37,7 +37,9 @@ def read_calendar_context(conn, lease, principal, credential_ref, cipher):
             return None
         row = conn.execute("""
             SELECT c.task_id, c.ciphertext, c.credential_ref=%s AND c.expires_at>clock_timestamp(),
-                   o.delivery_status
+                   CASE WHEN o.task_id IS NULL THEN c.stored_at < current_event.received_at
+                        ELSE o.delivery_status IN ('ACCEPTED', 'DELIVERED')
+                             AND o.accepted_at < current_event.received_at END
             FROM eureka_secrets.calendar_context c
             JOIN tasks t USING (tenant_id, installation_id, task_id)
             JOIN event_inbox e USING (tenant_id, installation_id, event_key)
@@ -52,14 +54,14 @@ def read_calendar_context(conn, lease, principal, credential_ref, cipher):
                 (current_task.tenant_id, current_task.installation_id, current_task.event_key)
             WHERE c.tenant_id=%s AND c.installation_id=%s AND e.actor_ref=%s AND e.conversation_ref=%s
               AND e.conversation_kind='private' AND e.command='model_query'
-              AND e.received_at < current_event.received_at AND c.stored_at < current_event.received_at
+              AND e.received_at < current_event.received_at
               AND (s.calendar_context_task_id IS NULL OR s.calendar_context_task_id=c.task_id)
             ORDER BY e.received_at DESC, c.task_id DESC LIMIT 1
         """, (credential_ref, lease.task_id, *principal.scope, conversation)).fetchone()
         if row is None:
             return None
-        task_id, ciphertext, current, delivery = row
-        if not current or delivery not in (None, "ACCEPTED", "DELIVERED"):
+        task_id, ciphertext, current, available_at_request = row
+        if not current or available_at_request is not True:
             return None
         context = json.loads(cipher.open_calendar_context(principal, task_id, ciphertext))
         if not context["refs"]:
