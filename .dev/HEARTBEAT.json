@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-10T15:53:24+08:00",
+  "checked_at": "2026-12-10T18:50:29+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-009/E-012 numbered group evidence can be converted to a personal todo",
-  "last_tests": "39 targeted tests passed",
+  "tasks": "E-009/E-012 preserve search provenance for selected follow-up evidence",
+  "last_tests": "40 targeted tests passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."

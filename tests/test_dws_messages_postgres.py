@@ -906,7 +906,7 @@ def test_single_message_search_resumes_without_reissuing_provider_call(conn, dat
 
 @pytest.mark.parametrize("case", [
     "card", "text", "pending", "late", "different_chat", "different_message", "reauthorized",
-    "numbered_summary", "unknown_number", "ambiguous_reference",
+    "numbered_summary", "numbered_followup", "unknown_number", "ambiguous_reference",
 ])
 def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, database, monkeypatch, case):
     from dataclasses import replace
@@ -940,14 +940,29 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         conclusion = replace(hit, open_message_id="m-2", snippet="讨论结论：先核验样本")
         result = replace(result, hits=(replace(hit, snippet="行动项：补齐采样"), conclusion))
         repeated_result = replace(repeated_result, hits=(conclusion, rechecked))
-    search = Mock(side_effect=[result, repeated_result])
+    search_results = [result, repeated_result]
+    if case == "numbered_followup":
+        clue = replace(hit, open_message_id="m-initial", snippet="待核实 DEC-42")
+        conclusion = replace(hit, snippet="评审结论：批准压测方案")
+        search_results = [
+            replace(result, hits=(clue,)),
+            replace(result, keyword="DEC-42", hits=(conclusion,)),
+            replace(repeated_result, keyword="DEC-42"),
+        ]
+    search = Mock(side_effect=search_results)
     monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", search)
     cards = _FakeAICardSender() if case == "card" else None
     first = receive(conn, InboundEvent("T", "I", "prior", "A", "dm-A", "private", "model_query"),
-                    question="总结试点群的压测讨论" if case == "numbered_summary" else "查试点群的压测消息",
+                    question={
+                        "numbered_summary": "总结试点群的压测讨论",
+                        "numbered_followup": "找试点群的压测评审结论和异议",
+                    }.get(case, "查试点群的压测消息"),
                     cipher=question_cipher)
     options = dict(oauth=oauth, dws_mcp=dws, todo_pilot=WritePilot("A", cipher))
-    assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, ai_card_sender=cards, **options) == first
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, ai_card_sender=cards,
+        message_search_followup="fixed" if case == "numbered_followup" else False, **options,
+    ) == first
     sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.message_context WHERE task_id=%s", (first,)).fetchone()
     assert "原文压测证据".encode() not in sealed
     sender = Mock()
@@ -962,6 +977,7 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         "T", "I", "followup", "A", "dm-other" if case == "different_chat" else "dm-A", "private", "model_query",
     ), question={
         "numbered_summary": "把第 二 条消息转成我的待办",
+        "numbered_followup": "把第1条消息转成我的待办",
         "unknown_number": "把第3条消息转成我的待办",
     }.get(case, "把刚才那条消息转成我的待办"), cipher=question_cipher)
     if case == "late":
@@ -969,12 +985,16 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, **options) == followup
     model.assert_called_once()
     drafts = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchall()
-    if case in {"card", "text", "different_message", "numbered_summary"}:
+    if case == "numbered_followup":
+        assert search.call_count == 3
+        assert search.call_args.args[3] == "DEC-42"
+        assert search.call_args.kwargs["expected_group_ref"] == "cid"
+    elif case in {"card", "text", "different_message", "numbered_summary"}:
         assert search.call_count == 2 and search.call_args.kwargs["expected_group_ref"] == "cid"
         assert search.call_args.kwargs["start_date"] == search.call_args.kwargs["end_date"] == day
     else:
         search.assert_called_once()
-    if case in {"card", "text", "numbered_summary"}:
+    if case in {"card", "text", "numbered_summary", "numbered_followup"}:
         (child, ciphertext), = drafts
         draft = cipher.open_todo_request(ACTOR_A, child, ciphertext)
         assert "重查压测证据" in draft and "原文压测证据" not in draft

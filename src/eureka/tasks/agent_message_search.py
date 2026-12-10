@@ -51,6 +51,7 @@ def _decode_search(saved):
         for item in saved["hits"]
     )
     saved["conflicting_keys"] = tuple(tuple(key) for key in saved.get("conflicting_keys", ()))
+    saved["followup_message_ids"] = tuple(saved.get("followup_message_ids", ()))
     saved.pop("review_summary", None)
     return MessageSearchOutcome(**saved)
 
@@ -196,6 +197,7 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
     visible = (hit for hit in hits.values() if hit is not None)
     return replace(
         first, status="partial" if conflicting else second.status, followup_keyword=keyword,
+        followup_message_ids=tuple(hit.open_message_id for hit in second.hits),
         review_unverified=conflicting,
         hits=tuple(sorted(visible, key=lambda hit: hit.occurred_at, reverse=True)),
     )

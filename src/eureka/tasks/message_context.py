@@ -9,7 +9,7 @@ from eureka.tasks.leases import _require_owner
 
 def store_message_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False):
     if (outcome.status != "ok" or not outcome.group_ref or not outcome.group_name
-            or outcome.date_range is None or not outcome.hits or outcome.followup_keyword):
+            or outcome.date_range is None or not outcome.hits):
         return
     hits = tuple(hit for section in displayed_message_sections(outcome).values() for hit in section)
     if any(hit.open_conversation_id != outcome.group_ref or hit.single_chat for hit in hits):
@@ -27,6 +27,9 @@ def store_message_context(conn, lease, principal, outcome, credential_ref, ciphe
     payload = json.dumps({
         "arguments": arguments, "group_ref": outcome.group_ref,
         "message_ids": [hit.open_message_id for hit in hits], "implicit_allowed": len(outcome.hits) == 1,
+        "followup_keyword": outcome.followup_keyword,
+        "followup_message_ids": [hit.open_message_id for hit in hits
+                                 if hit.open_message_id in outcome.followup_message_ids],
     })
     conn.execute("""
         INSERT INTO eureka_secrets.message_context
@@ -71,5 +74,8 @@ def read_message_context(conn, lease, execution, cipher, *, position):
         index = max(position, 1) - 1
         if index >= len(context["message_ids"]):
             return None
-        return {"arguments": context["arguments"], "group_ref": context["group_ref"],
-                "message_id": context["message_ids"][index]}
+        message_id = context["message_ids"][index]
+        arguments = context["arguments"]
+        if message_id in context.get("followup_message_ids", ()) and context.get("followup_keyword"):
+            arguments = {**arguments, "keyword": context["followup_keyword"]}
+        return {"arguments": arguments, "group_ref": context["group_ref"], "message_id": message_id}

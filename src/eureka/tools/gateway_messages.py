@@ -60,6 +60,7 @@ class MessageSearchOutcome:
     date_range: tuple[date, date] | None = None
     group_ref: str | None = field(default=None, repr=False)
     followup_keyword: str = field(default="", repr=False)
+    followup_message_ids: tuple[str, ...] = field(default=(), repr=False)
     review_unverified: bool = False
     conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     summary_kind: str | None = None
