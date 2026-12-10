@@ -28,7 +28,8 @@ def execute_conditional_todo(conn, lease, execution, proposal, *, oauth, calenda
         return "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。", False
 
     def calendar():
-        return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=calendar_actor)
+        return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=calendar_actor,
+                                   expected_ref=execution.credential_ref)
 
     def todos():
         return read_todo_list(conn, oauth, lease, is_done=False, pilot_actor=todo_actor, dws_mcp=dws_mcp,

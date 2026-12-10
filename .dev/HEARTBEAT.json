@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-10T14:11:08+08:00",
+  "checked_at": "2026-12-10T14:13:56+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-005 original delegation passed into contacts, todo and meeting tools",
-  "last_tests": "536 passed",
+  "tasks": "E-005 calendar reads bound to original delegation and verified locally",
+  "last_tests": "537 passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."

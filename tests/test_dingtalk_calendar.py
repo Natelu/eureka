@@ -100,7 +100,8 @@ def test_calendar_read_gateway_admits_only_configured_employee(monkeypatch):
     http.assert_not_called()
 
     assert read_calendar_pilot(None, oauth, ACTOR, DATES, pilot_actor=ACTOR.actor).status == "no_match"
-    resolve.assert_called_once_with(None, ACTOR, oauth.cipher, "fixture-app", "fixture-secret", admitted=True)
+    resolve.assert_called_once_with(None, ACTOR, oauth.cipher, "fixture-app", "fixture-secret",
+                                    admitted=True, expected_ref=None)
     http.assert_called_once()
 
 
@@ -166,7 +167,7 @@ def test_read_calendar_range_converts_beijing_days_to_utc_and_rejects_invalid_bo
     monkeypatch.setattr("eureka.tools.gateway.profile_subject", Mock(return_value=ACTOR.actor))
     captured = {}
 
-    def fake_pilot(_conn, _oauth, principal, dates, *, pilot_actor):
+    def fake_pilot(_conn, _oauth, principal, dates, *, pilot_actor, expected_ref):
         captured["principal"] = principal
         captured["dates"] = dates
         captured["pilot_actor"] = pilot_actor

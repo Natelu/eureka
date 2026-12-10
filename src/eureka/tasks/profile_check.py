@@ -591,7 +591,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return (CalendarResult("denied"), credential_ref, None), None
                 stream.start_step("查询本人主日历（今天）")
                 day = execution.received_at.astimezone(CALENDAR_ZONE).date()
-                cal_res = read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor, day=day)
+                cal_res = read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor, day=day,
+                                              expected_ref=credential_ref)
                 return (cal_res, credential_ref, (day, day)), stream
             if proposal.tool_id == CALENDAR_RANGE_TOOL:
                 date_range = (proposal.start_date, proposal.end_date)
@@ -603,7 +604,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 stream.start_step(f"查询本人主日历（{span}）")
                 cal_res = read_calendar_range(
                     conn, oauth, lease, proposal.start_date, proposal.end_date,
-                    pilot_actor=calendar_actor,
+                    pilot_actor=calendar_actor, expected_ref=credential_ref,
                 )
                 return (cal_res, credential_ref, date_range), stream
             # Write flows go directly to FormCard / StandardCard without an extra top AI progress card.

@@ -28,14 +28,14 @@ MAX_CALENDAR_DAYS = 14
 RESCHEDULE_BUSY_PREVIEW_SECONDS = 35
 
 
-def read_today_calendar(conn, oauth, lease, *, pilot_actor, day=None):
+def read_today_calendar(conn, oauth, lease, *, pilot_actor, day=None, expected_ref=None):
     """Use the private task's actor and a server-defined day for the calendar tool."""
     if day is None:
         day = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=pilot_actor)
+    return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=pilot_actor, expected_ref=expected_ref)
 
 
-def read_calendar_range(conn, oauth, lease, start_date, end_date, *, pilot_actor):
+def read_calendar_range(conn, oauth, lease, start_date, end_date, *, pilot_actor, expected_ref=None):
     """Use the private task's actor and a bounded Asia/Shanghai inclusive date range."""
     if (type(start_date) is not date or type(end_date) is not date
             or start_date > end_date or (end_date - start_date).days >= MAX_CALENDAR_DAYS):
@@ -48,17 +48,17 @@ def read_calendar_range(conn, oauth, lease, start_date, end_date, *, pilot_actor
     end = datetime.combine(end_date + timedelta(days=1), time.min, zone)
     dates = DateRange(start.astimezone(timezone.utc), end.astimezone(timezone.utc), zone.key)
     pilot_fn = gateway_dep("read_calendar_pilot", read_calendar_pilot)
-    return pilot_fn(conn, oauth, principal, dates, pilot_actor=pilot_actor)
+    return pilot_fn(conn, oauth, principal, dates, pilot_actor=pilot_actor, expected_ref=expected_ref)
 
 
-def read_calendar_pilot(conn, oauth, principal, dates, *, pilot_actor):
+def read_calendar_pilot(conn, oauth, principal, dates, *, pilot_actor, expected_ref=None):
     """Read the approved employee's main calendar using their delegated credential."""
     if (principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
             or not actor_admitted(principal.actor, pilot_actor)):
         return CalendarResult("denied")
     resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
     source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
-                        admitted=True)
+                        admitted=True, expected_ref=expected_ref)
     if source is None:
         return CalendarResult("unavailable")
     return source.list_events(principal, dates)

@@ -2036,10 +2036,12 @@ def test_calendar_job_resumes_without_duplicate_writes(conn, monkeypatch, scenar
         assert not deliver_one(conn, "T", "I", sender)
 
 
-@pytest.mark.parametrize("scenario", ["verified", "unadmitted", "staff_mismatch", "ambiguous", "revoked", "forbidden"])
+@pytest.mark.parametrize("scenario", ["verified", "unadmitted", "staff_mismatch", "ambiguous", "revoked", "forbidden",
+                                      "stale_grant"])
 def test_personal_calendar_binding_uses_the_current_delegated_identity(conn, monkeypatch, scenario):
     from base64 import b64encode
     from unittest.mock import Mock
+    from uuid import uuid4
 
     import requests
 
@@ -2078,8 +2080,11 @@ def test_personal_calendar_binding_uses_the_current_delegated_identity(conn, mon
     ])
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests, "get", get)
+    expected_ref, = conn.execute("SELECT credential_ref FROM personal_grants").fetchone()
+    if scenario == "stale_grant":
+        expected_ref = uuid4()
     source = resolve_own_calendar(conn, actor, cipher, "fixture-app", "fixture-secret",
-                                  admitted=scenario != "unadmitted")
+                                  admitted=scenario != "unadmitted", expected_ref=expected_ref)
     if scenario == "verified":
         assert source.principal == actor
         assert source.calendar_user_id == "fixture-union"
@@ -2089,8 +2094,8 @@ def test_personal_calendar_binding_uses_the_current_delegated_identity(conn, mon
         assert source.grant_is_current() is False
     else:
         assert source is None
-    assert get.call_count == {"unadmitted": 0, "staff_mismatch": 1}.get(scenario, 2)
-    assert post.call_count == (0 if scenario == "unadmitted" else 2)
+    assert get.call_count == {"unadmitted": 0, "stale_grant": 0, "staff_mismatch": 1}.get(scenario, 2)
+    assert post.call_count == (0 if scenario in {"unadmitted", "stale_grant"} else 2)
 
 
 @pytest.mark.parametrize("expired", [False, True])
@@ -3598,9 +3603,10 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
     ))))
     both_in_provider = Barrier(2)
 
-    def resolve(connection, principal, cipher, _client_id, _client_secret, *, admitted):
+    def resolve(connection, principal, cipher, _client_id, _client_secret, *, admitted, expected_ref):
         assert admitted
-        _, token = cipher.active_credential(connection, principal)
+        ref, token = cipher.active_credential(connection, principal)
+        assert ref == expected_ref
         assert token == f"synthetic-{principal.actor}"
         both_in_provider.wait(timeout=10)
 
@@ -3927,8 +3933,9 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch, caplog, mode
             "tool_calls": [{"type": "function", "function": {"name": name, "arguments": arguments}}],
         }}]}))
 
-    def calendar(_, _oauth, lease, start, end, *, pilot_actor):
+    def calendar(_, _oauth, lease, start, end, *, pilot_actor, expected_ref):
         assert lease.actor == "A" and start == end == day and pilot_actor == "A"
+        assert expected_ref == credential_ref
         tool_calls.append("calendar")
         return {
             "S01": CalendarResult("ok", (crossing_noon,)),
