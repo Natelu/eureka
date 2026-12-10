@@ -1,6 +1,7 @@
 """Unit tests for calendar update and cancel tools, request parsing, and event matching."""
 from model_http import streamed
 
+from dataclasses import replace
 from datetime import date, datetime, timezone
 import json
 from types import SimpleNamespace
@@ -294,3 +295,23 @@ def test_reschedule_busy_overlap_distinguishes_original_meeting_from_new_conflic
     assert summary.startswith("存在冲突：测试同事乙")
     assert "可能冲突：测试同事甲（与原会议时间重叠）" in summary
     assert "测试同事丙" not in summary and "另有 1 人空闲" in summary
+
+
+def test_batch_create_does_not_verify_after_revocation_during_readback(monkeypatch):
+    active = True
+    source = replace(SOURCE, grant_is_current=lambda: active)
+    item = BatchOption("opt_1", "测试会", serialize_calendar_request({
+        "summary": "测试会", "start": "2026-12-04T10:00:00+08:00", "end": "2026-12-04T11:00:00+08:00",
+        "time_zone": "Asia/Shanghai",
+    }))
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"id": "evt"}))
+
+    def readback(*_args, **_kwargs):
+        nonlocal active
+        active = False
+        return Mock(status_code=200, json=lambda: post.call_args.kwargs["json"] | {"id": "evt", "attendees": []})
+
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("requests.get", readback)
+    assert _execute_single_calendar_item(source, item)[0] == "unknown"
+    post.assert_called_once()

@@ -452,6 +452,8 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         plan = calendar_delete_plan(source, event_id=req["event_id"], meeting_guard=req.get("meeting_guard"))
         if not meeting_mutation_is_current(source, plan):
             return "failed", "会议详情已变更或无法核验，请重新发起"
+        if source.grant_is_current() is not True:
+            return "revoked", "授权已失效"
         resp = _provider_response(requests.delete, source, plan.resource)
         if resp is None or resp.status_code not in (200, 204):
             return ("failed", "未提交") if (resp is not None and resp.status_code in (400, 401, 403, 404)) else ("unknown", "结果待核对")
@@ -476,9 +478,13 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         body = _request_body(source, plan)
         if not meeting_mutation_is_current(source, plan):
             return "failed", "会议详情已变更或无法核验，请重新发起"
+        if source.grant_is_current() is not True:
+            return "revoked", "授权已失效"
         result = _provider_json(requests.put, source, plan.resource, json=body)
         if not isinstance(result, dict) or result.get("id") != req["event_id"]:
             return "unknown", "结果待核对"
+        if source.grant_is_current() is not True:
+            return "unknown", "已提交但授权失效，回查未确认"
         detail = (fetch_calendar_event_detail(source, req["event_id"]) if "meeting_guard" in plan.arguments
                   else _provider_json(requests.get, source, plan.resource))
         if _verify_event_detail(source, plan, req["event_id"], detail):
@@ -488,6 +494,8 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
     # create
     plan = calendar_write_plan(source, **req)
     body = _request_body(source, plan)
+    if source.grant_is_current() is not True:
+        return "revoked", "授权已失效"
     result = _provider_json(requests.post, source, plan.resource, json=body)
     if not isinstance(result, dict):
         return "unknown", "结果待核对"
@@ -496,6 +504,8 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         _segment(event_id)
     except (KeyError, ValueError):
         return "unknown", "结果待核对"
+    if source.grant_is_current() is not True:
+        return "unknown", "已提交但授权失效，回查未确认"
     detail = _provider_json(requests.get, source, plan.resource + "/" + _segment(event_id))
     if _verify_event_detail(source, plan, event_id, detail):
         return "verified", "已创建并回查确认"
@@ -503,7 +513,7 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
 
 
 def _verify_event_detail(source, plan, expected_id: str, body) -> bool:
-    return observed_calendar_plan(source, plan, expected_id, body) == plan
+    return source.grant_is_current() is True and observed_calendar_plan(source, plan, expected_id, body) == plan
 
 
 def _batch_action_label(kind: str) -> str:
