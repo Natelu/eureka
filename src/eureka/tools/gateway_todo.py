@@ -22,7 +22,8 @@ from eureka.tools.gateway_delegated import gateway_dep, resolve_active_delegated
 TODO_LIST_TOOL = "workplace.todo.list_tasks"
 
 
-def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor=None, todo_mcp=None, dws_mcp=None):
+def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor=None, todo_mcp=None, dws_mcp=None,
+                   expected_ref=None):
     """Use the private task's actor to read bounded todo items (DWS MCP > OAuth 2.1 MCP > OpenAPI org)."""
     if is_done is not None and type(is_done) is not bool:
         raise ValueError("expected a valid todo status filter")
@@ -30,18 +31,19 @@ def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor=None, todo_
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
     if dws_mcp is not None and oauth is not None and dws_mcp.allows(principal):
-        result = read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, is_done=is_done)
+        result = read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, is_done=is_done, expected_ref=expected_ref)
     elif todo_mcp is not None:
         result = read_todo_mcp_pilot(conn, todo_mcp, principal, is_done=is_done)
     else:
-        result = read_todo_pilot(conn, oauth, principal, is_done=is_done, pilot_actor=pilot_actor)
+        result = read_todo_pilot(conn, oauth, principal, is_done=is_done, pilot_actor=pilot_actor,
+                                 expected_ref=expected_ref)
     if is_done is None or result.status not in {"ok", "partial"}:
         return result
     filtered = tuple(item for item in result.items if item.done is is_done)
     return replace(result, status="partial", items=filtered) if len(filtered) != len(result.items) else result
 
 
-def read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, *, is_done=False):
+def read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, *, is_done=False, expected_ref=None):
     """Read personal + org todos via DWS MCP reusing the employee's E-004 delegated grant."""
     cov = COVERAGE_PERSONAL_ORG_DELEGATED
     if not dws_mcp.allows(principal):
@@ -49,7 +51,7 @@ def read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, *, is_done=False):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("DWS MCP pilot requires its own transactions")
     try:
-        ref, access_token = resolve_active_delegated_token(conn, oauth, principal)
+        ref, access_token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=expected_ref)
     except PermissionError:
         return TodoListResult("denied", coverage=cov)
     except AuthorizationUnavailable:
@@ -114,7 +116,7 @@ def read_todo_mcp_pilot(conn, todo_mcp, principal, *, is_done=False):
     return source.list_personal_todos(principal, is_done=is_done)
 
 
-def read_todo_pilot(conn, oauth, principal, *, is_done=False, pilot_actor):
+def read_todo_pilot(conn, oauth, principal, *, is_done=False, pilot_actor, expected_ref=None):
     """Read the admitted employee's org todo list using their active delegated credential."""
     if (principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
             or not actor_admitted(principal.actor, pilot_actor)):
@@ -124,6 +126,8 @@ def read_todo_pilot(conn, oauth, principal, *, is_done=False, pilot_actor):
     resolve_union = gateway_dep("resolve_employee_union_id", resolve_employee_union_id)
     try:
         ref, token = oauth.cipher.active_credential(conn, principal)
+        if expected_ref is not None and ref != expected_ref:
+            return TodoListResult("denied")
         union_id = resolve_union(principal, oauth.client_id, oauth.client_secret, token)
     except PermissionError:
         return TodoListResult("denied")

@@ -616,6 +616,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     kind, content = resolve_meeting_proposal(
                         conn, oauth, lease, proposal.calendar_request, proposal.calendar_attendee_names,
                         pilot_actor=calendar_pilot.actor, dws_mcp=dws_mcp,
+                        expected_ref=credential_ref,
                         form_card_enabled=form_card_enabled,
                     )
                     if kind == "proposal":
@@ -666,6 +667,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     pilot_actor=todo_pilot.actor if todo_pilot else None,
                     todo_mcp=todo_mcp if todo_mcp_enabled else None,
                     dws_mcp=dws_mcp if dws_mcp_enabled else None,
+                    expected_ref=credential_ref,
                 )
                 return _TodoReadOutcome(todo_res, credential_ref, proposal.todo_is_done), stream
             if proposal.tool_id == TODO_PROPOSE_TOOL:
@@ -680,6 +682,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 contact_res = search_org_contacts(
                     conn, oauth, lease, query_name,
                     dws_mcp=dws_mcp if dws_mcp_enabled else None,
+                    expected_ref=credential_ref,
                 )
                 return _ContactReadOutcome(contact_res, credential_ref, query_name), stream
             if proposal.tool_id == GROUP_SEARCH_TOOL:

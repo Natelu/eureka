@@ -31,7 +31,8 @@ def execute_conditional_todo(conn, lease, execution, proposal, *, oauth, calenda
         return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=calendar_actor)
 
     def todos():
-        return read_todo_list(conn, oauth, lease, is_done=False, pilot_actor=todo_actor, dws_mcp=dws_mcp)
+        return read_todo_list(conn, oauth, lease, is_done=False, pilot_actor=todo_actor, dws_mcp=dws_mcp,
+                              expected_ref=execution.credential_ref)
 
     decide = partial(planner.plan_conditional_todo, execution.question) if model_followup else None
     afternoon = "今天下午" if day == datetime.now(CALENDAR_ZONE).date() else f"{day.isoformat()} 下午"

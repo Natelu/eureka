@@ -33,7 +33,9 @@ from eureka.tasks.profile_check import process_model_query
 from eureka.tools.gateway import (
     TODO_LIST_TOOL,
     read_todo_dws_mcp_pilot,
+    read_todo_pilot,
     resolve_active_delegated_token,
+    search_org_contacts_dws_mcp_pilot,
 )
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
@@ -154,6 +156,12 @@ def test_refresh_rotation_and_revocation_race(conn, database, monkeypatch):
 
     with pytest.raises(PermissionError, match="replaced"):
         resolve_active_delegated_token(conn, oauth, ACTOR_A, expected_ref=uuid4())
+    stale_ref = uuid4()
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}))
+    assert read_todo_dws_mcp_pilot(conn, oauth, dws, ACTOR_A, expected_ref=stale_ref).status == "denied"
+    assert read_todo_pilot(conn, oauth, ACTOR_A, pilot_actor="A", expected_ref=stale_ref).status == "denied"
+    contacts = search_org_contacts_dws_mcp_pilot(conn, oauth, dws, ACTOR_A, "合成同事", expected_ref=stale_ref)
+    assert contacts.resolution.status == "denied"
     post.assert_not_called()
     get.assert_not_called()
 

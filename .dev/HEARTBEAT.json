@@ -1,8 +1,8 @@
 {
-  "checked_at": "2026-12-10T14:08:32+08:00",
+  "checked_at": "2026-12-10T14:11:08+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-008 group and message credential refresh binding verified locally",
+  "tasks": "E-005 original delegation passed into contacts, todo and meeting tools",
   "last_tests": "536 passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",

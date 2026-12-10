@@ -149,7 +149,7 @@ def build_confirmed_meeting_request(
 
 def resolve_meeting_proposal(
     conn, oauth, lease, base_request_json: str, attendee_names: tuple[str, ...],
-    *, pilot_actor, dws_mcp, form_card_enabled: bool = False,
+    *, pilot_actor, dws_mcp, expected_ref, form_card_enabled: bool = False,
 ) -> tuple[str, object]:
     """Resolve meeting attendee names via C05, returning ('proposal'|'batch'|'notice', payload).
 
@@ -170,7 +170,7 @@ def resolve_meeting_proposal(
         return "notice", "会议日程参数无效，请重新描述会议时间和标题。"
 
     try:
-        ref, access_token = resolve_active_delegated_token(conn, oauth, principal)
+        ref, access_token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=expected_ref)
     except PermissionError:
         return "error", "个人授权已失效，请先发送 /authorize 完成授权后再试。"
     except AuthorizationUnavailable:
