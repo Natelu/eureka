@@ -16,7 +16,7 @@ PROFILE_REPLIES = {
 CALENDAR_VERIFIED_REPLY = "日程已创建，并通过钉钉日历回查确认。"
 TODO_VERIFIED_REPLY = "个人待办已创建，并通过钉钉待办详情回查确认。"
 CALENDAR_OUTCOME_REPLIES = {
-    "calendar_failed_v1": "本次日程变更未提交执行。请检查个人授权和日程参数后重新发起。",
+    "calendar_failed_v1": "本次日程变更未提交执行。请先在钉钉日历核对最新日程，再通过 Eureka 重新发起。如提示授权失效，请重新授权。",
     "calendar_unknown_v1": "本次日程变更的执行结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
 }
 TODO_OUTCOME_REPLIES = {
