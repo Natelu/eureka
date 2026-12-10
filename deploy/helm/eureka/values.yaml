@@ -55,6 +55,7 @@ dwsMcp:
   groupSearchEnabled: false
   groupMessagesEnabled: false
   messageSearchFollowup: false
+  messageSearchFollowupMode: loop
   secretName: ""
 confirmationCard:
   # Enable interactive confirmation cards with Confirm/Cancel buttons (requires /callbacks/dingtalk/card route).

@@ -533,8 +533,6 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
     from statistics import median
     from time import perf_counter
 
-    from eureka.agent.planner import parse_tool_proposal
-
     cipher = _cipher(b"3")
     question_cipher = _cipher(b"4")
     oauth = _oauth(database, cipher)
@@ -602,19 +600,10 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
             }] if rows else [],
         }})
 
-    class FixedWorkflowPlanner(ChatPlanner):
-        def plan_message_search_followup(self, question, *, previous_keyword, checkpoint, has_reference=False):
-            keyword = "decision-reference" if has_reference else "评审"
-            return checkpoint(
-                lambda: selection(keyword=keyword),
-                lambda body: parse_tool_proposal(body, {MESSAGE_SEARCH.name: MESSAGE_SEARCH.tool_id}),
-            )
-
     monkeypatch.setattr("requests.post", post)
     measurements = {}
     for mode in ("single", "fixed", "loop"):
-        planner_type = FixedWorkflowPlanner if mode == "fixed" else ChatPlanner
-        planner = planner_type("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+        planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
         measurements[mode] = {}
         for case in ("D01", "D02", "D03", "D04", "D05", "D06"):
             samples = []
@@ -629,7 +618,7 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                 started = perf_counter()
                 assert process_model_query(
                     conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws,
-                    ai_card_sender=cards, message_search_followup=mode != "single",
+                    ai_card_sender=cards, message_search_followup=mode if mode != "single" else False,
                 ) == task
                 samples.append((perf_counter() - started) * 1000)
                 result = cards.updates[-1][1]

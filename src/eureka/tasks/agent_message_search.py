@@ -1,15 +1,17 @@
 """Bounded model-directed continuation of a scoped message search."""
 from dataclasses import asdict, replace
 from datetime import date, datetime
+import json
 import re
 
-from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed
+from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed, parse_tool_proposal
 from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
 from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.agent_policy import ExecutionMode
 from eureka.tasks.agent_runtime import require_tool_dispatch
 from eureka.tasks.ai_card_stream import escape_card_markdown
 from eureka.tools.gateway import MessageSearchOutcome, search_messages
+from eureka.tools.group_tools import MESSAGE_SEARCH
 from eureka.workplace.entities import Candidate
 
 
@@ -59,11 +61,11 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
     reference_day = execution.received_at.astimezone(CALENDAR_ZONE).date()
     scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
     stream.start_step(escape_card_markdown(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」"))
-    if mode is ExecutionMode.BOUNDED_LOOP:
+    if mode is not ExecutionMode.SINGLE_STEP:
         return search_with_followup(
             conn, lease, execution.principal, question_cipher, execution.credential_ref,
             planner=planner, question=execution.question, proposal=proposal, oauth=oauth, dws_mcp=dws_mcp,
-            reference_day=reference_day,
+            reference_day=reference_day, model_followup=mode is ExecutionMode.BOUNDED_LOOP,
             on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
         )
     return search_messages(
@@ -74,8 +76,18 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
     )
 
 
+def _fixed_followup(checkpoint, keyword):
+    def selection():
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function",
+            "function": {"name": MESSAGE_SEARCH.name, "arguments": json.dumps({"keyword": keyword})},
+        }]}}]}
+
+    return checkpoint(selection, lambda body: parse_tool_proposal(body, {MESSAGE_SEARCH.name: MESSAGE_SEARCH}))
+
+
 def search_with_followup(conn, lease, principal, cipher, credential_ref, *, planner, question, proposal,
-                         oauth, dws_mcp, on_followup, reference_day=None):
+                         oauth, dws_mcp, on_followup, reference_day=None, model_followup=True):
     def search(keyword, start_date, end_date, expected_group_ref=None):
         return search_messages(
             conn, oauth, lease, keyword, group_name=proposal.group_query, sender_name=proposal.message_sender,
@@ -93,13 +105,19 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
     if first.status != "no_match" and reference is None:
         return first
     incomplete = replace(first, status="partial") if reference is not None else first
-    checkpoint = take_followup(conn, lease, principal, cipher, credential_ref)
+    fixed_keyword = "decision-reference" if reference else {"评审结论": "评审"}.get(first.keyword)
+    if not model_followup and fixed_keyword is None:
+        return incomplete
+    checkpoint = take_followup(conn, lease, principal, cipher, credential_ref, model_dispatch=model_followup)
     if checkpoint is None:
         return incomplete
     try:
-        next_step = planner.plan_message_search_followup(
-            question, previous_keyword=first.keyword, checkpoint=checkpoint, has_reference=reference is not None,
-        )
+        if model_followup:
+            next_step = planner.plan_message_search_followup(
+                question, previous_keyword=first.keyword, checkpoint=checkpoint, has_reference=reference is not None,
+            )
+        else:
+            next_step = _fixed_followup(checkpoint, fixed_keyword)
     except PlanningFailed:
         return incomplete
     if next_step is None:

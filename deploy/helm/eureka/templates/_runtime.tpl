@@ -66,6 +66,8 @@
 {{- if .Values.dwsMcp.messageSearchFollowup }}
 - name: EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED
   value: "1"
+- name: EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE
+  value: {{ .Values.dwsMcp.messageSearchFollowupMode | quote }}
 {{- end }}
 {{- end }}
 {{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" }}
