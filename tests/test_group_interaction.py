@@ -10,13 +10,16 @@ from eureka.agent.group_summary import GroupSummarizer, parse_group_summary
 from eureka.agent.planner import ChatPlanner, PlanningFailed
 from eureka.integrations.dingtalk.dws_messages import MessageSearchHit, MessageSearchResult
 from eureka.tasks.group_intent import (
+    SHANGHAI,
+    GroupDateWindowError,
     GroupRequest,
     GroupRouteDecision,
     GroupSearchSlots,
-    explicit_group_search,
+    contains_hard_pii,
     parse_group_request,
     parse_group_route_decision,
     parse_group_search_slots,
+    parse_resume,
     resolve_date_window,
     resolve_slot_window,
 )
@@ -50,26 +53,18 @@ def test_layer1_ingress_extracts_quote_and_enforces_guardrails_only():
 
     # Empty & oversize guardrails
     assert parse_group_request("   ", {}, "group-A").action == "help"
+    assert parse_group_request(" /HELP ", {}, "group-A").action == "help"
+    assert parse_group_request("帮助", {}, "group-A").action == "help"
     assert parse_group_request("x" * 2049, {}, "group-A").action == "oversize"
-
-    # Layer 1 PII/compliance redlines stay private immediately, keeping group binding for current-group refs
-    assert parse_group_request("查我的待办", {}, "group-A").action == "private"
-    assert parse_group_request("帮我看一下我明天的日程安排", {}, "group-A").action == "private"
-    assert parse_group_request("在群里查我明天有什么日程", {}, "group-A").action == "private"
-    assert parse_group_request("搜本群关于我的日程的消息", {}, "group-A").action == "bound_private"
-    assert parse_group_request("我的手机号 13800138000", {}, "group-A").action == "private"
-    bound = parse_group_request("找本群今天「张三的工资」", {}, "group-A")
-    assert bound.action == "bound_private" and bound.group == "group-A"
-    assert parse_group_request("查其他群里张三的工资", {}, "group-A").action == "private"
+    assert parse_resume("  /continue  ") == (None,)
+    assert parse_resume("前缀 /continue") is None
 
 
-@pytest.mark.parametrize("question", [
-    "搜一下本群关于灰度清单的消息，私下发给我",
-    "搜一下本群关于其他群项目的内容",
-    "搜本群关于保密事项的消息",
-])
-def test_explicit_group_search_fallback_preserves_private_and_other_group_requests(question):
-    assert explicit_group_search(question) is None
+def test_hard_pii_filters_actual_numbers_and_leaves_ordinary_topics_and_email():
+    assert not contains_hard_pii("绩效评审、工资政策和体检安排详询 support@example.test")
+    assert contains_hard_pii("演示手机号 " + "130" + "0" * 8)
+    assert contains_hard_pii("测试卡号 4111 1111 1111 1111")
+    assert not contains_hard_pii("任务号 2026121000000000")
 
 def test_layer1_defers_normal_intents_to_model():
     # Normal business intents are NOT regex-matched in Layer 1; all go to Layer 2 ('route')
@@ -83,12 +78,15 @@ def test_layer1_defers_normal_intents_to_model():
         "明天下午3点给群里所有人拉个交流会",
         "帮我总结一下",
         "写个年终总结",
+        "查我的待办",
+        "找本群关于绩效评审时间的通知",
+        "搜一下本群关于灰度清单的消息，私下发给我",
     ):
         routed = parse_group_request(text, {}, "group-A")
         assert routed.action == "route" and routed.group == "group-A" and routed.question == text
 
 
-def test_layer2_parse_group_route_decision_validates_all_six_tools():
+def test_layer2_parse_group_route_decision_validates_all_seven_tools():
     # 1. summarize_quote requires callback has_quote=True
     with pytest.raises(ValueError):
         parse_group_route_decision("summarize_quote", {}, has_quote=False)
@@ -99,6 +97,7 @@ def test_layer2_parse_group_route_decision_validates_all_six_tools():
     assert d_hist == GroupRouteDecision(intent="history", start_date=None, end_date=None)
     d_hist_range = parse_group_route_decision(
         "summarize_group_history", {"start_date": "2026-12-08", "end_date": "2026-12-09"},
+        now=datetime(2026, 12, 10, tzinfo=timezone.utc),
     )
     assert d_hist_range.start_date == date(2026, 12, 8) and d_hist_range.end_date == date(2026, 12, 9)
     with pytest.raises(ValueError):
@@ -117,7 +116,7 @@ def test_layer2_parse_group_route_decision_validates_all_six_tools():
         parse_group_route_decision("read_group_detail", {"extra": 1})
 
     # 5. schedule_group_meeting: complete fields -> canonical calendar_request; partial/empty -> None (private clarify)
-    d_meet_full = parse_group_route_decision("schedule_group_meeting", {
+    d_meet_full = parse_group_route_decision("schedule_whole_group_meeting", {
         "summary": "交流会",
         "is_all_day": False,
         "start_at": "2026-12-10T15:00:00+08:00",
@@ -126,23 +125,30 @@ def test_layer2_parse_group_route_decision_validates_all_six_tools():
     assert d_meet_full.intent == "group_meeting" and d_meet_full.calendar_request
     assert "2026-12-10T15:00:00+08:00" in d_meet_full.calendar_request and "交流会" in d_meet_full.calendar_request
 
-    d_meet_partial = parse_group_route_decision("schedule_group_meeting", {"summary": "交流会"})
+    d_meet_partial = parse_group_route_decision("schedule_whole_group_meeting", {"summary": "交流会"})
     assert d_meet_partial == GroupRouteDecision(intent="group_meeting", calendar_request=None)
-    assert parse_group_route_decision("schedule_group_meeting", {}) == GroupRouteDecision(
+    assert parse_group_route_decision("schedule_whole_group_meeting", {}) == GroupRouteDecision(
         intent="group_meeting", calendar_request=None,
     )
     with pytest.raises(ValueError):
-        parse_group_route_decision("schedule_group_meeting", {"attendee_names": ["外人"]})
+        parse_group_route_decision("schedule_whole_group_meeting", {"attendee_names": ["外人"]})
 
     # 6. handoff_to_private
-    assert parse_group_route_decision("handoff_to_private", {"scope": "personal"}) == GroupRouteDecision(
-        intent="handoff_private", handoff_scope="personal",
+    assert parse_group_route_decision("handoff_to_private", {"scope": "personal", "reason": "personal_data"}) == GroupRouteDecision(
+        intent="handoff_private", handoff_scope="personal", handoff_reason="personal_data",
     )
-    assert parse_group_route_decision("handoff_to_private", {"scope": "current_group"}) == GroupRouteDecision(
-        intent="handoff_private", handoff_scope="current_group",
+    assert parse_group_route_decision("handoff_to_private", {"scope": "current_group", "reason": "user_requested_dm"}) == GroupRouteDecision(
+        intent="handoff_private", handoff_scope="current_group", handoff_reason="user_requested_dm",
     )
     with pytest.raises(ValueError):
-        parse_group_route_decision("handoff_to_private", {"scope": "other"})
+        parse_group_route_decision("handoff_to_private", {"scope": "personal"})
+    with pytest.raises(ValueError):
+        parse_group_route_decision("handoff_to_private", {"scope": "current_group", "reason": "cross_group"})
+    assert parse_group_route_decision("reply_in_group", {"reason": "missing_quote"}) == GroupRouteDecision(
+        intent="reply_in_group", reply_reason="missing_quote",
+    )
+    with pytest.raises(ValueError):
+        parse_group_route_decision("reply_in_group", {"reason": "greeting", "text": "自由回复"})
 
 
 def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypatch):
@@ -173,6 +179,8 @@ def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypat
     d1 = planner.route_group_request("搜一下本群管理员昨天发的公告", has_quote=False)
     assert "summarize_quote" not in [t["function"]["name"] for t in captured[0]["tools"]]
     assert captured[0]["tool_choice"] == "required"
+    assert captured[0]["temperature"] == 0 and captured[0]["max_completion_tokens"] == 256
+    assert "reply_in_group" in [t["function"]["name"] for t in captured[0]["tools"]]
     assert d1.intent == "search" and d1.search_slots.keywords == ("放假公告",)
     assert d1.search_slots.fallback_keyword == "公告" and d1.search_slots.sort_by == "latest"
 
@@ -193,6 +201,19 @@ def test_layer3_conservative_fallback_never_guesses_writes():
     assert _conservative_group_fallback(no_quote_req) is None
     meeting_req = GroupRequest("route", "group-A", question="明天给群里所有人拉个会")
     assert _conservative_group_fallback(meeting_req) is None
+
+
+def test_group_route_rejects_multiple_calls_without_logging_model_content(monkeypatch, caplog):
+    planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
+    call = {"type": "function", "function": {"name": "reply_in_group", "arguments": '{"reason":"greeting"}'}}
+    body = {"choices": [{"message": {"content": "MODEL_CONTENT_TO_KEEP_OUT_OF_LOGS", "tool_calls": [call, call]}}]}
+    post = Mock(return_value=Mock(status_code=200, json=lambda: body))
+    monkeypatch.setattr(planner._session, "post", post)
+    with pytest.raises(PlanningFailed):
+        planner.route_group_request("谢谢")
+    assert post.call_args.kwargs["timeout"] == (2, 8)
+    assert "operation=group_route" in caplog.text
+    assert "MODEL_CONTENT_TO_KEEP_OUT_OF_LOGS" not in caplog.text
 
 
 def test_quote_uses_proven_same_group_or_bound_read(monkeypatch):
@@ -279,6 +300,31 @@ def test_group_search_slots_validation_and_this_week_default():
     assert (s2, e2) == (start, end)
 
 
+def test_single_start_date_runs_to_today_and_rejects_future_or_oversized_windows():
+    now = datetime(2026, 12, 10, 7, tzinfo=timezone.utc)
+    start, end = resolve_date_window(date(2026, 12, 1), None, now=now, max_days=14)
+    assert start.isoformat() == "2026-12-01T00:00:00+08:00"
+    assert end == now
+    with pytest.raises(GroupDateWindowError):
+        resolve_date_window(date(2026, 12, 31), None, now=now)
+    with pytest.raises(GroupDateWindowError):
+        resolve_date_window(date(2026, 11, 26), None, now=now, max_days=14)
+    with pytest.raises(GroupDateWindowError):
+        resolve_date_window(None, date(2026, 12, 11), now=now)
+
+
+def test_group_slots_accept_entity_and_own_mentions_but_reject_at_name_as_sender():
+    assert parse_group_search_slots({"sender_name": "小林", "entity_type": "email"}) == GroupSearchSlots(
+        sender_name="小林", entity_type="email",
+    )
+    assert parse_group_search_slots({"mention_me": True}) == GroupSearchSlots(mention_me=True)
+    with pytest.raises(ValueError):
+        parse_group_search_slots({"mention_me": "true"})
+    with pytest.raises(ValueError):
+        parse_group_search_slots({"keywords": ["报错"], "sender_name": "@张三"})
+    assert parse_group_search_slots({"keywords": ["张三", "报错"]}).sender_name is None
+
+
 def test_parse_public_groups_allows_all_by_default():
     assert parse_public_groups(None) == frozenset({ALL_PUBLIC_GROUPS})
     assert parse_public_groups("") == frozenset({ALL_PUBLIC_GROUPS})
@@ -320,6 +366,50 @@ def test_gateway_group_search_slots_multi_keyword_fallback_and_excludes_dm_and_t
     assert calls == [("柠檬水", "group-A"), ("柠檬", "group-A")]
     assert mat.status == "ok" and mat.used_fallback == "柠檬"
     assert [ev.content for ev in mat.evidence] == ["订了六杯柠檬茶"]
+
+
+@pytest.mark.parametrize("mode", ["entity_only", "entity_fallback", "mention_me"])
+def test_gateway_structured_filters_keep_the_original_group(monkeypatch, mode):
+    from eureka.tools import gateway_group_interaction as gateway
+
+    conn = Mock(transaction=nullcontext)
+    oauth = SimpleNamespace(cipher=Mock())
+    oauth.cipher.credential_is_current.return_value = True
+    monkeypatch.setattr(gateway, "resolve_active_delegated_token", lambda *a: ("cred", "tok"))
+    request = GroupRequest("search", "group-A", question="找小林发的邮箱")
+    start = datetime.now(SHANGHAI).date()
+    slots = GroupSearchSlots(
+        keywords=("邮箱",) if mode == "entity_fallback" else (),
+        fallback_keyword="邮件" if mode == "entity_fallback" else None,
+        sender_name="小林", entity_type="email", mention_me=mode == "mention_me",
+        start_date=start, end_date=start,
+    )
+    occurred = datetime.now(timezone.utc)
+    evidence = MessageSearchResult("ok", (
+        MessageSearchHit("msg-1", "group-A", "本群", False, occurred, "小林", "qa@example.test"),
+        MessageSearchHit("msg-2", "group-A", "本群", False, occurred, "小林", "邮箱已经更新"),
+        MessageSearchHit("msg-3", "group-B", "其他群", False, occurred, "小林", "other@example.test"),
+        MessageSearchHit("msg-4", "dm", "单聊", True, occurred, "小林", "private@example.test"),
+    ))
+    history = Mock(return_value=evidence)
+    keyword_search = Mock(return_value=evidence if slots.mention_me else MessageSearchResult("no_match"))
+    monkeypatch.setattr(gateway, "list_group_history_hits_mcp", history)
+    monkeypatch.setattr(gateway, "query_message_hits_mcp", keyword_search)
+    result = read_group_interaction(conn, oauth, Mock(), Mock(), request, private=False, slots=slots)
+    assert [item.content for item in result.evidence] == ["qa@example.test"]
+    if slots.mention_me:
+        history.assert_not_called()
+        keyword_search.assert_called_once()
+        assert keyword_search.call_args.kwargs["keyword"] is None
+        assert keyword_search.call_args.kwargs["resolved_group_id"] == "group-A"
+    else:
+        history.assert_called_once()
+        assert history.call_args.kwargs["message_budget"] == 30
+        assert history.call_args.kwargs["resolved_group_id"] == "group-A"
+        assert history.call_args.kwargs["sender_name"] == "小林"
+        assert [call.kwargs["keyword"] for call in keyword_search.call_args_list] == (
+            ["邮箱", "邮件"] if mode == "entity_fallback" else []
+        )
 
 
 def test_planner_extract_group_search_slots(monkeypatch):

@@ -82,19 +82,28 @@ def _detect_msg_types(row: dict, snippet: str) -> frozenset[str]:
     return frozenset(kinds)
 
 
-def _clean_text(value: str, *, max_len: int) -> str:
+def _clean_text(value: str, *, max_len: int, focus_pattern: re.Pattern[str] | None = None) -> str:
     collapsed = " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
     if len(collapsed) <= max_len:
         return collapsed
+    if focus_pattern is not None:
+        match = focus_pattern.search(collapsed)
+        if match is not None and match.end() >= max_len:
+            offset = max(0, match.start() - 24)
+            collapsed = ("…" if offset else "") + collapsed[offset:]
+            if len(collapsed) <= max_len:
+                return collapsed
     return collapsed[: max_len - 1].rstrip() + "…"
 
 
-def _extract_snippet(raw_content: object, *, max_len: int = MAX_SNIPPET_CHARS) -> str:
+def _extract_snippet(
+    raw_content: object, *, max_len: int = MAX_SNIPPET_CHARS, focus_pattern: re.Pattern[str] | None = None,
+) -> str:
     if isinstance(raw_content, dict):
         for key in ("text", "content", "title", "summary"):
             val = raw_content.get(key)
             if isinstance(val, str) and val.strip():
-                return _clean_text(val, max_len=max_len)
+                return _clean_text(val, max_len=max_len, focus_pattern=focus_pattern)
         return "[非文本消息]"
     if not isinstance(raw_content, str):
         return "[非文本消息]"
@@ -107,8 +116,8 @@ def _extract_snippet(raw_content: object, *, max_len: int = MAX_SNIPPET_CHARS) -
         except ValueError:
             parsed = None
         if isinstance(parsed, dict):
-            return _extract_snippet(parsed, max_len=max_len)
-    return _clean_text(stripped, max_len=max_len)
+            return _extract_snippet(parsed, max_len=max_len, focus_pattern=focus_pattern)
+    return _clean_text(stripped, max_len=max_len, focus_pattern=focus_pattern)
 
 
 def _valid_identifier(raw: object) -> str | None:
@@ -411,6 +420,7 @@ def _parse_message_search_page(
     end_utc: datetime,
     bot_user_ref: str | None,
     robot_code: str,
+    focus_pattern: re.Pattern[str] | None,
 ) -> tuple[str, list[MessageSearchHit], bool, str | None]:
     """Parse one conversation-grouped MCP page into validated hits and pagination state."""
     pages = [part for part in (payloads or ()) if isinstance(part.get("hasMore"), bool)]
@@ -476,7 +486,7 @@ def _parse_message_search_page(
             else:
                 sender = "成员"
 
-            snippet = _extract_snippet(row.get("content"))
+            snippet = _extract_snippet(row.get("content"), focus_pattern=focus_pattern)
             hits.append(MessageSearchHit(
                 open_message_id=msg_id,
                 open_conversation_id=row_cid,
@@ -513,6 +523,7 @@ def query_message_hits_mcp(
     sender_name: str | None = None,
     page_budget: int = MESSAGE_PAGE_BUDGET,
     bot_user_ref: str | None = None,
+    focus_pattern: re.Pattern[str] | None = None,
 ) -> MessageSearchResult:
     """Search by keyword, or query only the verified employee's mentions when keyword is None."""
     if (start_utc.utcoffset() is None or end_utc.utcoffset() is None
@@ -584,6 +595,7 @@ def query_message_hits_mcp(
             end_utc=end_utc,
             bot_user_ref=bot_user_ref,
             robot_code=settings.binding.robot_code,
+            focus_pattern=focus_pattern,
         )
         if parse_status != "ok":
             # Cross-conversation leak or malformed payload fails closed and drops partial hits.
@@ -633,6 +645,8 @@ def list_group_history_hits_mcp(
     msg_type: str = "all",
     page_budget: int = MESSAGE_PAGE_BUDGET,
     bot_user_ref: str | None = None,
+    message_budget: int | None = None,
+    focus_pattern: re.Pattern[str] | None = None,
 ) -> MessageSearchResult:
     """Scan bounded group history (mark_as_read=false) for sender/msg_type queries without keywords."""
     cid = _valid_identifier(resolved_group_id)
@@ -640,6 +654,8 @@ def list_group_history_hits_mcp(
             or start_utc >= end_utc or page_budget < 1):
         return MessageSearchResult("unavailable")
     if msg_type not in ("all", "file", "image", "link"):
+        return MessageSearchResult("unavailable")
+    if message_budget is not None and (type(message_budget) is not int or message_budget < 1):
         return MessageSearchResult("unavailable")
     if not settings.allows_group_messages(principal) or not isinstance(access_token, str) or not access_token.strip():
         return MessageSearchResult("denied")
@@ -664,18 +680,20 @@ def list_group_history_hits_mcp(
     seen_ids: set[str] = set()
     collected: list[MessageSearchHit] = []
     complete = False
+    remaining = message_budget
 
     for page_num in range(page_budget):
         if grant_is_current() is not True:
             return MessageSearchResult("denied")
         anchor_local = datetime.fromtimestamp(anchor_ms / 1000.0, tz=SHANGHAI)
+        limit = MESSAGE_PAGE_SIZE if remaining is None else min(MESSAGE_PAGE_SIZE, remaining)
         call_status, payloads = client.call_tool(
             SERVER_IM_MESSAGES,
             MCP_TOOL_LIST_MESSAGES,
             {
                 "openconversation_id": cid,
                 "time": anchor_local.strftime("%Y-%m-%d %H:%M:%S"),
-                "limit": MESSAGE_PAGE_SIZE,
+                "limit": limit,
                 "forward": False,
                 "mark_as_read": False,
             },
@@ -697,8 +715,10 @@ def list_group_history_hits_mcp(
             return MessageSearchResult("unavailable")
         page = pages[0]
         rows = page["messages"]
-        if len(rows) > MESSAGE_PAGE_SIZE:
+        if len(rows) > limit:
             return MessageSearchResult("unavailable")
+        if remaining is not None:
+            remaining -= len(rows)
 
         reached_start = False
         for row in rows:
@@ -723,7 +743,7 @@ def list_group_history_hits_mcp(
             seen_ids.add(msg_id)
             if _is_eureka_interaction(row, bot_user_ref=bot_user_ref, robot_code=settings.binding.robot_code):
                 continue
-            snippet = _extract_snippet(row.get("content"))
+            snippet = _extract_snippet(row.get("content"), focus_pattern=focus_pattern)
             collected.append(MessageSearchHit(
                 open_message_id=msg_id,
                 open_conversation_id=cid,
@@ -740,7 +760,7 @@ def list_group_history_hits_mcp(
         if has_more is False or reached_start:
             complete = True
             break
-        if has_more is not True:
+        if has_more is not True or remaining == 0:
             complete = False
             break
         raw_next = page.get("nextCursor")

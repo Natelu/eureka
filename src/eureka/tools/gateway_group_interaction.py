@@ -1,6 +1,7 @@
 """Read only the conversation bound by the trusted group event."""
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import re
 
 from eureka.integrations.dingtalk.dws_group_details import GroupDetailResult, fetch_group_detail_mcp
 from eureka.integrations.dingtalk.dws_messages import (
@@ -13,7 +14,7 @@ from eureka.integrations.dingtalk.dws_messages import (
 )
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.group_intent import (
-    GroupSearchSlots, resolve_slot_window, this_week_window,
+    PHONE_RE, GroupDateWindowError, GroupSearchSlots, resolve_slot_window, this_week_window,
 )
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.workplace.message_text import strip_eureka_address
@@ -64,14 +65,29 @@ def _is_trigger(request, message_id: str, snippet: str) -> bool:
     return bool(body) and body == _message_text(request.question)
 
 
-def _filter_hits(hits, *, request, msg_type: str):
+_ENTITIES = {
+    "email": re.compile(r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.I),
+    "phone": PHONE_RE,
+    "url": re.compile(r"https?://[^\s<>]+", re.I),
+    "code": re.compile(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{0,11}[-_]?[0-9][A-Z0-9]*"
+                       r"(?:[-_][A-Z0-9]+)*(?![A-Za-z0-9])", re.I),
+}
+
+
+def _filter_hits(hits, *, request, slots, text_keywords: tuple[str, ...] = ()):
+    entity = _ENTITIES.get(slots.entity_type)
+    keywords = tuple(keyword.casefold() for keyword in text_keywords)
     out = []
     for row in hits:
         if row.single_chat or row.open_conversation_id != request.group:
             continue
         if _is_trigger(request, row.open_message_id, row.snippet):
             continue
-        if msg_type != "all" and msg_type not in getattr(row, "msg_types", frozenset()):
+        if slots.msg_type != "all" and slots.msg_type not in getattr(row, "msg_types", frozenset()):
+            continue
+        if entity and not entity.search(row.snippet):
+            continue
+        if keywords and not any(keyword in row.snippet.casefold() for keyword in keywords):
             continue
         out.append(row)
     return out
@@ -97,58 +113,51 @@ def _search_group_with_slots(
             "no_match", (), searched_keywords=slots.keywords, span_label=span_label, sort_by=slots.sort_by,
         )
 
-    # Case 1: keyword-less query (filter strictly by sender_name and/or msg_type over bounded group history)
-    if not slots.keywords:
+    scoped = {
+        "principal": principal, "settings": settings, "access_token": access_token,
+        "resolved_group_id": group_id, "end_utc": bounded_end, "grant_is_current": grant_is_current,
+        "sender_name": slots.sender_name, "bot_user_ref": request.bot_user_ref,
+        "focus_pattern": _ENTITIES.get(slots.entity_type),
+    }
+
+    def history(*, message_budget=None, text_keywords=()):
         hist_start = max(start_utc, bounded_end - timedelta(days=MAX_MESSAGE_HISTORY_DAYS))
-        res = list_group_history_hits_mcp(
-            principal=principal,
-            settings=settings,
-            access_token=access_token,
-            resolved_group_id=group_id,
-            start_utc=hist_start,
-            end_utc=bounded_end,
-            grant_is_current=grant_is_current,
-            sender_name=slots.sender_name,
-            msg_type=slots.msg_type,
-            page_budget=3,
-            bot_user_ref=request.bot_user_ref,
+        result = list_group_history_hits_mcp(
+            **scoped, start_utc=hist_start, msg_type=slots.msg_type, page_budget=3, message_budget=message_budget,
         )
-        if not grant_is_current() or res.status == "denied":
+        return material_from_hits(result, text_keywords=text_keywords, truncated=hist_start > start_utc)
+
+    def material_from_hits(result, *, text_keywords=(), truncated=False):
+        if not grant_is_current() or result.status == "denied":
             return GroupMaterial("denied")
-        if res.status not in ("ok", "partial", "no_match"):
-            return GroupMaterial(res.status)
-        filtered = _filter_hits(res.hits, request=request, msg_type=slots.msg_type)
-        evidence = tuple(GroupEvidence(row.snippet, row.occurred_at, row.sender) for row in filtered)
-        status = res.status if evidence or res.status == "partial" else "no_match"
+        if result.status not in ("ok", "partial", "no_match"):
+            return GroupMaterial(result.status)
+        matched = _filter_hits(result.hits, request=request, slots=slots, text_keywords=text_keywords)
+        evidence = tuple(GroupEvidence(row.snippet, row.occurred_at, row.sender) for row in matched)
+        status = "partial" if truncated or result.status == "partial" else ("ok" if evidence else "no_match")
         return GroupMaterial(status, evidence, span_label=span_label, sort_by="latest")
 
-    # Case 2: one or more semantic keywords strictly bound to resolved_group_id = group_id
+    if slots.mention_me:
+        result = query_message_hits_mcp(**scoped, start_utc=start_utc, keyword=None, page_budget=3)
+        return material_from_hits(result, text_keywords=slots.keywords)
+
+    if not slots.keywords:
+        return history(message_budget=30 if slots.entity_type != "none" else None)
+
     by_id = {}
     match_counts: dict[str, int] = {}
     partial = False
     for kw in slots.keywords:
         if not grant_is_current():
             return GroupMaterial("denied")
-        res = query_message_hits_mcp(
-            principal=principal,
-            settings=settings,
-            access_token=access_token,
-            keyword=kw,
-            start_utc=start_utc,
-            end_utc=bounded_end,
-            grant_is_current=grant_is_current,
-            resolved_group_id=group_id,
-            sender_name=slots.sender_name,
-            page_budget=2,
-            bot_user_ref=request.bot_user_ref,
-        )
+        res = query_message_hits_mcp(**scoped, keyword=kw, start_utc=start_utc, page_budget=2)
         if not grant_is_current() or res.status == "denied":
             return GroupMaterial("denied")
         if res.status == "unavailable":
             return GroupMaterial("unavailable")
         if res.status == "partial":
             partial = True
-        for row in _filter_hits(res.hits, request=request, msg_type=slots.msg_type):
+        for row in _filter_hits(res.hits, request=request, slots=slots):
             by_id.setdefault(row.open_message_id, row)
             match_counts[row.open_message_id] = match_counts.get(row.open_message_id, 0) + 1
 
@@ -156,30 +165,21 @@ def _search_group_with_slots(
     if not by_id and slots.fallback_keyword:
         if not grant_is_current():
             return GroupMaterial("denied")
-        fb_res = query_message_hits_mcp(
-            principal=principal,
-            settings=settings,
-            access_token=access_token,
-            keyword=slots.fallback_keyword,
-            start_utc=start_utc,
-            end_utc=bounded_end,
-            grant_is_current=grant_is_current,
-            resolved_group_id=group_id,
-            sender_name=slots.sender_name,
-            page_budget=2,
-            bot_user_ref=request.bot_user_ref,
-        )
+        fb_res = query_message_hits_mcp(**scoped, keyword=slots.fallback_keyword, start_utc=start_utc, page_budget=2)
         if not grant_is_current() or fb_res.status == "denied":
             return GroupMaterial("denied")
         if fb_res.status == "unavailable":
             return GroupMaterial("unavailable")
         if fb_res.status == "partial":
             partial = True
-        for row in _filter_hits(fb_res.hits, request=request, msg_type=slots.msg_type):
+        for row in _filter_hits(fb_res.hits, request=request, slots=slots):
             by_id.setdefault(row.open_message_id, row)
             match_counts[row.open_message_id] = 1
         if by_id:
             used_fallback = slots.fallback_keyword
+
+    if not by_id and slots.sender_name and bounded_end - start_utc <= timedelta(days=3):
+        return history(message_budget=30, text_keywords=slots.keywords if slots.entity_type == "none" else ())
 
     epoch = datetime.min.replace(tzinfo=timezone.utc)
     if slots.sort_by == "latest":
@@ -269,7 +269,10 @@ def read_group_interaction(
                 return GroupMaterial("no_match")
             effective_slots = GroupSearchSlots(keywords=(kw,))
         if effective_slots.start_date is not None or effective_slots.end_date is not None:
-            start_local, end_local = resolve_slot_window(effective_slots)
+            try:
+                start_local, end_local = resolve_slot_window(effective_slots)
+            except GroupDateWindowError:
+                return GroupMaterial("invalid_date_window")
         elif request.start and request.end:
             start_local, end_local = datetime.fromisoformat(request.start), datetime.fromisoformat(request.end)
         else:

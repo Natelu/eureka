@@ -22,8 +22,8 @@ class GroupSummarizer(ChatPlanner):
     def summarize(self, evidence):
         items = [{"id": i, "message": item.content[:600]} for i, item in enumerate(evidence, 1)]
         try:
-            response = requests.post(
-                self._url, headers={"Authorization": f"Bearer {self._key}"},
+            response = self._session.post(
+                self._url,
                 allow_redirects=False, timeout=(3, 25), json={
                     "model": self._model,
                     "messages": [

@@ -1,14 +1,21 @@
 """Bounded Chat Completions tool selection for the opt-in model pilot."""
 
-from datetime import date, datetime
+from dataclasses import dataclass
+from datetime import date, datetime, time
 import json
+import logging
 import os
+from time import monotonic
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
 
 from eureka.tasks.group_intent import (
+    GROUP_ENTITY_TYPES,
+    GROUP_HANDOFF_REASONS,
+    GROUP_REPLY_REASONS,
+    GroupDateWindowError,
     GroupRouteDecision,
     GroupSearchSlots,
     MAX_GROUP_HISTORY_DAYS,
@@ -84,6 +91,19 @@ from eureka.tools.todo_tools import (
 FUNCTION = SELF_PROFILE.name
 CALENDAR_ZONE = ZoneInfo("Asia/Shanghai")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _RequestProfile:
+    timeout: tuple[int, int]
+    max_tokens: int
+    temperature: float | None = None
+
+
+ROUTE_PROFILE = _RequestProfile((2, 8), 256, 0)
+PLAN_PROFILE = _RequestProfile((3, 25), 1024)
+_MEETING_PROFILE = _RequestProfile((3, 25), 512)
 _TOOLS_BY_ID = {
     tool.tool_id: tool
     for tool in (
@@ -99,6 +119,42 @@ class PlanningFailed(Exception):
     """The model could not produce a validated tool proposal."""
 
 
+def _format_time_note(today: date | None, now: datetime | None) -> str:
+    if type(today) is date:
+        return f"Current Beijing date (Asia/Shanghai): {today.isoformat()} ({WEEKDAYS[today.weekday()]})"
+    current = now.astimezone(CALENDAR_ZONE) if now is not None else datetime.now(CALENDAR_ZONE)
+    return (
+        f"Current Beijing time (Asia/Shanghai): {current.replace(microsecond=0).isoformat()} "
+        f"({WEEKDAYS[current.weekday()]})"
+    )
+
+
+def _model_choice(body) -> tuple[dict, dict]:
+    if not isinstance(body, dict):
+        raise ValueError("invalid choices envelope")
+    choices = body.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise ValueError("expected one model choice")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise ValueError("invalid model message")
+    return choice, message
+
+
+def _decode_tool_call(calls, allowed_names) -> tuple[str, object]:
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        raise ValueError("expected one function call")
+    if calls[0].get("type") != "function":
+        raise ValueError("invalid tool call type")
+    function = calls[0].get("function")
+    tool_name = function.get("name") if isinstance(function, dict) else None
+    if not isinstance(tool_name, str) or tool_name not in allowed_names:
+        raise ValueError("tool is not allowlisted")
+    raw = function.get("arguments", "{}")
+    return tool_name, json.loads(raw) if isinstance(raw, str) else raw
+
+
 class ChatPlanner:
     def __init__(self, url, model, key):
         address = urlsplit(url)
@@ -110,12 +166,37 @@ class ChatPlanner:
             raise ValueError("model name and credential are required")
         self._url = url
         self._model = model
-        self._key = key
+        self._session = requests.Session()
+        self._session.headers["Authorization"] = f"Bearer {key}"
 
     @classmethod
     def from_env(cls):
         return cls(os.environ["MODEL_CHAT_COMPLETIONS_URL"], os.environ["MODEL_NAME"],
                    os.environ["MODEL_API_KEY"])
+
+    def _post_chat_completions(self, messages, tools, *, tool_choice, profile, operation):
+        body = {
+            "model": self._model, "messages": messages, "tools": tools, "tool_choice": tool_choice,
+            "parallel_tool_calls": False, "max_completion_tokens": profile.max_tokens, "store": False,
+        }
+        if profile.temperature is not None:
+            body["temperature"] = profile.temperature
+        started = monotonic()
+        try:
+            response = self._session.post(
+                self._url, allow_redirects=False, timeout=profile.timeout, json=body,
+            )
+            elapsed_ms = (monotonic() - started) * 1000
+            if response.status_code != 200:
+                LOGGER.warning("planner_http operation=%s status=%s elapsed_ms=%.0f",
+                               operation, response.status_code, elapsed_ms)
+                raise PlanningFailed(f"{operation} unavailable")
+            LOGGER.debug("planner_http operation=%s status=200 elapsed_ms=%.0f", operation, elapsed_ms)
+            return response.json()
+        except (requests.RequestException, ValueError) as exc:
+            LOGGER.warning("planner_transport operation=%s reason=%s elapsed_ms=%.0f",
+                           operation, type(exc).__name__, (monotonic() - started) * 1000)
+            raise PlanningFailed(f"{operation} unavailable") from None
 
     def select_tool(self, question, *, calendar_enabled=False):
         proposal = self.plan_tool(question, calendar_enabled=calendar_enabled)
@@ -131,14 +212,7 @@ class ChatPlanner:
         if (lookup_kind == "group" and not group_search_enabled
                 or lookup_kind == "person" and not contact_search_enabled):
             return None
-        current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
-        reference_day = today if type(today) is date else current_dt.date()
-        time_note = (
-            f"Current Beijing date (Asia/Shanghai): {reference_day.isoformat()} ({WEEKDAYS[reference_day.weekday()]})"
-            if type(today) is date
-            else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
-                 f"({WEEKDAYS[reference_day.weekday()]})"
-        )
+        time_note = _format_time_note(today, now)
 
         tools = []
         if contact_search_enabled:
@@ -223,38 +297,22 @@ class ChatPlanner:
             )
 
         system_prompt = " ".join(rules)
+        body = self._post_chat_completions(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": question}],
+            [tool.function_schema() for tool in tools], tool_choice="auto", profile=PLAN_PROFILE,
+            operation="plan_tool",
+        )
         try:
-            response = requests.post(
-                self._url, headers={"Authorization": f"Bearer {self._key}"},
-                allow_redirects=False, timeout=(3, 25), json={
-                    "model": self._model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": question},
-                    ],
-                    "tools": [tool.function_schema() for tool in tools],
-                    "tool_choice": "auto", "parallel_tool_calls": False,
-                    "max_completion_tokens": 1024, "store": False,
-                },
-            )
-            if response.status_code == 200:
-                return parse_tool_proposal(response.json(), allowed_tools)
-        except (requests.RequestException, ValueError):
-            pass
-        raise PlanningFailed("model tool selection unavailable")
+            return parse_tool_proposal(body, allowed_tools)
+        except PlanningFailed:
+            LOGGER.warning("planner_validation operation=plan_tool reason=invalid_proposal")
+            raise
 
     def extract_meeting_request(
         self, question: str, *, today: date | None = None, now: datetime | None = None,
     ) -> str | None:
         """Extract canonical calendar event fields (summary/time/options) for a server-resolved group meeting."""
-        current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
-        reference_day = today if type(today) is date else current_dt.date()
-        time_note = (
-            f"Current Beijing date (Asia/Shanghai): {reference_day.isoformat()} ({WEEKDAYS[reference_day.weekday()]})"
-            if type(today) is date
-            else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
-                 f"({WEEKDAYS[reference_day.weekday()]})"
-        )
+        time_note = _format_time_note(today, now)
         system_prompt = (
             f"{time_note}. Extract the meeting title, date/time, and any explicitly mentioned location/description/"
             "reminder/online_meeting by calling propose_my_calendar_event. "
@@ -262,26 +320,17 @@ class ChatPlanner:
             "focus on extracting the event fields. If required start time or date is missing, call no tool."
         )
         allowed_tools = {CALENDAR_PROPOSE.name: CALENDAR_PROPOSE.tool_id}
+        body = self._post_chat_completions(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": question}],
+            [CALENDAR_PROPOSE.function_schema()], tool_choice="auto", profile=_MEETING_PROFILE,
+            operation="extract_meeting",
+        )
         try:
-            response = requests.post(
-                self._url, headers={"Authorization": f"Bearer {self._key}"},
-                allow_redirects=False, timeout=(3, 25), json={
-                    "model": self._model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": question},
-                    ],
-                    "tools": [CALENDAR_PROPOSE.function_schema()],
-                    "tool_choice": "auto", "parallel_tool_calls": False,
-                    "max_completion_tokens": 512, "store": False,
-                },
-            )
-            if response.status_code == 200:
-                proposal = parse_tool_proposal(response.json(), allowed_tools)
-                return proposal.calendar_request if proposal is not None else None
-        except (requests.RequestException, ValueError):
-            pass
-        raise PlanningFailed("meeting request extraction unavailable")
+            proposal = parse_tool_proposal(body, allowed_tools)
+            return proposal.calendar_request if proposal is not None else None
+        except PlanningFailed:
+            LOGGER.warning("planner_validation operation=extract_meeting reason=invalid_proposal")
+            raise
 
     @staticmethod
     def _group_search_slot_properties() -> dict:
@@ -293,8 +342,8 @@ class ChatPlanner:
                 "description": (
                     "Core search keywords split by semantics, stripping conversational wrappers "
                     "(e.g. '搜本群'/'找一下'/'关于'/'的内容'/'的消息'). Preserve full semantic terms "
-                    "even if part of the sentence has quotes. Empty list [] ONLY when filtering strictly "
-                    "by sender_name and/or msg_type != 'all'."
+                    "even if part of the sentence has quotes. When only an entity is requested, omit category words "
+                    "like '邮箱' and use [] with entity_type. An empty list requires another structured filter."
                 ),
             },
             "fallback_keyword": {
@@ -308,7 +357,8 @@ class ChatPlanner:
                 "type": "string",
                 "description": (
                     "OPTIONAL. Sender name/nickname ONLY if the user specifies who sent the message "
-                    "('张三发的/说的'). If a person is merely mentioned in content, put them in keywords."
+                    "('张三发的/说的'). Put people prefixed by @, mentioned, or assigned a task in keywords, "
+                    "never sender_name. E.g. '找 @张三 处理的报错' => keywords ['张三','报错']."
                 ),
             },
             "msg_type": {
@@ -325,12 +375,24 @@ class ChatPlanner:
             },
             "end_date": {
                 "type": "string",
-                "description": "OPTIONAL inclusive Beijing end date YYYY-MM-DD. OMIT if user did not mention time.",
+                "description": "OPTIONAL inclusive Beijing end date YYYY-MM-DD. OMIT when the range ends at the present time.",
             },
             "sort_by": {
                 "type": "string",
                 "enum": ["relevance", "latest"],
                 "description": "Use 'latest' when user asks for '最新/最近一次/刚才'; otherwise 'relevance'.",
+            },
+            "mention_me": {
+                "type": "boolean",
+                "description": "True only for messages that @mention the requesting employee ('@我').",
+            },
+            "entity_type": {
+                "type": "string",
+                "enum": list(GROUP_ENTITY_TYPES),
+                "description": (
+                    "Match actual email addresses, phone numbers, URLs or codes in messages. "
+                    "E.g. '找小林昨天发的邮箱' => sender_name='小林', entity_type='email', keywords=[]."
+                ),
             },
         }
 
@@ -339,18 +401,12 @@ class ChatPlanner:
         question: str,
         *,
         has_quote: bool = False,
+        private: bool = False,
         today: date | None = None,
         now: datetime | None = None,
     ) -> GroupRouteDecision:
         """Layer 2 unified structured router: select exactly one group-chat action and fill its slots in 1 call."""
-        current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
-        reference_day = today if type(today) is date else current_dt.date()
-        time_note = (
-            f"Current Beijing date (Asia/Shanghai): {reference_day.isoformat()} ({WEEKDAYS[reference_day.weekday()]})"
-            if type(today) is date
-            else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
-                 f"({WEEKDAYS[reference_day.weekday()]})"
-        )
+        time_note = _format_time_note(today, now)
 
         tools = []
         if has_quote:
@@ -388,7 +444,7 @@ class ChatPlanner:
                             },
                             "end_date": {
                                 "type": "string",
-                                "description": "OPTIONAL inclusive Beijing end date YYYY-MM-DD. OMIT if unspecified.",
+                                "description": "OPTIONAL inclusive Beijing end date YYYY-MM-DD. OMIT for a range through now.",
                             },
                         },
                         "additionalProperties": False,
@@ -404,7 +460,7 @@ class ChatPlanner:
                         "or someone's remarks strictly inside THIS current group chat (e.g. '搜本群关于柠檬的内容', "
                         "'搜一下大家昨天开会的纪要', '搜一下本群管理员昨天发的公告', '张三这周发过什么文件'). "
                         "Use this for searching PAST meeting notes or messages sent by admins/members — NEVER "
-                        "schedule_group_meeting or read_group_detail."
+                        "schedule_whole_group_meeting or read_group_detail."
                     ),
                     "parameters": {
                         "type": "object",
@@ -429,13 +485,13 @@ class ChatPlanner:
             {
                 "type": "function",
                 "function": {
-                    "name": "schedule_group_meeting",
+                    "name": "schedule_whole_group_meeting",
                     "description": (
                         "Schedule / invite ALL members of THIS current group to a NEW meeting or calendar event "
                         "(e.g. '明天下午3点给群里所有人拉个交流会', '邀请本群全体成员参加评审会'). "
                         "Do NOT use for searching past meeting minutes (use search_group_messages), rescheduling/"
                         "canceling meetings, or inviting only specific named colleagues (use handoff_to_private). "
-                        "Extract event fields if present; omit missing fields so the server clarifies privately."
+                        "Extract event fields if present; omit missing fields so the server can ask in the group."
                     ),
                     "parameters": {
                         "type": "object",
@@ -447,14 +503,31 @@ class ChatPlanner:
             {
                 "type": "function",
                 "function": {
+                    "name": "reply_in_group",
+                    "description": (
+                        "Stay in the original conversation for greetings or thanks, ambiguous requests, "
+                        "and unsupported actions like writing a year-end report. Use missing_quote for "
+                        "'帮我总结一下' if no quote or group history context was specified."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"reason": {"type": "string", "enum": list(GROUP_REPLY_REASONS)}},
+                        "required": ["reason"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
                     "name": "handoff_to_private",
                     "description": (
                         "Transfer the request to private 1-on-1 chat with the requester. "
-                        "Use scope='personal' for personal data/actions (my calendar, my todos, my docs, named-"
-                        "colleague meetings, other groups, rescheduling/canceling events, writing general summaries "
-                        "like '写个年终总结', or unclear standalone requests like '帮我总结一下' with no quote). "
-                        "Use scope='current_group' ONLY when the request is specifically about THIS current group "
-                        "but cannot be handled in-group (e.g. date range >14 days for summary or sensitive group topic)."
+                        "Use reason='personal_data' and scope='personal' for the requester's personal "
+                        "calendar/todos/docs or changes to that calendar, including meeting scheduling with named "
+                        "colleagues. Use 'cross_group' and 'personal' for queries about another chat. "
+                        "Use reason='user_requested_dm' only when the user explicitly asks for a private reply. "
+                        "For that reason, choose scope='current_group' if the topic is strictly in this group."
                     ),
                     "parameters": {
                         "type": "object",
@@ -464,72 +537,62 @@ class ChatPlanner:
                                 "enum": ["personal", "current_group"],
                                 "description": "'current_group' keeps THIS group bound in DM; 'personal' routes to personal DM assistant.",
                             },
+                            "reason": {"type": "string", "enum": list(GROUP_HANDOFF_REASONS)},
                         },
-                        "required": ["scope"],
+                        "required": ["scope", "reason"],
                         "additionalProperties": False,
                     },
                 },
             },
         ])
+        if private:
+            tools = [tool for tool in tools if tool["function"]["name"] != "handoff_to_private"]
 
         quote_note = (
             "The user replied to / quoted a specific message in this group."
             if has_quote
             else "The user did NOT quote/reply to any message."
         )
+        scope_note = "The original request is already in a private conversation and scoped to that group. " if private else ""
         system_prompt = (
             f"{time_note}. You are the router for an @mention inside ONE DingTalk group chat "
-            f"(the server locks the group scope). {quote_note} "
+            f"(the server locks the group scope). {quote_note} {scope_note}"
             "Call EXACTLY ONE tool matching the user's primary intent. "
             "Distinguish carefully: searching past meeting notes -> search_group_messages; "
             "An ordinary request to find messages about a topic in this group -> search_group_messages; "
             "searching messages sent by an admin -> search_group_messages; "
             "listing who is in the group -> read_group_detail; "
-            "inviting everyone in the group to a NEW meeting -> schedule_group_meeting; "
-            "personal queries, other groups, or modifying existing events -> handoff_to_private(scope='personal')."
+            "inviting everyone in the group to a NEW meeting -> schedule_whole_group_meeting. "
+            "Keep ordinary in-group reads in the group, including notices about review dates, salaries or health "
+            "programs. A historical message posted in the group is group data. Private calendar tasks, other "
+            "chats, and explicit requests for a direct reply use handoff_to_private if available. "
+            "For this week or a range ending now, omit the end date instead of using a future calendar boundary. "
+            "Greetings, requests outside your capabilities and requests needing clarification use reply_in_group."
         )
+        validation_now = datetime.combine(today, time.max, CALENDAR_ZONE) if type(today) is date else now
+        tool_name = "unrecognized"
         try:
-            response = requests.post(
-                self._url, headers={"Authorization": f"Bearer {self._key}"},
-                allow_redirects=False, timeout=(3, 25), json={
-                    "model": self._model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": question},
-                    ],
-                    "tools": tools,
-                    "tool_choice": "required",
-                    "parallel_tool_calls": False,
-                    "max_completion_tokens": 512,
-                    "store": False,
-                },
+            body = self._post_chat_completions(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": question}],
+                tools, tool_choice="required", profile=ROUTE_PROFILE, operation="group_route",
             )
-            if response.status_code == 200:
-                body = response.json()
-                choice, = body["choices"]
-                calls = choice["message"].get("tool_calls") or []
-                call, = calls
-                function = call["function"]
-                tool_name = function.get("name", "")
-                raw = function.get("arguments", "{}")
-                parsed = json.loads(raw) if isinstance(raw, str) else raw
-                return parse_group_route_decision(tool_name, parsed, has_quote=has_quote)
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            pass
-        raise PlanningFailed("group request routing unavailable")
+            _, message = _model_choice(body)
+            tool_name, arguments = _decode_tool_call(message.get("tool_calls"), {tool["function"]["name"] for tool in tools})
+            decision = parse_group_route_decision(tool_name, arguments, has_quote=has_quote, now=validation_now)
+        except GroupDateWindowError:
+            LOGGER.info("planner_validation operation=group_route tool=%s reason=date_window", tool_name)
+            raise
+        except (TypeError, ValueError) as exc:
+            LOGGER.warning("planner_validation operation=group_route tool=%s reason=%s", tool_name, type(exc).__name__)
+            raise PlanningFailed("group request routing unavailable") from None
+        LOGGER.info("planner_route tool=%s", tool_name)
+        return decision
 
     def extract_group_search_slots(
         self, question: str, *, today: date | None = None, now: datetime | None = None,
     ) -> GroupSearchSlots:
         """Extract structured search slots (keywords, fallback, sender, msg_type, dates, sort) for a bound group."""
-        current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
-        reference_day = today if type(today) is date else current_dt.date()
-        time_note = (
-            f"Current Beijing date (Asia/Shanghai): {reference_day.isoformat()} ({WEEKDAYS[reference_day.weekday()]})"
-            if type(today) is date
-            else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
-                 f"({WEEKDAYS[reference_day.weekday()]})"
-        )
+        time_note = _format_time_note(today, now)
         schema = {
             "type": "function",
             "function": {
@@ -552,52 +615,32 @@ class ChatPlanner:
             "If the user does not mention any time range, OMIT start_date and end_date."
         )
         try:
-            response = requests.post(
-                self._url, headers={"Authorization": f"Bearer {self._key}"},
-                allow_redirects=False, timeout=(3, 25), json={
-                    "model": self._model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": question},
-                    ],
-                    "tools": [schema],
-                    "tool_choice": {"type": "function", "function": {"name": "extract_group_search"}},
-                    "parallel_tool_calls": False,
-                    "max_completion_tokens": 512,
-                    "store": False,
-                },
+            body = self._post_chat_completions(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": question}],
+                [schema], tool_choice={"type": "function", "function": {"name": "extract_group_search"}},
+                profile=ROUTE_PROFILE, operation="extract_group_search",
             )
-            if response.status_code == 200:
-                body = response.json()
-                choice, = body["choices"]
-                calls = choice["message"].get("tool_calls") or []
-                call, = calls
-                raw = call["function"].get("arguments", "{}")
-                parsed = json.loads(raw) if isinstance(raw, str) else raw
-                return parse_group_search_slots(parsed)
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            pass
-        raise PlanningFailed("group search slot extraction unavailable")
+            _, message = _model_choice(body)
+            _, arguments = _decode_tool_call(message.get("tool_calls"), {"extract_group_search"})
+            validation_now = datetime.combine(today, time.max, CALENDAR_ZONE) if type(today) is date else now
+            return parse_group_search_slots(arguments, now=validation_now)
+        except (TypeError, ValueError) as exc:
+            LOGGER.warning("planner_validation operation=extract_group_search reason=%s", type(exc).__name__)
+            raise PlanningFailed("group search slot extraction unavailable") from None
 
 
 def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
     if allowed_tools is None:
         allowed_tools = {FUNCTION: SELF_PROFILE.tool_id}
     try:
-        choice, = body["choices"]
+        choice, message = _model_choice(body)
         if choice.get("finish_reason") not in ("tool_calls", "stop"):
             raise PlanningFailed("unexpected model completion reason")
-        message = choice["message"]
-        calls = message.get("tool_calls") or []
-        if not calls:
+        calls = message.get("tool_calls")
+        if calls is None or calls == []:
             return None
-        call, = calls
-        function = call["function"]
-        if call.get("type") != "function" or function.get("name") not in allowed_tools:
-            raise PlanningFailed("unexpected tool proposal")
-        tool_id = allowed_tools[function["name"]]
-        raw = function.get("arguments", "{}")
-        arguments = json.loads(raw) if isinstance(raw, str) else raw
+        name, arguments = _decode_tool_call(calls, allowed_tools)
+        tool_id = allowed_tools[name]
         tool = _TOOLS_BY_ID.get(tool_id)
         if tool is not None and tool.parse_arguments is not None:
             return tool.parse_arguments(arguments)

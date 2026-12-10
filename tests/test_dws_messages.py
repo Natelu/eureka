@@ -1,6 +1,7 @@
 """Unit tests for C07 historical group message retrieval, planning, and formatting."""
 from datetime import date, datetime, time, timedelta, timezone
 import json
+import re
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
@@ -171,6 +172,33 @@ def test_eureka_interactions_are_removed_without_stopping_pagination(monkeypatch
     assert result.status == "ok"
     assert set(message_ids) == {item["openMessageId"] for item in evidence}
     assert post.call_count == 3
+
+
+def test_history_scan_stops_after_thirty_messages_and_reports_partial(monkeypatch):
+    request = _request()
+    cursor = int(datetime(2026, 12, 8, 10, 0, tzinfo=SHANGHAI).timestamp() * 1000)
+
+    def page(first, count, next_cursor):
+        return {"success": True, "result": {"hasMore": True, "nextCursor": next_cursor, "messages": [
+            {"openMessageId": f"m-{idx}", "openConversationId": "cid-alpha",
+             "createTime": "2026-12-08 09:00:00", "sender": "小林",
+             "content": "验收消息" * 80 + " qa@example.test"}
+            for idx in range(first, first + count)
+        ]}}
+
+    post = Mock(side_effect=[_profile_resp(), _mcp_resp(page(0, 20, cursor), req_id=2),
+                             _mcp_resp(page(20, 10, cursor - 60000), req_id=3)])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", post)
+    result = list_group_history_hits_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", resolved_group_id="cid-alpha",
+        start_utc=request.dates.start_utc, end_utc=request.dates.end_utc,
+        grant_is_current=lambda: True, sender_name="小林", message_budget=30,
+        focus_pattern=re.compile(r"qa@example\.test"),
+    )
+    assert result.status == "partial" and len(result.hits) == 30
+    assert all("qa@example.test" in hit.snippet for hit in result.hits)
+    assert [call.kwargs["json"]["params"]["arguments"]["limit"] for call in post.call_args_list[1:]] == [20, 10]
 
 
 def test_dws_messages_paginates_filters_sanitizes_and_stops_at_range_start(monkeypatch):

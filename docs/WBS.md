@@ -892,3 +892,11 @@ $testFiles = @(
   - 检索与群聊范围为 `tests/test_dws_messages.py tests/test_group_interaction.py tests/test_group_interaction_postgres.py tests/test_group_details_postgres.py tests/test_dws_messages_postgres.py tests/test_dws_groups.py tests/test_workplace_entities.py`。
   - Inbox 范围为 `tests/test_inbox_postgres.py -k "stream_callback_contract or runtime_role_can_send or unsupported_stream_messages or sdk_ack_after_commit or model_tool_path_keeps_identity or job_lease_fences"`。
 - 实际查询 alpha Pod 镜像仍对应 Revision 44，群聊与群消息能力已启用且允许所有测试群直出。本轮未构建、推送或部署。部署时先应用 `0038_inbox_bot_identity`，回滚应用时可保留可空字段。钉钉旧记录如果同时缺少身份、@ 标记和可核验的显示名，无法可靠识别归属。
+
+### 2026-12-10 E-003/E-008 群聊路由、日期窗口与实体搜索修复
+
+- **IN_PROGRESS**。修改群聊协议解析、Planner、Worker、DWS 检索与回归。Bot 只识别命令和回调元数据，Planner 使用结构化工具决定群内澄清、读取或私聊接续。全群拉会缺起止时间或主题时在群内询问。群读结果在生成后识别高敏号码并绑定原群和检索条件转给请求者，普通话题词与工作邮箱可随本群结果显示。
+- 输入单侧起始日期时查至北京时间当天，按总结与搜索的各自时限校验。群内 `@我` 复用 C16 的本人提及工具，继续传入原群。实体检索提取真实邮箱、电话、链接或形态匹配的编码，保留实体附近的摘录。关键词无命中且明确发件人及至多三天时，可在原群窄扫最多 30 条并标记未完整覆盖。延续 C08 的 Eureka 请求与回复过滤。
+- Planner 复用连接，群路由配置为 2 秒连接与 8 秒读取超时、温度 0、256 输出 token。日志记录状态、时长、工具名和校验状态。保留旧版待处理请求的日期和会议字段及提取通道。
+- 本地执行 `python -m pytest -q --tb=short` 定向覆盖群路由、C06/C07/C08、单聊 Planner 与临时 PostgreSQL，共 114 项通过。最后的模型日期提示更新后，单元复查 89 项通过。合成 HTTP 验证中明确区分本群、个人和其他群的消息。无新增依赖或迁移。未构建、推送或部署，C02/C08/C16 的真机验收仍待完成。代码回滚到本次提交之前的应用版本。
+- Windows 全量回归 506 项通过、17 项跳过、2 项取消选择，另有 1 条 FastAPI 测试客户端弃用提示。执行 `python -m pytest -q --tb=short --ignore=tests/test_health.py`，并取消选择 `test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work` 与 `test_concurrent_queue_load_with_runtime_role`。这些排除项已有 Windows 兼容性记录。

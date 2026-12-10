@@ -9,7 +9,7 @@ from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, PROPOSE_COMMAND
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, VERB as FIND_DOCUMENT
-from eureka.tasks.group_intent import GroupRequest, parse_group_request, parse_resume
+from eureka.tasks.group_intent import HELP_CMD, GroupRequest, parse_group_request, parse_resume
 from eureka.tasks.group_interaction import COMMAND as GROUP_INTERACTION, resume_group_request
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.workplace.message_text import strip_eureka_address
@@ -78,8 +78,8 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         event = InboundEvent(binding.tenant_id, binding.installation_id, data.get("msgId"),
                              actor, conversation, kind, GROUP_INTERACTION, bot_user_ref)
         if kind == "group":
-            if command in ("", "/help", "帮助"):
-                request = GroupRequest("help", conversation)
+            if not command or HELP_CMD.fullmatch(command):
+                request = parse_group_request(command, data, conversation)
             elif private_members is not None and actor not in private_members:
                 return None
             elif command.startswith("/") and not command.startswith("/ask "):

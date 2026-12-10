@@ -27,7 +27,7 @@ from eureka.integrations.dingtalk.dws_group_details import (
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.delivery import deliver_one
-from eureka.tasks.group_intent import GroupRouteDecision, GroupSearchSlots
+from eureka.tasks.group_intent import SHANGHAI, GroupRouteDecision, GroupSearchSlots
 from eureka.tasks.group_interaction import AUTHORIZE_NOTICE, REPLY, process_group_interaction, take_group_delivery
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.profile_check import process_model_query
@@ -197,7 +197,7 @@ def test_group_history_uses_new_members_visibility_and_excludes_trigger(conn, gr
         "search", search_slots=GroupSearchSlots(
             keywords=("灰度清单",),
             start_date=(now - timedelta(days=2)).date(),
-            end_date=(now + timedelta(days=1)).date(),
+            end_date=now.astimezone(SHANGHAI).date(),
         ),
     )
     def search(event_key):
@@ -226,7 +226,9 @@ def test_revoked_employee_cannot_search_group_or_queue_calendar_confirmation(con
     revoke_task = _send(conn, "revoke-b", "/revoke", actor="B", private=True)
     assert process_revocation(conn, "T", "I") == revoke_task
     planner = Mock()
-    planner.route_group_request.return_value = GroupRouteDecision("handoff_private")
+    planner.route_group_request.return_value = GroupRouteDecision(
+        "search", search_slots=GroupSearchSlots(keywords=("灰度清单",)),
+    )
     pilot = WritePilot(actor="B", cipher=CAL_CIPHER)
 
     def run():
@@ -239,8 +241,11 @@ def test_revoked_employee_cannot_search_group_or_queue_calendar_confirmation(con
     assert run() == search_task
     assert take_group_delivery(conn, "T", "I", search_task, "group", GROUP_CID, REPLY,
                                QUESTION_CIPHER, oauth, {GROUP_CID}) == (AUTHORIZE_NOTICE, None)
-    planner.route_group_request.return_value = GroupRouteDecision("group_meeting")
-    meeting_task = _send(conn, "revoked-meeting", "帮我拉全群开会", actor="B")
+    planner.route_group_request.return_value = GroupRouteDecision(
+        "group_meeting",
+        calendar_request="2026-12-10T15:00:00+08:00 2026-12-10T16:00:00+08:00 Asia/Shanghai 交流会",
+    )
+    meeting_task = _send(conn, "revoked-meeting", "帮我拉全群明天下午3点到4点开交流会", actor="B")
     assert run() == meeting_task
     private_task = run()
     assert private_task is not None and private_task != meeting_task
