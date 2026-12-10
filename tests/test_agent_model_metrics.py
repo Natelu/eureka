@@ -177,3 +177,19 @@ def test_model_rejects_ambiguous_tool_arguments(arguments):
     }]}}]}
     with pytest.raises(PlanningFailed, match="invalid model tool proposal"):
         parse_tool_proposal(body, {TODO_LIST.name: TODO_LIST})
+
+
+def test_model_parser_accepts_only_registered_aliases():
+    from eureka.agent.planner import parse_tool_proposal
+    from eureka.tools.calendar_tools import CALENDAR_FUNCTION
+    from eureka.tools.gateway_calendar import CALENDAR_TODAY_TOOL
+    from eureka.tools.todo_tools import TODO_LIST
+
+    function = {"name": CALENDAR_FUNCTION, "arguments": "{}"}
+    body = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": function,
+    }]}}]}
+    assert parse_tool_proposal(body, {CALENDAR_FUNCTION: CALENDAR_TODAY_TOOL}).tool_id == CALENDAR_TODAY_TOOL
+    for bogus in (TODO_LIST, TODO_LIST.tool_id, "unregistered.tool"):
+        with pytest.raises(PlanningFailed):
+            parse_tool_proposal(body, {CALENDAR_FUNCTION: bogus})

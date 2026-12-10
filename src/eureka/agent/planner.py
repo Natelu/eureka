@@ -16,43 +16,33 @@ from eureka.agent.skills import group_review_guidance, group_summary_kind
 from eureka.agent.telemetry import log_fields
 
 from eureka.tools.calendar_tools import (
-    CALENDAR_BATCH_CREATE,
     CALENDAR_BATCH_CREATE_FUNCTION as CALENDAR_BATCH_CREATE_FUNCTION,
     CALENDAR_BATCH_CREATE_TOOL as CALENDAR_BATCH_CREATE_TOOL,
-    CALENDAR_CANCEL,
     CALENDAR_CANCEL_FUNCTION as CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL as CALENDAR_CANCEL_TOOL,
     CALENDAR_FUNCTION,
-    CALENDAR_MEETING_PROPOSE,
-    CALENDAR_PROPOSE,
     CALENDAR_PROPOSE_FUNCTION as CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL as CALENDAR_PROPOSE_TOOL,
-    CALENDAR_RANGE,
     CALENDAR_RANGE_FUNCTION as CALENDAR_RANGE_FUNCTION,
-    CALENDAR_UPDATE,
     CALENDAR_UPDATE_FUNCTION as CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
-from eureka.tools.document_tools import DOCUMENT_SEARCH
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
 from eureka.tools.group_tools import (
-    GROUP_MESSAGES,
     GROUP_MESSAGES_FUNCTION as GROUP_MESSAGES_FUNCTION,
-    GROUP_SEARCH,
     MESSAGE_SEARCH,
     MESSAGE_SEARCH_FUNCTION as MESSAGE_SEARCH_FUNCTION,
     direct_lookup_kind,
 )
 from eureka.tools.profile_tools import (
-    CONTACT_SEARCH,
     CONTACT_SEARCH_FUNCTION as CONTACT_SEARCH_FUNCTION,
     SELF_PROFILE,
 )
 from eureka.tools.proposals import ToolProposal as ToolProposal
+from eureka.tools.registry import admitted_tools, initial_tools, resolve_admitted_tool
 from eureka.tools.todo_tools import (
     TODO_LIST,
     TODO_LIST_FUNCTION as TODO_LIST_FUNCTION,
-    TODO_PROPOSE,
     TODO_PROPOSE_FUNCTION as TODO_PROPOSE_FUNCTION,
     TODO_PROPOSE_TOOL as TODO_PROPOSE_TOOL,
 )
@@ -63,14 +53,6 @@ logger = logging.getLogger(__name__)
 FUNCTION = SELF_PROFILE.name
 CALENDAR_ZONE = ZoneInfo("Asia/Shanghai")
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-_TOOLS_BY_ID = {
-    tool.tool_id: tool
-    for tool in (
-        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH,
-        CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
-        TODO_LIST, TODO_PROPOSE, DOCUMENT_SEARCH,
-    )
-}
 
 
 class PlanningFailed(Exception):
@@ -148,39 +130,17 @@ class ChatPlanner:
             else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
                  f"({WEEKDAYS[reference_day.weekday()]})"
         )
-        tools = [SELF_PROFILE]
-        if document_search_enabled:
-            tools.append(DOCUMENT_SEARCH)
-        if contact_search_enabled:
-            tools.append(CONTACT_SEARCH)
-        if group_search_enabled:
-            tools.append(GROUP_SEARCH)
-        if group_messages_enabled:
-            # Expose cohesive C08 keyword message search; keep C07 raw history internal for future summarization/loop.
-            tools.append(MESSAGE_SEARCH)
-        if calendar_enabled:
-            tools.append(CALENDAR_RANGE)
-        if calendar_write_enabled:
-            tools.append(CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE)
-            if form_card_enabled:
-                tools.append(CALENDAR_BATCH_CREATE)
-            tools.extend((CALENDAR_UPDATE, CALENDAR_CANCEL))
-        if todo_read_enabled:
-            tools.append(TODO_LIST)
-        if todo_write_enabled:
-            tools.append(TODO_PROPOSE)
-        if lookup_kind == "group":
-            tools = [GROUP_SEARCH]
-        elif lookup_kind == "person":
-            tools = [CONTACT_SEARCH]
-
         scoped_summary = (group_messages_enabled and lookup_kind is None and not conditional_calendar
                           and group_summary_kind(question) is not None)
-        if scoped_summary:
-            tools = [MESSAGE_SEARCH]
-        if conditional_calendar:
-            tools = [CALENDAR_RANGE] if calendar_enabled else []
-        allowed_tools = {tool.name: tool for tool in tools}
+        tools = initial_tools(
+            lookup_kind=lookup_kind, scoped_summary=scoped_summary, conditional_calendar=conditional_calendar,
+            calendar_enabled=calendar_enabled, calendar_write_enabled=calendar_write_enabled,
+            todo_read_enabled=todo_read_enabled, todo_write_enabled=todo_write_enabled,
+            contact_search_enabled=contact_search_enabled, meeting_invite_enabled=meeting_invite_enabled,
+            group_search_enabled=group_search_enabled, group_messages_enabled=group_messages_enabled,
+            form_card_enabled=form_card_enabled, document_search_enabled=document_search_enabled,
+        )
+        allowed_tools = admitted_tools(*tools)
         if calendar_enabled and lookup_kind is None and not scoped_summary:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
@@ -291,7 +251,7 @@ class ChatPlanner:
         )
 
         def parse(body):
-            proposal = parse_tool_proposal(body, {MESSAGE_SEARCH.name: followup})
+            proposal = parse_tool_proposal(body, admitted_tools(followup))
             if proposal is not None and any((
                 proposal.group_query, proposal.message_sender, proposal.start_date, proposal.end_date,
             )):
@@ -315,7 +275,7 @@ class ChatPlanner:
 
     def plan_conditional_todo(self, question, *, checkpoint):
         def parse(body):
-            return parse_tool_proposal(body, {TODO_LIST.name: TODO_LIST})
+            return parse_tool_proposal(body, admitted_tools(TODO_LIST))
 
         def dispatch():
             return self._request_selection(
@@ -442,14 +402,12 @@ def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
         if not isinstance(serialized, str):
             raise ValueError
         arguments = _parse_model_json(serialized)
-        admitted = allowed_tools[name]
-        tool = _TOOLS_BY_ID.get(admitted) if isinstance(admitted, str) else admitted
-        tool_id = tool.tool_id if tool is not None else admitted
-        if tool is not None and tool.parse_arguments is not None:
+        tool = resolve_admitted_tool(name, allowed_tools[name])
+        if tool.parse_arguments is not None:
             return tool.parse_arguments(arguments)
         if arguments != {}:
             raise ValueError
-        return ToolProposal(tool_id)
+        return ToolProposal(tool.tool_id)
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         raise PlanningFailed("invalid model tool proposal") from None
 

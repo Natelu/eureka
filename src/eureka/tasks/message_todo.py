@@ -6,6 +6,7 @@ import re
 from eureka.agent.planner import CALENDAR_ZONE, parse_tool_proposal
 from eureka.integrations.dingtalk.todo import serialize_todo_request
 from eureka.tools.group_tools import MESSAGE_SEARCH
+from eureka.tools.registry import admitted_tools
 
 
 _REQUEST = re.compile(
@@ -40,7 +41,7 @@ def checkpoint_message_todo_search(checkpoint, arguments):
         }]}}]}
 
     def parse(body):
-        selected = parse_tool_proposal(body, {MESSAGE_SEARCH.name: MESSAGE_SEARCH})
+        selected = parse_tool_proposal(body, admitted_tools(MESSAGE_SEARCH))
         expected = MESSAGE_SEARCH.parse_arguments(arguments)
         if selected != expected:
             raise ValueError("message todo search scope changed")

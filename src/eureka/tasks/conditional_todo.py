@@ -8,6 +8,7 @@ from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.todo_read_reply import format_todo_reply
 from eureka.tools.gateway import CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, read_calendar_range, read_todo_list
 from eureka.tools.todo_tools import TODO_LIST
+from eureka.tools.registry import admitted_tools
 
 _REQUEST = re.compile(r"(?:请|帮我)?(?:查(?:一下|看)?(?:我|本人)?(?:今天)?下午(?:的日程)?[，, ]*)?"
                       r"(?:如果|若)?(?:今天)?下午(?:没(?:有)?(?:安排|会|会议|日程)|有空|空闲)(?:的话)?[，, ]*"
@@ -65,7 +66,7 @@ def _fixed_todo_step(checkpoint):
             "type": "function", "function": {"name": TODO_LIST.name, "arguments": '{"status":"undone"}'},
         }]}}]}
 
-    return checkpoint(dispatch, lambda body: parse_tool_proposal(body, {TODO_LIST.name: TODO_LIST.tool_id}))
+    return checkpoint(dispatch, lambda body: parse_tool_proposal(body, admitted_tools(TODO_LIST)))
 
 
 def run_conditional_todo(conn, lease, principal, cipher, credential_ref, *, day, afternoon, read_calendar, read_todos,

@@ -16,6 +16,7 @@ from eureka.tasks.agent_runtime import require_tool_dispatch
 from eureka.tasks.ai_card_stream import escape_card_markdown
 from eureka.tools.gateway import MessageSearchOutcome, search_messages
 from eureka.tools.group_tools import MESSAGE_SEARCH
+from eureka.tools.registry import admitted_tools
 from eureka.workplace.entities import Candidate
 
 
@@ -120,7 +121,7 @@ def _fixed_followup(checkpoint, keyword):
             "function": {"name": MESSAGE_SEARCH.name, "arguments": json.dumps({"keyword": keyword})},
         }]}}]}
 
-    return checkpoint(selection, lambda body: parse_tool_proposal(body, {MESSAGE_SEARCH.name: MESSAGE_SEARCH}))
+    return checkpoint(selection, lambda body: parse_tool_proposal(body, admitted_tools(MESSAGE_SEARCH)))
 
 
 def search_with_followup(conn, lease, principal, cipher, credential_ref, *, planner, question, proposal,
