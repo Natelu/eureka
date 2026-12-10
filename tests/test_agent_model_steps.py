@@ -119,3 +119,24 @@ def test_unstarted_tool_observation_respects_request_deadline(monkeypatch):
     assert conn.execute.call_count == 2
     assert conn.execute.call_args.args[1] == (*lease.key, lease.token, MIN_TOOL_DISPATCH_SECONDS)
     call.assert_not_called()
+
+
+@pytest.mark.parametrize(("saved_mode", "requested_mode"), [(True, False), (False, True), (None, True)])
+def test_followup_checkpoint_cannot_cross_execution_modes(monkeypatch, saved_mode, requested_mode):
+    from eureka.agent.planner import PlanningFailed
+
+    principal = Principal("tenant", "installation", "employee")
+    monkeypatch.setattr("eureka.tasks.agent_model_steps.profile_subject", lambda *_: principal.actor)
+    cipher = Mock()
+    envelope = {"credential_ref": "grant", "response": {}}
+    if saved_mode is not None:
+        envelope["model_dispatch"] = saved_mode
+    cipher.open_model_step.return_value = json.dumps(envelope)
+    dispatch, parse = Mock(), Mock()
+    with pytest.raises(PlanningFailed, match="continuation mode changed"):
+        checkpoint_model_selection(
+            MagicMock(), Mock(), principal, cipher, "grant", 2, b"checkpoint", dispatch, parse,
+            model_dispatch=requested_mode,
+        )
+    dispatch.assert_not_called()
+    parse.assert_not_called()

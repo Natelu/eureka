@@ -106,6 +106,8 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         envelope = json.loads(saved)
         if envelope.get("credential_ref") != str(credential_ref):
             raise DelegationChanged("model checkpoint requires its original delegation")
+        if step_no > 1 and envelope.get("model_dispatch") is not model_dispatch:
+            raise PlanningFailed("agent continuation mode changed")
         proposal = parse(envelope["response"])
         if (proposal is not None and proposal.tool_id == DOCUMENT_SEARCH_TOOL
                 and (not document_workspace or envelope.get("document_workspace") != document_workspace)):
@@ -120,7 +122,7 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         for call in choice["message"].get("tool_calls", [])
     ]
     saved = {"choices": [{"finish_reason": choice["finish_reason"], "message": {"tool_calls": calls}}]}
-    envelope = {"credential_ref": str(credential_ref), "response": saved}
+    envelope = {"credential_ref": str(credential_ref), "response": saved, "model_dispatch": model_dispatch}
     if proposal is not None and proposal.tool_id == DOCUMENT_SEARCH_TOOL:
         envelope["document_workspace"] = document_workspace
     encrypted = cipher.seal_model_step(principal, lease.task_id, step_no, json.dumps(envelope))
