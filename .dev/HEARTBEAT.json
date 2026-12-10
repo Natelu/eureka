@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-10T18:51:38+08:00",
+  "checked_at": "2026-12-10T18:52:27+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "Local Agent batch regression and meeting card confirmation wording verified",
-  "last_tests": "565 batch regression and 2 meeting-targeted tests passed",
+  "tasks": "E-014 outbox expiration skips locked sends",
+  "last_tests": "18 targeted tests passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."

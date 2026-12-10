@@ -383,10 +383,21 @@ def test_delivery_concurrent_workers_and_crash(conn, database, caplog):
     with pytest.raises(RuntimeError):
         deliver_one(conn, "T", "I", sender)
     conn.execute("UPDATE reply_outbox SET started_at=now()-interval '3 minutes' WHERE delivery_status='SENDING'")
+    receive(conn, replace(event, event_key="independent", actor_ref="B"))
+    process_help(conn, "T", "I")
+    sender.send_help.side_effect = None
+    with psycopg.connect(database, autocommit=True) as slow, slow.transaction():
+        slow.execute("SELECT task_id FROM reply_outbox WHERE task_id=%s FOR UPDATE", (crash_task,))
+        with psycopg.connect(database, autocommit=True, options="-c statement_timeout=2000") as other:
+            assert deliver_one(other, "T", "I", sender)
+        sender.send_help.assert_called_with("private", "B")
+        assert conn.execute("SELECT delivery_status FROM reply_outbox WHERE task_id=%s", (crash_task,)).fetchone() == (
+            "SENDING",
+        )
     caplog.set_level(logging.INFO, logger="eureka.tasks.delivery")
     assert not deliver_one(conn, "T", "I", sender)
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE delivery_status='UNKNOWN'").fetchone() == (1,)
-    assert sender.send_help.call_count == 2
+    assert sender.send_help.call_count == 3
     assert caplog.records[-1].agent_event == {
         "event": "reply_send_expired", "task_id": str(crash_task), "trace_id": str(crash_task),
         "template": "help_v1", "outcome": "UNKNOWN",

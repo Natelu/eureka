@@ -72,10 +72,18 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
     scope = (tenant, installation)
     with conn.transaction():
         expired = conn.execute("""
-            UPDATE reply_outbox SET delivery_status='UNKNOWN'
-            WHERE tenant_id=%s AND installation_id=%s AND delivery_status='SENDING'
-              AND (started_at IS NULL OR started_at < now() - interval '2 minutes')
-            RETURNING task_id, template
+            WITH stale AS (
+                SELECT tenant_id, installation_id, task_id, template
+                FROM reply_outbox
+                WHERE tenant_id=%s AND installation_id=%s AND delivery_status='SENDING'
+                  AND (started_at IS NULL OR started_at < now() - interval '2 minutes')
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE reply_outbox o SET delivery_status='UNKNOWN'
+            FROM stale s
+            WHERE (o.tenant_id,o.installation_id,o.task_id,o.template)=
+                  (s.tenant_id,s.installation_id,s.task_id,s.template)
+            RETURNING o.task_id, o.template
         """, scope).fetchall()
         row = conn.execute("""
             SELECT o.task_id, o.template FROM reply_outbox o
