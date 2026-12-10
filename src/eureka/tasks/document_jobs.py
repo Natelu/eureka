@@ -57,7 +57,8 @@ def process_document_search(conn, oauth, pilot):
         try:
             keyword = pilot.cipher.open_document_query(principal, lease.task_id, draft[0], workspace=pilot.workspace)
             result = search_document_pilot(conn, oauth, principal, keyword, admitted=True,
-                                           pilot_actor=pilot.actor, workspace=pilot.workspace)
+                                           pilot_actor=pilot.actor, workspace=pilot.workspace,
+                                           expected_ref=grant[0])
         except (PermissionError, ValueError):
             result = SearchResult("unavailable")
 

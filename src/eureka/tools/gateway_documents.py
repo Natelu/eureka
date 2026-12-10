@@ -8,10 +8,11 @@ from eureka.tools.gateway_delegated import gateway_dep
 from eureka.workplace.retrieval import SearchRequest, SearchResult, SearchScope, retrieve
 
 
-def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace):
+def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace,
+                          expected_ref):
     """Search a workspace selected by trusted pilot configuration using only the employee's grant."""
     expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
-    if admitted is not True or not pilot_actor or principal != expected:
+    if admitted is not True or not pilot_actor or principal != expected or expected_ref is None:
         return SearchResult("denied")
     if (not isinstance(workspace, str) or not workspace.strip() or workspace.strip() != workspace
             or not isinstance(keyword, str) or not keyword.strip()
@@ -22,6 +23,8 @@ def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_ac
     resolve_union = gateway_dep("resolve_employee_union_id", resolve_employee_union_id)
     try:
         ref, token = oauth.cipher.active_credential(conn, principal)
+        if ref != expected_ref:
+            return SearchResult("denied")
         operator = resolve_union(principal, oauth.client_id, oauth.client_secret, token)
     except PermissionError:
         return SearchResult("denied")

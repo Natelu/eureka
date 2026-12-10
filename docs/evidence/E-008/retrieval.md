@@ -30,3 +30,5 @@ DWS 本机单账号已复现测试群历史、群关键词检索和个人知识�
 搜索结果进入候选集合后，调用官方 `GET /v2.0/wiki/nodes/{nodeId}`，使用同一受信操作人、委托凭证和 `withPermissionRole=true`。候选实现只放行 SDK 明确举例的 READER，且详情中的节点与知识库 ID 必须匹配。接口明确返回节点 permissionDenied 时过滤该条。其他权限失败、限流、未知角色及错归属产生部分覆盖或拒绝，撤权则丢弃本次结果。
 
 该接口的真实委托兼容性、个人知识库实际角色、A/B 测试和结果覆盖仍需实测。请求阶段只读节点元数据，不读取文档正文。[官方节点 API](https://dingtalk.apifox.cn/api-141797343) · [钉钉 Go SDK 节点模型](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk@v1.7.46/wiki_2_0#GetNodeResponseBodyNode)
+
+自然语言文档搜索与 `/find-doc` 均把任务读取时捕获的个人授权引用传入 Gateway。发现引用已过期或已被另一条授权替代时，返回授权失败，身份解析和文档请求均不发出。已进入 Outbox 的结果仍在发送前复核文档可见性。此变更以本地 PostgreSQL 和合成接口验证，正文读取及文档总结仍缺真实接口验收证据。

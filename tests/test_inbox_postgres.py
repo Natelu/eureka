@@ -2683,11 +2683,12 @@ def test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work(c
         conn.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
 
 
-@pytest.mark.parametrize("scenario", ["not_admitted", "other_actor", "revoked", "cross_workspace", "bounded"])
+@pytest.mark.parametrize("scenario", ["not_admitted", "other_actor", "revoked", "stale_grant", "cross_workspace", "bounded"])
 def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(conn, monkeypatch, scenario):
     from base64 import b64encode
     from types import SimpleNamespace
     from unittest.mock import Mock
+    from uuid import uuid4
 
     from eureka.identity.authorization import Principal, revoke
     from eureka.identity.vault import CredentialCipher
@@ -2695,6 +2696,9 @@ def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(con
     from eureka.tools.gateway import search_document_pilot
 
     actor, _, _ = _stage_write(conn)
+    expected_ref, = conn.execute("SELECT credential_ref FROM personal_grants").fetchone()
+    if scenario == "stale_grant":
+        expected_ref = uuid4()
     if scenario == "revoked":
         revoke(conn, actor)
     who = Principal("T", "I", "B") if scenario == "other_actor" else actor
@@ -2724,8 +2728,8 @@ def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(con
     get = Mock(side_effect=provider_get)
     monkeypatch.setattr("requests.get", get)
     result = search_document_pilot(conn, oauth, who, "pilot fixture", admitted=scenario != "not_admitted",
-                                   pilot_actor="A", workspace="fixture-workspace")
-    if scenario in ("not_admitted", "other_actor", "revoked"):
+                                   pilot_actor="A", workspace="fixture-workspace", expected_ref=expected_ref)
+    if scenario in ("not_admitted", "other_actor", "revoked", "stale_grant"):
         assert result.status == "denied" and result.items == ()
         resolve.assert_not_called()
         get.assert_not_called()
@@ -2815,7 +2819,8 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
         query.assert_not_called()
     else:
         query.assert_called_once_with(conn, oauth, actor, "synthetic keyword", admitted=True,
-                                      pilot_actor="A", workspace="fixture-workspace")
+                                      pilot_actor="A", workspace="fixture-workspace",
+                                      expected_ref=conn.execute("SELECT credential_ref FROM personal_grants").fetchone()[0])
     row = conn.execute("SELECT reply,ciphertext FROM eureka_secrets.document_payloads").fetchone()
     assert row[0] is True and b"Synthetic document" not in row[1]
     if scenario == "revoked":

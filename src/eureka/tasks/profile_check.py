@@ -654,6 +654,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 result = search_document_pilot(
                     conn, oauth, principal, proposal.document_keyword, admitted=True,
                     pilot_actor=document_pilot.actor, workspace=document_pilot.workspace,
+                    expected_ref=credential_ref,
                 )
                 return _DocumentReadOutcome(result, credential_ref), None
             if proposal.tool_id == TODO_LIST_TOOL:
