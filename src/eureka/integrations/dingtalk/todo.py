@@ -58,7 +58,26 @@ class TodoItem:
 class TodoListResult:
     status: Literal["ok", "no_match", "denied", "partial", "unavailable"]
     items: tuple[TodoItem, ...] = field(default=(), repr=False)
-    coverage: Literal["org_only", "personal_org"] = "org_only"
+    coverage: Literal["org_only", "personal_org", "personal_org_delegated"] = "org_only"
+
+
+class TodoPageResults:
+    """Combine pages without choosing between contradictory versions of a todo."""
+
+    def __init__(self):
+        self._by_ref: dict[str, TodoItem | None] = {}
+
+    def add(self, item: TodoItem):
+        if item.ref not in self._by_ref:
+            self._by_ref[item.ref] = item
+        elif self._by_ref[item.ref] != item:
+            self._by_ref[item.ref] = None
+
+    def result(self, *, complete, coverage="org_only") -> TodoListResult:
+        items = tuple(item for item in self._by_ref.values() if item is not None)
+        if not complete or len(items) != len(self._by_ref):
+            return TodoListResult("partial", items, coverage=coverage)
+        return TodoListResult("ok" if items else "no_match", items, coverage=coverage)
 
 
 @dataclass(frozen=True)
@@ -141,8 +160,7 @@ class OwnTodoSource:
         url = f"{ORIGIN}/v1.0/todo/users/{union_id}/org/tasks/query"
         cursor = None
         seen_cursors: set[str] = set()
-        seen_ids: set[str] = set()
-        items: list[TodoItem] = []
+        items = TodoPageResults()
         for _ in range(MAX_LIST_PAGES):
             if self.grant_is_current() is not True:
                 return TodoListResult("denied")
@@ -177,17 +195,15 @@ class OwnTodoSource:
                 item = _parse_todo_card(card)
                 if item is None:
                     return TodoListResult("unavailable")
-                if item.ref not in seen_ids:
-                    seen_ids.add(item.ref)
-                    items.append(item)
+                items.add(item)
             next_token = body.get("nextToken")
             if next_token in (None, ""):
-                return TodoListResult("ok", tuple(items)) if items else TodoListResult("no_match")
+                return items.result(complete=True)
             if not isinstance(next_token, str) or next_token in seen_cursors:
-                return TodoListResult("partial", tuple(items))
+                return items.result(complete=False)
             seen_cursors.add(next_token)
             cursor = next_token
-        return TodoListResult("partial", tuple(items))
+        return items.result(complete=False)
 
 
 def _parse_todo_card(card) -> TodoItem | None:

@@ -9,7 +9,7 @@ from uuid import UUID
 import requests
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.todo import MAX_LIST_PAGES, TodoItem, TodoListResult
+from eureka.integrations.dingtalk.todo import MAX_LIST_PAGES, TodoItem, TodoListResult, TodoPageResults
 from eureka.integrations.dingtalk.todo_mcp import MCP_TOOL_LIST_ORG, _parse_mcp_todo_card
 
 # Verified routes from dingtalk-workspace-cli v1.0.71 (overridable via env/ConfigMap).
@@ -439,8 +439,7 @@ class DwsTodoMcpSource:
         if identity != "verified":
             return TodoListResult("denied" if identity == "denied" else "unavailable", coverage=cov)
 
-        seen_ids: set[str] = set()
-        items: list[TodoItem] = []
+        items = TodoPageResults()
         for page in range(1, MAX_LIST_PAGES + 1):
             if self.grant_is_current() is not True:
                 return TodoListResult("denied", coverage=cov)
@@ -478,9 +477,7 @@ class DwsTodoMcpSource:
                 item = _parse_mcp_todo_card(card)
                 if item is None:
                     return TodoListResult("unavailable", coverage=cov)
-                if item.ref not in seen_ids:
-                    seen_ids.add(item.ref)
-                    items.append(item)
+                items.add(item)
             if has_more is not True:
-                return TodoListResult("ok" if items else "no_match", tuple(items), coverage=cov)
-        return TodoListResult("partial", tuple(items), coverage=cov)
+                return items.result(complete=True, coverage=cov)
+        return items.result(complete=False, coverage=cov)

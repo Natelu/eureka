@@ -249,3 +249,20 @@ def test_todo_gateway_checks_provider_status_filter(monkeypatch, requested, stat
     checked = gateway_todo.read_todo_list(MagicMock(), None, Mock(), is_done=requested)
     assert checked.status == status
     assert tuple(item.ref for item in checked.items) == expected
+
+
+def test_todo_pagination_drops_conflicting_statuses(monkeypatch):
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "fixture/user", "fixture-access", lambda: True)
+    open_item = {"taskId": "conflict", "subject": "测试待办", "isDone": False}
+    stable = {"taskId": "stable", "subject": "另一条待办", "isDone": False}
+    pages = [
+        {"todoCards": [open_item, stable], "nextToken": "next"},
+        {"todoCards": [open_item | {"isDone": True}, open_item, stable]},
+    ]
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        Mock(status_code=200, json=Mock(return_value=page)) for page in pages
+    ]))
+    result = source.list_org_tasks(actor)
+    assert result.status == "partial"
+    assert [item.ref for item in result.items] == ["stable"]
