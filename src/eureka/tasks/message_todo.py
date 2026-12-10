@@ -9,16 +9,27 @@ from eureka.tools.group_tools import MESSAGE_SEARCH
 
 
 _REQUEST = re.compile(
-    r"(?:请)?(?:把|将)「(?P<group>[^「」\r\n]{1,80})」(?:里|中)关于"
-    r"「(?P<keyword>[^「」\r\n]{1,80})」的消息(?:加到|添加到|转成|转为)我的待办[。！!？?]?"
+    r"(?:请|麻烦)?(?:帮我)?(?:把|将)\s*"
+    r"(?:「(?P<quoted_group>[^「」\r\n]{1,80})」|(?P<group>[^「」\s，、。；,;]{1,79}群))"
+    r"\s*(?:里|中)?(?:的)?(?:关于|有关)\s*"
+    r"(?:「(?P<quoted_keyword>[^「」\r\n]{1,80})」|(?P<keyword>[^「」\r\n，、。；,;]{1,80}?))"
+    r"\s*的消息\s*(?:加到|加入|添加到|转成|转为|设为)(?:我的|我自己的|个人)待办[。！!？?]?"
+)
+_INCOMPLETE_REQUEST = re.compile(
+    r"(?:请|麻烦)?(?:帮我)?(?:把|将)[^。；\r\n]{0,180}消息\s*"
+    r"(?:加到|加入|添加到|转成|转为|设为)(?:我的|我自己的|个人)待办[。！!？?]?"
 )
 
 
 def message_todo_request(question):
-    match = _REQUEST.fullmatch(question.strip())
+    """Return search arguments, an empty dict for clarification, or None for other tasks."""
+    text = question.strip()
+    match = _REQUEST.fullmatch(text)
     if match is None:
-        return None
-    return {"group_name": match["group"].strip(), "keyword": match["keyword"].strip()}
+        return {} if _INCOMPLETE_REQUEST.fullmatch(text) else None
+    group = (match["quoted_group"] or match["group"]).strip()
+    keyword = (match["quoted_keyword"] or match["keyword"]).strip()
+    return {"group_name": group, "keyword": keyword} if group and keyword else {}
 
 
 def checkpoint_message_todo_search(checkpoint, arguments):

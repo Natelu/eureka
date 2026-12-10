@@ -713,7 +713,8 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
 
 
 @pytest.mark.parametrize("case", [
-    "unique", "ambiguous", "partial", "not_admitted", "revoked", "replaced_before_prepare", "replaced_in_resolver",
+    "unique", "ambiguous", "partial", "not_admitted", "revoked", "missing_scope",
+    "replaced_before_prepare", "replaced_in_resolver",
 ])
 def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, database, monkeypatch, case):
     from eureka.apps.write_pilot import WritePilot
@@ -746,6 +747,10 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
     post = Mock()
     monkeypatch.setattr("requests.post", post)
     question = "把「试点群」里关于「压测」的消息加到我的待办"
+    if case == "unique":
+        question = "帮我把试点群里关于压测的消息加入我的待办"
+    if case == "missing_scope":
+        question = "把刚才那条消息转成我的待办"
     task = receive(conn, InboundEvent("T", "I", "message-todo", "A", "dm-A", "private", "model_query"),
                    question=question, cipher=question_cipher)
 
@@ -754,14 +759,19 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher,
                                oauth=oauth, dws_mcp=dws, todo_pilot=pilot) is None
     post.assert_not_called()
-    if case == "not_admitted":
+    if case in {"not_admitted", "missing_scope"}:
         search.assert_not_called()
     else:
         search.assert_called_once()
         assert search.call_args.kwargs["group_name"] == "试点群"
         assert search.call_args.kwargs["credential_ref"] == ref
-    if case in {"ambiguous", "partial", "not_admitted", "revoked"}:
+    if case in {"ambiguous", "partial", "not_admitted", "revoked", "missing_scope"}:
         assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_requests").fetchone() == (0,)
+        if case == "missing_scope":
+            sender = Mock()
+            sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+            assert "请补充群名和消息关键词" in sender.send_calendar_read_result.call_args.args[1]
         return
 
     if case.startswith("replaced_"):

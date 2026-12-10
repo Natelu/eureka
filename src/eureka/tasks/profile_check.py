@@ -28,7 +28,8 @@ from eureka.tasks.ai_card_stream import (
 from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selection
 from eureka.tasks.calendar_context import read_calendar_context, refers_to_calendar_query, store_calendar_context
 from eureka.tasks.calendar_read_reply import (
-    format_calendar_reply, stage_calendar_notice, stage_calendar_reply,
+    MESSAGE_TODO_NOTICE, TEMPLATE as CALENDAR_READ_REPLY, format_calendar_reply, stage_calendar_notice,
+    stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.conditional_todo import execute_conditional_todo
@@ -95,6 +96,7 @@ class _OfficeNoticeOutcome:
     message: str = field(repr=False)
     credential_ref: UUID = field(repr=False)
     ok: bool = True
+    template: str = CALENDAR_READ_REPLY
 
 
 @dataclass(frozen=True)
@@ -419,7 +421,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, _OfficeNoticeOutcome):
                 stage_calendar_notice(conn, lease, principal, result.message, result.credential_ref, cipher,
-                                      ok=result.ok)
+                                      ok=result.ok, template=result.template)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -543,9 +545,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
             message_todo = message_todo_request(question)
             if message_todo is not None:
+                if not message_todo:
+                    return _OfficeNoticeOutcome(
+                        "请补充群名和消息关键词，例如「把项目群里关于上线检查的消息加到我的待办」。",
+                        credential_ref, ok=True, template=MESSAGE_TODO_NOTICE,
+                    ), None
                 if not group_messages_enabled or not todo_write_enabled or checkpoint is None:
                     return _OfficeNoticeOutcome(
                         "从群消息创建个人待办需要群消息查询和待办创建权限。", credential_ref, ok=False,
+                        template=MESSAGE_TODO_NOTICE,
                     ), None
                 try:
                     proposal = checkpoint_message_todo_search(checkpoint, message_todo)
@@ -556,7 +564,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if payload is None:
                     return _OfficeNoticeOutcome(
                         "本次未能定位唯一可引用的群消息。请核对群名，或用更具体的关键词重试。",
-                        credential_ref, ok=False,
+                        credential_ref, ok=False, template=MESSAGE_TODO_NOTICE,
                     ), None
                 return _WriteHandoff("todo", payload, credential_ref, todo_pilot), None
             if not group_search_enabled and is_group_lookup_request(question):

@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 from eureka.tasks.leases import finish_with_reply
 
 TEMPLATE = "calendar_read_v1"
+MESSAGE_TODO_NOTICE = "message_todo_notice_v1"
 ZONE = ZoneInfo("Asia/Shanghai")
 
 
@@ -70,7 +71,8 @@ def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher,
     finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
 
 
-def stage_calendar_notice(conn, lease, principal, message: str, credential_ref, cipher, *, ok=True):
+def stage_calendar_notice(conn, lease, principal, message: str, credential_ref, cipher, *, ok=True,
+                          template=TEMPLATE):
     """Stage an encrypted private calendar notice (e.g. disambiguation or no-match message)."""
     current = credential_ref is not None and cipher.credential_is_current(conn, principal, credential_ref)
     authorized = ok and current
@@ -82,7 +84,7 @@ def stage_calendar_notice(conn, lease, principal, message: str, credential_ref, 
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
         VALUES (%s,%s,%s,%s,%s)
     """, (*lease.key, credential_ref if current else None, sealed))
-    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
+    finish_with_reply(conn, lease, template=template, status="SUCCEEDED" if authorized else "FAILED")
 
 
 def take_calendar_reply(conn, principal, task_id, cipher):

@@ -15,7 +15,7 @@ from eureka.tasks.batch_selection import (
     FORM_CARD_TEMPLATE_ID, TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION,
     build_form_card_params, build_form_card_update, take_batch_result, take_batch_selection_card,
 )
-from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
+from eureka.tasks.calendar_read_reply import MESSAGE_TODO_NOTICE, TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.confirmation_card import (
     VERIFIED_CARD_LABELS, ConfirmationMessage, build_pending_card, build_resolved_card,
@@ -127,9 +127,10 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 status, receipt = sender.send_revocation(destination)
         elif active and kind == "private" and profile_enabled and template.startswith("profile_"):
             status, receipt = sender.send_profile_result(destination, template)
-        elif (active and kind == "private" and template == CALENDAR_READ_REPLY
-              and oauth is not None and (actor_admitted(destination, calendar_read_actor)
-                                         or actor_admitted(destination, calendar_pilot_actor))):
+        elif (active and kind == "private" and oauth is not None
+              and (template == MESSAGE_TODO_NOTICE or (template == CALENDAR_READ_REPLY
+              and (actor_admitted(destination, calendar_read_actor)
+                   or actor_admitted(destination, calendar_pilot_actor))))):
             try:
                 message = take_calendar_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
             except PermissionError:
