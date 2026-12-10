@@ -4,12 +4,14 @@ While a read query is executing, streams the active step (`● 正在查询…`)
 Once complete, overwrites the exact same AI card in place with a compact one-line
 elapsed-time summary + the final query result — zero leftover progress cards.
 """
+import logging
 import time
 from uuid import UUID
 
 AI_SIGNATURE = "由 AI 代发"
 DEFAULT_AI_CARD_TEMPLATE_ID = "382e4302-551d-4880-bf29-a30acfab2e71.schema"
 DEFAULT_AI_CARD_CONTENT_KEY = "msgContent"
+logger = logging.getLogger(__name__)
 
 
 def format_duration(seconds: float) -> str:
@@ -145,7 +147,9 @@ class AICardStreamReporter:
                 content=content,
                 failed=failed,
             )
-            self.final_delivery_unknown = status == "UNKNOWN"
-            return status in {"ACCEPTED", "UNKNOWN"}
-        except Exception:
-            return False
+        except Exception as exc:
+            # The transport may have accepted the final payload before raising.
+            logger.warning("Final AI card delivery unknown (%s)", type(exc).__name__)
+            status = "UNKNOWN"
+        self.final_delivery_unknown = status == "UNKNOWN"
+        return status in {"ACCEPTED", "UNKNOWN"}

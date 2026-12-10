@@ -559,6 +559,25 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
     assert len(text_replies) == 1
 
+    error_sender = SimpleNamespace(
+        stream_ai_card=unknown_sender.stream_ai_card,
+        start_ai_card=unknown_sender.start_ai_card,
+        finish_ai_card=Mock(side_effect=RuntimeError("synthetic transport failure")),
+    )
+    error_task = receive(
+        conn, InboundEvent("T", "I", "m-read-error", "A", "dm-A", "private", "model_query"),
+        question="帮我找李明", cipher=q_cipher,
+    )
+    assert process_model_query(
+        conn, "T", "I", oauth_cipher, planner, q_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=error_sender,
+    ) == error_task
+    assert conn.execute(
+        "SELECT status, read_card_dispatched FROM tasks WHERE task_id=%s", (error_task,),
+    ).fetchone() == ("UNKNOWN", True)
+    error_sender.finish_ai_card.assert_called_once()
+    assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
+
     def stop_after_dispatch(**_kwargs):
         raise SystemExit("synthetic worker crash after dispatch")
 
