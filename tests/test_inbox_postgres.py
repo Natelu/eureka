@@ -3988,3 +3988,42 @@ def test_model_query_quota_isolates_employee_backlogs(conn, database):
                 following = claim(b, "T", "I", command="model_query")
                 assert following.task_id == expected
                 finish_with_reply(b, following, template="help_v1")
+
+
+def test_read_card_preflight_counts_distinct_employees_within_installation(conn):
+    from pathlib import Path
+    from runpy import run_path
+    from uuid import uuid4
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "e005-preflight.py"
+    accepted_read_cards = run_path(str(script))["accepted_read_cards"]
+    conn.execute("INSERT INTO installations (tenant_id, installation_id, active) VALUES ('T','J',true)")
+
+    def record(employee, kind, *, installation="I", expired=False, status="SUCCEEDED"):
+        task_id = uuid4()
+        conn.execute("""
+            INSERT INTO event_inbox
+                (tenant_id, installation_id, event_key, actor_ref, conversation_ref, conversation_kind, command, received_at)
+            VALUES ('T',%s,%s,%s,'private','private','model_query',
+                    clock_timestamp() - CASE WHEN %s THEN interval '3 hours' ELSE interval '0' END)
+        """, (installation, str(task_id), employee, expired))
+        conn.execute("""
+            INSERT INTO tasks (tenant_id, installation_id, task_id, event_key, status, accepted_read_card)
+            VALUES ('T',%s,%s,%s,%s,%s)
+        """, (installation, task_id, str(task_id), status, kind))
+
+    record("A", "calendar")
+    record("A", "calendar")
+    record("A", "todo")
+    record("B", "calendar")
+    record("B", "todo", expired=True)
+    record("B", "todo", installation="J")
+    record("B", "todo", status="FAILED")
+    record("C", None)
+    assert accepted_read_cards(conn, ("T", "I")) == {
+        "calendar_card_employees": 2,
+        "todo_card_employees": 1,
+        "both_card_employees": 1,
+    }
+    record("B", "todo")
+    assert accepted_read_cards(conn, ("T", "I"))["both_card_employees"] == 2
