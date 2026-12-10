@@ -93,6 +93,23 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
         monkeypatch.setenv("EUREKA_DATABASE_RUNTIME_ROLE", "fixture_runtime")
         config = Config("alembic.ini")
         command.upgrade(config, "0028_todo_read_reply")
+        history = "00000000-0000-4000-8000-000000000001"
+        with psycopg.connect(server.get_uri()) as conn:
+            conn.execute("INSERT INTO installations (tenant_id, installation_id, active) VALUES ('T','I',true)")
+            conn.execute("""
+                INSERT INTO event_inbox
+                    (tenant_id, installation_id, event_key, actor_ref, conversation_ref, conversation_kind, command)
+                VALUES ('T','I','historical','A','dm-A','private','help')
+            """)
+            conn.execute("""
+                INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
+                VALUES ('T','I','historical',%s,'SUCCEEDED')
+            """, (history,))
+            conn.execute("""
+                INSERT INTO reply_outbox
+                    (tenant_id, installation_id, task_id, template, destination_ref, conversation_kind, delivery_status)
+                VALUES ('T','I',%s,'help_v1','A','private','ACCEPTED')
+            """, (history,))
         # Grant failure must fail the hook even when the upgrade succeeded.
         failed = subprocess.run(["/bin/sh", "-ec", script], capture_output=True, text=True)
         assert failed.returncode and "Runtime role is missing" in failed.stderr
@@ -104,6 +121,13 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
             for _ in range(2):
                 subprocess.run(["/bin/sh", "-ec", script], check=True, capture_output=True)
             conn.execute("SET ROLE fixture_runtime")
+            assert conn.execute("""
+                SELECT t.status, t.accepted_read_card, o.delivery_status, o.accepted_at
+                FROM tasks t JOIN reply_outbox o USING (tenant_id, installation_id, task_id)
+                WHERE t.task_id=%s
+            """, (history,)).fetchone() == ("SUCCEEDED", None, "ACCEPTED", None)
+            conn.execute("UPDATE tasks SET accepted_read_card='calendar' WHERE task_id=%s", (history,))
+            conn.execute("UPDATE reply_outbox SET accepted_at=clock_timestamp() WHERE task_id=%s", (history,))
             conn.execute("DELETE FROM eureka_secrets.contact_read_replies WHERE expires_at < now()")
             conn.execute("DELETE FROM eureka_secrets.calendar_context WHERE expires_at < now()")
             conn.execute("""
