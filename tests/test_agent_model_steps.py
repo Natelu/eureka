@@ -140,3 +140,17 @@ def test_followup_checkpoint_cannot_cross_execution_modes(monkeypatch, saved_mod
         )
     dispatch.assert_not_called()
     parse.assert_not_called()
+
+
+def test_followup_grant_expiry_reports_revocation_without_reserving_step(monkeypatch):
+    from eureka.tasks.agent_model_steps import take_followup
+
+    principal = Principal("tenant", "installation", "employee")
+    monkeypatch.setattr("eureka.tasks.agent_model_steps.profile_subject", lambda *_: principal.actor)
+    conn = MagicMock()
+    lease = Mock(key=("tenant", "installation", "task"))
+    cipher = Mock()
+    cipher.credential_is_current.return_value = False
+    with pytest.raises(DelegationChanged):
+        take_followup(conn, lease, principal, cipher, "expired")
+    conn.execute.assert_not_called()

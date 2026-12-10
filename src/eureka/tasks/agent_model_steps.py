@@ -52,7 +52,7 @@ def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispa
         if principal.scope[:2] != lease.key[:2] or profile_subject(conn, lease) != principal.actor:
             raise PermissionError("model step requires the original requester")
         if not cipher.credential_is_current(conn, principal, credential_ref):
-            raise PermissionError("model step requires the current delegation")
+            raise DelegationChanged("model step requires the current delegation")
         row = conn.execute("""
             SELECT result_ciphertext FROM eureka_secrets.agent_model_steps
             WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,2)

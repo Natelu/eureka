@@ -683,7 +683,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             tool = proposal.tool_id
             stream.start_step("核验个人授权状态")
         except DelegationChanged:
-            return ReadResult(ProfileCheck("CredentialRevoked")), None
+            return ReadResult(ProfileCheck("CredentialRevoked")), stream
         except PlanningFailed:
             return ReadResult(ProfileCheck("Transient")), None
         profile_res = invoke(conn, lease, tool, {}, version=1,
