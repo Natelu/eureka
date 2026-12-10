@@ -65,22 +65,29 @@ def readiness(conn, scope):
 
 
 def accepted_read_cards(conn, scope):
-    """Count only complete results accepted by DingTalk, never just configured users."""
+    """Summarize accepted results and final dispatches needing client verification."""
     rows = conn.execute("""
-        SELECT e.actor_ref, t.accepted_read_card
+        SELECT CASE WHEN t.status='SUCCEEDED' THEN e.actor_ref END,
+               CASE WHEN t.status='SUCCEEDED' THEN t.accepted_read_card END
         FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
         WHERE (t.tenant_id,t.installation_id)=(%s,%s)
           AND e.conversation_kind='private' AND e.command='model_query'
-          AND t.status='SUCCEEDED' AND t.accepted_read_card IS NOT NULL
+          AND ((t.status='SUCCEEDED' AND t.accepted_read_card IS NOT NULL)
+            OR (t.status='UNKNOWN' AND t.read_card_dispatched))
           AND e.received_at >= clock_timestamp() - interval '2 hours'
     """, scope)
     employees = {"calendar": set(), "todo": set()}
+    unknown_tasks = 0
     for actor, kind in rows:
-        employees[kind].add(actor)
+        if kind is None:
+            unknown_tasks += 1
+        else:
+            employees[kind].add(actor)
     return {
         "calendar_card_employees": len(employees["calendar"]),
         "todo_card_employees": len(employees["todo"]),
         "both_card_employees": len(employees["calendar"] & employees["todo"]),
+        "unknown_final_card_tasks": unknown_tasks,
     }
 
 
@@ -89,7 +96,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--read-card-evidence", action="store_true",
-                        help="include accepted read-card counts for requests received in the last two hours")
+                        help="include accepted and unknown read-card counts for the last two hours")
     args = parser.parse_args()
     try:
         scope = (os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"])

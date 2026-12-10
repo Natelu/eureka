@@ -4055,7 +4055,7 @@ def test_read_card_preflight_counts_distinct_employees_within_installation(conn)
     accepted_read_cards = run_path(str(script))["accepted_read_cards"]
     conn.execute("INSERT INTO installations (tenant_id, installation_id, active) VALUES ('T','J',true)")
 
-    def record(employee, kind, *, installation="I", expired=False, status="SUCCEEDED"):
+    def record(employee, kind, *, installation="I", expired=False, status="SUCCEEDED", dispatched=False):
         task_id = uuid4()
         conn.execute("""
             INSERT INTO event_inbox
@@ -4064,9 +4064,11 @@ def test_read_card_preflight_counts_distinct_employees_within_installation(conn)
                     clock_timestamp() - CASE WHEN %s THEN interval '3 hours' ELSE interval '0' END)
         """, (installation, str(task_id), employee, expired))
         conn.execute("""
-            INSERT INTO tasks (tenant_id, installation_id, task_id, event_key, status, accepted_read_card)
-            VALUES ('T',%s,%s,%s,%s,%s)
-        """, (installation, task_id, str(task_id), status, kind))
+            INSERT INTO tasks (
+                tenant_id, installation_id, task_id, event_key, status, accepted_read_card, read_card_dispatched
+            )
+            VALUES ('T',%s,%s,%s,%s,%s,%s)
+        """, (installation, task_id, str(task_id), status, kind, dispatched))
 
     record("A", "calendar")
     record("A", "calendar")
@@ -4076,10 +4078,16 @@ def test_read_card_preflight_counts_distinct_employees_within_installation(conn)
     record("B", "todo", installation="J")
     record("B", "todo", status="FAILED")
     record("C", None)
+    record("A", None, status="UNKNOWN", dispatched=True)
+    record("A", None, status="UNKNOWN", dispatched=True)
+    record("A", None, status="UNKNOWN")
+    record("A", None, status="UNKNOWN", dispatched=True, expired=True)
+    record("A", None, status="UNKNOWN", dispatched=True, installation="J")
     assert accepted_read_cards(conn, ("T", "I")) == {
         "calendar_card_employees": 2,
         "todo_card_employees": 1,
         "both_card_employees": 1,
+        "unknown_final_card_tasks": 2,
     }
     record("B", "todo")
     assert accepted_read_cards(conn, ("T", "I"))["both_card_employees"] == 2
