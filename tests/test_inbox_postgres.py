@@ -2324,7 +2324,7 @@ def test_personal_todo_reuses_confirmed_write_ledger(conn, monkeypatch, scenario
 @pytest.mark.parametrize("scenario,card_update", [
     ("recovered", None), ("exhausted", None), ("timeout", None), ("no_binding", None), ("lost_worker", None),
     ("recovered", "ACCEPTED"), ("exhausted", "ACCEPTED"), ("no_binding", "ACCEPTED"),
-    ("recovered", "FAILED"), ("recovered", "UNKNOWN"),
+    ("recovered", "FAILED"), ("recovered", "UNKNOWN"), ("recovered", "EXPIRED_GRANT"),
 ])
 def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, monkeypatch, scenario, card_update):
     from base64 import b64encode
@@ -2417,6 +2417,13 @@ def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, m
         conn.execute("UPDATE reply_outbox SET destination_ref='B'")
         assert deliver_one(conn, "T", "I", sender)
         assert sender.mock_calls == []
+        return
+
+    if card_update == "EXPIRED_GRANT":
+        conn.execute("UPDATE personal_grants SET expires_at=clock_timestamp() WHERE actor_ref='A'")
+        assert deliver_one(conn, "T", "I", sender, card_callback=card_settings)
+        sender.update_confirmation_card.assert_not_called()
+        sender.send_todo_verified.assert_called_once_with("A")
         return
 
     assert deliver_one(conn, "T", "I", sender, card_callback=card_settings)
