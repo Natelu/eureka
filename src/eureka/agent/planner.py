@@ -360,7 +360,8 @@ class ChatPlanner:
                     "name": "summarize_quote",
                     "description": (
                         "Summarize the specific message that the user replied to / quoted in this group chat "
-                        "(e.g. '总结一下', '总结这条消息', '这段话什么意思')."
+                        "(e.g. '总结一下', '总结这条消息', '再精简成 3 条', '这段话什么意思'), "
+                        "including an explicitly quoted previous Eureka reply."
                     ),
                     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
                 },

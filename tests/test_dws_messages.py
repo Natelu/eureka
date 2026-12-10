@@ -25,6 +25,7 @@ from eureka.integrations.dingtalk.dws_messages import (
     MessageSearchHit,
     UnreadConversation,
     fetch_messages_by_ids_mcp,
+    list_group_history_hits_mcp,
     list_thread_replies_mcp,
     list_unread_chats_mcp,
     query_message_hits_mcp,
@@ -106,6 +107,70 @@ def _request(cid="cid-alpha", start_day=date(2026, 12, 8), end_day=date(2026, 12
         SearchScope("T", "I", "message", cid),
         DateRange(start_utc, end_utc, SHANGHAI.key),
     )
+
+
+@pytest.mark.parametrize("mode", ["history", "sender_scan", "scoped_search", "global_search", "thread"])
+def test_eureka_interactions_are_removed_without_stopping_pagination(monkeypatch, mode):
+    def row(ref, content, **fields):
+        return {
+            "openMessageId": ref, "openConversationId": "cid-alpha", "createTime": "2026-12-08 09:00:00",
+            "content": content, **fields,
+        }
+
+    controls = [
+        row("command", {"text": "请 @EurekaLocal 查发布进度"}, sender="测试成员"),
+        row("structured-mention", "查发布进度", atUsers=[{"dingtalkId": "bot-user"}]),
+        row("own-by-id", "找到三条发布消息", sender="改名后的机器人",
+            sendType="robot", senderOpenDingTalkId="bot-user"),
+        row("own-by-code", "已生成总结", sender="另一个显示名", sendType="robot", robotCode="bot"),
+        row("legacy-own", "以下是上次的总结", sender="Eureka", sendType="robot"),
+    ]
+    evidence = [
+        row("business", "新版本发布完成", sender="测试成员"),
+        row("alert", "发布健康检查通过", sender="发布机器人", sendType="robot", senderId="another-bot"),
+        row("same-name", "生产告警已恢复", sender="EurekaLocal", sendType="robot", senderId="third-bot"),
+        row("name-in-text", "EurekaLocal 发布版本已升级", sender="测试成员"),
+    ]
+    request = _request()
+    newer_cursor = int(datetime(2026, 12, 8, 9, 0, tzinfo=SHANGHAI).timestamp() * 1000)
+    keyword_search = mode in ("scoped_search", "global_search")
+
+    def payload(rows, has_more, cursor):
+        result = {"hasMore": has_more, "nextCursor": cursor}
+        if keyword_search:
+            result["conversationMessagesList"] = [{
+                "openConversationId": "cid-alpha", "singleChat": False, "messages": rows,
+            }]
+        else:
+            result["messages"] = rows
+        return {"success": True, "result": result}
+
+    post = Mock(side_effect=[
+        _profile_resp(), _mcp_resp(payload(controls, True, "page-2" if keyword_search else newer_cursor), req_id=2),
+        _mcp_resp(payload(evidence, False, None), req_id=3),
+    ])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", post)
+    common = dict(principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+                  bot_user_ref="bot-user")
+    dates = dict(start_utc=request.dates.start_utc, end_utc=request.dates.end_utc)
+    if mode == "history":
+        result = retrieve(DwsGroupMessagesMcpSource(**common, resolved_group_id="cid-alpha"), ACTOR_A, request)
+        message_ids = [item.resource_ref for item in result.items]
+    elif mode == "sender_scan":
+        result = list_group_history_hits_mcp(**common, **dates, resolved_group_id="cid-alpha")
+        message_ids = [item.open_message_id for item in result.hits]
+    elif mode == "thread":
+        result = list_thread_replies_mcp(**common, conversation_id="cid-alpha", thread_id="thread-1")
+        message_ids = [item.open_message_id for item in result.replies]
+    else:
+        result = query_message_hits_mcp(
+            **common, **dates, keyword="发布", resolved_group_id="cid-alpha" if mode == "scoped_search" else None,
+        )
+        message_ids = [item.open_message_id for item in result.hits]
+    assert result.status == "ok"
+    assert set(message_ids) == {item["openMessageId"] for item in evidence}
+    assert post.call_count == 3
 
 
 def test_dws_messages_paginates_filters_sanitizes_and_stops_at_range_start(monkeypatch):

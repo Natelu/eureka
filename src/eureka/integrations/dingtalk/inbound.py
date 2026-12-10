@@ -12,6 +12,7 @@ from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, VERB as FIND
 from eureka.tasks.group_intent import GroupRequest, parse_group_request, parse_resume
 from eureka.tasks.group_interaction import COMMAND as GROUP_INTERACTION, resume_group_request
 from eureka.tasks.inbox import InboundEvent, receive
+from eureka.workplace.message_text import strip_eureka_address
 from eureka.tasks.todo_confirmation import (
     CONFIRM_COMMAND as CONFIRM_TODO, PROPOSE_COMMAND as PROPOSE_TODO, accept_todo_confirmation,
 )
@@ -58,6 +59,9 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
             return None
     if kind == "group" and data.get("isInAtList") is not True:
         return None
+    bot_user_ref = data["chatbotUserId"]
+    if len(bot_user_ref) > 256 or any(ch.isspace() or not ch.isprintable() for ch in bot_user_ref):
+        bot_user_ref = None
     if data.get("msgtype") != "text" or not isinstance(data.get("text"), dict):
         return receive(connection, InboundEvent(
             binding.tenant_id, binding.installation_id, data.get("msgId"),
@@ -67,10 +71,12 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if not isinstance(content, str):
         raise ValueError("unhandled command")
     command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
+    if kind == "group":
+        command = strip_eureka_address(command)
     if group_interaction_enabled and model_cipher is not None:
         actor, conversation = data.get("senderStaffId"), data.get("conversationId")
         event = InboundEvent(binding.tenant_id, binding.installation_id, data.get("msgId"),
-                             actor, conversation, kind, GROUP_INTERACTION)
+                             actor, conversation, kind, GROUP_INTERACTION, bot_user_ref)
         if kind == "group":
             if command in ("", "/help", "帮助"):
                 request = GroupRequest("help", conversation)
@@ -166,5 +172,5 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         raise ValueError("unhandled command")
     return receive(connection, InboundEvent(
         binding.tenant_id, binding.installation_id, data.get("msgId"),
-        data.get("senderStaffId"), data.get("conversationId"), kind, command,
+        data.get("senderStaffId"), data.get("conversationId"), kind, command, bot_user_ref,
     ), question=question, cipher=model_cipher)

@@ -100,6 +100,8 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
         return lease.task_id
 
     request = GroupRequest.decode(cipher.open_group_payload(principal, lease.task_id, "request", row[0]))
+    if lease.bot_user_ref is not None:
+        request = replace(request, bot_user_ref=lease.bot_user_ref)
     private = lease.kind == "private"
     if not private and request.group != lease.conversation:
         raise PermissionError("group request does not match its original conversation")
@@ -208,7 +210,7 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             if material.status == "authorization_required":
                 message, credential, handoff_request = AUTHORIZE_NOTICE, None, None
             elif not private and (
-                material.status in ("denied", "unconfirmed_quote")
+                material.status == "unconfirmed_quote"
                 or (request.action == "quote" and not material.evidence)
                 or any(SENSITIVE.search(f"{item.sender} {item.content}") for item in material.evidence)
                 or (material.used_fallback and any(
@@ -337,7 +339,7 @@ def _handle_private_group_meeting(
 def _format_result(request, material, summarizer):
     if request.action == "group_detail":
         if material.status == "denied":
-            return "需要有效的个人授权才能查看本群信息与成员，请在私聊发送 /authorize 后重试。"
+            return "当前账号无法读取本群信息与成员，请检查群权限和个人授权。"
         if material.status not in ("ok", "partial") or material.detail is None or material.detail.info is None:
             return "暂时无法查询本群信息与成员，请稍后重试。"
         outcome = GroupDetailOutcome(
@@ -349,7 +351,7 @@ def _format_result(request, material, summarizer):
         )
         return format_group_detail_reply(outcome, authorized=True)
     if material.status == "denied":
-        return "需要有效的个人授权才能读取这些消息，请在私聊发送 /authorize 后重试。"
+        return "当前账号无法读取本群消息，请检查群权限和个人授权。"
     if material.status not in ("ok", "no_match", "partial"):
         return "暂时无法核实引用消息，请重新引用或转发文字原文。" if request.action == "quote" else (
             "暂时无法读取本群消息，请稍后重试。"
@@ -476,6 +478,7 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
             queued = _receive(conn, InboundEvent(
                 event.tenant_id, event.installation_id, event.event_key,
                 event.actor_ref, event.conversation_ref, "private", "model_query",
+                event.bot_user_ref or request.bot_user_ref,
             ), cipher=cipher, question=request.question, user_action=True)
         else:
             queued = _receive(conn, event, cipher=cipher, group_payload=request, user_action=True)

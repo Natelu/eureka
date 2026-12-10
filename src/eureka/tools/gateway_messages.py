@@ -160,7 +160,9 @@ def read_group_messages(
     dates = DateRange(start_utc, end_utc, SHANGHAI.key)
 
     # 2. Retrieve historical messages strictly bound to the resolved group & time interval.
-    msg_source = DwsGroupMessagesMcpSource(principal, dws_mcp, target.ref, token, current)
+    msg_source = DwsGroupMessagesMcpSource(
+        principal, dws_mcp, target.ref, token, current, bot_user_ref=lease.bot_user_ref,
+    )
     search_res = retrieve(msg_source, principal, SearchRequest(scope, dates), page_budget=MESSAGE_PAGE_BUDGET)
     if not current() or search_res.status == "denied":
         return GroupMessagesOutcome("denied", target.label, date_range=span)
@@ -292,6 +294,7 @@ def search_messages(
         end_utc=end_utc,
         grant_is_current=current,
         resolved_group_id=resolved_group_id,
+        bot_user_ref=lease.bot_user_ref,
         sender_name=cleaned_sender or None,
         page_budget=MESSAGE_PAGE_BUDGET,
     )
@@ -468,6 +471,7 @@ def read_thread_replies(
         thread_id=thread_id.strip() if thread_id else None,
         root_message_id=root_message_id.strip() if root_message_id else None,
         page_budget=page_budget,
+        bot_user_ref=lease.bot_user_ref,
     )
     if not current() or res.status == "denied":
         return ThreadRepliesOutcome("denied")

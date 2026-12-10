@@ -20,6 +20,7 @@ class InboundEvent:
     conversation_ref: str
     conversation_kind: str = "unknown"
     command: str | None = None
+    bot_user_ref: str | None = None
 
 
 def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
@@ -76,9 +77,9 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
             raise PermissionError("inactive or unknown installation")
         inserted = connection.execute("""
             INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
-                                     conversation_kind, command)
-            VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING event_key
-        """, content).fetchone()
+                                     conversation_kind, command, bot_user_ref)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING event_key
+        """, (*content, event.bot_user_ref)).fetchone()
         if not inserted:
             row = connection.execute("""
                 SELECT t.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, e.command

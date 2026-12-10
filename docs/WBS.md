@@ -883,3 +883,12 @@ $testFiles = @(
 
 
 
+### 2026-12-10 E-003/E-008 群聊检索排除 Eureka 交互消息
+
+- **IN_PROGRESS**。C02、C07 与 C08 保持 UNVERIFIED，待部署后在钉钉双账号场景复验。修改 Stream 入口、Inbox、租约、Worker 路由和 DWS 读取适配器。
+- DWS 群历史、关键词搜索、无关键词扫描和话题回复复用同一过滤规则。结构化 @ 目标、发送者 ID 或机器人编码能确定是本机器人时剔除。结构字段不足时，使用正文中的 Eureka @ 标记，以及机器人发送类型和 Eureka 显示名组合。自动取证剔除调用及回复，显式引用继续按消息 ID 与原会话核验取证。其他机器人通知仍作为业务消息；过滤后的空页仍沿 DWS 游标继续读取。
+- 入站去掉受信群 @ 事件正文开头的机器人称呼，避免命中不了本群查询兜底。群可直出时，普通读请求收到权限拒绝会在原群提示。缺少委托仍提示到单聊授权。敏感请求、群直出限制以及个人任务继续按原策略处理。
+- 本地定向检索与群聊回归 107 项通过，Inbox 权限、回执及租约 19 项通过。采用临时 PostgreSQL 和合成钉钉 HTTP，含迁移升级及降级回环。实际执行命令为 `python -m pytest -q --tb=short` 加下列范围。
+  - 检索与群聊范围为 `tests/test_dws_messages.py tests/test_group_interaction.py tests/test_group_interaction_postgres.py tests/test_group_details_postgres.py tests/test_dws_messages_postgres.py tests/test_dws_groups.py tests/test_workplace_entities.py`。
+  - Inbox 范围为 `tests/test_inbox_postgres.py -k "stream_callback_contract or runtime_role_can_send or unsupported_stream_messages or sdk_ack_after_commit or model_tool_path_keeps_identity or job_lease_fences"`。
+- 实际查询 alpha Pod 镜像仍对应 Revision 44，群聊与群消息能力已启用且允许所有测试群直出。本轮未构建、推送或部署。部署时先应用 `0038_inbox_bot_identity`，回滚应用时可保留可空字段。钉钉旧记录如果同时缺少身份、@ 标记和可核验的显示名，无法可靠识别归属。

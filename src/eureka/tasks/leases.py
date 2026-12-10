@@ -14,6 +14,7 @@ class LeasedJob:
     actor: str
     conversation: str
     kind: str
+    bot_user_ref: str | None = None
 
     @property
     def key(self):
@@ -39,7 +40,7 @@ def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
     if not _lock_active_installation(conn, tenant, installation):
         return None
     row = conn.execute("""
-        SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind
+        SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, e.bot_user_ref
         FROM jobs j
         JOIN tasks t USING (tenant_id, installation_id, task_id)
         JOIN event_inbox e USING (tenant_id, installation_id, event_key)
@@ -52,8 +53,8 @@ def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
     """, (tenant, installation, command, actor, actor)).fetchone()
     if row is None:
         return None
-    task_id, actor, conversation, kind = row
-    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, kind)
+    task_id, actor, conversation, kind, bot_user_ref = row
+    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, kind, bot_user_ref)
     conn.execute("""
         UPDATE jobs SET lease_token=%s, lease_until=clock_timestamp()+%s*interval '1 second'
         WHERE tenant_id=%s AND installation_id=%s AND task_id=%s

@@ -315,9 +315,38 @@ def test_explicit_current_group_search_stays_in_group_when_model_chooses_handoff
     reader = Mock(return_value=GroupMaterial("ok", (GroupEvidence("灰度方案已更新"),)))
     monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
     planner = _planner(GroupRouteDecision("handoff_private", handoff_scope="current_group"))
-    task = _send(conn, "ordinary-group-search", "搜一下本群关于灰度方案的讨论")
+    task = _send(conn, "ordinary-group-search", "@EurekaLocal 搜一下本群关于灰度方案的讨论")
     assert _process(conn, planner=planner, public_groups={GROUP}) == task
+    planner.route_group_request.assert_called_once_with("搜一下本群关于灰度方案的讨论", has_quote=False)
     assert reader.call_args.args[4].group == GROUP
+    assert reader.call_args.args[4].bot_user_ref == "robot"
     assert reader.call_args.kwargs == {"private": False, "slots": GroupSearchSlots(keywords=("灰度方案",))}
     assert conn.execute("SELECT conversation_kind,destination_ref FROM reply_outbox WHERE task_id=%s",
                         (task,)).fetchall() == [("group", GROUP)]
+
+
+def test_group_read_denial_explains_permission_in_group_without_handoff(conn, monkeypatch):
+    reader = Mock(return_value=GroupMaterial("denied"))
+    monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
+    planner = _planner(GroupRouteDecision("search", search_slots=GroupSearchSlots(keywords=("灰度",))))
+    task = _send(conn, "read-denied", "搜一下本群关于灰度的消息")
+    assert _process(conn, planner=planner, public_groups={GROUP}) == task
+    assert conn.execute("SELECT conversation_kind,template FROM reply_outbox WHERE task_id=%s",
+                        (task,)).fetchall() == [("group", "group_interaction_v1")]
+    reply = take_group_delivery(conn, "T", "I", task, "group", GROUP, "group_interaction_v1", CIPHER, None, {GROUP})
+    assert "当前账号无法读取本群消息" in reply[0]
+
+
+def test_explicit_quote_of_eureka_reply_can_still_be_summarized(conn):
+    task = _send(conn, "quote-own-reply", "再精简成 3 条", text_extra={
+        "isReplyMsg": True,
+        "repliedMsg": {"msgId": "eureka-summary", "conversationId": GROUP,
+                       "content": {"text": "这是 @EurekaLocal 上一次生成的测试总结。"}},
+    })
+    summarizer = Mock()
+    summarizer.summarize.return_value = (SummaryPoint("结论", "已生成测试总结", (1,)),)
+    assert _process(conn, planner=_planner(GroupRouteDecision("quote")),
+                    public_groups={GROUP}, summarizer=summarizer) == task
+    assert summarizer.summarize.call_args.args[0][0].content == "这是 @EurekaLocal 上一次生成的测试总结。"
+    assert conn.execute("SELECT conversation_kind,template FROM reply_outbox WHERE task_id=%s",
+                        (task,)).fetchall() == [("group", "group_interaction_v1")]

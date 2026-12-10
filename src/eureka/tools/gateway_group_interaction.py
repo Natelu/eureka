@@ -1,7 +1,6 @@
 """Read only the conversation bound by the trusted group event."""
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-import re
 
 from eureka.integrations.dingtalk.dws_group_details import GroupDetailResult, fetch_group_detail_mcp
 from eureka.integrations.dingtalk.dws_messages import (
@@ -17,6 +16,7 @@ from eureka.tasks.group_intent import (
     GroupSearchSlots, resolve_slot_window, this_week_window,
 )
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
+from eureka.workplace.message_text import strip_eureka_address
 from eureka.workplace.query import DateRange
 from eureka.workplace.retrieval import SearchRequest, SearchScope, retrieve
 
@@ -51,12 +51,9 @@ def _format_span(start_utc: datetime, end_utc: datetime) -> str:
     return f"{s_day.isoformat()} 至 {e_day.isoformat()}"
 
 
-_EUREKA_MENTION = re.compile(r"^@Eureka(?:Local)?(?![a-z0-9_])\s*", re.I)
-
-
 def _message_text(text: str) -> str:
     body = " ".join(text.split())
-    return _EUREKA_MENTION.sub("", body).removeprefix("/ask ").removesuffix(" 由 AI 代发").strip()
+    return strip_eureka_address(body).removeprefix("/ask ").removesuffix(" 由 AI 代发").strip()
 
 
 def _is_trigger(request, message_id: str, snippet: str) -> bool:
@@ -114,6 +111,7 @@ def _search_group_with_slots(
             sender_name=slots.sender_name,
             msg_type=slots.msg_type,
             page_budget=3,
+            bot_user_ref=request.bot_user_ref,
         )
         if not grant_is_current() or res.status == "denied":
             return GroupMaterial("denied")
@@ -142,6 +140,7 @@ def _search_group_with_slots(
             resolved_group_id=group_id,
             sender_name=slots.sender_name,
             page_budget=2,
+            bot_user_ref=request.bot_user_ref,
         )
         if not grant_is_current() or res.status == "denied":
             return GroupMaterial("denied")
@@ -168,6 +167,7 @@ def _search_group_with_slots(
             resolved_group_id=group_id,
             sender_name=slots.sender_name,
             page_budget=2,
+            bot_user_ref=request.bot_user_ref,
         )
         if not grant_is_current() or fb_res.status == "denied":
             return GroupMaterial("denied")
@@ -313,7 +313,9 @@ def read_group_interaction(
         return GroupMaterial("no_match")
     start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
     scope = SearchScope(principal.tenant, principal.installation, "message", request.group)
-    source = DwsGroupMessagesMcpSource(principal, settings, request.group, token, current)
+    source = DwsGroupMessagesMcpSource(
+        principal, settings, request.group, token, current, bot_user_ref=request.bot_user_ref,
+    )
     result = retrieve(source, principal, SearchRequest(scope, DateRange(start, end, "Asia/Shanghai")),
                       page_budget=2)
     evidence = tuple(

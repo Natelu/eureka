@@ -10,6 +10,7 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_mcp import (
     DwsMcpClient, DwsMcpSettings, SERVER_IM, SERVER_IM_MESSAGES,
 )
+from eureka.workplace.message_text import EUREKA_NAMES, mentions_eureka
 from eureka.workplace.retrieval import Evidence, Page, SearchRequest, SearchScope
 
 MCP_TOOL_LIST_MESSAGES = "list_conversation_message_v2"
@@ -152,6 +153,36 @@ def _extract_sender(row: dict) -> str:
     return "成员"
 
 
+def _is_eureka_interaction(row: dict, *, bot_user_ref: str | None, robot_code: str) -> bool:
+    sender_id = _valid_identifier(row.get("senderId"))
+    open_sender_id = _valid_identifier(row.get("senderOpenDingTalkId"))
+    sender_robot_code = _valid_identifier(row.get("robotCode"))
+    if bot_user_ref and bot_user_ref in (sender_id, open_sender_id):
+        return True
+    if robot_code and sender_robot_code == robot_code:
+        return True
+
+    if bot_user_ref:
+        mentions = row.get("atUsers")
+        if isinstance(mentions, list) and any(
+            isinstance(person, dict) and person.get("dingtalkId") == bot_user_ref for person in mentions
+        ):
+            return True
+
+    content = row.get("content")
+    if mentions_eureka(content):
+        return True
+    if isinstance(content, dict) and any(
+        mentions_eureka(content.get(key)) for key in ("text", "content", "title", "summary")
+    ):
+        return True
+
+    # Some history responses carry only a robot's display name and send type.
+    if (bot_user_ref and sender_id) or (robot_code and sender_robot_code):
+        return False
+    return row.get("sendType") == "robot" and _extract_sender(row).casefold() in EUREKA_NAMES
+
+
 def _parse_create_time_utc(raw_time: object) -> datetime | None:
     if isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool) and raw_time > 0:
         seconds = raw_time / 1000.0 if raw_time > 10_000_000_000 else float(raw_time)
@@ -197,6 +228,7 @@ class DwsGroupMessagesMcpSource:
     resolved_group_id: str
     access_token: str = field(repr=False)
     grant_is_current: Callable[[], bool] = field(repr=False)
+    bot_user_ref: str | None = field(default=None, repr=False)
     _verified: bool = field(default=False, init=False, repr=False)
     _seen_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _request_seq: int = field(default=1, init=False, repr=False)
@@ -261,7 +293,10 @@ class DwsGroupMessagesMcpSource:
         if status != "ok":
             return Page(status="denied" if status == "denied" else "unavailable")
 
-        page = _parse_message_page(request, payloads, anchor_ms=anchor_ms)
+        page = _parse_message_page(
+            request, payloads, anchor_ms=anchor_ms,
+            bot_user_ref=self.bot_user_ref, robot_code=self.settings.binding.robot_code,
+        )
         self._seen_ids.update(item.resource_ref for item in page.items)
         return page
 
@@ -274,7 +309,9 @@ class DwsGroupMessagesMcpSource:
         )
 
 
-def _parse_message_page(request: SearchRequest, payloads, *, anchor_ms: int) -> Page:
+def _parse_message_page(
+    request: SearchRequest, payloads, *, anchor_ms: int, bot_user_ref: str | None, robot_code: str,
+) -> Page:
     pages = [part for part in (payloads or ()) if isinstance(part.get("messages"), list)]
     if len(pages) != 1:
         return Page(status="unavailable")
@@ -303,6 +340,8 @@ def _parse_message_page(request: SearchRequest, payloads, *, anchor_ms: int) -> 
             return Page(status="unavailable")
         if occurred_at < start_utc:
             reached_range_start = True
+        if _is_eureka_interaction(row, bot_user_ref=bot_user_ref, robot_code=robot_code):
+            continue
 
         raw_sender = row.get("sender")
         if isinstance(raw_sender, str) and raw_sender.strip():
@@ -355,6 +394,7 @@ class MessageSearchHit:
     snippet: str
     thread_id: str = ""
     msg_types: frozenset[str] = field(default_factory=frozenset)
+    eureka_interaction: bool = False
 
 
 @dataclass(frozen=True)
@@ -369,6 +409,8 @@ def _parse_message_search_page(
     resolved_group_id: str | None,
     start_utc: datetime,
     end_utc: datetime,
+    bot_user_ref: str | None,
+    robot_code: str,
 ) -> tuple[str, list[MessageSearchHit], bool, str | None]:
     """Parse one conversation-grouped MCP page into validated hits and pagination state."""
     pages = [part for part in (payloads or ()) if isinstance(part.get("hasMore"), bool)]
@@ -445,6 +487,9 @@ def _parse_message_search_page(
                 snippet=snippet,
                 thread_id=_extract_thread_id(row),
                 msg_types=_detect_msg_types(row, snippet),
+                eureka_interaction=_is_eureka_interaction(
+                    row, bot_user_ref=bot_user_ref, robot_code=robot_code,
+                ),
             ))
 
     has_more = page["hasMore"]
@@ -467,6 +512,7 @@ def query_message_hits_mcp(
     resolved_group_id: str | None = None,
     sender_name: str | None = None,
     page_budget: int = MESSAGE_PAGE_BUDGET,
+    bot_user_ref: str | None = None,
 ) -> MessageSearchResult:
     """Search by keyword, or query only the verified employee's mentions when keyword is None."""
     if (start_utc.utcoffset() is None or end_utc.utcoffset() is None
@@ -536,6 +582,8 @@ def query_message_hits_mcp(
             resolved_group_id=resolved_group_id,
             start_utc=start_utc,
             end_utc=end_utc,
+            bot_user_ref=bot_user_ref,
+            robot_code=settings.binding.robot_code,
         )
         if parse_status != "ok":
             # Cross-conversation leak or malformed payload fails closed and drops partial hits.
@@ -546,8 +594,9 @@ def query_message_hits_mcp(
             key = (hit.open_conversation_id, hit.open_message_id)
             if key not in seen_keys:
                 seen_keys.add(key)
-                collected.append(hit)
                 added += 1
+                if not hit.eureka_interaction:
+                    collected.append(hit)
 
         if not has_more:
             complete = True
@@ -583,6 +632,7 @@ def list_group_history_hits_mcp(
     sender_name: str | None = None,
     msg_type: str = "all",
     page_budget: int = MESSAGE_PAGE_BUDGET,
+    bot_user_ref: str | None = None,
 ) -> MessageSearchResult:
     """Scan bounded group history (mark_as_read=false) for sender/msg_type queries without keywords."""
     cid = _valid_identifier(resolved_group_id)
@@ -671,6 +721,8 @@ def list_group_history_hits_mcp(
             if msg_id in seen_ids:
                 continue
             seen_ids.add(msg_id)
+            if _is_eureka_interaction(row, bot_user_ref=bot_user_ref, robot_code=settings.binding.robot_code):
+                continue
             snippet = _extract_snippet(row.get("content"))
             collected.append(MessageSearchHit(
                 open_message_id=msg_id,
@@ -945,6 +997,7 @@ class ThreadReply:
     occurred_at: datetime
     sender: str
     content: str = field(repr=False)
+    eureka_interaction: bool = False
 
 
 @dataclass(frozen=True)
@@ -1108,6 +1161,8 @@ def _parse_topic_replies_page(
     *,
     target_conversation_id: str,
     target_thread_id: str,
+    bot_user_ref: str | None,
+    robot_code: str,
 ) -> tuple[str, list[ThreadReply], bool | None, int | None]:
     raw_rows, page, saw_empty = _locate_list_container(
         payloads, ("replies", "messages", "list", "items", "records"),
@@ -1139,6 +1194,7 @@ def _parse_topic_replies_page(
             occurred_at=occurred_at,
             sender=_extract_sender(row),
             content=_extract_snippet(row.get("content"), max_len=MAX_DETAIL_CONTENT_CHARS),
+            eureka_interaction=_is_eureka_interaction(row, bot_user_ref=bot_user_ref, robot_code=robot_code),
         ))
 
     has_more = page.get("hasMore") if isinstance(page, dict) else None
@@ -1165,6 +1221,7 @@ def list_thread_replies_mcp(
     thread_id: str | None = None,
     root_message_id: str | None = None,
     page_budget: int = THREAD_REPLIES_PAGE_BUDGET,
+    bot_user_ref: str | None = None,
 ) -> ThreadRepliesResult:
     """Internal channel (+thread-replies): paginate topic replies by (conversation_id, thread_id) or root_message_id."""
     if type(page_budget) is not int or not 1 <= page_budget <= 20:
@@ -1261,6 +1318,7 @@ def list_thread_replies_mcp(
 
         parse_st, page_replies, has_more, next_ms = _parse_topic_replies_page(
             payloads, target_conversation_id=target_cid, target_thread_id=target_tid,
+            bot_user_ref=bot_user_ref, robot_code=settings.binding.robot_code,
         )
         if parse_st != "ok":
             return ThreadRepliesResult(
@@ -1274,8 +1332,9 @@ def list_thread_replies_mcp(
         for rep in page_replies:
             if rep.open_message_id not in seen_ids:
                 seen_ids.add(rep.open_message_id)
-                collected.append(rep)
                 added += 1
+                if not rep.eureka_interaction:
+                    collected.append(rep)
 
         if has_more is False:
             complete = True

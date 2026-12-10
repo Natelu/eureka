@@ -285,6 +285,7 @@ class GroupRequest:
     trigger_message_id: str = ""
     calendar_request: str = ""
     trigger_open_message_id: str = ""
+    bot_user_ref: str | None = None
 
     def encode(self):
         return json.dumps(self.__dict__, ensure_ascii=False)

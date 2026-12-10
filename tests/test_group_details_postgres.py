@@ -175,7 +175,11 @@ def group_access(conn, monkeypatch):
                     {"openMessageId": ref, "content": content, "sender": "测试成员",
                      "createTime": int((now - timedelta(minutes=minutes)).timestamp() * 1000)}
                     for ref, content, minutes in rows
-                ] if actor in remaining_members else [],
+                ] + [{
+                    "openMessageId": "old-eureka-reply", "senderOpenDingTalkId": "robot",
+                    "sendType": "robot", "sender": "已改名的助手", "content": "旧搜索结果里的灰度清单",
+                    "createTime": int((now - timedelta(minutes=5)).timestamp() * 1000),
+                }] if actor in remaining_members else [],
             }]})
         raise AssertionError(f"unexpected delegated tool {tool}")
 
@@ -208,6 +212,7 @@ def test_group_history_uses_new_members_visibility_and_excludes_trigger(conn, gr
                                        QUESTION_CIPHER, group_access.oauth, {GROUP_CID})
         assert "入群前的灰度清单" not in reply
         assert "触发消息的替代回显" not in reply and "搜一下本群" not in reply
+        assert "旧搜索结果里的灰度清单" not in reply
         return reply
 
     assert "未找到符合条件的消息" in search("history-before-new-message")
