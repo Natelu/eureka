@@ -14,7 +14,7 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import resolve_attendee_staff_ids
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.calendar_freebusy import (
-    query_freebusy_dws_mcp, resolve_staff_union_ids,
+    _parse_schedule_rows, query_freebusy_dws_mcp, resolve_staff_union_ids,
 )
 from eureka.integrations.dingtalk.calendar_write import _request_body, calendar_write_plan
 from eureka.integrations.dingtalk.dws_mcp import (
@@ -24,6 +24,25 @@ from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_freebusy_summary_keeps_conflicting_or_missing_participants_unknown(reverse):
+    start = datetime(2026, 12, 8, 14, tzinfo=SHANGHAI)
+    end = datetime(2026, 12, 8, 15, tzinfo=SHANGHAI)
+    free = {"userId": "C", "scheduleItems": []}
+    rows = [
+        {"userId": "A", "scheduleItems": []},
+        {"userId": "A", "error": "synthetic error"},
+        {"userId": "B", "error": None},
+        free,
+        dict(free),
+    ]
+    result = _parse_schedule_rows(
+        rows[::-1] if reverse else rows, [("A", "甲"), ("B", "乙"), ("C", "丙")], start, end,
+    )
+    assert [item.status for item in result.attendees] == ["unknown", "unknown", "free"]
+    assert result.summary_line() == "未查到忙闲：甲、乙。另有 1 人空闲"
 
 
 def _source():

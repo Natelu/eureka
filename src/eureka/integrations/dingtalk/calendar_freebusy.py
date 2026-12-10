@@ -207,10 +207,14 @@ def _parse_schedule_rows(
     time_zone: str = "Asia/Shanghai",
 ) -> FreebusyResult:
     zone = ZoneInfo(time_zone)
-    by_uid: dict[str, dict] = {}
+    by_uid: dict[str, dict | None] = {}
     for entry in raw_info:
         if isinstance(entry, dict) and isinstance(entry.get("userId"), str) and entry["userId"].strip():
-            by_uid[entry["userId"]] = entry
+            uid = entry["userId"]
+            if uid not in by_uid:
+                by_uid[uid] = entry
+            elif by_uid[uid] != entry:
+                by_uid[uid] = None
 
     results: list[AttendeeFreebusy] = []
     for uid, name in targets:
@@ -219,8 +223,6 @@ def _parse_schedule_rows(
             results.append(AttendeeFreebusy(uid, name, "unknown"))
             continue
         items = entry.get("scheduleItems")
-        if items is None:
-            items = []
         if not isinstance(items, list):
             results.append(AttendeeFreebusy(uid, name, "unknown"))
             continue
