@@ -1,10 +1,11 @@
 """Candidate adapter for a verified employee's own main calendar view."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
 from uuid import UUID
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -54,6 +55,8 @@ class OwnCalendarSource:
         user, calendar = (quote(value, safe="") for value in (self.calendar_user_id, self.primary_calendar_id))
         url = f"{ORIGIN}/v1.0/calendar/users/{user}/calendars/{calendar}/eventsview"
         params = {"timeMin": dates.start_utc.isoformat(), "timeMax": dates.end_utc.isoformat(), "maxResults": PAGE_SIZE}
+        zone = ZoneInfo(dates.timezone)
+        outside_range = False
         events = {}
         seen = set()
         complete = False
@@ -67,6 +70,13 @@ class OwnCalendarSource:
                 break
             entries, cursor = page
             for event in entries:
+                start, end = event.start, event.end
+                if not isinstance(start, datetime):
+                    start = datetime.combine(start, time.min, zone)
+                    end = datetime.combine(end, time.min, zone)
+                if end <= dates.start_utc or start >= dates.end_utc:
+                    outside_range = True
+                    continue
                 identity = (event.ref, event.start)
                 if identity in events and events[identity] != event:
                     return CalendarResult("unavailable")
@@ -81,6 +91,8 @@ class OwnCalendarSource:
 
         if self.grant_is_current() is not True:
             return CalendarResult("denied")
+        if outside_range:
+            return CalendarResult("partial", tuple(events.values()))
         if complete:
             return CalendarResult("ok" if events else "no_match", tuple(events.values()))
         return CalendarResult("partial" if events or seen else "unavailable", tuple(events.values()))

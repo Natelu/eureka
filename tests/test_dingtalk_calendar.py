@@ -377,3 +377,15 @@ def test_planner_and_request_support_tier2_calendar_options_without_guessing(mon
         monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(bad)))
         with pytest.raises(PlanningFailed):
             planner.plan_tool("bad tier2", calendar_write_enabled=True, today=date(2026, 12, 1))
+
+
+def test_calendar_view_excludes_non_overlapping_events(monkeypatch):
+    rows = [
+        event("2026-11-28T07:00:00+08:00", "2026-11-28T09:00:00+08:00", ref="overlap"),
+        event("2026-11-30T08:00:00+08:00", "2026-11-30T09:00:00+08:00", ref="at-end"),
+        event("2026-11-27", "2026-11-28", all_day=True, ref="before"),
+    ]
+    monkeypatch.setattr("requests.get", Mock(return_value=response(rows)))
+    result = SOURCE.list_events(ACTOR, DATES)
+    assert result.status == "partial"
+    assert [item.ref for item in result.events] == ["overlap"]
