@@ -252,3 +252,37 @@ def test_dws_todo_source_paginates_deduplicates_and_enforces_revocation(monkeypa
     ]))
     empty = source.list_personal_todos(ACTOR_A, is_done=False)
     assert empty.status == "no_match" and empty.items == () and empty.coverage == COVERAGE_PERSONAL_ORG_DELEGATED
+
+
+def test_dws_deadline_caps_transport_and_stops_further_calls(monkeypatch):
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr("eureka.integrations.dingtalk.dws_mcp.monotonic", clock)
+
+    def chunks(*_args, **_kwargs):
+        yield b"{"
+        clock.return_value = 2.0
+        yield b"}"
+        pytest.fail("response past the deadline must not consume another chunk")
+
+    response = Mock(status_code=200, headers={}, iter_content=chunks)
+    post = Mock(return_value=response)
+    monkeypatch.setattr("requests.post", post)
+    get = Mock()
+    monkeypatch.setattr("requests.get", get)
+    client = DwsMcpClient(_settings(), deadline=2.0)
+    assert client.call_tool(SERVER_CONTACT, "fixture", {}, "fixture-token") == ("unavailable", None)
+    assert post.call_args.kwargs["timeout"] == (1.0, 1.0)
+    response.close.assert_called_once()
+    assert client.check_cli_admission("fixture-token") == "unavailable"
+    assert client.call_tool(SERVER_CONTACT, "fixture", {}, "fixture-token") == ("unavailable", None)
+    post.assert_called_once()
+    get.assert_not_called()
+
+
+def test_dws_transport_failure_does_not_read_the_response_again(monkeypatch):
+    response = Mock(status_code=200, headers={}, iter_content=Mock(side_effect=requests.ReadTimeout))
+    monkeypatch.setattr("requests.post", Mock(return_value=response))
+    client = DwsMcpClient(_settings())
+    assert client.call_tool(SERVER_CONTACT, "fixture", {}, "fixture-token") == ("unavailable", None)
+    response.json.assert_not_called()
+    response.close.assert_called_once()

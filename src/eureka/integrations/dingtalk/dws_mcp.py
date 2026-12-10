@@ -1,8 +1,9 @@
 """Direct DingTalk DWS MCP HTTP client reusing E-004 per-user delegated OAuth tokens."""
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import json
 import os
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -192,8 +193,11 @@ def _unwrap_objects(data: dict):
             yield from _unwrap_objects(child)
 
 
-def _decode_bounded_response(response) -> dict | None:
-    headers = response.headers if hasattr(response, "headers") and isinstance(response.headers, dict) else {}
+def _decode_bounded_response(response, *, deadline=None) -> dict | None:
+    if deadline is not None and monotonic() >= deadline:
+        return None
+    headers = getattr(response, "headers", None)
+    headers = headers if isinstance(headers, Mapping) else {}
     content_type = ""
     for k, v in headers.items():
         if isinstance(k, str) and k.lower() == "content-type" and isinstance(v, str):
@@ -208,17 +212,23 @@ def _decode_bounded_response(response) -> dict | None:
             buf = bytearray()
             valid_stream = True
             for chunk in iterator:
+                if deadline is not None and monotonic() >= deadline:
+                    return None
                 if not isinstance(chunk, (bytes, bytearray)):
                     valid_stream = False
                     break
                 if len(buf) + len(chunk) > MAX_RESPONSE_BYTES:
                     return None
                 buf.extend(chunk)
-            if valid_stream and buf:
+            if valid_stream:
                 raw_bytes = bytes(buf)
-        except (TypeError, requests.RequestException):
+        except requests.RequestException:
+            return None
+        except TypeError:
             raw_bytes = None
 
+    if deadline is not None and monotonic() >= deadline:
+        return None
     if raw_bytes is not None:
         try:
             text = raw_bytes.decode("utf-8")
@@ -260,19 +270,31 @@ def _decode_bounded_response(response) -> dict | None:
 class DwsMcpClient:
     """Stateless HTTP JSON-RPC client for admitted DingTalk DWS MCP endpoints."""
 
-    def __init__(self, settings: DwsMcpSettings):
+    def __init__(self, settings: DwsMcpSettings, *, deadline=None):
         self.settings = settings
+        self.deadline = deadline
+
+    def _timeout(self, read_seconds):
+        if self.deadline is None:
+            return 3, read_seconds
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            return None
+        return min(3, remaining / 2), min(read_seconds, remaining / 2)
 
     def check_cli_admission(self, access_token: str) -> str:
         """Return 'allowed', 'denied', or 'unavailable' from DingTalk's org CLI admission gate."""
         if not isinstance(access_token, str) or not access_token.strip():
             return "denied"
+        timeout = self._timeout(10)
+        if timeout is None:
+            return "unavailable"
         try:
             response = requests.get(
                 self.settings.admission_url,
                 headers={"x-user-access-token": access_token},
                 allow_redirects=False,
-                timeout=(3, 10),
+                timeout=timeout,
                 stream=True,
             )
         except requests.RequestException:
@@ -282,7 +304,7 @@ class DwsMcpClient:
                 return "denied"
             if response.status_code != 200:
                 return "unavailable"
-            body = _decode_bounded_response(response)
+            body = _decode_bounded_response(response, deadline=self.deadline)
         finally:
             close = getattr(response, "close", None)
             if callable(close):
@@ -311,6 +333,9 @@ class DwsMcpClient:
             return "denied", None
         if not isinstance(arguments, dict) or not isinstance(access_token, str) or not access_token.strip():
             return "denied", None
+        timeout = self._timeout(15)
+        if timeout is None:
+            return "unavailable", None
         try:
             response = requests.post(
                 endpoint,
@@ -327,7 +352,7 @@ class DwsMcpClient:
                     "params": {"name": tool_name, "arguments": arguments},
                 },
                 allow_redirects=False,
-                timeout=(3, 15),
+                timeout=timeout,
                 stream=True,
             )
         except requests.RequestException:
@@ -337,7 +362,7 @@ class DwsMcpClient:
                 return "denied", None
             if response.status_code != 200:
                 return "unavailable", None
-            envelope = _decode_bounded_response(response)
+            envelope = _decode_bounded_response(response, deadline=self.deadline)
         finally:
             close = getattr(response, "close", None)
             if callable(close):

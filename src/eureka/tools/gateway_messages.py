@@ -1,6 +1,7 @@
 """C07 Tool Gateway: resolve an authorized internal group and read bounded historical messages."""
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,7 @@ from eureka.workplace.retrieval import Evidence, SearchRequest, SearchScope, ret
 
 GROUP_MESSAGES_TOOL = "workplace.groups.read_messages"
 MESSAGE_SEARCH_TOOL = "workplace.messages.search"
+MESSAGE_SEARCH_BUDGET_SECONDS = 35
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 GroupMessagesStatus = Literal[
@@ -213,8 +215,9 @@ def search_messages(
 
     resolved_group_id: str | None = None
     resolved_group_label = ""
+    deadline = monotonic() + MESSAGE_SEARCH_BUDGET_SECONDS
     if group_query is not None:
-        group_source = DwsGroupMcpSource(principal, dws_mcp, token, current)
+        group_source = DwsGroupMcpSource(principal, dws_mcp, token, current, deadline=deadline)
         group_res = resolve_entities(group_source, principal, group_query, page_budget=GROUP_PAGE_BUDGET)
         if not current() or group_res.status == "denied":
             return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
@@ -255,6 +258,7 @@ def search_messages(
         resolved_group_id=resolved_group_id,
         sender_name=cleaned_sender or None,
         page_budget=MESSAGE_PAGE_BUDGET,
+        deadline=deadline,
     )
     if not current() or res.status == "denied":
         return MessageSearchOutcome(

@@ -19,6 +19,7 @@ class DwsGroupMcpSource:
     settings: DwsMcpSettings
     access_token: str = field(repr=False)
     grant_is_current: Callable[[], bool] = field(repr=False)
+    deadline: float | None = field(default=None, repr=False)
     _verified: bool = field(default=False, init=False, repr=False)
     _visible_refs: set[str] = field(default_factory=set, init=False, repr=False)
 
@@ -29,7 +30,8 @@ class DwsGroupMcpSource:
         if query.kind != "group" or query.dates is not None:
             return Page(status="unavailable")
 
-        client = DwsMcpClient(self.settings)
+        client = (DwsMcpClient(self.settings, deadline=self.deadline) if self.deadline is not None
+                  else DwsMcpClient(self.settings))
         if not self._verified:
             admission = client.check_cli_admission(self.access_token)
             if admission != "allowed":

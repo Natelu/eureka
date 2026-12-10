@@ -58,7 +58,7 @@ def _resp(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_kwargs: iter([text.encode("utf-8")])),
         json=Mock(return_value=payload),
         close=Mock(),
     )

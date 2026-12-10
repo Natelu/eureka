@@ -364,6 +364,7 @@ def search_messages_by_keyword_mcp(
     resolved_group_id: str | None = None,
     sender_name: str | None = None,
     page_budget: int = MESSAGE_PAGE_BUDGET,
+    deadline: float | None = None,
 ) -> MessageSearchResult:
     """C08 keyword message search over employee-scoped DWS IM Messages MCP (`search_messages_by_keyword`)."""
     cleaned_kw = keyword.strip() if isinstance(keyword, str) else ""
@@ -377,7 +378,7 @@ def search_messages_by_keyword_mcp(
     if grant_is_current() is not True:
         return MessageSearchResult("denied")
 
-    client = DwsMcpClient(settings)
+    client = DwsMcpClient(settings, deadline=deadline)
     admission = client.check_cli_admission(access_token)
     if admission != "allowed":
         return MessageSearchResult("denied" if admission == "denied" else "unavailable")
