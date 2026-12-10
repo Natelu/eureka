@@ -16,18 +16,19 @@ _TASK = ContextVar("agent_task_log", default=None)
 def task_log_context(lease):
     task_id = str(lease.task_id)
     run_id = str(uuid5(NAMESPACE_OID, str(lease.token)))
-    token = _TASK.set({"trace_id": task_id, "task_id": task_id, "run_id": run_id})
+    trace_id = str(lease.trace_id or lease.task_id)
+    token = _TASK.set({"trace_id": trace_id, "task_id": task_id, "run_id": run_id})
     try:
         yield
     finally:
         _TASK.reset(token)
 
 
-def log_fields(event, *, task_id=None, **fields):
+def log_fields(event, *, task_id=None, trace_id=None, **fields):
     context = _TASK.get() or {}
     if task_id is not None:
         task_id = str(task_id)
-        context = {"trace_id": task_id, "task_id": task_id}
+        context = {"trace_id": str(trace_id or task_id), "task_id": task_id}
     return {"agent_event": {"event": event, **context, **fields}}
 
 

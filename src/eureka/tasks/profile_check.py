@@ -177,9 +177,9 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
     if inserted is not None:
         child_task_id = uuid4()
         conn.execute("""
-            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
-            VALUES (%s,%s,%s,%s,'QUEUED')
-        """, (lease.tenant, lease.installation, event_key, child_task_id))
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
+            VALUES (%s,%s,%s,%s,'QUEUED',%s)
+        """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
         conn.execute("""
             INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
         """, (lease.tenant, lease.installation, child_task_id))
@@ -196,6 +196,10 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
                 INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)
             """, (lease.tenant, lease.installation, child_task_id, sealed))
+        with task_log_context(lease):
+            logging.getLogger(__name__).info("agent_write_handoff_staged", extra=log_fields(
+                "agent_write_handoff_staged", child_task_id=str(child_task_id), command=target_command,
+            ))
     conn.execute("UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
                  lease.key)
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)

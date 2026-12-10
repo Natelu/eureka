@@ -73,20 +73,21 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
     with conn.transaction():
         expired = conn.execute("""
             WITH stale AS (
-                SELECT tenant_id, installation_id, task_id, template
-                FROM reply_outbox
+                SELECT tenant_id, installation_id, task_id, o.template, t.trace_id
+                FROM reply_outbox o JOIN tasks t USING (tenant_id, installation_id, task_id)
                 WHERE tenant_id=%s AND installation_id=%s AND delivery_status='SENDING'
                   AND (started_at IS NULL OR started_at < now() - interval '2 minutes')
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF o SKIP LOCKED
             )
             UPDATE reply_outbox o SET delivery_status='UNKNOWN'
             FROM stale s
             WHERE (o.tenant_id,o.installation_id,o.task_id,o.template)=
                   (s.tenant_id,s.installation_id,s.task_id,s.template)
-            RETURNING o.task_id, o.template
+            RETURNING o.task_id, o.template, s.trace_id
         """, scope).fetchall()
         row = conn.execute("""
-            SELECT o.task_id, o.template FROM reply_outbox o
+            SELECT o.task_id, o.template, t.trace_id FROM reply_outbox o
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
               AND (o.template NOT IN (%s, %s, %s) OR (%s AND (%s::text[] IS NULL OR o.destination_ref=ANY(%s::text[]))))
@@ -98,14 +99,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
               TODO_CONFIRMATION, todo_confirmation_cipher is not None, actor_list(todo_pilot_actor),
               DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
         if row is not None:
-            key = (*scope, *row)
+            key = (*scope, *row[:2])
             conn.execute("""
                 UPDATE reply_outbox SET delivery_status='SENDING', started_at=clock_timestamp()
                 WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
             """, key)
-    for task_id, template in expired:
+    for task_id, template, trace_id in expired:
         logger.info("reply_send_expired", extra=log_fields(
-            "reply_send_expired", task_id=task_id, template=template, outcome="UNKNOWN",
+            "reply_send_expired", task_id=task_id, trace_id=trace_id, template=template, outcome="UNKNOWN",
         ))
     if row is None:
         return False
@@ -339,7 +340,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
             """, (status, receipt, status, *key))
     logger.info("reply_send_finished", extra=log_fields(
-        "reply_send_finished", task_id=row[0], template=row[1], outcome=status,
+        "reply_send_finished", task_id=row[0], trace_id=row[2], template=row[1], outcome=status,
         elapsed_ms=int((monotonic() - started) * 1000),
     ))
     return True
@@ -351,8 +352,9 @@ def verify_one(conn, tenant, installation, sender):
         raise ValueError("verification requires its own transaction")
     with conn.transaction():
         row = conn.execute("""
-            SELECT o.task_id, o.template, o.conversation_kind, o.destination_ref, o.process_query_key
-            FROM reply_outbox o JOIN installations i USING (tenant_id, installation_id)
+            SELECT o.task_id, o.template, o.conversation_kind, o.destination_ref, o.process_query_key, t.trace_id
+            FROM reply_outbox o JOIN tasks t USING (tenant_id, installation_id, task_id)
+            JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND i.active
               AND o.delivery_status='ACCEPTED' AND o.process_query_key IS NOT NULL
               AND o.verification_count < 3 AND o.next_verification_at <= now()
@@ -361,13 +363,14 @@ def verify_one(conn, tenant, installation, sender):
         """, (tenant, installation)).fetchone()
         if row is None:
             return False
-        confirmed = sender.read_confirmed(*row[2:])
+        confirmed = sender.read_confirmed(*row[2:5])
         conn.execute("""
             UPDATE reply_outbox SET verification_count=verification_count+1,
                 next_verification_at=clock_timestamp() + (verification_count+1) * interval '5 minutes',
                 delivery_status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
         """, ("DELIVERED" if confirmed else "ACCEPTED", tenant, installation, *row[:2]))
     logger.info("reply_receipt_checked", extra=log_fields(
-        "reply_receipt_checked", task_id=row[0], template=row[1], outcome="DELIVERED" if confirmed else "ACCEPTED",
+        "reply_receipt_checked", task_id=row[0], trace_id=row[5], template=row[1],
+        outcome="DELIVERED" if confirmed else "ACCEPTED",
     ))
     return True

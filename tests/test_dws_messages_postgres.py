@@ -733,13 +733,17 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
     "unique", "ambiguous", "partial", "not_admitted", "revoked", "missing_scope",
     "replaced_before_prepare", "replaced_in_resolver",
 ])
-def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, database, monkeypatch, case):
+def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, database, monkeypatch, caplog, case):
+    import logging
     from eureka.apps.write_pilot import WritePilot
     from eureka.identity.authorization import revoke
     from eureka.integrations.dingtalk.todo import OwnTodoSource
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, accept_callback
     from eureka.tasks.todo_jobs import process_todo_write
     from eureka.tools.gateway_messages import MessageSearchHit, MessageSearchOutcome
+
+    caplog.set_level(logging.INFO, logger="eureka.tasks.profile_check")
+    caplog.set_level(logging.INFO, logger="eureka.tasks.delivery")
 
     cipher = _cipher(b"3")
     question_cipher = _cipher(b"4")
@@ -816,6 +820,10 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
     sender = Mock()
     sender.send_todo_confirmation.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=cipher, todo_pilot_actor="A")
+    handoff, delivery = [record.agent_event for record in caplog.records if hasattr(record, "agent_event")]
+    assert handoff["trace_id"] == delivery["trace_id"] == str(task)
+    assert handoff["child_task_id"] == delivery["task_id"] == str(child)
+    assert handoff["event"] == "agent_write_handoff_staged" and delivery["event"] == "reply_send_finished"
     _, preview = sender.send_todo_confirmation.call_args.args
     assert "跟进群消息：压测" in preview and "原文摘录：检查压测指标" in preview
     post.assert_not_called()
