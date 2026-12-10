@@ -1,5 +1,5 @@
 from base64 import b64encode
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -222,7 +222,9 @@ def test_fixed_group_result_public_policy_and_sensitive_fallback(conn, monkeypat
     assert "周五上线" in response[0] and "部分" in response[0]
     removed = take_group_delivery(conn, "T", "I", task, "group", GROUP, "group_interaction_v1", CIPHER, None, set())
     assert "周五上线" not in removed[0]
-    reader.return_value = GroupMaterial("ok", (GroupEvidence("演示手机号 " + "130" + "0" * 8),))
+    phone_text = "演示手机号 " + "130" + "0" * 8
+    reader.return_value = GroupMaterial("ok", (GroupEvidence(phone_text),))
+    summarizer.summarize.return_value = (SummaryPoint("结论", phone_text, (1,)),)
     task = _send(conn, "sensitive", question)
     assert _process(conn, public_groups={GROUP}, summarizer=summarizer, planner=planner) == task
     assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s ORDER BY template", (task,)).fetchall() == [
@@ -246,8 +248,25 @@ def test_unapproved_group_summary_resumes_privately_even_via_conservative_fallba
     assert reader.call_args.kwargs == {"private": True}
     assert reader.call_args.args[4].group == GROUP
     response = take_group_delivery(conn, "T", "I", private_task, "private", "A", "group_interaction_v1", CIPHER, None, set())
-    assert "周五上线 [1]" in response[0] and "出处" in response[0]
+    assert response[0] == "引用消息总结\n\n结论\n• 周五上线"
     assert take_group_delivery(conn, "T", "I", private_task, "group", GROUP, "group_interaction_v1", CIPHER, None, set()) is None
+
+
+def test_rolling_summary_reads_exactly_24_hours_and_replies_without_sources(conn, monkeypatch):
+    reader = Mock(return_value=GroupMaterial(
+        "ok", (GroupEvidence("提交表格后确认安排"),), span_label="近 24 小时",
+    ))
+    monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
+    summarizer = Mock()
+    summarizer.summarize.return_value = (SummaryPoint("待办", "提交表格", (1,)),)
+    task = _send(conn, "rolling-summary", "总结本群近24小时的讨论")
+    planner = _planner(GroupRouteDecision("history", last_24_hours=True))
+    assert _process(conn, public_groups={GROUP}, planner=planner, summarizer=summarizer) == task
+    request = reader.call_args.args[4]
+    assert request.group == GROUP and request.last_24_hours
+    assert datetime.fromisoformat(request.end) - datetime.fromisoformat(request.start) == timedelta(hours=24)
+    response = take_group_delivery(conn, "T", "I", task, "group", GROUP, "group_interaction_v1", CIPHER, None, {GROUP})
+    assert response[0] == "本群消息总结（近 24 小时）\n\n待办\n• 提交表格"
 
 
 def test_all_groups_natural_search_and_sensitive_bound_private_and_busy_fallback(conn, monkeypatch):

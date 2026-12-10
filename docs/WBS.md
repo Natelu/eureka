@@ -900,3 +900,9 @@ $testFiles = @(
 - Planner 复用连接，群路由配置为 2 秒连接与 8 秒读取超时、温度 0、256 输出 token。日志记录状态、时长、工具名和校验状态。保留旧版待处理请求的日期和会议字段及提取通道。
 - 本地执行 `python -m pytest -q --tb=short` 定向覆盖群路由、C06/C07/C08、单聊 Planner 与临时 PostgreSQL，共 114 项通过。最后的模型日期提示更新后，单元复查 89 项通过。合成 HTTP 验证中明确区分本群、个人和其他群的消息。无新增依赖或迁移。未构建、推送或部署，C02/C08/C16 的真机验收仍待完成。代码回滚到本次提交之前的应用版本。
 - Windows 全量回归 506 项通过、17 项跳过、2 项取消选择，另有 1 条 FastAPI 测试客户端弃用提示。执行 `python -m pytest -q --tb=short --ignore=tests/test_health.py`，并取消选择 `test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work` 与 `test_concurrent_queue_load_with_runtime_role`。这些排除项已有 Windows 兼容性记录。
+
+### 2026-12-10 E-003/E-009 群总结与群搜索展示分离
+
+- **IN_PROGRESS**。群总结在标题显示查询范围，正文按结论、待办和未决问题提供要点。出处编号由摘要解析器校验。跨天的材料带日期供模型理解，正文仅在日期影响理解时自然带出。近 24 小时实际按滚动 24 小时读取。
+- 群搜索按既有顺序逐条呈现命中消息，每条显示一次时间、发件人和消息片段。AI 署名继续由投递层统一追加。
+- 本地 `python -m pytest -q --tb=short` 定向运行群聊路由、群详情、消息读取和投递回归，86 项通过。最后复跑群聊与投递单元测试 35 项通过。使用临时 PostgreSQL 和合成响应。本轮未部署，零新增依赖和数据库迁移。回滚恢复本次改动前的应用版本。

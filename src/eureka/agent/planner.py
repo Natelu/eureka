@@ -431,8 +431,9 @@ class ChatPlanner:
                     "description": (
                         "Summarize recent discussion/messages in THIS current group chat over a Beijing date range "
                         f"(up to {MAX_GROUP_HISTORY_DAYS} days), e.g. '总结本群今天的讨论', '帮我总结一下今天本群的讨论', "
-                        "'概括这个群最近3天的消息'. OMIT start_date/end_date when no time is mentioned (server defaults "
-                        "to this week). Do NOT use for keyword/sender/file search (use search_group_messages), "
+                        "'概括这个群最近3天的消息'. Set last_24_hours=true for an explicit rolling '近24小时' range. "
+                        "For '本周' or when no time is mentioned, omit the range (server defaults to this week). "
+                        "Do NOT use for keyword/sender/file search (use search_group_messages), "
                         "or for other groups / personal summaries (use handoff_to_private)."
                     ),
                     "parameters": {
@@ -445,6 +446,10 @@ class ChatPlanner:
                             "end_date": {
                                 "type": "string",
                                 "description": "OPTIONAL inclusive Beijing end date YYYY-MM-DD. OMIT for a range through now.",
+                            },
+                            "last_24_hours": {
+                                "type": "boolean",
+                                "description": "Use only for an explicit rolling last 24 hours, without start_date or end_date.",
                             },
                         },
                         "additionalProperties": False,

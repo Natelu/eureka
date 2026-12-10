@@ -2,9 +2,10 @@
 import hmac
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from eureka.agent.group_summary import MAX_EVIDENCE, evidence_time
+from eureka.agent.group_summary import MAX_EVIDENCE, SUMMARY_SECTIONS
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
@@ -33,7 +34,7 @@ GROUP_MEETING_NOTICE = "请在与 Eureka 的单聊中查看会议请求。"
 GROUP_HELP = (
     "Eureka 群聊用法\n"
     "• 引用一条文字消息，再 @Eureka 说「总结这条消息」\n"
-    "• @Eureka 总结本群讨论（默认本周，可指定今天/昨天/最近N天）\n"
+    "• @Eureka 总结本群讨论（默认本周，可指定今天、近 24 小时或日期范围）\n"
     "• @Eureka 搜本群关于某主题的内容（默认本周，支持发件人/文件/图片/链接）\n"
     "• @Eureka 查本群有哪些人 / 给群里所有人明天下午3点拉个会\n"
     "个人查询和确认操作请在私聊继续。"
@@ -179,7 +180,10 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                 request = replace(request, action="quote")
             elif decision.intent == "history":
                 start_iso, end_iso = "", ""
-                if decision.start_date is not None or decision.end_date is not None:
+                if decision.last_24_hours:
+                    end_dt = datetime.now(SHANGHAI)
+                    start_iso, end_iso = (end_dt - timedelta(hours=24)).isoformat(), end_dt.isoformat()
+                elif decision.start_date is not None or decision.end_date is not None:
                     try:
                         start_dt, end_dt = resolve_date_window(
                             decision.start_date, decision.end_date, max_days=MAX_GROUP_HISTORY_DAYS,
@@ -189,7 +193,9 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                             _finish(conn, lease, principal, cipher, GROUP_DATE_NOTICE)
                         return lease.task_id
                     start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
-                request = replace(request, action="history", start=start_iso, end=end_iso)
+                request = replace(
+                    request, action="history", start=start_iso, end=end_iso, last_24_hours=decision.last_24_hours,
+                )
             elif decision.intent == "search":
                 slots = decision.search_slots
                 request = replace(request, action="search", search_slots=slots)
@@ -381,25 +387,30 @@ def _format_result(request, material, summarizer):
             "暂时无法读取本群消息，请稍后重试。"
         )
     if request.action in ("search", "bound_private"):
-        items = [item for item in material.evidence if item.content.strip()]
-        if not items:
-            span = f"（{material.span_label}）" if material.span_label else ""
-            return (f"本次未在已读取的本群消息{span}里找到结果，读取范围不完整。"
-                    if material.status == "partial" else f"本群{span}未找到符合条件的消息。")
-        limited = material.status == "partial" or len(items) > 8
-        shown = items[:8]
-        header = f"本群消息检索结果（{material.span_label}）" if material.span_label else "本群消息检索结果"
-        notes = []
-        if material.used_fallback:
-            orig = "、".join(material.searched_keywords) if material.searched_keywords else ""
-            if orig:
-                notes.append(f"未找到「{orig}」，已按「{material.used_fallback}」扩大搜索。")
-        lines = []
-        for item in shown:
-            who = f" {item.sender}：" if item.sender else "  "
-            lines.append(f"• {evidence_time(item, zone=SHANGHAI)}{who}{item.content[:240]}")
-        coverage = ["本次仅覆盖部分消息。"] if limited else []
-        return "\n\n".join([header, *notes, *lines, *coverage])
+        return _format_group_search(material)
+    return _format_group_summary(request, material, summarizer)
+
+
+def _format_group_search(material):
+    items = [item for item in material.evidence if item.content.strip()]
+    span = f"（{material.span_label}）" if material.span_label else ""
+    if not items:
+        return (f"本次未在已读取的本群消息{span}里找到结果，读取范围不完整。"
+                if material.status == "partial" else f"本群{span}未找到符合条件的消息。")
+    notes = []
+    if material.used_fallback and material.searched_keywords:
+        orig = "、".join(material.searched_keywords)
+        notes.append(f"未找到「{orig}」，已按「{material.used_fallback}」扩大搜索。")
+    lines = []
+    for item in items[:8]:
+        when = item.time.astimezone(SHANGHAI).strftime("%m-%d %H:%M ") if item.time else ""
+        who = f"{item.sender}：" if item.sender else ""
+        lines.append(f"{when}{who}{item.content[:240]}")
+    coverage = ["本次仅覆盖部分消息。"] if material.status == "partial" or len(items) > 8 else []
+    return "\n\n".join([f"本群消息检索结果{span}", *notes, "\n".join(lines), *coverage])
+
+
+def _format_group_summary(request, material, summarizer):
     evidence = sorted(
         (item for item in material.evidence if item.content.strip()),
         key=lambda item: (item.time is not None, item.time),
@@ -407,32 +418,25 @@ def _format_result(request, material, summarizer):
     if not evidence:
         return ("本次未在已读取的消息里找到结果，读取范围不完整。"
                 if material.status == "partial" else "这段时间未找到可用的文字消息。")
-    limited = material.status == "partial" or len(evidence) > MAX_EVIDENCE
-    coverage = ["本次仅覆盖部分消息。"] if limited else []
+    qualifiers = [material.span_label] if material.span_label else []
+    if material.status == "partial" or len(evidence) > MAX_EVIDENCE:
+        qualifiers.append("部分消息")
     evidence = evidence[-MAX_EVIDENCE:]
     try:
         points = summarizer.summarize(evidence)
     except PlanningFailed:
-        return "暂时无法生成带出处的总结，请稍后重试。"
+        return "暂时无法生成总结，请稍后重试。"
     if not points:
         return "这些消息里没有识别到有明确依据的结论、待办或未决问题。"
     sections = []
-    referenced = set()
-    for section in ("结论", "待办", "未决问题"):
-        lines = []
-        for point in points:
-            if point.section == section:
-                referenced.update(point.sources)
-                refs = "".join(f"[{number}]" for number in point.sources)
-                lines.append(f"• {point.text} {refs}")
+    for section in SUMMARY_SECTIONS:
+        lines = [f"• {point.text}" for point in points if point.section == section]
         if lines:
             sections.append("\n".join([section, *lines]))
-    source_lines = []
-    for number in sorted(referenced):
-        item = evidence[number - 1]
-        snippet = " ".join(item.content.split())[:110]
-        source_lines.append(f"[{number}] {evidence_time(item, zone=SHANGHAI)}  {snippet}")
-    return "\n\n".join(["本群消息总结", *sections, "\n".join(["出处", *source_lines]), *coverage])
+    title = "引用消息总结" if request.action == "quote" else "本群消息总结"
+    if qualifiers:
+        title += f"（{'，'.join(qualifiers)}）"
+    return "\n\n".join([title, *sections])
 
 
 def _finish(conn, lease, principal, cipher, message, *, credential=None, handoff=None):

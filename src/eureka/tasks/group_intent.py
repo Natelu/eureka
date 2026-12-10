@@ -73,6 +73,7 @@ class GroupRouteDecision:
     handoff_scope: Literal["current_group", "personal"] = "personal"
     handoff_reason: GroupHandoffReason | None = None
     reply_reason: GroupReplyReason | None = None
+    last_24_hours: bool = False
 
 
 def _parse_optional_dates(arguments: dict) -> tuple[date | None, date | None]:
@@ -203,9 +204,14 @@ def parse_group_route_decision(
         return GroupRouteDecision(intent="quote")
 
     if tool_name == "summarize_group_history":
-        if not set(arguments.keys()).issubset({"start_date", "end_date"}):
+        if not set(arguments.keys()).issubset({"start_date", "end_date", "last_24_hours"}):
             raise ValueError("unexpected summarize_group_history arguments")
         start_day, end_day = _parse_optional_dates(arguments)
+        last_24_hours = arguments.get("last_24_hours", False)
+        if type(last_24_hours) is not bool or (last_24_hours and (start_day is not None or end_day is not None)):
+            raise ValueError("use a calendar date range or a rolling 24-hour window")
+        if last_24_hours:
+            return GroupRouteDecision(intent="history", last_24_hours=True)
         resolve_date_window(start_day, end_day, max_days=MAX_GROUP_HISTORY_DAYS, now=now)
         return GroupRouteDecision(intent="history", start_date=start_day, end_date=end_day)
 
@@ -312,6 +318,7 @@ class GroupRequest:
     trigger_open_message_id: str = ""
     bot_user_ref: str | None = None
     search_slots: GroupSearchSlots | None = None
+    last_24_hours: bool = False
 
     def encode(self):
         return json.dumps(asdict(self), default=date.isoformat, ensure_ascii=False)

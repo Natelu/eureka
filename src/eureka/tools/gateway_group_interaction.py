@@ -14,7 +14,7 @@ from eureka.integrations.dingtalk.dws_messages import (
 )
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.group_intent import (
-    PHONE_RE, GroupDateWindowError, GroupSearchSlots, resolve_slot_window, this_week_window,
+    PHONE_RE, SHANGHAI, GroupDateWindowError, GroupSearchSlots, resolve_slot_window, this_week_window,
 )
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.workplace.message_text import strip_eureka_address
@@ -42,14 +42,28 @@ class GroupMaterial:
 
 
 def _format_span(start_utc: datetime, end_utc: datetime) -> str:
-    from zoneinfo import ZoneInfo
-    tz = ZoneInfo("Asia/Shanghai")
-    s_day = start_utc.astimezone(tz).date()
-    e_local = end_utc.astimezone(tz)
-    e_day = (e_local - timedelta(seconds=1)).date() if (e_local.hour == 0 and e_local.minute == 0 and e_local.second == 0 and e_local.date() > s_day) else e_local.date()
+    s_day = start_utc.astimezone(SHANGHAI).date()
+    e_day = max(start_utc, end_utc - timedelta(microseconds=1)).astimezone(SHANGHAI).date()
     if s_day == e_day:
         return s_day.isoformat()
     return f"{s_day.isoformat()} 至 {e_day.isoformat()}"
+
+
+def _summary_span(request, start: datetime, end: datetime, now: datetime) -> str:
+    if request.last_24_hours and end - start == timedelta(hours=24):
+        return "近 24 小时"
+    if not (request.start and request.end):
+        return "本周"
+    span = _format_span(start, end)
+    today = now.astimezone(SHANGHAI).date()
+    if span == today.isoformat():
+        return "今日"
+    if span == (today - timedelta(days=1)).isoformat():
+        return "昨日"
+    week_start, _ = this_week_window(now)
+    if start == week_start and (end - timedelta(microseconds=1)).astimezone(SHANGHAI).date() == today:
+        return "本周"
+    return span
 
 
 def _message_text(text: str) -> str:
@@ -307,10 +321,11 @@ def read_group_interaction(
         )
 
     # action == "history"
+    now = datetime.now(timezone.utc)
     if request.start and request.end:
         start, end = datetime.fromisoformat(request.start), datetime.fromisoformat(request.end)
     else:
-        start, end = this_week_window()
+        start, end = this_week_window(now)
     if (start.utcoffset() is None or end.utcoffset() is None
             or not timedelta(0) < end - start <= timedelta(days=MAX_MESSAGE_HISTORY_DAYS)):
         return GroupMaterial("no_match")
@@ -333,4 +348,4 @@ def read_group_interaction(
         return GroupMaterial("denied")
     if status not in ("ok", "partial", "no_match"):
         return GroupMaterial(status)
-    return GroupMaterial(status, evidence, ref, span_label=_format_span(start, end))
+    return GroupMaterial(status, evidence, ref, span_label=_summary_span(request, start, end, now))
