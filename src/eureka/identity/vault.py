@@ -145,6 +145,12 @@ class CredentialCipher:
     def open_calendar_context(self, principal, task_id, ciphertext):
         return self._open("calendar-context", principal, task_id, ciphertext)
 
+    def seal_message_context(self, principal, task_id, payload):
+        return self._seal("message-context", principal, task_id, payload)
+
+    def open_message_context(self, principal, task_id, ciphertext):
+        return self._open("message-context", principal, task_id, ciphertext)
+
     def seal_agent_observation(self, principal, task_id, step_no, value):
         return self._seal(f"agent-observation:{step_no}", principal, task_id, value)
 

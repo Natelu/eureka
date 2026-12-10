@@ -902,3 +902,69 @@ def test_single_message_search_resumes_without_reissuing_provider_call(conn, dat
         assert "合成压测证据" in result
     else:
         assert "暂时无法搜索聊天消息" in result and "合成压测证据" not in result
+
+
+@pytest.mark.parametrize("case", ["card", "text", "pending", "late", "different_chat", "different_message", "reauthorized"])
+def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, database, monkeypatch, case):
+    from dataclasses import replace
+
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.authorization import revoke
+    from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
+    from eureka.tools.gateway_messages import MessageSearchOutcome
+
+    cipher = _cipher(b"3")
+    question_cipher = _cipher(b"4")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), group_messages_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+    model = Mock(return_value=_json_resp({"choices": [{
+        "finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {
+                "name": MESSAGE_SEARCH.name, "arguments": '{"group_name":"试点群","keyword":"压测"}',
+            },
+        }]},
+    }]}))
+    monkeypatch.setattr("requests.post", model)
+    hit = MessageSearchHit("m-1", "cid", "试点群", False, datetime.now(timezone.utc), "合成员工", "原文压测证据")
+    day = hit.occurred_at.astimezone(SHANGHAI).date()
+    result = MessageSearchOutcome("ok", keyword="压测", group_name="试点群",
+                                  group_ref="cid", hits=(hit,), date_range=(day, day))
+    rechecked = replace(hit, snippet="重查压测证据", open_message_id="m-2" if case == "different_message" else "m-1")
+    search = Mock(side_effect=[result, replace(result, hits=(rechecked,))])
+    monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", search)
+    cards = _FakeAICardSender() if case == "card" else None
+    first = receive(conn, InboundEvent("T", "I", "prior", "A", "dm-A", "private", "model_query"),
+                    question="查试点群的压测消息", cipher=question_cipher)
+    options = dict(oauth=oauth, dws_mcp=dws, todo_pilot=WritePilot("A", cipher))
+    assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, ai_card_sender=cards, **options) == first
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.message_context WHERE task_id=%s", (first,)).fetchone()
+    assert "原文压测证据".encode() not in sealed
+    sender = Mock()
+    sender.send_group_read_result.return_value = ("ACCEPTED", None)
+    if case not in {"card", "pending", "late"}:
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
+    if case == "reauthorized":
+        revoke(conn, ACTOR_A)
+        _grant_employee(conn, ACTOR_A, cipher, access="synthetic-new")
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.message_context").fetchone() == (0,)
+    followup = receive(conn, InboundEvent(
+        "T", "I", "followup", "A", "dm-other" if case == "different_chat" else "dm-A", "private", "model_query",
+    ), question="把刚才那条消息转成我的待办", cipher=question_cipher)
+    if case == "late":
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
+    assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, **options) == followup
+    model.assert_called_once()
+    drafts = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchall()
+    if case in {"card", "text", "different_message"}:
+        assert search.call_count == 2 and search.call_args.kwargs["expected_group_ref"] == "cid"
+        assert search.call_args.kwargs["start_date"] == search.call_args.kwargs["end_date"] == day
+    else:
+        search.assert_called_once()
+    if case in {"card", "text"}:
+        (child, ciphertext), = drafts
+        draft = cipher.open_todo_request(ACTOR_A, child, ciphertext)
+        assert "重查压测证据" in draft and "原文压测证据" not in draft
+    else:
+        assert not drafts

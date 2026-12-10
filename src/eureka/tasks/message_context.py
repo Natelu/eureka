@@ -1,0 +1,63 @@
+"""Resolve explicit references to a recently delivered private group search."""
+
+import json
+
+from eureka.tasks.group_read_reply import TEMPLATE
+from eureka.tasks.leases import _require_owner
+
+
+def store_message_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False):
+    if (outcome.status != "ok" or not outcome.group_ref or not outcome.group_name
+            or outcome.date_range is None or len(outcome.hits) != 1 or outcome.followup_keyword):
+        return
+    hit, = outcome.hits
+    if hit.open_conversation_id != outcome.group_ref or hit.single_chat:
+        return
+    actor, _, kind, command = _require_owner(conn, lease)
+    if actor != principal.actor or kind != "private" or command != "model_query":
+        raise PermissionError("message context requires the original private requester")
+    if not cipher.credential_is_current(conn, principal, credential_ref):
+        return
+    start, end = outcome.date_range
+    arguments = {"group_name": outcome.group_name, "keyword": outcome.keyword,
+                 "start_date": start.isoformat(), "end_date": end.isoformat()}
+    if outcome.sender_name:
+        arguments["sender_name"] = outcome.sender_name
+    payload = json.dumps({"arguments": arguments, "group_ref": outcome.group_ref,
+                          "message_id": hit.open_message_id})
+    conn.execute("""
+        INSERT INTO eureka_secrets.message_context
+            (tenant_id, installation_id, task_id, credential_ref, ciphertext, card_accepted_at)
+        VALUES (%s,%s,%s,%s,%s,CASE WHEN %s THEN clock_timestamp() END)
+    """, (*lease.key, credential_ref, cipher.seal_message_context(principal, lease.task_id, payload), card_accepted))
+
+
+def read_message_context(conn, lease, execution, cipher):
+    principal = execution.principal
+    with conn.transaction():
+        actor, conversation, kind, command = _require_owner(conn, lease)
+        if actor != principal.actor or kind != "private" or command != "model_query":
+            raise PermissionError("message context requires the original private requester")
+        if not cipher.credential_is_current(conn, principal, execution.credential_ref):
+            return None
+        row = conn.execute("""
+            WITH previous AS (
+                SELECT t.tenant_id,t.installation_id,t.task_id
+                FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
+                WHERE (t.tenant_id,t.installation_id,e.actor_ref)=(%s,%s,%s) AND e.conversation_ref=%s
+                  AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
+                ORDER BY e.received_at DESC,t.task_id DESC LIMIT 1
+            )
+            SELECT c.task_id,c.ciphertext
+            FROM previous p JOIN eureka_secrets.message_context c USING (tenant_id,installation_id,task_id)
+            LEFT JOIN reply_outbox o ON (o.tenant_id,o.installation_id,o.task_id)=(c.tenant_id,c.installation_id,c.task_id)
+                AND o.template=%s AND o.destination_ref=%s AND o.conversation_kind='private'
+                AND o.delivery_status IN ('ACCEPTED','DELIVERED')
+            WHERE c.credential_ref=%s AND c.expires_at>clock_timestamp()
+              AND COALESCE(c.card_accepted_at,o.accepted_at)<%s
+        """, (*principal.scope, conversation, execution.received_at, TEMPLATE, actor,
+              execution.credential_ref, execution.received_at)).fetchone()
+        if row is None:
+            return None
+        task_id, encrypted = row
+        return json.loads(cipher.open_message_context(principal, task_id, encrypted))

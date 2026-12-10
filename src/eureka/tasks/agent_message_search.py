@@ -70,12 +70,14 @@ def _checkpoint_search(conn, lease, principal, cipher, credential_ref, step_no, 
     )
 
 
-def search_message_for_todo(conn, oauth, lease, execution, proposal, question_cipher, dws_mcp):
+def search_message_for_todo(conn, oauth, lease, execution, proposal, question_cipher, dws_mcp, *, group_ref=None):
     return _checkpoint_search(
         conn, lease, execution.principal, question_cipher, execution.credential_ref, 1,
         lambda: _search_with_telemetry(
             conn, oauth, lease, proposal.message_keyword, step_id=1, group_name=proposal.group_query,
             dws_mcp=dws_mcp, credential_ref=execution.credential_ref,
+            sender_name=proposal.message_sender, start_date=proposal.start_date, end_date=proposal.end_date,
+            expected_group_ref=group_ref,
             reference_day=execution.received_at.astimezone(CALENDAR_ZONE).date(),
         ),
     )

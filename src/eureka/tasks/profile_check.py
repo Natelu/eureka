@@ -20,7 +20,10 @@ from eureka.tasks.agent_message_search import execute_message_search, search_mes
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
-from eureka.tasks.message_todo import checkpoint_message_todo_search, draft_message_todo, message_todo_request
+from eureka.tasks.message_context import read_message_context, store_message_context
+from eureka.tasks.message_todo import (
+    checkpoint_message_todo_search, draft_message_todo, message_todo_request, refers_to_previous_message,
+)
 from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
@@ -318,6 +321,9 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
+            if authorized and not stream.final_delivery_unknown:
+                store_message_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
+                                      card_accepted=True)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
@@ -466,6 +472,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 """, lease.key)
                 return lease.task_id
             if isinstance(result, _MessageSearchOutcome):
+                store_message_context(conn, lease, principal, result.outcome, result.credential_ref, cipher)
                 stage_message_search_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
@@ -545,6 +552,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
             message_todo = message_todo_request(question)
             if message_todo is not None:
+                context = None
+                if (not message_todo and refers_to_previous_message(question) and group_messages_enabled
+                        and todo_write_enabled and checkpoint is not None):
+                    context = read_message_context(conn, lease, execution, cipher)
+                    if context is not None:
+                        message_todo = context["arguments"]
                 if not message_todo:
                     return _OfficeNoticeOutcome(
                         "请补充群名和消息关键词，例如「把项目群里关于上线检查的消息加到我的待办」。",
@@ -557,8 +570,17 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     ), None
                 try:
                     proposal = checkpoint_message_todo_search(checkpoint, message_todo)
-                    outcome = search_message_for_todo(conn, oauth, lease, execution, proposal, question_cipher, dws_mcp)
-                    payload = draft_message_todo(outcome)
+                    outcome = search_message_for_todo(
+                        conn, oauth, lease, execution, proposal, question_cipher, dws_mcp,
+                        group_ref=context["group_ref"] if context else None,
+                    )
+                    if context and (
+                        outcome.group_ref != context["group_ref"]
+                        or tuple(hit.open_message_id for hit in outcome.hits) != (context["message_id"],)
+                    ):
+                        payload = None
+                    else:
+                        payload = draft_message_todo(outcome)
                 except ValueError:
                     payload = None
                 if payload is None:
@@ -768,6 +790,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 
 def discard_expired_questions(conn, tenant, installation):
     with conn.transaction():
+        conn.execute("""
+            DELETE FROM eureka_secrets.message_context
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
         conn.execute("""
             DELETE FROM eureka_secrets.calendar_context
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
