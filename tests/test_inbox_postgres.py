@@ -300,10 +300,14 @@ def test_help_outbox_atomic_replay(conn):
 def test_sdk_ack_after_commit(conn, database, caplog):
     import asyncio
     import logging
+    from unittest.mock import Mock
     from dingtalk_stream.frames import CallbackMessage, Headers
 
     from eureka.apps.bot import InboxHandler
+    from eureka.agent.telemetry import RuntimeJsonFormatter
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding
+    from eureka.tasks.delivery import deliver_one, verify_one
+    from eureka.tasks.help_reply import process_help
 
     handler = InboxHandler(StreamBinding("T", "I", "bot"), database)
     callback = CallbackMessage()
@@ -331,9 +335,25 @@ def test_sdk_ack_after_commit(conn, database, caplog):
         "stream callback outcome=accepted",
         "stream callback outcome=rejected",
     ]
+    caplog.set_level(logging.INFO, logger="eureka.tasks.delivery")
+    task = process_help(conn, "T", "I")
+    sender = Mock()
+    sender.send_help.return_value = ("ACCEPTED", "synthetic-receipt")
+    sender.read_confirmed.return_value = True
+    assert deliver_one(conn, "T", "I", sender)
+    assert verify_one(conn, "T", "I", sender)
+    records = [record for record in caplog.records if getattr(record, "agent_event", {}).get("task_id") == str(task)]
+    assert [record.agent_event["event"] for record in records] == [
+        "stream_ingress", "reply_send_finished", "reply_receipt_checked",
+    ]
+    assert all(record.agent_event["trace_id"] == str(task) for record in records)
+    output = "\n".join(RuntimeJsonFormatter().format(record) for record in records)
+    for private in ("synthetic-receipt", "/help", "secret.invalid", "sdk-msg"):
+        assert private not in output
 
 
-def test_delivery_concurrent_workers_and_crash(conn, database):
+def test_delivery_concurrent_workers_and_crash(conn, database, caplog):
+    import logging
     from unittest.mock import Mock
     from eureka.tasks.delivery import deliver_one
     from eureka.tasks.help_reply import process_help
@@ -357,15 +377,20 @@ def test_delivery_concurrent_workers_and_crash(conn, database):
     assert conn.execute("SELECT delivery_status, process_query_key FROM reply_outbox").fetchone() == (
         "ACCEPTED", "synthetic-receipt")
 
-    receive(conn, replace(event, event_key="another"))
+    crash_task = receive(conn, replace(event, event_key="another"))
     process_help(conn, "T", "I")
     sender.send_help.side_effect = RuntimeError("simulated process loss")
     with pytest.raises(RuntimeError):
         deliver_one(conn, "T", "I", sender)
     conn.execute("UPDATE reply_outbox SET started_at=now()-interval '3 minutes' WHERE delivery_status='SENDING'")
+    caplog.set_level(logging.INFO, logger="eureka.tasks.delivery")
     assert not deliver_one(conn, "T", "I", sender)
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE delivery_status='UNKNOWN'").fetchone() == (1,)
     assert sender.send_help.call_count == 2
+    assert caplog.records[-1].agent_event == {
+        "event": "reply_send_expired", "task_id": str(crash_task), "trace_id": str(crash_task),
+        "template": "help_v1", "outcome": "UNKNOWN",
+    }
 
 
 @pytest.mark.parametrize("read", [True, False])

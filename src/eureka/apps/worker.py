@@ -8,7 +8,7 @@ import psycopg
 
 from eureka.identity.admission import actor_list
 from eureka.agent.planner import ChatPlanner
-from eureka.agent.telemetry import configure_worker_logging, log_fields
+from eureka.agent.telemetry import configure_runtime_logging, log_fields
 from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
@@ -39,7 +39,7 @@ from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot, r
 
 
 def main():
-    configure_worker_logging()
+    configure_runtime_logging()
     tenant = os.environ["DINGTALK_TENANT_ID"]
     installation = os.environ["DINGTALK_INSTALLATION_ID"]
     database = os.environ["DATABASE_URL"]

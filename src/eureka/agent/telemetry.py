@@ -23,11 +23,15 @@ def task_log_context(lease):
         _TASK.reset(token)
 
 
-def log_fields(event, **fields):
-    return {"agent_event": {"event": event, **(_TASK.get() or {}), **fields}}
+def log_fields(event, *, task_id=None, **fields):
+    context = _TASK.get() or {}
+    if task_id is not None:
+        task_id = str(task_id)
+        context = {"trace_id": task_id, "task_id": task_id}
+    return {"agent_event": {"event": event, **context, **fields}}
 
 
-class WorkerJsonFormatter(logging.Formatter):
+class RuntimeJsonFormatter(logging.Formatter):
     def format(self, record):
         payload = {
             "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
@@ -40,7 +44,7 @@ class WorkerJsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
-def configure_worker_logging():
+def configure_runtime_logging():
     handler = logging.StreamHandler()
-    handler.setFormatter(WorkerJsonFormatter())
+    handler.setFormatter(RuntimeJsonFormatter())
     logging.basicConfig(level=os.getenv("EUREKA_LOG_LEVEL", "INFO").upper(), handlers=[handler])

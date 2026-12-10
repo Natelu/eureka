@@ -1,6 +1,10 @@
 """Persist the send intent before attempting a non-idempotent robot reply."""
+import logging
+from time import monotonic
+
 from psycopg.pq import TransactionStatus
 
+from eureka.agent.telemetry import log_fields
 from eureka.identity.admission import actor_admitted, actor_list
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
@@ -30,6 +34,9 @@ OUTCOMES = {
     "todo_failed_v1": ("todo_write", "FAILED"),
     "todo_unknown_v1": ("todo_write", "UNKNOWN"),
 }
+
+
+logger = logging.getLogger(__name__)
 
 
 def _deliver_write_result(conn, sender, card_callback, principal, task_id, command, message, fallback, *args):
@@ -63,11 +70,12 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
     with conn.transaction():
-        conn.execute("""
+        expired = conn.execute("""
             UPDATE reply_outbox SET delivery_status='UNKNOWN'
             WHERE tenant_id=%s AND installation_id=%s AND delivery_status='SENDING'
               AND (started_at IS NULL OR started_at < now() - interval '2 minutes')
-        """, scope)
+            RETURNING task_id, template
+        """, scope).fetchall()
         row = conn.execute("""
             SELECT o.task_id, o.template FROM reply_outbox o
             JOIN installations i USING (tenant_id, installation_id)
@@ -80,13 +88,19 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
               calendar_confirmation_cipher is not None, actor_list(calendar_pilot_actor), actor_list(calendar_pilot_actor),
               TODO_CONFIRMATION, todo_confirmation_cipher is not None, actor_list(todo_pilot_actor),
               DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
-        if row is None:
-            return False
-        key = (*scope, *row)
-        conn.execute("""
-            UPDATE reply_outbox SET delivery_status='SENDING', started_at=clock_timestamp()
-            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
-        """, key)
+        if row is not None:
+            key = (*scope, *row)
+            conn.execute("""
+                UPDATE reply_outbox SET delivery_status='SENDING', started_at=clock_timestamp()
+                WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
+            """, key)
+    for task_id, template in expired:
+        logger.info("reply_send_expired", extra=log_fields(
+            "reply_send_expired", task_id=task_id, template=template, outcome="UNKNOWN",
+        ))
+    if row is None:
+        return False
+    started = monotonic()
     # The committed SENDING marker survives a crash in the following transaction.
     pending_card = None
     with conn.transaction():
@@ -306,6 +320,10 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                     accepted_at=CASE WHEN %s IN ('ACCEPTED', 'DELIVERED') THEN clock_timestamp() END
                 WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
             """, (status, receipt, status, *key))
+    logger.info("reply_send_finished", extra=log_fields(
+        "reply_send_finished", task_id=row[0], template=row[1], outcome=status,
+        elapsed_ms=int((monotonic() - started) * 1000),
+    ))
     return True
 
 
@@ -331,4 +349,7 @@ def verify_one(conn, tenant, installation, sender):
                 next_verification_at=clock_timestamp() + (verification_count+1) * interval '5 minutes',
                 delivery_status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
         """, ("DELIVERED" if confirmed else "ACCEPTED", tenant, installation, *row[:2]))
-        return True
+    logger.info("reply_receipt_checked", extra=log_fields(
+        "reply_receipt_checked", task_id=row[0], template=row[1], outcome="DELIVERED" if confirmed else "ACCEPTED",
+    ))
+    return True

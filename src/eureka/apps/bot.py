@@ -8,6 +8,7 @@ import psycopg
 from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
 from dingtalk_stream.handlers import CallbackHandler
 
+from eureka.agent.telemetry import RuntimeJsonFormatter, configure_runtime_logging, log_fields
 from eureka.identity.admission import actor_admitted
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
@@ -53,12 +54,15 @@ class InboxHandler(CallbackHandler):
         try:
             task_id = await asyncio.to_thread(self.persist, callback.headers.topic, callback.data)
         except (PermissionError, ValueError):
-            logger.info("stream callback outcome=rejected")
+            logger.info("stream callback outcome=rejected", extra=log_fields("stream_ingress", outcome="rejected"))
             return AckMessage.STATUS_BAD_REQUEST, "rejected"
         except psycopg.Error:
-            logger.warning("stream callback outcome=db_unavailable")
+            logger.warning("stream callback outcome=db_unavailable",
+                           extra=log_fields("stream_ingress", outcome="db_unavailable"))
             return AckMessage.STATUS_SYSTEM_EXCEPTION, "storage unavailable"
-        logger.info("stream callback outcome=%s", "accepted" if task_id is not None else "ignored")
+        outcome = "accepted" if task_id is not None else "ignored"
+        logger.info("stream callback outcome=%s", outcome,
+                    extra=log_fields("stream_ingress", task_id=task_id, outcome=outcome))
         return AckMessage.STATUS_OK, "ok"
 
 
@@ -95,21 +99,18 @@ class FormCardCallbackHandler(CallbackHandler):
         try:
             status, updated = await asyncio.to_thread(self.handle, callback.data)
         except (PermissionError, ValueError) as exc:
-            top_keys = sorted(callback.data.keys()) if isinstance(callback.data, dict) else []
-            logger.warning("stream form card outcome=rejected error=%s keys=%s", type(exc).__name__, top_keys)
+            logger.warning("stream form card outcome=rejected", extra=log_fields(
+                "stream_form_card", outcome="rejected", error_type=type(exc).__name__,
+            ))
             return AckMessage.STATUS_BAD_REQUEST, "rejected"
         except psycopg.Error:
-            logger.warning("stream form card outcome=db_unavailable")
+            logger.warning("stream form card outcome=db_unavailable",
+                           extra=log_fields("stream_form_card", outcome="db_unavailable"))
             return AckMessage.STATUS_SYSTEM_EXCEPTION, "storage unavailable"
-        logger.warning("stream form card outcome=%s updated=%s", status, updated)
+        logger.info("stream form card outcome=%s", status, extra=log_fields(
+            "stream_form_card", outcome=status, delivery_status=updated,
+        ))
         return AckMessage.STATUS_OK, {}
-
-
-class StreamLogFormatter(logging.Formatter):
-    def format(self, record):
-        # SDK messages can include connection tickets and entire callback payloads.
-        return f"Stream transport: {record.levelname}"
-
 
 
 def parse_private_members(value):
@@ -128,7 +129,7 @@ def parse_private_members(value):
 
 
 def main():
-    logging.basicConfig(level=logging.INFO)
+    configure_runtime_logging()
     binding = StreamBinding(os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"],
                             os.environ["DINGTALK_ROBOT_CODE"])
     database_url = os.environ["DATABASE_URL"]
@@ -141,7 +142,8 @@ def main():
     logger = logging.getLogger("eureka.stream")
     logger.propagate = False
     handler = logging.StreamHandler()
-    handler.setFormatter(StreamLogFormatter())
+    # SDK messages can include connection tickets and entire callback payloads.
+    handler.setFormatter(RuntimeJsonFormatter())
     logger.addHandler(handler)
     client = DingTalkStreamClient(
         Credential(os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"]),

@@ -1,5 +1,6 @@
 """Run the admitted self-profile check and enqueue a private evidence reply."""
 from dataclasses import dataclass, field
+import logging
 import time
 from uuid import UUID, uuid4
 
@@ -7,7 +8,7 @@ from eureka.agent.planner import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL,
     CALENDAR_UPDATE_TOOL, CALENDAR_ZONE, TODO_PROPOSE_TOOL, PlanningFailed,
 )
-from eureka.agent.telemetry import task_log_context
+from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
@@ -396,6 +397,10 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 actor = profile_subject(conn, lease)
                 principal = Principal(tenant, installation, actor)
             if _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream, command=command):
+                with task_log_context(lease):
+                    logging.getLogger(__name__).info("reply_card_finished", extra=log_fields(
+                        "reply_card_finished", outcome="UNKNOWN" if stream.final_delivery_unknown else "ACCEPTED",
+                    ))
                 return lease.task_id
         with conn.transaction():
             actor = profile_subject(conn, lease)

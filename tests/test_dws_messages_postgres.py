@@ -534,7 +534,7 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
     from statistics import median
     from time import perf_counter
 
-    from eureka.agent.telemetry import WorkerJsonFormatter
+    from eureka.agent.telemetry import RuntimeJsonFormatter
 
     caplog.set_level(logging.INFO, logger="eureka.tasks.agent_message_search")
     cipher = _cipher(b"3")
@@ -696,7 +696,7 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                 assert len(model_calls) <= 2 and len(tool_calls) <= (3 if case == "D10" else 2)
                 expected_usage = [initial_usage, followup_usage][:len(model_calls)]
                 assert model_usage() == expected_usage
-                events = [json.loads(WorkerJsonFormatter().format(record)) for record in caplog.records
+                events = [json.loads(RuntimeJsonFormatter().format(record)) for record in caplog.records
                           if hasattr(record, "agent_event")]
                 assert events and events[-1]["event"] == "message_search_finished"
                 assert all(event["task_id"] == event["trace_id"] == str(task) for event in events)
