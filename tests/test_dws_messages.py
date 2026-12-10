@@ -640,3 +640,28 @@ def test_c08_message_search_tool_parser_and_formatting():
         MessageSearchOutcome("no_match", keyword="不存在", group_name="测试群", date_range=(today, today)),
         authorized=True, today=today,
     )
+
+
+@pytest.mark.parametrize(("row_conversation", "single_chat", "resolved_group"), [
+    ("different-conversation", False, None),
+    ("group", True, "group"),
+    ("group", "false", None),
+])
+def test_message_search_rejects_inconsistent_source_metadata(row_conversation, single_chat, resolved_group):
+    from eureka.integrations.dingtalk.dws_messages import _parse_keyword_search_page
+
+    payload = {
+        "hasMore": False,
+        "conversationMessagesList": [{
+            "openConversationId": "group", "title": "测试评审群", "singleChat": single_chat,
+            "messages": [{
+                "openMessageId": "message", "openConversationId": row_conversation,
+                "createTime": "2026-12-08 10:00:00", "content": "不应错误归属的原文",
+            }],
+        }],
+    }
+    status, hits, _, _ = _parse_keyword_search_page(
+        [payload], resolved_group_id=resolved_group,
+        start_utc=datetime(2026, 12, 8, tzinfo=timezone.utc), end_utc=datetime(2026, 12, 9, tzinfo=timezone.utc),
+    )
+    assert status == "unavailable" and not hits

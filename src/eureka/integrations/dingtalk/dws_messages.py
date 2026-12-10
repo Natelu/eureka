@@ -293,7 +293,9 @@ def _parse_keyword_search_page(
                 return "unavailable", [], False, None
             if resolved_group_id is not None and conv_cid != resolved_group_id:
                 return "unavailable", [], False, None
-        single_chat = bool(conv.get("singleChat", False))
+        single_chat = conv.get("singleChat", False)
+        if type(single_chat) is not bool or (resolved_group_id is not None and single_chat):
+            return "unavailable", [], False, None
         raw_title = conv.get("title")
         if isinstance(raw_title, str) and raw_title.strip():
             conv_title = _clean_text(raw_title, max_len=MAX_CONV_TITLE_CHARS)
@@ -316,7 +318,8 @@ def _parse_keyword_search_page(
             if (not isinstance(row_cid, str) or not row_cid.strip() or len(row_cid) > 256
                     or any(ch.isspace() or not ch.isprintable() for ch in row_cid)):
                 return "unavailable", [], False, None
-            if resolved_group_id is not None and row_cid != resolved_group_id:
+            if ((conv_cid is not None and row_cid != conv_cid)
+                    or (resolved_group_id is not None and row_cid != resolved_group_id)):
                 return "unavailable", [], False, None
             occurred_at = _parse_create_time_utc(row.get("createTime"))
             if occurred_at is None:
