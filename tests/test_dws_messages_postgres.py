@@ -904,7 +904,10 @@ def test_single_message_search_resumes_without_reissuing_provider_call(conn, dat
         assert "暂时无法搜索聊天消息" in result and "合成压测证据" not in result
 
 
-@pytest.mark.parametrize("case", ["card", "text", "pending", "late", "different_chat", "different_message", "reauthorized"])
+@pytest.mark.parametrize("case", [
+    "card", "text", "pending", "late", "different_chat", "different_message", "reauthorized",
+    "numbered_summary", "unknown_number", "ambiguous_reference",
+])
 def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, database, monkeypatch, case):
     from dataclasses import replace
 
@@ -932,11 +935,17 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     result = MessageSearchOutcome("ok", keyword="压测", group_name="试点群",
                                   group_ref="cid", hits=(hit,), date_range=(day, day))
     rechecked = replace(hit, snippet="重查压测证据", open_message_id="m-2" if case == "different_message" else "m-1")
-    search = Mock(side_effect=[result, replace(result, hits=(rechecked,))])
+    repeated_result = replace(result, hits=(rechecked,))
+    if case in {"numbered_summary", "unknown_number", "ambiguous_reference"}:
+        conclusion = replace(hit, open_message_id="m-2", snippet="讨论结论：先核验样本")
+        result = replace(result, hits=(replace(hit, snippet="行动项：补齐采样"), conclusion))
+        repeated_result = replace(repeated_result, hits=(conclusion, rechecked))
+    search = Mock(side_effect=[result, repeated_result])
     monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", search)
     cards = _FakeAICardSender() if case == "card" else None
     first = receive(conn, InboundEvent("T", "I", "prior", "A", "dm-A", "private", "model_query"),
-                    question="查试点群的压测消息", cipher=question_cipher)
+                    question="总结试点群的压测讨论" if case == "numbered_summary" else "查试点群的压测消息",
+                    cipher=question_cipher)
     options = dict(oauth=oauth, dws_mcp=dws, todo_pilot=WritePilot("A", cipher))
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, ai_card_sender=cards, **options) == first
     sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.message_context WHERE task_id=%s", (first,)).fetchone()
@@ -951,20 +960,24 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         assert conn.execute("SELECT count(*) FROM eureka_secrets.message_context").fetchone() == (0,)
     followup = receive(conn, InboundEvent(
         "T", "I", "followup", "A", "dm-other" if case == "different_chat" else "dm-A", "private", "model_query",
-    ), question="把刚才那条消息转成我的待办", cipher=question_cipher)
+    ), question={
+        "numbered_summary": "把第 二 条消息转成我的待办",
+        "unknown_number": "把第3条消息转成我的待办",
+    }.get(case, "把刚才那条消息转成我的待办"), cipher=question_cipher)
     if case == "late":
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, **options) == followup
     model.assert_called_once()
     drafts = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchall()
-    if case in {"card", "text", "different_message"}:
+    if case in {"card", "text", "different_message", "numbered_summary"}:
         assert search.call_count == 2 and search.call_args.kwargs["expected_group_ref"] == "cid"
         assert search.call_args.kwargs["start_date"] == search.call_args.kwargs["end_date"] == day
     else:
         search.assert_called_once()
-    if case in {"card", "text"}:
+    if case in {"card", "text", "numbered_summary"}:
         (child, ciphertext), = drafts
         draft = cipher.open_todo_request(ACTOR_A, child, ciphertext)
         assert "重查压测证据" in draft and "原文压测证据" not in draft
+        assert "先核验样本" not in draft
     else:
         assert not drafts

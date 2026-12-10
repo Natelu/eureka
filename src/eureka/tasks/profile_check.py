@@ -1,5 +1,5 @@
 """Run the admitted self-profile check and enqueue a private evidence reply."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 import time
 from uuid import UUID, uuid4
@@ -22,7 +22,7 @@ from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
 from eureka.tasks.message_context import read_message_context, store_message_context
 from eureka.tasks.message_todo import (
-    checkpoint_message_todo_search, draft_message_todo, message_todo_request, refers_to_previous_message,
+    checkpoint_message_todo_search, draft_message_todo, message_todo_request, previous_message_position,
 )
 from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
@@ -553,14 +553,20 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             message_todo = message_todo_request(question)
             if message_todo is not None:
                 context = None
-                if (not message_todo and refers_to_previous_message(question) and group_messages_enabled
+                position = previous_message_position(question) if not message_todo else None
+                if (position is not None and group_messages_enabled
                         and todo_write_enabled and checkpoint is not None):
-                    context = read_message_context(conn, lease, execution, cipher)
+                    context = read_message_context(conn, lease, execution, cipher, position=position)
                     if context is not None:
                         message_todo = context["arguments"]
                 if not message_todo:
+                    notice = "请补充群名和消息关键词，例如「把项目群里关于上线检查的消息加到我的待办」。"
+                    if position:
+                        notice = "未找到该编号对应的群消息。请重新搜索，再用结果中的编号选择。"
+                    elif position == 0:
+                        notice += " 若上一条搜索列出了多条消息，也可以指定消息编号。"
                     return _OfficeNoticeOutcome(
-                        "请补充群名和消息关键词，例如「把项目群里关于上线检查的消息加到我的待办」。",
+                        notice,
                         credential_ref, ok=True, template=MESSAGE_TODO_NOTICE,
                     ), None
                 if not group_messages_enabled or not todo_write_enabled or checkpoint is None:
@@ -574,13 +580,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         conn, oauth, lease, execution, proposal, question_cipher, dws_mcp,
                         group_ref=context["group_ref"] if context else None,
                     )
-                    if context and (
-                        outcome.group_ref != context["group_ref"]
-                        or tuple(hit.open_message_id for hit in outcome.hits) != (context["message_id"],)
-                    ):
-                        payload = None
-                    else:
-                        payload = draft_message_todo(outcome)
+                    if context:
+                        selected = tuple(hit for hit in outcome.hits if hit.open_message_id == context["message_id"])
+                        outcome = replace(outcome, hits=selected if outcome.group_ref == context["group_ref"] else ())
+                    payload = draft_message_todo(outcome)
                 except ValueError:
                     payload = None
                 if payload is None:

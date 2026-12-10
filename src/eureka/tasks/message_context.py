@@ -2,16 +2,17 @@
 
 import json
 
+from eureka.tasks.group_messages_reply import displayed_message_sections
 from eureka.tasks.group_read_reply import TEMPLATE
 from eureka.tasks.leases import _require_owner
 
 
 def store_message_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False):
     if (outcome.status != "ok" or not outcome.group_ref or not outcome.group_name
-            or outcome.date_range is None or len(outcome.hits) != 1 or outcome.followup_keyword):
+            or outcome.date_range is None or not outcome.hits or outcome.followup_keyword):
         return
-    hit, = outcome.hits
-    if hit.open_conversation_id != outcome.group_ref or hit.single_chat:
+    hits = tuple(hit for section in displayed_message_sections(outcome).values() for hit in section)
+    if any(hit.open_conversation_id != outcome.group_ref or hit.single_chat for hit in hits):
         return
     actor, _, kind, command = _require_owner(conn, lease)
     if actor != principal.actor or kind != "private" or command != "model_query":
@@ -23,8 +24,10 @@ def store_message_context(conn, lease, principal, outcome, credential_ref, ciphe
                  "start_date": start.isoformat(), "end_date": end.isoformat()}
     if outcome.sender_name:
         arguments["sender_name"] = outcome.sender_name
-    payload = json.dumps({"arguments": arguments, "group_ref": outcome.group_ref,
-                          "message_id": hit.open_message_id})
+    payload = json.dumps({
+        "arguments": arguments, "group_ref": outcome.group_ref,
+        "message_ids": [hit.open_message_id for hit in hits], "implicit_allowed": len(outcome.hits) == 1,
+    })
     conn.execute("""
         INSERT INTO eureka_secrets.message_context
             (tenant_id, installation_id, task_id, credential_ref, ciphertext, card_accepted_at)
@@ -32,7 +35,7 @@ def store_message_context(conn, lease, principal, outcome, credential_ref, ciphe
     """, (*lease.key, credential_ref, cipher.seal_message_context(principal, lease.task_id, payload), card_accepted))
 
 
-def read_message_context(conn, lease, execution, cipher):
+def read_message_context(conn, lease, execution, cipher, *, position):
     principal = execution.principal
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
@@ -60,4 +63,13 @@ def read_message_context(conn, lease, execution, cipher):
         if row is None:
             return None
         task_id, encrypted = row
-        return json.loads(cipher.open_message_context(principal, task_id, encrypted))
+        context = json.loads(cipher.open_message_context(principal, task_id, encrypted))
+        if "message_id" in context:
+            return context if position in (0, 1) else None
+        if position == 0 and not context["implicit_allowed"]:
+            return None
+        index = max(position, 1) - 1
+        if index >= len(context["message_ids"]):
+            return None
+        return {"arguments": context["arguments"], "group_ref": context["group_ref"],
+                "message_id": context["message_ids"][index]}

@@ -39,6 +39,13 @@ def _summary_hits(hits, kind):
     return sections
 
 
+def displayed_message_sections(outcome):
+    """Return the order used to number citations in the reply."""
+    if outcome.summary_kind:
+        return _summary_hits(outcome.hits, outcome.summary_kind)
+    return {"": outcome.hits[:MAX_DISPLAYED_HITS]}
+
+
 def _span_label(date_range: tuple[date, date] | None, today: date | None = None) -> tuple[str, bool]:
     if date_range is None:
         return "今天", False
@@ -154,8 +161,7 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
             "建议缩小日期范围、指定具体群名或换更精确的关键词重试）。"
         )
 
-    sections = (_summary_hits(outcome.hits, outcome.summary_kind) if outcome.summary_kind
-                else {"": outcome.hits[:MAX_DISPLAYED_HITS]})
+    sections = displayed_message_sections(outcome)
     total = len(outcome.hits)
     count_hint = f"命中 {total} 条" if outcome.status == "ok" else f"已命中 {total} 条（部分结果）"
     terms = f"「{keyword}」"

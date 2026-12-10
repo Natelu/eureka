@@ -21,13 +21,23 @@ _INCOMPLETE_REQUEST = re.compile(
     r"(?:加到|加入|添加到|转成|转为|设为)(?:我的|我自己的|个人)待办[。！!？?]?"
 )
 _PREVIOUS_MESSAGE = re.compile(
-    r"(?:请|麻烦)?(?:帮我)?(?:把|将)(?:刚才|刚刚|上一条)(?:的)?(?:那条)?消息\s*"
+    r"(?:请|麻烦)?(?:帮我)?(?:把|将)(?:(?:刚才|刚刚|上一条)(?:的)?(?:那条)?"
+    r"|第\s*(?P<position>[1-9][0-9]?|十二|十一|十|[一二三四五六七八九])\s*条)消息\s*"
     r"(?:加到|加入|添加到|转成|转为|设为)(?:我的|我自己的|个人)待办[。！!？?]?"
 )
 
 
-def refers_to_previous_message(question):
-    return _PREVIOUS_MESSAGE.fullmatch(question.strip()) is not None
+def previous_message_position(question):
+    """Return a displayed citation number, 0 for an implicit reference, or None."""
+    match = _PREVIOUS_MESSAGE.fullmatch(question.strip())
+    if match is None:
+        return None
+    position = match["position"]
+    if position is None:
+        return 0
+    if position.isascii():
+        return int(position)
+    return ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二").index(position) + 1
 
 
 def message_todo_request(question):
