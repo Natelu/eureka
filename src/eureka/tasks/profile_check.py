@@ -21,6 +21,7 @@ from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
 from eureka.tasks.message_todo import checkpoint_message_todo_search, draft_message_todo, message_todo_request
+from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
@@ -184,7 +185,8 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
                 VALUES (%s,%s,%s,%s)
             """, (lease.tenant, lease.installation, child_task_id, sealed))
         else:
-            sealed = handoff.pilot.cipher.seal_todo_request(principal, child_task_id, handoff.payload)
+            request = bind_agent_todo_request(handoff.payload, handoff.credential_ref)
+            sealed = handoff.pilot.cipher.seal_todo_request(principal, child_task_id, request)
             conn.execute("""
                 INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)

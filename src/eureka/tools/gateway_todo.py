@@ -146,13 +146,15 @@ def run_todo_pilot(conn, oauth, pilot):
     """Resolve a verified delegated binding for the sole admitted employee."""
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
 
-    def resolve(principal):
+    def resolve(principal, *, expected_ref=None):
         if (principal.scope[:2] != (tenant, installation)
                 or not actor_admitted(principal.actor, pilot.actor)):
             return None
         resolve_union = gateway_dep("resolve_employee_union_id", resolve_employee_union_id)
         try:
             ref, token = oauth.cipher.active_credential(conn, principal)
+            if expected_ref is not None and ref != expected_ref:
+                return None
             union_id = resolve_union(principal, oauth.client_id, oauth.client_secret, token)
         except (PermissionError, AuthorizationUnavailable):
             return None

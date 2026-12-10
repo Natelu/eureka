@@ -712,7 +712,9 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
     print(json.dumps(measurements, sort_keys=True))
 
 
-@pytest.mark.parametrize("case", ["unique", "ambiguous", "partial", "not_admitted", "revoked"])
+@pytest.mark.parametrize("case", [
+    "unique", "ambiguous", "partial", "not_admitted", "revoked", "replaced_before_prepare", "replaced_in_resolver",
+])
 def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, database, monkeypatch, case):
     from eureka.apps.write_pilot import WritePilot
     from eureka.identity.authorization import revoke
@@ -758,12 +760,32 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
         search.assert_called_once()
         assert search.call_args.kwargs["group_name"] == "试点群"
         assert search.call_args.kwargs["credential_ref"] == ref
-    if case != "unique":
+    if case in {"ambiguous", "partial", "not_admitted", "revoked"}:
         assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_requests").fetchone() == (0,)
         return
 
+    if case.startswith("replaced_"):
+        def replacement_source(_principal):
+            new_ref = _grant_employee(conn, ACTOR_A, cipher, access="synthetic-replacement")
+            assert new_ref != ref
+            return OwnTodoSource(ACTOR_A, "union-a", "synthetic-replacement", lambda: True, new_ref)
+
+        resolver = Mock(side_effect=lambda principal, *, expected_ref: replacement_source(principal))
+        if case == "replaced_before_prepare":
+            replacement_source(ACTOR_A)
+        child = process_todo_write(conn, "T", "I", cipher, resolver, admitted=True, pilot_actor="A")
+        if case == "replaced_in_resolver":
+            resolver.assert_called_once_with(ACTOR_A, expected_ref=ref)
+        else:
+            resolver.assert_not_called()
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (child,)).fetchone() == ("FAILED",)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_requests").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        post.assert_not_called()
+        return
+
     source = OwnTodoSource(ACTOR_A, "union-a", "synthetic-A", lambda: True, ref)
-    child = process_todo_write(conn, "T", "I", cipher, lambda _principal: source, admitted=True, pilot_actor="A")
+    child = process_todo_write(conn, "T", "I", cipher, lambda _principal, **_: source, admitted=True, pilot_actor="A")
     sender = Mock()
     sender.send_todo_confirmation.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=cipher, todo_pilot_actor="A")
@@ -785,9 +807,9 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
         body | {"description": post.call_args.kwargs["json"]["description"]},
     ))
     monkeypatch.setattr("requests.get", get)
-    assert process_todo_write(conn, "T", "I", cipher, lambda _principal: source,
+    assert process_todo_write(conn, "T", "I", cipher, lambda _principal, **_: source,
                               admitted=True, pilot_actor="A") == child
-    assert process_todo_write(conn, "T", "I", cipher, lambda _principal: source,
+    assert process_todo_write(conn, "T", "I", cipher, lambda _principal, **_: source,
                               admitted=True, pilot_actor="A") is None
     post.assert_called_once()
     assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFIED",)

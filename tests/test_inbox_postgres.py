@@ -1230,7 +1230,7 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     if scenario == "todo_preview":
         todo_source = OwnTodoSource(principal, "union-a", "fixture-dingtalk-token", lambda: True, ref)
         child_task = process_todo_write(
-            conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A",
+            conn, "T", "I", todo_vault, lambda _p, **_: todo_source, admitted=True, pilot_actor="A",
         )
         assert child_task is not None and child_task != parent_task
         assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_vault, todo_pilot_actor="A")
@@ -1440,7 +1440,7 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch
     ) == parent_task
 
     todo_source = OwnTodoSource(principal, "union-a", "fixture-dingtalk-token", lambda: True, ref)
-    child_task = process_todo_write(conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A")
+    child_task = process_todo_write(conn, "T", "I", todo_vault, lambda _p, **_: todo_source, admitted=True, pilot_actor="A")
     assert child_task is not None and child_task != parent_task
 
     sender = Mock()
@@ -1473,7 +1473,7 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch
     monkeypatch.setattr("requests.post", post_http)
     monkeypatch.setattr("requests.get", get_http)
 
-    assert process_todo_write(conn, "T", "I", todo_vault, lambda _p: todo_source, admitted=True, pilot_actor="A") == child_task
+    assert process_todo_write(conn, "T", "I", todo_vault, lambda _p, **_: todo_source, admitted=True, pilot_actor="A") == child_task
     assert post_http.call_args.kwargs["json"] == {
         "subject": "提交周报", "executorIds": ["union-a"], "participantIds": [],
         "description": "补充测试数据", "dueTime": due_ms, "priority": 30,
