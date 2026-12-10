@@ -123,6 +123,16 @@ def requeue_after(conn, lease, *, seconds):
     """, (seconds, *lease.key))
 
 
+def remaining_agent_seconds(conn, lease):
+    """Return remaining time under both the current lease and the request retention."""
+    row = conn.execute("""
+        SELECT EXTRACT(EPOCH FROM LEAST(j.lease_until,q.expires_at) - clock_timestamp())
+        FROM jobs j JOIN eureka_secrets.model_questions q USING (tenant_id, installation_id, task_id)
+        WHERE (j.tenant_id,j.installation_id,j.task_id)=(%s,%s,%s) AND j.lease_token=%s
+    """, (*lease.key, lease.token)).fetchone()
+    return max(0.0, float(row[0])) if row is not None and row[0] is not None else 0.0
+
+
 def finish_with_reply(conn, lease, *, template, status="SUCCEEDED"):
     """Finish owned work and queue its reply in the caller's transaction."""
     if status not in ("SUCCEEDED", "FAILED", "UNKNOWN"):

@@ -19,7 +19,7 @@ from eureka.integrations.dingtalk.dws_messages import (
     search_messages_by_keyword_mcp,
 )
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
-from eureka.tasks.leases import profile_subject
+from eureka.tasks.leases import profile_subject, remaining_agent_seconds
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.workplace.entities import Candidate, resolve_entities
 from eureka.workplace.query import DateRange, parse_query
@@ -200,8 +200,12 @@ def search_messages(
 
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+        started = monotonic()
+        deadline = started + min(MESSAGE_SEARCH_BUDGET_SECONDS, remaining_agent_seconds(conn, lease))
     if credential_ref is None or oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
         return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
+    if monotonic() >= deadline:
+        return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
     try:
         ref, token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=credential_ref)
     except PermissionError:
@@ -215,7 +219,6 @@ def search_messages(
 
     resolved_group_id: str | None = None
     resolved_group_label = ""
-    deadline = monotonic() + MESSAGE_SEARCH_BUDGET_SECONDS
     if group_query is not None:
         group_source = DwsGroupMcpSource(principal, dws_mcp, token, current, deadline=deadline)
         group_res = resolve_entities(group_source, principal, group_query, page_budget=GROUP_PAGE_BUDGET)

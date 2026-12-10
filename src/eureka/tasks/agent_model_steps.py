@@ -4,7 +4,7 @@ import json
 
 from eureka.agent.budget import MAX_AGENT_STEPS, MIN_TOOL_DISPATCH_SECONDS
 from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
-from eureka.tasks.leases import profile_subject
+from eureka.tasks.leases import profile_subject, remaining_agent_seconds
 from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
 
 
@@ -77,16 +77,7 @@ def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispa
 
 def has_dispatch_time(conn, lease, minimum_seconds):
     """Use the earlier of the current lease and the original request expiry."""
-    enough_time, = conn.execute("""
-        SELECT EXISTS (
-            SELECT 1 FROM jobs j
-            JOIN eureka_secrets.model_questions q USING (tenant_id, installation_id, task_id)
-            WHERE (j.tenant_id, j.installation_id, j.task_id) = (%s,%s,%s)
-              AND j.lease_token = %s
-              AND LEAST(j.lease_until, q.expires_at) >= clock_timestamp() + %s * interval '1 second'
-        )
-    """, (*lease.key, lease.token, minimum_seconds)).fetchone()
-    return enough_time
+    return remaining_agent_seconds(conn, lease) >= minimum_seconds
 
 
 def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse,

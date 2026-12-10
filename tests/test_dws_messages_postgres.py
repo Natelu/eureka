@@ -1020,3 +1020,33 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         assert "先核验样本" not in draft
     else:
         assert not drafts
+
+
+@pytest.mark.parametrize("limit", ["lease", "request", "expired_request"])
+def test_group_search_respects_remaining_task_budget(conn, database, monkeypatch, limit):
+    from eureka.tasks.leases import claim
+    from eureka.tools.gateway_messages import search_messages
+
+    cipher = _cipher(b"3")
+    oauth = _oauth(database, cipher)
+    ref = _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), group_messages_enabled=True)
+    task = receive(conn, InboundEvent("T", "I", "search-budget", "A", "dm-A", "private", "model_query"),
+                   question="查试点群的压测消息", cipher=cipher)
+    with conn.transaction():
+        lease = claim(conn, "T", "I", command="model_query", seconds=2 if limit == "lease" else 120)
+    if limit != "lease":
+        conn.execute("""
+            UPDATE eureka_secrets.model_questions
+            SET expires_at=clock_timestamp() + %s * interval '1 second' WHERE task_id=%s
+        """, (0 if limit == "expired_request" else 2, task))
+    admission = Mock(return_value=_json_resp({}, status=503))
+    monkeypatch.setattr("requests.get", admission)
+    outcome = search_messages(conn, oauth, lease, "压测", group_name="试点群", dws_mcp=dws, credential_ref=ref)
+    assert outcome.status == "unavailable"
+    if limit == "expired_request":
+        admission.assert_not_called()
+    else:
+        admission.assert_called_once()
+        connect, read = admission.call_args.kwargs["timeout"]
+        assert 0 < connect <= 1 and 0 < read <= 1

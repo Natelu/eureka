@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-10T19:20:52+08:00",
+  "checked_at": "2026-12-10T19:22:49+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-005 group resolution and message pagination share a DWS deadline",
-  "last_tests": "74 targeted tests passed",
+  "tasks": "E-005 group search transport budget capped by task lease and request expiry",
+  "last_tests": "63 targeted tests passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."
