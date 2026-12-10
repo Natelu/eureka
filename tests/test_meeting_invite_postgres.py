@@ -559,6 +559,29 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
     assert len(text_replies) == 1
 
+    def stop_after_dispatch(**_kwargs):
+        raise SystemExit("synthetic worker crash after dispatch")
+
+    unknown_sender.finish_ai_card = Mock(side_effect=stop_after_dispatch)
+    interrupted = receive(
+        conn, InboundEvent("T", "I", "m-read-interrupted", "A", "dm-A", "private", "model_query"),
+        question="帮我找李明", cipher=q_cipher,
+    )
+    with pytest.raises(SystemExit, match="after dispatch"):
+        process_model_query(
+            conn, "T", "I", oauth_cipher, planner, q_cipher,
+            oauth=oauth, dws_mcp=dws, ai_card_sender=unknown_sender,
+        )
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (interrupted,))
+    with psycopg.connect(database, autocommit=True) as replacement:
+        assert process_model_query(
+            replacement, "T", "I", oauth_cipher, planner, q_cipher,
+            oauth=oauth, dws_mcp=dws, ai_card_sender=unknown_sender,
+        ) == interrupted
+    unknown_sender.finish_ai_card.assert_called_once()
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (interrupted,)).fetchone() == ("UNKNOWN",)
+    assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
+
     # 3. Mid-flight revocation right before AI card finalize -> MUST NOT leak colleague data!
     revoked_events = []
     revoked_sender = SimpleNamespace(

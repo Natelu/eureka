@@ -198,7 +198,7 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
 
 def _finish_task_without_outbox(conn, lease, stream, *, status: str, command: str, accepted_read_card: str | None = None) -> None:
     _require_owner(conn, lease)
-    if stream.final_delivery_unknown:
+    if stream is not None and stream.final_delivery_unknown:
         status = "UNKNOWN"
         accepted_read_card = None
     conn.execute("""
@@ -213,6 +213,19 @@ def _finish_task_without_outbox(conn, lease, stream, *, status: str, command: st
         """, lease.key)
 
 
+def _dispatch_final_card(conn, lease, stream, summary, body, *, failed):
+    with conn.transaction():
+        _require_owner(conn, lease)
+        row = conn.execute("""
+            UPDATE tasks SET read_card_dispatched=true
+            WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s) AND NOT read_card_dispatched
+            RETURNING task_id
+        """, lease.key).fetchone()
+        if row is None:
+            raise PermissionError("final card dispatch already reserved")
+    return stream.finish_with_result(summary, body, failed=failed)
+
+
 def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AICardStreamReporter | None,
                               *, command: str) -> bool:
     """For pure read outcomes with an active AI card, overwrite the card in place after re-checking grant."""
@@ -224,7 +237,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             current = cipher.credential_is_current(conn, principal, result.credential_ref)
         body = result.message if current else "个人授权已失效，请重新授权后再试。"
         ok = result.ok and current
-        if not stream.finish_with_result("日程与待办", body, failed=not ok):
+        if not _dispatch_final_card(conn, lease, stream, "日程与待办", body, failed=not ok):
             return False
         with conn.transaction():
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if ok else "FAILED", command=command)
@@ -239,7 +252,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             summary = "待办查询结果不完整" if result.result.status == "partial" else "已查询待办"
         else:
             summary = "待办查询未完成"
-        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
             _finish_task_without_outbox(
@@ -254,7 +267,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = format_contact_reply(result.result, authorized=authorized, query_name=result.query_name)
         summary = "已查询通讯录" if authorized else "通讯录查询未完成"
-        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
@@ -267,7 +280,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = format_group_reply(result.result, authorized=authorized, enabled=result.enabled)
         summary = "已查询群聊" if authorized else "群聊查询未完成"
-        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
@@ -280,7 +293,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = escape_card_markdown(format_group_messages_reply(result.outcome, authorized=authorized))
         summary = "已读取群历史消息" if authorized else "群历史消息读取未完成"
-        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
@@ -293,7 +306,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = escape_card_markdown(format_message_search_reply(result.outcome, authorized=authorized))
         summary = "已定位相关消息" if authorized else "消息搜索未完成"
-        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
@@ -309,7 +322,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             summary = "日程查询结果不完整" if calendar.status == "partial" else "已查询日程"
         else:
             summary = "日程查询未完成"
-        if not stream.finish_with_result(summary, body, failed=(not authorized)):
+        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
             if command == "model_query":
@@ -332,7 +345,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             body, summary, ok = PROFILE_REPLIES["profile_denied_v1"], "个人授权核验未通过", False
         else:
             body, summary, ok = PROFILE_REPLIES["profile_unavailable_v1"], "个人授权核验暂不可用", False
-        if not stream.finish_with_result(summary, body, failed=(not ok)):
+        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not ok)):
             return False
         with conn.transaction():
             conn.execute("""
@@ -352,8 +365,14 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None, document_pilot=None):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
-    if lease is None:
-        return None
+        if lease is None:
+            return None
+        dispatched, = conn.execute("""
+            SELECT read_card_dispatched FROM tasks WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
+        """, lease.key).fetchone()
+        if dispatched:
+            _finish_task_without_outbox(conn, lease, None, status="UNKNOWN", command=command)
+            return lease.task_id
     try:
         result, stream = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
