@@ -3526,8 +3526,8 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
         assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", rev_batch_id, "A", False, ("0",)), cal_cipher).status == "expired"
 
 
-@pytest.mark.parametrize("revoke_before_delivery", [False, True])
-def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeypatch, revoke_before_delivery):
+@pytest.mark.parametrize("delivery", ["text", "text_after_revoke", "ai_card"])
+def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeypatch, delivery):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
@@ -3590,23 +3590,39 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
     monkeypatch.setattr("eureka.tools.gateway.resolve_own_calendar", resolve)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-token")
 
+    sender = Mock()
+    sender.start_ai_card.return_value = "ACCEPTED"
+    sender.finish_ai_card.return_value = "ACCEPTED"
+
     def process():
         with psycopg.connect(database, autocommit=True) as worker_conn:
             return process_model_query(worker_conn, "T", "I", vault, planner, prompt_vault,
-                                       oauth=oauth, calendar_actor=admitted)
+                                       oauth=oauth, calendar_actor=admitted,
+                                       ai_card_sender=sender if delivery == "ai_card" else None)
 
     with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(process) for _ in range(2)]
         assert {future.result(timeout=15) for future in futures} == ask_tasks
 
-    if revoke_before_delivery:
-        revoke(conn, Principal("T", "I", "A"))
-    sender = Mock()
-    sender.send_calendar_read_result.return_value = ("ACCEPTED", "fixture-receipt")
-    for _ in range(2):
-        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor=admitted)
-    replies = [call.args for call in sender.send_calendar_read_result.call_args_list]
-    expected = {"B"} if revoke_before_delivery else {"A", "B"}
+    if delivery == "ai_card":
+        started = {
+            call.kwargs["out_track_id"]: call.args[0] for call in sender.start_ai_card.call_args_list
+        }
+        replies = [
+            (started[call.kwargs["out_track_id"]], call.kwargs["content"])
+            for call in sender.finish_ai_card.call_args_list
+        ]
+        assert len(started) == 2
+        assert conn.execute("SELECT count(*) FROM tasks WHERE accepted_read_card='calendar'").fetchone() == (2,)
+        assert not deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor=admitted)
+    else:
+        if delivery == "text_after_revoke":
+            revoke(conn, Principal("T", "I", "A"))
+        sender.send_calendar_read_result.return_value = ("ACCEPTED", "fixture-receipt")
+        for _ in range(2):
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor=admitted)
+        replies = [call.args for call in sender.send_calendar_read_result.call_args_list]
+    expected = {"B"} if delivery == "text_after_revoke" else {"A", "B"}
     assert len(replies) == len(expected)
     assert {destination for destination, _ in replies} == expected
     for destination, reply in replies:
