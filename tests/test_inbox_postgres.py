@@ -866,6 +866,7 @@ def test_tool_gateway_rejects_bad_shape_and_mismatched_lease(conn, monkeypatch):
     ("calendar", 0, None),
     ("calendar_previous_day", 0, None),
     ("calendar_ai_card", 0, None),
+    ("calendar_ai_card_crash", 0, None),
     ("calendar_range", 0, None),
     ("calendar_meeting_disabled", 0, None),
     ("calendar_checkpoint_restart", 0, None),
@@ -1015,6 +1016,26 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
             assert b"list_my_calendar_today" not in sealed
             conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
             monkeypatch.setattr("eureka.tasks.profile_check.read_today_calendar", read)
+        if outcome == "calendar_ai_card_crash":
+            card_sender = Mock()
+            card_sender.start_ai_card.return_value = "ACCEPTED"
+            card_sender.finish_ai_card.side_effect = SystemExit("fixture card interruption")
+            with pytest.raises(SystemExit):
+                process_model_query(conn, "T", "I", vault, planner, prompt_vault,
+                                    oauth=oauth, calendar_actor="A", ai_card_sender=card_sender)
+            import json
+
+            sealed, = conn.execute(
+                "SELECT ciphertext FROM eureka_secrets.calendar_context WHERE task_id=%s", (task,),
+            ).fetchone()
+            assert json.loads(vault.open_calendar_context(principal, task, sealed))["refs"] == []
+            conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
+            assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
+                                       oauth=oauth, calendar_actor="A", ai_card_sender=card_sender) == task
+            assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == ("UNKNOWN",)
+            card_sender.finish_ai_card.assert_called_once()
+            return
+
         card_sender = None
         if outcome == "calendar_ai_card":
             card_sender = Mock()

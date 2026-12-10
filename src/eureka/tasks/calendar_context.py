@@ -25,6 +25,9 @@ def store_calendar_context(conn, lease, principal, result, credential_ref, ciphe
         INSERT INTO eureka_secrets.calendar_context
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
         VALUES (%s,%s,%s,%s,%s)
+        ON CONFLICT (tenant_id, installation_id, task_id) DO UPDATE
+        SET ciphertext=EXCLUDED.ciphertext, stored_at=clock_timestamp()
+        WHERE calendar_context.credential_ref=EXCLUDED.credential_ref
     """, (*lease.key, credential_ref, cipher.seal_calendar_context(principal, lease.task_id, payload)))
 
 

@@ -213,7 +213,7 @@ def _finish_task_without_outbox(conn, lease, stream, *, status: str, command: st
         """, lease.key)
 
 
-def _dispatch_final_card(conn, lease, stream, summary, body, *, failed):
+def _dispatch_final_card(conn, lease, stream, summary, body, *, failed, before_dispatch=None):
     with conn.transaction():
         _require_owner(conn, lease)
         row = conn.execute("""
@@ -223,6 +223,8 @@ def _dispatch_final_card(conn, lease, stream, summary, body, *, failed):
         """, lease.key).fetchone()
         if row is None:
             raise PermissionError("final card dispatch already reserved")
+        if before_dispatch is not None:
+            before_dispatch()
     return stream.finish_with_result(summary, body, failed=failed)
 
 
@@ -322,12 +324,17 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             summary = "日程查询结果不完整" if calendar.status == "partial" else "已查询日程"
         else:
             summary = "日程查询未完成"
-        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
+        def reserve_calendar_context():
+            if command == "model_query" and date_range is not None:
+                store_calendar_context(conn, lease, principal, CalendarResult("partial"), credential_ref, cipher, date_range)
+
+        if not _dispatch_final_card(
+            conn, lease, stream, summary, body, failed=not authorized, before_dispatch=reserve_calendar_context,
+        ):
             return False
         with conn.transaction():
-            if command == "model_query":
-                snapshot = CalendarResult("partial") if stream.final_delivery_unknown else calendar
-                store_calendar_context(conn, lease, principal, snapshot, credential_ref, cipher, date_range)
+            if command == "model_query" and date_range is not None and not stream.final_delivery_unknown:
+                store_calendar_context(conn, lease, principal, calendar, credential_ref, cipher, date_range)
             _finish_task_without_outbox(
                 conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command,
                 accepted_read_card="calendar" if authorized and calendar.status in {"ok", "no_match"} else None,
