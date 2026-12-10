@@ -92,20 +92,21 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
     reference = _review_reference(question, first)
     if first.status != "no_match" and reference is None:
         return first
+    incomplete = replace(first, status="partial") if reference is not None else first
     checkpoint = take_followup(conn, lease, principal, cipher, credential_ref)
     if checkpoint is None:
-        return first
+        return incomplete
     try:
         next_step = planner.plan_message_search_followup(
             question, previous_keyword=first.keyword, checkpoint=checkpoint, has_reference=reference is not None,
         )
     except PlanningFailed:
-        return first
+        return incomplete
     if next_step is None:
-        return first
+        return incomplete
     keyword = reference or next_step.message_keyword
     if keyword.casefold() == first.keyword.casefold():
-        return first
+        return incomplete
     on_followup()
     second = _checkpoint_search(
         conn, lease, principal, cipher, credential_ref, 2,
