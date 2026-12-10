@@ -428,7 +428,9 @@ class RobotReplies:
             out_track_id=out_track_id,
             card_param_map=card_params,
         )
-        return "ACCEPTED" if "ACCEPTED" in (stream_status, update_status) else stream_status
+        if "ACCEPTED" in (stream_status, update_status):
+            return "ACCEPTED"
+        return "UNKNOWN" if "UNKNOWN" in (stream_status, update_status) else "FAILED"
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

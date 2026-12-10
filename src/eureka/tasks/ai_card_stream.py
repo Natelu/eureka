@@ -75,6 +75,7 @@ class AICardStreamReporter:
         self._started = False
         self._disabled = False
         self._closed = False
+        self.final_delivery_unknown = False
 
     @property
     def enabled(self) -> bool:
@@ -144,6 +145,7 @@ class AICardStreamReporter:
                 content=content,
                 failed=failed,
             )
-            return status == "ACCEPTED"
+            self.final_delivery_unknown = status == "UNKNOWN"
+            return status in {"ACCEPTED", "UNKNOWN"}
         except Exception:
             return False

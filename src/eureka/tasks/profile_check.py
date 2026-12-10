@@ -196,8 +196,11 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
     return True
 
 
-def _finish_task_without_outbox(conn, lease, *, status: str, command: str, accepted_read_card: str | None = None) -> None:
+def _finish_task_without_outbox(conn, lease, stream, *, status: str, command: str, accepted_read_card: str | None = None) -> None:
     _require_owner(conn, lease)
+    if stream.final_delivery_unknown:
+        status = "UNKNOWN"
+        accepted_read_card = None
     conn.execute("""
         UPDATE tasks SET status=%s, accepted_read_card=%s
         WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -224,7 +227,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result("日程与待办", body, failed=not ok):
             return False
         with conn.transaction():
-            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if ok else "FAILED", command=command)
+            _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if ok else "FAILED", command=command)
         return True
 
     if isinstance(result, _TodoReadOutcome):
@@ -240,7 +243,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             return False
         with conn.transaction():
             _finish_task_without_outbox(
-                conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command,
+                conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command,
                 accepted_read_card="todo" if authorized and result.result.status in {"ok", "no_match"} else None,
             )
         return True
@@ -254,7 +257,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
-            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+            _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
     if isinstance(result, _GroupReadOutcome):
@@ -267,7 +270,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
-            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+            _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
     if isinstance(result, _GroupMessagesOutcome):
@@ -280,7 +283,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
-            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+            _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
     if isinstance(result, _MessageSearchOutcome):
@@ -293,7 +296,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
-            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command)
+            _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
     if isinstance(result, tuple):
@@ -310,9 +313,10 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             return False
         with conn.transaction():
             if command == "model_query":
-                store_calendar_context(conn, lease, principal, calendar, credential_ref, cipher, date_range)
+                snapshot = CalendarResult("partial") if stream.final_delivery_unknown else calendar
+                store_calendar_context(conn, lease, principal, snapshot, credential_ref, cipher, date_range)
             _finish_task_without_outbox(
-                conn, lease, status="SUCCEEDED" if authorized else "FAILED", command=command,
+                conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command,
                 accepted_read_card="calendar" if authorized and calendar.status in {"ok", "no_match"} else None,
             )
         return True
@@ -335,7 +339,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
                 INSERT INTO self_profile_checks (tenant_id, installation_id, task_id, result_code)
                 VALUES (%s,%s,%s,%s)
             """, (*lease.key, status))
-            _finish_task_without_outbox(conn, lease, status="SUCCEEDED" if ok else "FAILED", command=command)
+            _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if ok else "FAILED", command=command)
         return True
 
     return False

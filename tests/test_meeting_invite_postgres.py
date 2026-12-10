@@ -542,6 +542,23 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     assert len(text_replies) == 1
     assert "• 李明（研发一部）" in text_replies[0]
 
+    unknown_sender = SimpleNamespace(
+        stream_ai_card=lambda **kw: "ACCEPTED",
+        start_ai_card=lambda emp, **kw: "ACCEPTED",
+        finish_ai_card=lambda **kw: "UNKNOWN",
+    )
+    unknown_task = receive(
+        conn, InboundEvent("T", "I", "m-read-unknown", "A", "dm-A", "private", "model_query"),
+        question="帮我找李明", cipher=q_cipher,
+    )
+    assert process_model_query(
+        conn, "T", "I", oauth_cipher, planner, q_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=unknown_sender,
+    ) == unknown_task
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (unknown_task,)).fetchone() == ("UNKNOWN",)
+    assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    assert len(text_replies) == 1
+
     # 3. Mid-flight revocation right before AI card finalize -> MUST NOT leak colleague data!
     revoked_events = []
     revoked_sender = SimpleNamespace(
