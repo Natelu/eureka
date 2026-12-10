@@ -635,6 +635,8 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                     if case == "D02" and mode != "single":
                         assert "待确认讨论编号 DEC-4821" in result
                         assert "按引用「DEC-4821」续查" in result
+                    if case in {"D02", "D06"} and mode == "single":
+                        assert "评审结论和异议仍待核实" in result
                 elif case == "D03":
                     correct = "找到多个" in result
                     assert not tool_calls and correct
@@ -652,8 +654,9 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                     completed = case == "D07" and mode == "fixed"
                     assert ("批准测试方案" in result) == completed
                     assert ("异议：保留验证环节" in result) == completed
-                    correct = completed or "部分" in result
-                    assert correct == (mode != "single")
+                    assert ("评审结论和异议仍待核实" in result) != completed
+                    correct = completed or "部分结果" in result
+                    assert correct
                 if len(tool_calls) == 2:
                     assert {**tool_calls[0], "keyword": tool_calls[1]["keyword"]} == tool_calls[1]
                 assert len(model_calls) <= 2 and len(tool_calls) <= 2

@@ -139,7 +139,9 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
             source_prefix = f"[{chat_label}] "
         lines.append(f"• 〔{number}〕{ts} {source_prefix}{hit.sender}：{hit.snippet}")
 
-    if outcome.status == "partial":
+    if outcome.review_unverified:
+        lines.append("找到讨论线索，评审结论和异议仍待核实。")
+    elif outcome.status == "partial":
         lines.append("当前搜索结果不完整，可缩小时间范围或指定群名以更精准定位。")
     elif total > MAX_DISPLAYED_HITS:
         lines.append(f"仅展示最新的 {MAX_DISPLAYED_HITS} 条命中消息，可补充更具体的关键词或日期缩小范围。")

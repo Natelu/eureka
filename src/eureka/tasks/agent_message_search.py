@@ -68,12 +68,15 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
             reference_day=reference_day, model_followup=mode is ExecutionMode.BOUNDED_LOOP,
             on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
         )
-    return search_messages(
+    first = search_messages(
         conn, oauth, lease, proposal.message_keyword,
         group_name=proposal.group_query, sender_name=proposal.message_sender,
         start_date=proposal.start_date, end_date=proposal.end_date,
         dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
     )
+    if _review_reference(execution.question, first) is not None:
+        return replace(first, status="partial", review_unverified=True)
+    return first
 
 
 def _fixed_followup(checkpoint, keyword):
@@ -104,7 +107,7 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
     reference = _review_reference(question, first)
     if first.status != "no_match" and reference is None:
         return first
-    incomplete = replace(first, status="partial") if reference is not None else first
+    incomplete = replace(first, status="partial", review_unverified=True) if reference is not None else first
     fixed_keyword = "decision-reference" if reference else {"评审结论": "评审"}.get(first.keyword)
     if not model_followup and fixed_keyword is None:
         return incomplete
@@ -133,7 +136,7 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
     if reference is None:
         return second
     if second.status in {"no_match", "unavailable"}:
-        return replace(first, status="partial", followup_keyword=keyword)
+        return replace(incomplete, followup_keyword=keyword)
     if second.status not in {"ok", "partial"}:
         return second
     if second.group_ref != first.group_ref or second.date_range != first.date_range:

@@ -1,8 +1,8 @@
 {
-  "checked_at": "2026-12-10T14:00:42+08:00",
+  "checked_at": "2026-12-10T14:02:20+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-005 three-mode search safety and upstream failure evaluated locally",
+  "tasks": "E-005 explicit unverified review evidence verified locally",
   "last_tests": "535 passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
