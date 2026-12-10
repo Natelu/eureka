@@ -118,6 +118,8 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
     if outcome.status == "no_match" or (outcome.status == "ok" and not outcome.hits):
         return f"在 {label} 的{filter_desc}中没有找到包含「{keyword}」的消息（北京时间）。"
     if outcome.status == "partial" and not outcome.hits:
+        if outcome.review_unverified:
+            return "本次搜索没有可引用的消息，评审结论和异议仍待核实。"
         return (
             f"在 {label} 的{filter_desc}中暂未命中包含「{keyword}」的消息（搜索超出单次分页上限，结果不完整，"
             "建议缩小日期范围、指定具体群名或换更精确的关键词重试）。"

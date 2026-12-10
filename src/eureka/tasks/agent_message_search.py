@@ -141,9 +141,18 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
         return second
     if second.group_ref != first.group_ref or second.date_range != first.date_range:
         return MessageSearchOutcome("unavailable")
-    # A message found by both queries is a single piece of evidence.
-    hits = {(hit.open_conversation_id, hit.open_message_id): hit for hit in (*first.hits, *second.hits)}
+    hits = {}
+    conflicting = False
+    for hit in (*first.hits, *second.hits):
+        key = (hit.open_conversation_id, hit.open_message_id)
+        if key not in hits:
+            hits[key] = hit
+        elif hits[key] != hit:
+            hits[key] = None
+            conflicting = True
+    visible = (hit for hit in hits.values() if hit is not None)
     return replace(
-        first, status=second.status, followup_keyword=keyword,
-        hits=tuple(sorted(hits.values(), key=lambda hit: hit.occurred_at, reverse=True)),
+        first, status="partial" if conflicting else second.status, followup_keyword=keyword,
+        review_unverified=conflicting,
+        hits=tuple(sorted(visible, key=lambda hit: hit.occurred_at, reverse=True)),
     )
