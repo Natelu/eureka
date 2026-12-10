@@ -416,7 +416,8 @@ def test_format_group_messages_reply_all_branches():
     )
 
 
-def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(monkeypatch):
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(monkeypatch, conflicting):
     start_utc = datetime(2026, 12, 1, 0, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     end_utc = datetime(2026, 12, 9, 0, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     get_mock = Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}}))
@@ -465,7 +466,7 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
                             "openConversationId": "cid-proj",
                             "createTime": "2026-12-08 11:00:00",
                             "sender": "张三",
-                            "content": "算力方案 V2 已更新",
+                            "content": "冲突版本" if conflicting else "算力方案 V2 已更新",
                         },
                         {
                             "openMessageId": "msg-1",
@@ -492,8 +493,8 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
         grant_is_current=lambda: True,
         sender_name="张三",
     )
-    assert res.status == "ok"
-    assert [h.open_message_id for h in res.hits] == ["msg-2", "msg-1"]
+    assert res.status == ("partial" if conflicting else "ok")
+    assert [h.open_message_id for h in res.hits] == (["msg-1"] if conflicting else ["msg-2", "msg-1"])
     assert res.hits[0].conversation_title == "项目群"
     # Verify exact upstream MCP arguments
     p1_args = post_mock.call_args_list[1].kwargs["json"]["params"]["arguments"]
