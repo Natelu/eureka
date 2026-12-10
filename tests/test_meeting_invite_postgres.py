@@ -284,6 +284,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     assert [card["emp"] for card in sent_cards] == [employee]
     card_md = json.dumps(sent_cards[0]["card_data"], ensure_ascii=False)
     assert "请确认创建会议日程" in card_md
+    assert "并添加上述参会人" in card_md
     assert "李明（研发一部）" in card_md
     assert "王芳（产品部）" in card_md
     assert "已查忙闲：所有参会人在该时段均空闲" in card_md
@@ -312,7 +313,9 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
         oauth=oauth, card_callback=card_cb,
     ) is True
     assert len(updated_cards) == 1
-    assert "参会人名单" in json.dumps(updated_cards[0]["card_data"], ensure_ascii=False)
+    terminal = json.dumps(updated_cards[0]["card_data"], ensure_ascii=False)
+    assert "已通过钉钉日历回查确认参会人名单" in terminal
+    assert "发出邀请" not in terminal
 
 
 def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch):

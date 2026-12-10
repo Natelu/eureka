@@ -49,7 +49,7 @@ def _deliver_write_result(conn, sender, card_callback, principal, task_id, comma
         if card is not None:
             operation_id, spec = card
             if message == CALENDAR_VERIFIED_REPLY and any(d.startswith("参会人：") for d in spec.details):
-                label = "会议日程已创建并发出邀请，已通过钉钉日历回查确认参会人名单。"
+                label = "会议日程已创建，已通过钉钉日历回查确认参会人名单。"
             else:
                 label = VERIFIED_CARD_LABELS.get(spec.tool, message) if message == CALENDAR_VERIFIED_REPLY else message
             status = sender.update_confirmation_card(

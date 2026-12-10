@@ -111,7 +111,7 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
             card_notice = "仅修改本人主日历上的该单人日程。请在 5 分钟内确认。"
     elif plan_attendees:
         card_title = "请确认创建会议日程"
-        card_notice = "确认后将创建日程并向上述参会人发送钉钉会议邀请。请在 5 分钟内确认。"
+        card_notice = "确认后将在钉钉日历创建会议，并添加上述参会人。请在 5 分钟内确认。"
     else:
         card_title = "请确认创建日程"
         card_notice = "不会邀请其他人。请在 5 分钟内确认。"
