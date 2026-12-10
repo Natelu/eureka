@@ -23,6 +23,7 @@ from eureka.tasks.confirmation_card import (
 )
 from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
+from eureka.tasks.request_cancellation import COMMAND as CANCEL_MODEL_QUERY, REPLIES as CANCELLATION_REPLIES
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
@@ -117,6 +118,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         status, receipt = "FAILED", None
         if active and template == "help_v1":
             status, receipt = sender.send_help(kind, destination)
+        elif active and kind == "private" and template in CANCELLATION_REPLIES:
+            bound = conn.execute("""
+                SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+                WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
+                  AND e.actor_ref=%s AND e.command=%s AND e.conversation_kind='private' AND t.status='SUCCEEDED'
+            """, (*key[:3], destination, CANCEL_MODEL_QUERY)).fetchone()
+            if bound is not None:
+                status, receipt = sender.send_request_cancellation(destination, CANCELLATION_REPLIES[template])
         elif active and kind == "private" and template == "revoked_v1":
             bound = conn.execute("""
                 SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)

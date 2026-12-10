@@ -112,6 +112,8 @@ class RobotReplies:
                 commands.append("/whoami  验证本人钉钉身份")
             if self.model_enabled:
                 commands.append("/ask <问题>  使用办公问答")
+            if nl_ready:
+                commands.append("/cancel-request  撤回尚未开始的上一条请求")
             commands.append("/help  查看帮助")
 
         if capabilities:
@@ -153,6 +155,9 @@ class RobotReplies:
         return self._send_text("private", employee, message)
 
     def send_todo_read_result(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_request_cancellation(self, employee, message):
         return self._send_text("private", employee, message)
 
     def send_contact_read_result(self, employee, message):

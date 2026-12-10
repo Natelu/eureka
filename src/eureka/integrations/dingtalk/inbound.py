@@ -11,6 +11,7 @@ from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, PROPOSE_COMMAND
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, VERB as FIND_DOCUMENT
 from eureka.tasks.inbox import InboundEvent, receive
+from eureka.tasks.request_cancellation import COMMAND as CANCEL_MODEL_QUERY, VERB as CANCEL_REQUEST
 from eureka.tasks.todo_confirmation import (
     CONFIRM_COMMAND as CONFIRM_TODO, PROPOSE_COMMAND as PROPOSE_TODO, accept_todo_confirmation,
 )
@@ -111,6 +112,10 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         )
     if command in {"/help", "帮助"}:
         command = "help"
+    elif authorization_enabled and profile_enabled and command in {CANCEL_REQUEST, "撤回上一条请求"}:
+        if kind != "private":
+            return None
+        command = CANCEL_MODEL_QUERY
     elif authorization_enabled and command in {"/authorize", "授权"}:
         if kind != "private":
             return None

@@ -4133,3 +4133,58 @@ def test_read_card_preflight_counts_distinct_employees_within_installation(conn)
     }
     record("B", "todo")
     assert accepted_read_cards(conn, ("T", "I"))["both_card_employees"] == 2
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_cancel_latest_agent_request_is_atomic_private_and_idempotent(conn, database, claimed):
+    from base64 import b64encode
+    from unittest.mock import Mock
+
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.leases import claim
+
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    binding = StreamBinding("T", "I", "bot")
+    callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                    senderId="sender", chatbotUserId="robot", senderStaffId="A",
+                    conversationId="dm-A", msgtype="text")
+
+    def accept(key, text, **overrides):
+        return accept_callback(
+            conn, binding, BOT_TOPIC, callback | {"msgId": key, "text": {"content": text}} | overrides,
+            authorization_enabled=True, profile_enabled=True, model_cipher=cipher,
+        )
+
+    older = accept("older", "查日程")
+    latest = accept("latest", "查待办")
+    sibling = accept("other-chat", "查文档", conversationId="dm-other")
+    colleague = accept("other-actor", "查群", senderStaffId="B")
+    assert accept("group-cancel", "/cancel-request", conversationType="2", isInAtList=True) is None
+    if claimed:
+        with psycopg.connect(database, autocommit=True) as worker, worker.transaction():
+            worker.execute("UPDATE jobs SET available_at=clock_timestamp() + interval '1 hour' WHERE task_id=%s",
+                           (older,))
+            assert claim(worker, "T", "I", command="model_query", actor="A").task_id == latest
+            receipt = accept("cancel", "/cancel-request")
+    else:
+        receipt = accept("cancel", "/cancel-request")
+    assert accept("cancel", "/cancel-request") == receipt
+    accept("retry-cancel", "撤回上一条请求")
+    states = dict(conn.execute("SELECT task_id, status FROM tasks"))
+    assert states[older] == states[sibling] == states[colleague] == "QUEUED"
+    assert states[latest] == ("RUNNING" if claimed else "CANCELLED")
+    assert conn.execute("SELECT EXISTS (SELECT 1 FROM jobs WHERE task_id=%s)", (latest,)).fetchone() == (claimed,)
+    assert conn.execute("""
+        SELECT EXISTS (SELECT 1 FROM eureka_secrets.model_questions WHERE task_id=%s)
+    """, (latest,)).fetchone() == (claimed,)
+
+    sender = Mock()
+    sender.send_request_cancellation.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender)
+    recipient, notice = sender.send_request_cancellation.call_args.args
+    assert recipient == "A"
+    assert ("无法撤回" if claimed else "已撤回") in notice
+    assert deliver_one(conn, "T", "I", sender)
+    assert "无法撤回" in sender.send_request_cancellation.call_args.args[1]
