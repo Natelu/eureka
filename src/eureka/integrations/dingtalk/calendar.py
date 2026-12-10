@@ -113,7 +113,9 @@ def _fetch(url, params, token):
             raw_events = body["events"]
             if not isinstance(raw_events, list):
                 return None
-        elif isinstance(body.get("requestId"), str) and body["requestId"].strip():
+        elif (body.keys() <= {"requestId", "nextToken"}
+              and isinstance(body.get("requestId"), str) and body["requestId"].strip()):
+            # Empty pages may omit events. A request ID alone cannot validate a different payload shape.
             raw_events = []
         else:
             return None

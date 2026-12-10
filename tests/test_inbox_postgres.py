@@ -3942,6 +3942,7 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch, caplog, mode
             "F01": CalendarResult("no_match"),
             "F02": CalendarResult("ok", (crossing_noon,)),
             "F03": CalendarResult("partial"),
+            "F04": CalendarResult("unavailable"),
         }[case]
 
     def todos(_, _oauth, lease, *, is_done, **kwargs):
@@ -3959,7 +3960,7 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch, caplog, mode
     cases = {
         "S01": "我今天有什么日程？",
         "S02": "列我的未完成待办。",
-        **{f"F0{i}": "下午没安排的话，列出我未完成的待办。" for i in range(1, 4)},
+        **{f"F0{i}": "下午没安排的话，列出我未完成的待办。" for i in range(1, 5)},
     }
     for mode in ("single", "fixed", "loop"):
         measurements[mode] = {}
@@ -3990,10 +3991,11 @@ def test_e005_three_way_calendar_todo_comparison(conn, monkeypatch, caplog, mode
                     "F01": "未完成的测试待办",
                     "F02": "下午已有日程安排",
                     "F03": "无法确认今天下午是否空闲",
+                    "F04": "无法确认今天下午是否空闲",
                 }[case]
                 correct = expected in reply
                 assert correct == (mode != "single" or case.startswith("S"))
-                if case in {"F02", "F03"}:
+                if case in {"F02", "F03", "F04"}:
                     assert tool_calls == ["calendar"] and len(model_calls) == 1
                 if case == "F01" and mode != "single":
                     assert tool_calls == ["calendar", "todo"]

@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-10T14:20:46+08:00",
+  "checked_at": "2026-12-10T14:22:15+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-005 pagination conflicts preserved in message observations",
-  "last_tests": "537 passed",
+  "tasks": "E-010 calendar unknown response cannot trigger conditional todo lookup",
+  "last_tests": "70 calendar-related tests and 10 focused tests passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."
