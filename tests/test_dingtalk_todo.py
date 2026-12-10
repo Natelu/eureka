@@ -234,3 +234,18 @@ def test_planner_validates_todo_list_and_optional_create_fields_strictly(monkeyp
         monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(TODO_PROPOSE_FUNCTION, bad_todo)))
         with pytest.raises(PlanningFailed):
             planner.plan_tool("bad todo", todo_write_enabled=True, today=date(2026, 12, 2))
+
+
+@pytest.mark.parametrize(("requested", "status", "expected"), [(False, "partial", ("open",)), (None, "ok", ("open", "closed"))])
+def test_todo_gateway_checks_provider_status_filter(monkeypatch, requested, status, expected):
+    from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
+    from eureka.tools import gateway_todo
+
+    monkeypatch.setattr(gateway_todo, "gateway_dep", lambda *_: lambda *_: "employee")
+    result = TodoListResult("ok", (TodoItem("open", "待完成", False), TodoItem("closed", "已完成", True)))
+    monkeypatch.setattr(gateway_todo, "read_todo_pilot", Mock(return_value=result))
+    from unittest.mock import MagicMock
+
+    checked = gateway_todo.read_todo_list(MagicMock(), None, Mock(), is_done=requested)
+    assert checked.status == status
+    assert tuple(item.ref for item in checked.items) == expected

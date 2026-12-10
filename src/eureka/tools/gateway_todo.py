@@ -1,4 +1,5 @@
 """Todo list read routing (DWS MCP, OAuth 2.1 MCP, OpenAPI) and write dispatch."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from psycopg.pq import TransactionStatus
@@ -23,16 +24,21 @@ TODO_LIST_TOOL = "workplace.todo.list_tasks"
 
 def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor=None, todo_mcp=None, dws_mcp=None):
     """Use the private task's actor to read bounded todo items (DWS MCP > OAuth 2.1 MCP > OpenAPI org)."""
-    if is_done not in (None, True, False):
+    if is_done is not None and type(is_done) is not bool:
         raise ValueError("expected a valid todo status filter")
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
     if dws_mcp is not None and oauth is not None and dws_mcp.allows(principal):
-        return read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, is_done=is_done)
-    if todo_mcp is not None:
-        return read_todo_mcp_pilot(conn, todo_mcp, principal, is_done=is_done)
-    return read_todo_pilot(conn, oauth, principal, is_done=is_done, pilot_actor=pilot_actor)
+        result = read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, is_done=is_done)
+    elif todo_mcp is not None:
+        result = read_todo_mcp_pilot(conn, todo_mcp, principal, is_done=is_done)
+    else:
+        result = read_todo_pilot(conn, oauth, principal, is_done=is_done, pilot_actor=pilot_actor)
+    if is_done is None or result.status not in {"ok", "partial"}:
+        return result
+    filtered = tuple(item for item in result.items if item.done is is_done)
+    return replace(result, status="partial", items=filtered) if len(filtered) != len(result.items) else result
 
 
 def read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, *, is_done=False):
