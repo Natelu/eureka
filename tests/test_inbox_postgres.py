@@ -3526,7 +3526,7 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
         assert handle_batch_form_callback(runtime, binding, ParsedFormCallback("T", rev_batch_id, "A", False, ("0",)), cal_cipher).status == "expired"
 
 
-@pytest.mark.parametrize("delivery", ["text", "text_after_revoke", "ai_card"])
+@pytest.mark.parametrize("delivery", ["text", "text_after_revoke", "ai_card", "ai_card_after_revoke"])
 def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeypatch, delivery):
     from base64 import b64encode
     from datetime import datetime, timedelta, timezone
@@ -3580,6 +3580,8 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
 
         def list_events(requester, _dates):
             assert requester == principal
+            if delivery == "ai_card_after_revoke" and requester.actor == "A":
+                revoke(connection, requester)
             starts = datetime(2026, 12, 8, 2, tzinfo=timezone.utc)
             event = CalendarEvent("same-resource-id", starts, starts + timedelta(minutes=30),
                                   f"仅属于 {requester.actor} 的会议")
@@ -3598,13 +3600,13 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
         with psycopg.connect(database, autocommit=True) as worker_conn:
             return process_model_query(worker_conn, "T", "I", vault, planner, prompt_vault,
                                        oauth=oauth, calendar_actor=admitted,
-                                       ai_card_sender=sender if delivery == "ai_card" else None)
+                                       ai_card_sender=sender if delivery.startswith("ai_card") else None)
 
     with ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(process) for _ in range(2)]
         assert {future.result(timeout=15) for future in futures} == ask_tasks
 
-    if delivery == "ai_card":
+    if delivery.startswith("ai_card"):
         started = {
             call.kwargs["out_track_id"]: call.args[0] for call in sender.start_ai_card.call_args_list
         }
@@ -3613,7 +3615,10 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
             for call in sender.finish_ai_card.call_args_list
         ]
         assert len(started) == 2
-        assert conn.execute("SELECT count(*) FROM tasks WHERE accepted_read_card='calendar'").fetchone() == (2,)
+        expected_markers = 1 if delivery == "ai_card_after_revoke" else 2
+        assert conn.execute("SELECT count(*) FROM tasks WHERE accepted_read_card='calendar'").fetchone() == (
+            expected_markers,
+        )
         assert not deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor=admitted)
     else:
         if delivery == "text_after_revoke":
@@ -3626,7 +3631,11 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
     assert len(replies) == len(expected)
     assert {destination for destination, _ in replies} == expected
     for destination, reply in replies:
-        assert f"仅属于 {destination} 的会议" in reply
+        if delivery == "ai_card_after_revoke" and destination == "A":
+            assert "日程查询未完成" in reply
+            assert "仅属于 A 的会议" not in reply
+        else:
+            assert f"仅属于 {destination} 的会议" in reply
         other = "A" if destination == "B" else "B"
         assert f"仅属于 {other} 的会议" not in reply
 
