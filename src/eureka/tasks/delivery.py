@@ -92,12 +92,12 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
               AND (o.template NOT IN (%s, %s, %s) OR (%s AND (%s::text[] IS NULL OR o.destination_ref=ANY(%s::text[]))))
               AND (o.template<>%s OR (%s AND o.destination_ref=ANY(%s::text[])))
-              AND (o.template<>%s OR o.destination_ref=%s)
+              AND (o.template<>%s OR o.destination_ref=ANY(%s::text[]))
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
         """, (*scope, CALENDAR_CONFIRMATION, BATCH_SELECTION, BATCH_RESULT,
               calendar_confirmation_cipher is not None, actor_list(calendar_pilot_actor), actor_list(calendar_pilot_actor),
               TODO_CONFIRMATION, todo_confirmation_cipher is not None, actor_list(todo_pilot_actor),
-              DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
+              DOCUMENT_REPLY, actor_list(document_pilot.actor) if document_pilot else None)).fetchone()
         if row is not None:
             key = (*scope, *row[:2])
             conn.execute("""
@@ -186,7 +186,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             if message is not None:
                 status, receipt = sender.send_group_read_result(destination, message)
         elif active and kind == "private" and template == DOCUMENT_REPLY and document_pilot is not None:
-            if destination == document_pilot.actor:
+            if actor_admitted(destination, document_pilot.actor):
                 try:
                     message = take_document_reply(conn, Principal(tenant, installation, destination),
                                                   row[0], document_pilot, oauth)

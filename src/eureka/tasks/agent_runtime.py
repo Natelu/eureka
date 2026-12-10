@@ -6,6 +6,7 @@ from uuid import UUID
 
 from eureka.agent.budget import MIN_TOOL_DISPATCH_SECONDS
 from eureka.agent.planner import ChatPlanner, PlanningFailed
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.agent_model_steps import DelegationChanged, has_dispatch_time, take_model_input
@@ -60,7 +61,8 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, 
     checkpoint = None
     try:
         if isinstance(planner, ChatPlanner):
-            workspace = document_pilot.workspace if document_pilot and actor == document_pilot.actor else None
+            workspace = (document_pilot.workspace
+                         if document_pilot and actor_admitted(actor, document_pilot.actor) else None)
             question, checkpoint = take_model_input(
                 conn, lease, principal, question_cipher, credential_ref, document_workspace=workspace,
             )

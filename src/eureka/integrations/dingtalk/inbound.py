@@ -69,7 +69,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
     if document_pilot is not None and command.startswith(FIND_DOCUMENT + " "):
         actor = data.get("senderStaffId")
-        if kind != "private" or actor != document_pilot.actor:
+        if kind != "private" or not isinstance(actor, str) or not actor_admitted(actor, document_pilot.actor):
             return None
         return receive(connection, InboundEvent(
             binding.tenant_id, binding.installation_id, data.get("msgId"),

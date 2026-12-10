@@ -624,7 +624,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
                     credential_ref, ok=False,
                 ), None
-            document_enabled = oauth is not None and document_pilot is not None and actor == document_pilot.actor
+            document_enabled = (oauth is not None and document_pilot is not None
+                                and actor_admitted(actor, document_pilot.actor))
             proposal = planner.plan_tool(
                 question, now=execution.received_at, calendar_enabled=calendar_enabled,
                 calendar_write_enabled=calendar_write_enabled,

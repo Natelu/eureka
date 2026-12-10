@@ -32,3 +32,5 @@ DWS 本机单账号已复现测试群历史、群关键词检索和个人知识�
 该接口的真实委托兼容性、个人知识库实际角色、A/B 测试和结果覆盖仍需实测。请求阶段只读节点元数据，不读取文档正文。[官方节点 API](https://dingtalk.apifox.cn/api-141797343) · [钉钉 Go SDK 节点模型](https://pkg.go.dev/github.com/alibabacloud-go/dingtalk@v1.7.46/wiki_2_0#GetNodeResponseBodyNode)
 
 自然语言文档搜索与 `/find-doc` 均把任务读取时捕获的个人授权引用传入 Gateway。发现引用已过期或已被另一条授权替代时，返回授权失败，身份解析和文档请求均不发出。已进入 Outbox 的结果仍在发送前复核文档可见性。此变更以本地 PostgreSQL 和合成接口验证，正文读取及文档总结仍缺真实接口验收证据。
+
+文档试点支持 `EUREKA_DOCUMENT_PILOT_ACTORS` 显式名单，兼容单人配置。合成 PostgreSQL 用例覆盖两名已准入员工分别检索，以及把 A 的投递目的地改为同样已准入的 B 时拒绝发送。员工名单只决定功能准入，节点权限仍按各自委托复核。

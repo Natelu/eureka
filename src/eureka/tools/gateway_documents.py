@@ -1,7 +1,7 @@
 """Delegated document search and pre-send visibility recheck."""
 from psycopg.pq import TransactionStatus
 
-from eureka.identity.authorization import Principal
+from eureka.identity.admission import actor_admitted
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, resolve_employee_union_id
 from eureka.tools.gateway_delegated import gateway_dep
@@ -11,8 +11,9 @@ from eureka.workplace.retrieval import SearchRequest, SearchResult, SearchScope,
 def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace,
                           expected_ref):
     """Search a workspace selected by trusted pilot configuration using only the employee's grant."""
-    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
-    if admitted is not True or not pilot_actor or principal != expected or expected_ref is None:
+    if (admitted is not True or expected_ref is None
+            or principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
         return SearchResult("denied")
     if (not isinstance(workspace, str) or not workspace.strip() or workspace.strip() != workspace
             or not isinstance(keyword, str) or not keyword.strip()

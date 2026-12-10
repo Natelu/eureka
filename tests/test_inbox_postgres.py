@@ -2769,7 +2769,8 @@ def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(con
     get = Mock(side_effect=provider_get)
     monkeypatch.setattr("requests.get", get)
     result = search_document_pilot(conn, oauth, who, "pilot fixture", admitted=scenario != "not_admitted",
-                                   pilot_actor="A", workspace="fixture-workspace", expected_ref=expected_ref)
+                                   pilot_actor=frozenset({"A", "C"}), workspace="fixture-workspace",
+                                   expected_ref=expected_ref)
     if scenario in ("not_admitted", "other_actor", "revoked", "stale_grant"):
         assert result.status == "denied" and result.items == ()
         resolve.assert_not_called()
@@ -2785,17 +2786,21 @@ def test_document_gateway_binds_delegated_employee_scope_and_provider_budget(con
 
 
 @pytest.mark.parametrize("model_route", [False, True])
-@pytest.mark.parametrize("scenario", ["ok", "acl_changed", "revoked", "different_workspace", "wrong_destination", "no_grant"])
+@pytest.mark.parametrize("scenario", [
+    "ok", "second_employee", "acl_changed", "revoked", "different_workspace", "wrong_destination", "no_grant",
+])
 def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, database, monkeypatch, scenario, model_route):
     from base64 import b64encode
     from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
     from unittest.mock import Mock
+    from uuid import uuid4
 
     from eureka.agent.planner import ChatPlanner
     from eureka.apps.bot import InboxHandler
     from eureka.apps.document_pilot import DocumentPilot
-    from eureka.identity.authorization import revoke
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization, revoke
     from eureka.identity.vault import CredentialCipher
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding
     from eureka.tasks.delivery import deliver_one
@@ -2805,16 +2810,25 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
 
     actor, _, _ = _stage_write(conn)
     oauth_cipher = CredentialCipher(b64encode(bytes(32)).decode())
-    pilot = DocumentPilot("A", "fixture-workspace", CredentialCipher(b64encode(b"P" * 32).decode()))
+    roster = frozenset({"A", "B"}) if scenario in {"second_employee", "wrong_destination"} else "A"
+    pilot = DocumentPilot(roster, "fixture-workspace", CredentialCipher(b64encode(b"P" * 32).decode()))
+    if scenario == "second_employee":
+        actor = Principal("T", "I", "B")
+        auth_task = receive(conn, InboundEvent("T", "I", "doc-grant-b", "B", "private", "private", "authorize"))
+        redirect = "https://test.invalid/callback"
+        state = begin_authorization(conn, actor, auth_task, redirect)
+        ref = uuid4()
+        complete_authorization(conn, actor, state, redirect, ref, datetime.now(timezone.utc) + timedelta(minutes=10),
+                               sealed_token=oauth_cipher.seal(actor, ref, "fixture-doc-b"))
     binding = StreamBinding("T", "I", "bot")
     oauth = SimpleNamespace(binding=binding, cipher=oauth_cipher, client_id="fixture", client_secret="fixture")
     handler = InboxHandler(binding, database, authorization_enabled=True, document_pilot=pilot,
                            profile_enabled=model_route, model_cipher=pilot.cipher if model_route else None)
     callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
-                    senderId="sender", chatbotUserId="bot-user", senderStaffId="A", msgId="doc-query",
+                    senderId="sender", chatbotUserId="bot-user", senderStaffId=actor.actor, msgId="doc-query",
                     conversationId="private", msgtype="text", text={"content": "/find-doc synthetic keyword"})
     if not model_route:
-        assert handler.persist(BOT_TOPIC, dict(callback, senderStaffId="B")) is None
+        assert handler.persist(BOT_TOPIC, dict(callback, senderStaffId="C")) is None
     else:
         callback["text"]["content"] = "帮我找知识库里关于 synthetic keyword 的文档"
     if model_route:
@@ -2860,8 +2874,10 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
         query.assert_not_called()
     else:
         query.assert_called_once_with(conn, oauth, actor, "synthetic keyword", admitted=True,
-                                      pilot_actor="A", workspace="fixture-workspace",
-                                      expected_ref=conn.execute("SELECT credential_ref FROM personal_grants").fetchone()[0])
+                                      pilot_actor=roster, workspace="fixture-workspace",
+                                      expected_ref=conn.execute(
+                                          "SELECT credential_ref FROM personal_grants WHERE actor_ref=%s", (actor.actor,),
+                                      ).fetchone()[0])
     row = conn.execute("SELECT reply,ciphertext FROM eureka_secrets.document_payloads").fetchone()
     assert row[0] is True and b"Synthetic document" not in row[1]
     if scenario == "revoked":
@@ -2870,7 +2886,6 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
         pilot = replace(pilot, workspace="other")
     if scenario == "wrong_destination":
         conn.execute("UPDATE reply_outbox SET destination_ref='B'")
-        pilot = replace(pilot, actor="B")  # Persisted actor still must match the task.
     node = {"nodeId": "node-a", "workspaceId": pilot.workspace,
             "permissionRole": "NONE" if scenario == "acl_changed" else "READER"}
     monkeypatch.setattr("eureka.tools.gateway.resolve_employee_union_id", Mock(return_value="fixture-union"))
@@ -2881,12 +2896,14 @@ def test_document_pilot_uses_private_encrypted_outbox_and_fences_delivery(conn, 
     assert not deliver_one(conn, "T", "I", sender)
     assert deliver_one(conn, "T", "I", sender, document_pilot=pilot, oauth=oauth)
     assert not deliver_one(conn, "T", "I", sender, document_pilot=pilot)
-    if scenario in ("ok", "acl_changed", "no_grant"):
+    if scenario in ("ok", "second_employee", "acl_changed", "no_grant"):
         sender.send_document_reply.assert_called_once()
         recipient, message = sender.send_document_reply.call_args.args
-        assert recipient == "A"
-        assert ("Synthetic document" in message) == (scenario == "ok")
-        assert ("部分结果" in message) == (scenario == "ok")
+        assert recipient == actor.actor
+        assert ("Synthetic document" in message) == (scenario in {"ok", "second_employee"})
+        assert ("部分结果" in message) == (scenario in {"ok", "second_employee"})
+        if scenario == "second_employee":
+            assert http.call_args.kwargs["headers"]["x-acs-dingtalk-access-token"] == "fixture-doc-b"
         assert ("暂时无法完成" in message) == (scenario == "acl_changed")
         assert ("缺少有效的个人授权" in message) == (scenario == "no_grant")
     else:
