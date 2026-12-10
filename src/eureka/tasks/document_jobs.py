@@ -15,7 +15,7 @@ MESSAGES = {
     "ok": "找到了以下钉钉知识库文档。",
     "partial": "以下是已核验的部分结果，查询范围尚未覆盖完整。",
     "no_match": "在本次完整检查的知识库范围内，没有匹配的可见文档。",
-    "denied": "本次查询缺少有效的个人授权或知识库权限。",
+    "denied": "本次查询缺少有效的个人授权或知识库权限。请先检查权限或发送 /authorize。",
     "unavailable": "本次查询暂时无法完成，请稍后重试。",
 }
 
@@ -50,7 +50,7 @@ def process_document_search(conn, oauth, pilot):
         """, lease.key).fetchone()
         grant = conn.execute("""
             SELECT credential_ref FROM personal_grants
-            WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND expires_at>clock_timestamp()
+            WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND idle_expires_at>clock_timestamp()
         """, principal.scope).fetchone()
     result = SearchResult("denied" if grant is None else "unavailable")
     if draft is not None and grant is not None:

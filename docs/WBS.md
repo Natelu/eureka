@@ -403,6 +403,13 @@ Mock 与真实验证区分：
 - 应用回滚可沿用扩展后的数据库约束。产生撤权记录后保留 0026 和审计记录。未启用 OAuth，也未提交钉钉侧业务写入。
 - 提交 `73d353e` 以 Git 归档构建 linux/amd64 镜像，预载至测试节点。首次隔离 Job 误用 CRI 镜像配置 ID 返回 `ErrImageNeverPull`。改用 OCI manifest digest 后，服务端预检与 Job `eureka-v2-db-smoke-ca4e30964583` 均通过。临时 PostgreSQL 验证了迁移升降级、运行账号的撤权任务、合成私聊回执和撤权后拒绝调用模型及钉钉。现有 API 的 live 和 ready 探针通过，正式测试库、运行中的 V2 发布及公网路由未变更。
 
+### 2026-12-10 E-004/C04 个人授权两小时闲置失效
+
+- IN_PROGRESS。复用现有用户授权、Inbox 和 Tool Gateway。迁移 `0037_delegated_idle_expiry` 为个人授权单独保存闲置截止时间。有效窗口内的新本人办公请求或有效确认续期，帮助、消息重放、模型调用、后台重试和令牌换票均无法延长该窗口。过期请求走 `/authorize` 提示，Worker 周期清除授权及访问和刷新凭证密文。
+- `.venv/Scripts/python.exe -B -m pytest -q -p no:cacheprovider --basetemp <独立临时目录> tests/test_dws_mcp_postgres.py` 在临时 PostgreSQL 中 6 项通过。覆盖次日请求不能恢复旧委托、零钉钉换票与零模型请求、窗口内活动及重放、既有凭证失效、本人重新授权、清理与员工隔离。
+- 最终复跑授权、数据库就绪、私聊撤权及文档入口共 26 项通过。首轮 Windows 全量 481 项通过、17 项跳过，三项 HTTP 探针受 `pass_fds` 限制，一项备份恢复测试无法按无扩展名查找 `pg_dump.exe`。随后使用本地离线 Linux 容器核验三条 HTTP 路由，并在 Windows 按 `.exe` 名称运行原备份恢复测试，均通过。
+- 远端发布和真实钉钉跨超时窗口回归待验，C04 保持 UNVERIFIED。经批准发布时先应用 `0037`，再更新 API、Bot、Worker，旧授权需要本人重新授权。应用回滚保留前向数据库结构和已发生的清理，旧镜像会恢复旧版授权行为。变更文件及 Git 版本见本提交。
+
 ### E-014 私聊队列并发基线
 
 - IN_PROGRESS。每批 64 个独立合成事件、192 次实际收件调用。本地及 eureka-dev 两轮使用真实临时 PostgreSQL 和运行账号。每批 64 个任务成功，128 次重放未新增任务，64 次出站均绑定正确员工，8 次模拟不明状态均未重发。出站 p95 首轮 164.47 ms，复跑 12.90 ms，暂无法归因。

@@ -180,9 +180,12 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
             )
         """, principal.scope)
         conn.execute("""
-            INSERT INTO personal_grants VALUES (%s,%s,%s,%s,%s)
+            INSERT INTO personal_grants
+                (tenant_id, installation_id, actor_ref, credential_ref, expires_at, idle_expires_at)
+            VALUES (%s,%s,%s,%s,%s,clock_timestamp()+interval '2 hours')
             ON CONFLICT (tenant_id, installation_id, actor_ref) DO UPDATE SET
-              credential_ref=excluded.credential_ref, expires_at=excluded.expires_at
+              credential_ref=excluded.credential_ref, expires_at=excluded.expires_at,
+              idle_expires_at=excluded.idle_expires_at
         """, (*principal.scope, credential_ref, expires_at))
         if sealed_token is not None:
             conn.execute("""
@@ -193,6 +196,40 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
         if queued[0] == "QUEUED":
             conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
     return row[0]
+
+
+def record_personal_activity(conn, principal: Principal, *, credential_ref: UUID | None = None) -> bool:
+    """Extend an unexpired grant in the transaction that admits a new user action."""
+    if conn.info.transaction_status != TransactionStatus.INTRANS:
+        raise ValueError("personal activity requires the inbound transaction")
+    row = conn.execute("""
+        UPDATE personal_grants
+        SET idle_expires_at=GREATEST(idle_expires_at, clock_timestamp()+interval '2 hours')
+        WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
+          AND idle_expires_at>clock_timestamp()
+          AND (%s::uuid IS NULL OR credential_ref=%s)
+        RETURNING credential_ref
+    """, (*principal.scope, credential_ref, credential_ref)).fetchone()
+    return row is not None
+
+
+def discard_expired_personal_grants(conn, tenant, installation):
+    """Remove idle grants and their encrypted tokens once their deadline has passed."""
+    with conn.transaction():
+        # Match the OAuth callback and revoke lock order before cascading to token rows.
+        expired = conn.execute("""
+            SELECT 1 FROM installations i WHERE tenant_id=%s AND installation_id=%s AND active
+              AND EXISTS (
+                SELECT 1 FROM personal_grants g WHERE g.tenant_id=i.tenant_id
+                  AND g.installation_id=i.installation_id AND g.idle_expires_at<=clock_timestamp()
+              ) FOR UPDATE OF i
+        """, (tenant, installation)).fetchone()
+        if expired is None:
+            return
+        conn.execute("""
+            DELETE FROM personal_grants WHERE tenant_id=%s AND installation_id=%s
+              AND idle_expires_at<=clock_timestamp()
+        """, (tenant, installation))
 
 
 def refresh_personal_grant(conn, principal: Principal, expected_ref: UUID, new_expires_at: datetime,
@@ -207,6 +244,7 @@ def refresh_personal_grant(conn, principal: Principal, expected_ref: UUID, new_e
             UPDATE personal_grants SET expires_at=%s
             WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
               AND credential_ref=%s AND %s::timestamptz>clock_timestamp()
+              AND idle_expires_at>clock_timestamp()
             RETURNING credential_ref
         """, (new_expires_at, *principal.scope, expected_ref, new_expires_at)).fetchone()
         if row is None:

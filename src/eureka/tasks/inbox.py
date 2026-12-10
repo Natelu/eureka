@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
-from eureka.identity.authorization import Principal
+from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, validate_todo_subject
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, validate_document_keyword
@@ -26,11 +26,11 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
-    return _receive(connection, event, **payload)
+    return _receive(connection, event, user_action=True, **payload)
 
 
 def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None,
-             document_query=None, group_payload=None, cipher=None):
+             document_query=None, group_payload=None, cipher=None, user_action=False):
     if (event.command == "group_interaction") != (group_payload is not None):
         raise ValueError("unexpected group interaction payload")
     if group_payload is not None and (
@@ -129,4 +129,9 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
                 INSERT INTO eureka_secrets.document_payloads (tenant_id, installation_id, task_id, reply, ciphertext)
                 VALUES (%s,%s,%s,false,%s)
             """, (*installation, task_id, sealed))
+        if user_action and (
+            event.command in {"self_profile", "model_query", CALENDAR_COMMAND, TODO_COMMAND, DOCUMENT_COMMAND}
+            or group_payload is not None and group_payload.action not in {"help", "private_command", "resume_unavailable"}
+        ):
+            record_personal_activity(connection, Principal(*installation, event.actor_ref))
     return task_id

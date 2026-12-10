@@ -15,7 +15,7 @@ from eureka.agent.planner import ToolProposal
 from eureka.apps.grant_runtime import grant_runtime
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import (
-    Principal, begin_authorization, complete_authorization, process_revocation,
+    Principal, begin_authorization, complete_authorization, discard_expired_personal_grants, process_revocation,
     refresh_personal_grant, revoke,
 )
 from eureka.identity.vault import CredentialCipher
@@ -126,12 +126,16 @@ def _mcp_reply(req_id, inner_payload):
 def test_refresh_rotation_and_revocation_race(conn, database, monkeypatch):
     cipher = _cipher()
     oauth = _oauth(database, cipher)
-    # Seed an already-expired access token that still has a valid refresh token.
+    # A provider token can expire while the local personal grant is still active.
     ref = _grant_employee(
         conn, ACTOR_A, cipher,
         access="expired-access-a", refresh="refresh-a-1",
-        expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
     )
+    idle_deadline = conn.execute("""
+        UPDATE personal_grants SET expires_at=clock_timestamp()-interval '1 minute',
+            idle_expires_at=clock_timestamp()+interval '30 minutes'
+        WHERE credential_ref=%s RETURNING idle_expires_at
+    """, (ref,)).fetchone()[0]
 
     def fake_post(url, **kwargs):
         if url.endswith("/v1.0/oauth2/userAccessToken"):
@@ -159,6 +163,9 @@ def test_refresh_rotation_and_revocation_race(conn, database, monkeypatch):
     assert stored_access == "rotated-access-a"
     assert stored_refresh == "refresh-a-2"
     assert stored_exp > datetime.now(timezone.utc) + timedelta(hours=1)
+    assert conn.execute("SELECT idle_expires_at FROM personal_grants WHERE credential_ref=%s", (ref,)).fetchone() == (
+        idle_deadline,
+    )
 
     # Revocation wins: refresh_personal_grant never resurrects a revoked grant.
     revoke(conn, ACTOR_A)
@@ -169,6 +176,79 @@ def test_refresh_rotation_and_revocation_race(conn, database, monkeypatch):
     ) is False
     with pytest.raises(PermissionError):
         cipher.read_delegated_grant(conn, ACTOR_A)
+
+
+def test_new_user_action_extends_active_grant_once(conn):
+    cipher = _cipher()
+    ref = _grant_employee(conn, ACTOR_A, cipher, access="a", refresh="refresh-a")
+    old_deadline = conn.execute("""
+        UPDATE personal_grants SET idle_expires_at=clock_timestamp()+interval '1 minute'
+        WHERE credential_ref=%s RETURNING idle_expires_at
+    """, (ref,)).fetchone()[0]
+    receive(conn, InboundEvent("T", "I", "help", "A", "private", "private", "help"))
+    assert conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone() == (old_deadline,)
+
+    event = InboundEvent("T", "I", "office-query", "A", "private", "private", "model_query")
+    task = receive(conn, event, question="today's schedule", cipher=cipher)
+    deadline = conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone()[0]
+    assert deadline > old_deadline + timedelta(hours=1)
+    assert receive(conn, event, question="today's schedule", cipher=cipher) == task
+    assert conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone() == (deadline,)
+
+
+def test_office_query_cannot_reopen_idle_grant(conn, database, monkeypatch):
+    cipher = _cipher()
+    oauth = _oauth(database, cipher)
+    ref = _grant_employee(conn, ACTOR_A, cipher, access="a", refresh="refresh-a")
+    ref_b = _grant_employee(conn, ACTOR_B, cipher, access="b", refresh="refresh-b")
+    deadline = conn.execute("""
+        UPDATE personal_grants SET idle_expires_at=clock_timestamp()-interval '1 day'
+        WHERE credential_ref=%s RETURNING idle_expires_at
+    """, (ref,)).fetchone()[0]
+    request = Mock(side_effect=AssertionError("idle grant must never contact DingTalk"))
+    monkeypatch.setattr("eureka.tools.gateway_delegated.refresh_user_token", request)
+    planner = Mock()
+    event = InboundEvent("T", "I", "next-day-query", "A", "private", "private", "model_query")
+    task = receive(conn, event, question="today's schedule", cipher=cipher)
+    assert process_model_query(conn, "T", "I", cipher, planner, cipher, oauth=oauth) == task
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == ("FAILED",)
+    assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (
+        "profile_denied_v1",
+    )
+    assert conn.execute("SELECT idle_expires_at FROM personal_grants WHERE credential_ref=%s", (ref,)).fetchone() == (
+        deadline,
+    )
+    assert not cipher.credential_is_current(conn, ACTOR_A, ref)
+    assert refresh_personal_grant(
+        conn, ACTOR_A, ref, datetime.now(timezone.utc) + timedelta(hours=2),
+        sealed_token=cipher.seal(ACTOR_A, ref, "late-refresh"),
+    ) is False
+    request.assert_not_called()
+    assert planner.mock_calls == []
+
+    discard_expired_personal_grants(conn, "T", "I")
+    assert conn.execute("SELECT credential_ref FROM personal_grants").fetchall() == [(ref_b,)]
+    assert conn.execute("SELECT credential_ref FROM eureka_secrets.delegated_tokens").fetchall() == [(ref_b,)]
+    new_ref = _grant_employee(conn, ACTOR_A, cipher, access="reauthorized-a", refresh="new-refresh-a")
+    assert new_ref != ref and cipher.credential_is_current(conn, ACTOR_A, new_ref)
+
+
+def test_legacy_grant_defaults_to_expired_even_with_valid_access(conn):
+    cipher = _cipher()
+    ref = uuid4()
+    conn.execute("""
+        INSERT INTO personal_grants (tenant_id, installation_id, actor_ref, credential_ref, expires_at)
+        VALUES ('T','I','A',%s,clock_timestamp()+interval '2 hours')
+    """, (ref,))
+    conn.execute("""
+        INSERT INTO eureka_secrets.delegated_tokens (credential_ref, sealed_token, sealed_refresh_token)
+        VALUES (%s,%s,%s)
+    """, (ref, cipher.seal(ACTOR_A, ref, "legacy"), cipher.seal_refresh(ACTOR_A, ref, "legacy-refresh")))
+
+    with pytest.raises(PermissionError):
+        cipher.read_delegated_grant(conn, ACTOR_A)
+    with pytest.raises(PermissionError):
+        cipher.active_credential(conn, ACTOR_A)
 
 
 def test_ab_employee_isolation_cross_token_rejection_and_selective_revoke(conn, database, monkeypatch):

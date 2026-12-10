@@ -12,7 +12,9 @@ from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
-from eureka.identity.authorization import issue_next_authorization, process_revocation
+from eureka.identity.authorization import (
+    discard_expired_personal_grants, issue_next_authorization, process_revocation,
+)
 from eureka.identity.installations import is_active_installation
 from eureka.identity.mcp_authorization import (
     PROVIDER_TODO_MCP, discard_expired_mcp_states, issue_next_mcp_authorization,
@@ -97,6 +99,7 @@ def main():
                 next_cleanup = 0.0
                 while True:
                     if time.monotonic() >= next_cleanup:
+                        discard_expired_personal_grants(conn, tenant, installation)
                         discard_expired_questions(conn, tenant, installation)
                         discard_expired_calendar_requests(conn, tenant, installation)
                         discard_expired_todo_requests(conn, tenant, installation)
@@ -115,7 +118,9 @@ def main():
                         conn, tenant, installation, provider=PROVIDER_TODO_MCP,
                         redirect_uri=todo_mcp.redirect_uri, cipher=todo_mcp.cipher,
                     )
-                    checked_profile = profile_enabled and process_profile_check(conn, tenant, installation, oauth.cipher)
+                    checked_profile = profile_enabled and process_profile_check(
+                        conn, tenant, installation, oauth.cipher, oauth=oauth,
+                    )
                     model_task = planner and process_model_query(
                         conn, tenant, installation, oauth.cipher, planner, question_cipher,
                         oauth=oauth, calendar_actor=calendar_read_actor,

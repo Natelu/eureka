@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from psycopg.pq import TransactionStatus
 
-from eureka.identity.authorization import Principal
+from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.tasks.leases import _lock_active_installation, _require_owner
 
 
@@ -38,7 +38,7 @@ def _grant_current(conn, principal, credential_ref):
     return conn.execute("""
         SELECT 1 FROM personal_grants JOIN eureka_secrets.delegated_tokens USING (credential_ref)
         WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND credential_ref=%s
-          AND expires_at>clock_timestamp()
+          AND expires_at>clock_timestamp() AND idle_expires_at>clock_timestamp()
     """, (*principal.scope, credential_ref)).fetchone() is not None
 
 
@@ -158,6 +158,7 @@ def confirm_write_digest(conn, principal, conversation, plan_digest: bytes, offe
     """, (offer.operation_id,)).fetchone()
     if marked is None:
         return False
+    record_personal_activity(conn, principal, credential_ref=row[1])
     conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
     conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
     conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s",

@@ -176,8 +176,8 @@ class _DocReadOutcome:
     credential_ref: UUID = field(repr=False)
 
 
-def process_profile_check(conn, tenant, installation, cipher):
-    return _process(conn, tenant, installation, cipher, command="self_profile")
+def process_profile_check(conn, tenant, installation, cipher, *, oauth=None):
+    return _process(conn, tenant, installation, cipher, command="self_profile", oauth=oauth)
 
 
 def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
@@ -850,7 +850,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                              admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher)
         return profile_res, stream
     return invoke(conn, lease, tool, {}, version=1,
-                  admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher), None
+                  admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher, oauth=oauth), None
 
 
 def discard_expired_questions(conn, tenant, installation):

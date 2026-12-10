@@ -467,9 +467,9 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
             queued = _receive(conn, InboundEvent(
                 event.tenant_id, event.installation_id, event.event_key,
                 event.actor_ref, event.conversation_ref, "private", "model_query",
-            ), cipher=cipher, question=request.question)
+            ), cipher=cipher, question=request.question, user_action=True)
         else:
-            queued = _receive(conn, event, cipher=cipher, group_payload=request)
+            queued = _receive(conn, event, cipher=cipher, group_payload=request, user_action=True)
         conn.execute("""
             DELETE FROM eureka_secrets.group_interaction_payloads
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND part='handoff'

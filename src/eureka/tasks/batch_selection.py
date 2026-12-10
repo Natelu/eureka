@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 import requests
 from psycopg.pq import TransactionStatus
 
-from eureka.identity.authorization import Principal
+from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.calendar_write import (
     CREATE_TOOL, DELETE_TOOL, UPDATE_TOOL, _provider_json, _provider_response,
     _request_body, _segment, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
@@ -447,6 +447,7 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         sealed_selected = active_cipher.seal_batch_payload(
             principal, callback.batch_id, json.dumps(selected, separators=(",", ":")), part="selected",
         )
+        record_personal_activity(conn, principal, credential_ref=credential_ref)
         conn.execute("UPDATE batch_selections SET status='CONFIRMED' WHERE batch_id=%s", (callback.batch_id,))
         conn.execute("UPDATE eureka_secrets.batch_selection_payloads SET sealed_selected=%s WHERE batch_id=%s",
                      (sealed_selected, callback.batch_id))

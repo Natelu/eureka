@@ -607,6 +607,13 @@ def test_oauth_readiness_requires_migrated_database(conn, database, monkeypatch)
     finally:
         conn.execute("ALTER TABLE eureka_secrets.unavailable RENAME TO delegated_tokens")
 
+    conn.execute("ALTER TABLE personal_grants RENAME COLUMN idle_expires_at TO unavailable")
+    try:
+        assert api.ready().status_code == 503
+        assert api.live() == {"status": "live"}
+    finally:
+        conn.execute("ALTER TABLE personal_grants RENAME COLUMN unavailable TO idle_expires_at")
+
 
 @pytest.mark.parametrize("invalidated", [None, "revoked", "expired"])
 @pytest.mark.parametrize("calendar_read_actor", [None, "A", "B"])
@@ -2875,7 +2882,7 @@ def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
 
     ref = uuid4()
     future = datetime.now(timezone.utc) + timedelta(hours=1)
-    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s)", (ref, future))
+    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s,%s)", (ref, future, future))
     conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
                  (ref, card_cipher.seal(principal, ref, "tok-a")))
 
@@ -3059,7 +3066,7 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch,
     )
     ref = uuid4()
     future = datetime.now(timezone.utc) + timedelta(hours=1)
-    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s)", (ref, future))
+    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s,%s)", (ref, future, future))
     conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
                  (ref, card_cipher.seal(principal, ref, "tok-a")))
     source = OwnCalendarSource(principal, "union-a", "primary-cal", "tok-a", lambda: True, ref)
@@ -3204,7 +3211,7 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
     principal = Principal("T", "I", "A")
     ref = uuid4()
     future = datetime.now(timezone.utc) + timedelta(hours=1)
-    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s)", (ref, future))
+    conn.execute("INSERT INTO personal_grants VALUES ('T','I','A',%s,%s,%s)", (ref, future, future))
     conn.execute("INSERT INTO eureka_secrets.delegated_tokens VALUES (%s,%s)",
                  (ref, cal_cipher.seal(principal, ref, "tok-a")))
     source = OwnCalendarSource(principal, "union-a", "primary-cal", "tok-a", lambda: True, ref)

@@ -45,6 +45,7 @@ def ready():
                 binding = oauth_settings.binding
                 if not is_active_installation(conn, binding.tenant_id, binding.installation_id):
                     return JSONResponse({"status": "unavailable"}, status_code=503)
+                conn.execute("SELECT idle_expires_at FROM personal_grants LIMIT 0")
                 conn.execute("SELECT sealed_token FROM eureka_secrets.delegated_tokens LIMIT 0")
                 if todo_mcp_settings is not None:
                     conn.execute("SELECT sealed_access_token FROM eureka_secrets.mcp_tokens LIMIT 0")

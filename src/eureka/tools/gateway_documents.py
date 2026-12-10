@@ -85,7 +85,7 @@ def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_ac
         raise ValueError("document pilot requires its own transactions")
     resolve_union = gateway_dep("resolve_employee_union_id", resolve_employee_union_id)
     try:
-        ref, token = oauth.cipher.active_credential(conn, principal)
+        ref, token = resolve_active_delegated_token(conn, oauth, principal)
         operator = resolve_union(principal, oauth.client_id, oauth.client_secret, token)
     except PermissionError:
         return SearchResult("denied")

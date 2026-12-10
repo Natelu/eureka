@@ -182,7 +182,7 @@ class CredentialCipher:
                 JOIN installations i USING (tenant_id, installation_id)
                 JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
                 WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
-                  AND i.active AND g.expires_at>clock_timestamp()
+                  AND i.active AND g.expires_at>clock_timestamp() AND g.idle_expires_at>clock_timestamp()
             """, principal.scope).fetchone()
             if row is None:
                 raise PermissionError("delegated credential unavailable")
@@ -190,7 +190,7 @@ class CredentialCipher:
             return ref, self._open("delegated-token", principal, ref, value)
 
     def read_delegated_grant(self, conn, principal: Principal):
-        """Read the user's current delegated grant including optional refresh token (even if access expired)."""
+        """Read credentials within the active grant's idle window, including a refresh token if present."""
         with conn.transaction():
             row = conn.execute("""
                 SELECT g.credential_ref, g.expires_at, c.sealed_token, c.sealed_refresh_token
@@ -198,6 +198,7 @@ class CredentialCipher:
                 JOIN installations i USING (tenant_id, installation_id)
                 JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
                 WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND i.active
+                  AND g.idle_expires_at>clock_timestamp()
             """, principal.scope).fetchone()
             if row is None:
                 raise PermissionError("delegated credential unavailable")
@@ -213,7 +214,7 @@ class CredentialCipher:
             JOIN installations i USING (tenant_id, installation_id)
             JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
             WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND g.credential_ref=%s
-              AND i.active AND g.expires_at>clock_timestamp()
+              AND i.active AND g.expires_at>clock_timestamp() AND g.idle_expires_at>clock_timestamp()
         """, (*principal.scope, credential_ref)).fetchone() is not None
 
 
