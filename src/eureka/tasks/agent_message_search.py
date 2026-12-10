@@ -2,10 +2,13 @@
 from dataclasses import asdict, replace
 from datetime import date, datetime
 import json
+import logging
 import re
+from time import monotonic
 
 from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed, parse_tool_proposal
 from eureka.agent.skills import is_review_request
+from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
 from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.agent_policy import ExecutionMode
@@ -17,6 +20,18 @@ from eureka.workplace.entities import Candidate
 
 
 _DECISION_REF = re.compile(r"(?<![A-Za-z0-9-])(?:ADR|DEC)-[0-9]{1,8}(?![A-Za-z0-9-])")
+logger = logging.getLogger(__name__)
+
+
+def _search_with_telemetry(conn, oauth, lease, keyword, *, step_id, **scope):
+    started = monotonic()
+    result = search_messages(conn, oauth, lease, keyword, **scope)
+    logger.info("group_message_search", extra=log_fields(
+        "agent_tool_result", tool_id=MESSAGE_SEARCH.tool_id, step_id=step_id,
+        tool_call_id=f"{lease.task_id}:{step_id}", outcome=result.status,
+        elapsed_ms=int((monotonic() - started) * 1000),
+    ))
+    return result
 
 
 def _review_reference(question, first):
@@ -70,8 +85,8 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
             on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
         )
     else:
-        result = search_messages(
-            conn, oauth, lease, proposal.message_keyword,
+        result = _search_with_telemetry(
+            conn, oauth, lease, proposal.message_keyword, step_id=1,
             group_name=proposal.group_query, sender_name=proposal.message_sender,
             start_date=proposal.start_date, end_date=proposal.end_date,
             dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
@@ -79,7 +94,10 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
         if _review_reference(execution.question, result) is not None:
             result = replace(result, status="partial", review_unverified=True)
     if result.group_ref and is_review_request(execution.question):
-        return replace(result, review_summary=True)
+        result = replace(result, review_summary=True)
+    logger.info("group_message_search_finished", extra=log_fields(
+        "message_search_finished", mode=mode.value, outcome=result.status, evidence_count=len(result.hits),
+    ))
     return result
 
 
@@ -95,16 +113,17 @@ def _fixed_followup(checkpoint, keyword):
 
 def search_with_followup(conn, lease, principal, cipher, credential_ref, *, planner, question, proposal,
                          oauth, dws_mcp, on_followup, reference_day=None, model_followup=True):
-    def search(keyword, start_date, end_date, expected_group_ref=None):
-        return search_messages(
-            conn, oauth, lease, keyword, group_name=proposal.group_query, sender_name=proposal.message_sender,
+    def search(step_id, keyword, start_date, end_date, expected_group_ref=None):
+        return _search_with_telemetry(
+            conn, oauth, lease, keyword, step_id=step_id,
+            group_name=proposal.group_query, sender_name=proposal.message_sender,
             start_date=start_date, end_date=end_date, dws_mcp=dws_mcp, credential_ref=credential_ref,
             expected_group_ref=expected_group_ref, reference_day=reference_day,
         )
 
     first = _checkpoint_search(
         conn, lease, principal, cipher, credential_ref, 1,
-        lambda: search(proposal.message_keyword, proposal.start_date, proposal.end_date),
+        lambda: search(1, proposal.message_keyword, proposal.start_date, proposal.end_date),
     )
     if not first.group_ref or not first.date_range:
         return first
@@ -135,7 +154,7 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
     on_followup()
     second = _checkpoint_search(
         conn, lease, principal, cipher, credential_ref, 2,
-        lambda: search(keyword, *first.date_range, expected_group_ref=first.group_ref),
+        lambda: search(2, keyword, *first.date_range, expected_group_ref=first.group_ref),
     )
     if reference is None:
         return second

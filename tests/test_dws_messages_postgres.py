@@ -530,9 +530,13 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
 
 def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, caplog, model_usage):
     """Measure the same scoped search tasks through the Worker in three execution modes."""
+    import logging
     from statistics import median
     from time import perf_counter
 
+    from eureka.agent.telemetry import WorkerJsonFormatter
+
+    caplog.set_level(logging.INFO, logger="eureka.tasks.agent_message_search")
     cipher = _cipher(b"3")
     question_cipher = _cipher(b"4")
     oauth = _oauth(database, cipher)
@@ -692,6 +696,15 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                 assert len(model_calls) <= 2 and len(tool_calls) <= (3 if case == "D10" else 2)
                 expected_usage = [initial_usage, followup_usage][:len(model_calls)]
                 assert model_usage() == expected_usage
+                events = [json.loads(WorkerJsonFormatter().format(record)) for record in caplog.records
+                          if hasattr(record, "agent_event")]
+                assert events and events[-1]["event"] == "message_search_finished"
+                assert all(event["task_id"] == event["trace_id"] == str(task) for event in events)
+                assert len({event["run_id"] for event in events}) == 1
+                tool_events = [event for event in events if event["event"] == "agent_tool_result"]
+                assert [event["step_id"] for event in tool_events] == list(range(1, len(tool_events) + 1))
+                for protected in (question, "synthetic-A", "cid-review", "DEC-4821", "批准测试方案"):
+                    assert protected not in json.dumps(events, ensure_ascii=False)
             measurements[mode][case] = {
                 "correct": correct, "model_calls": len(model_calls), "search_calls": len(tool_calls),
                 "median_worker_ms": round(median(samples), 2), "fixture_token_usage": {key: sum(row[key] for row in model_usage()) for key in initial_usage},

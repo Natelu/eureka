@@ -13,6 +13,7 @@ import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES
 from eureka.agent.skills import group_review_guidance, is_review_request
+from eureka.agent.telemetry import log_fields
 
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE,
@@ -337,7 +338,8 @@ class ChatPlanner:
             "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
         }
         if len(json.dumps(payload, ensure_ascii=True)) > MAX_MODEL_REQUEST_BYTES:
-            logger.info("agent_model phase=%s outcome=request_too_large", phase)
+            logger.info("agent_model phase=%s outcome=request_too_large", phase,
+                        extra=_model_log_fields(phase, "request_too_large"))
             raise PlanningFailed("model request exceeded the input size budget")
         started = monotonic()
         deadline = started + MODEL_RESPONSE_BUDGET_SECONDS
@@ -373,7 +375,9 @@ class ChatPlanner:
             outcome = "transport_error"
         except (ValueError, RecursionError):
             outcome = "invalid_json"
-        logger.info("agent_model phase=%s outcome=%s elapsed_ms=%d", phase, outcome, (monotonic() - started) * 1000)
+        elapsed_ms = int((monotonic() - started) * 1000)
+        logger.info("agent_model phase=%s outcome=%s elapsed_ms=%d", phase, outcome, elapsed_ms,
+                    extra=_model_log_fields(phase, outcome, elapsed_ms=elapsed_ms))
         raise PlanningFailed("model tool selection unavailable")
 
     @staticmethod
@@ -403,13 +407,19 @@ class ChatPlanner:
             counts[key] = value if type(value) is int and value >= 0 else None
         completion = counts["completion_tokens"]
         over_budget = completion is not None and completion > MAX_MODEL_COMPLETION_TOKENS
+        outcome = "completion_budget_exceeded" if over_budget else "response"
+        elapsed_ms = int((monotonic() - started) * 1000)
         logger.info(
             "agent_model phase=%s outcome=%s elapsed_ms=%d prompt_tokens=%s completion_tokens=%s",
-            phase, "completion_budget_exceeded" if over_budget else "response",
-            (monotonic() - started) * 1000, *counts.values(),
-            extra={"agent_model_usage": counts},
+            phase, outcome, elapsed_ms, *counts.values(),
+            extra={**_model_log_fields(phase, outcome, elapsed_ms=elapsed_ms, **counts), "agent_model_usage": counts},
         )
         return not over_budget
+
+
+def _model_log_fields(phase, outcome, **fields):
+    return log_fields("agent_model", phase=phase, step_id=1 if phase == "initial" else 2,
+                      outcome=outcome, **fields)
 
 
 def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:

@@ -7,6 +7,7 @@ from eureka.agent.planner import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL,
     CALENDAR_UPDATE_TOOL, CALENDAR_ZONE, TODO_PROPOSE_TOOL, PlanningFailed,
 )
+from eureka.agent.telemetry import task_log_context
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
@@ -381,12 +382,15 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             _finish_task_without_outbox(conn, lease, None, status="UNKNOWN", command=command)
             return lease.task_id
     try:
-        result, stream = _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
-                               calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
-                               form_card_enabled=form_card_enabled, ai_card_sender=ai_card_sender,
-                               ai_card_template_id=ai_card_template_id,
-                               ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
-                               conditional_todo_mode=conditional_todo_mode, document_pilot=document_pilot)
+        with task_log_context(lease):
+            result, stream = _read(
+                conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
+                calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
+                form_card_enabled=form_card_enabled, ai_card_sender=ai_card_sender,
+                ai_card_template_id=ai_card_template_id,
+                ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
+                conditional_todo_mode=conditional_todo_mode, document_pilot=document_pilot,
+            )
         if stream is not None and stream.started:
             with conn.transaction():
                 actor = profile_subject(conn, lease)

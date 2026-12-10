@@ -8,6 +8,7 @@ import psycopg
 
 from eureka.identity.admission import actor_list
 from eureka.agent.planner import ChatPlanner
+from eureka.agent.telemetry import configure_worker_logging, log_fields
 from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
@@ -38,8 +39,7 @@ from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot, r
 
 
 def main():
-    logging.basicConfig()
-    logging.getLogger(ChatPlanner.__module__).setLevel(logging.INFO)
+    configure_worker_logging()
     tenant = os.environ["DINGTALK_TENANT_ID"]
     installation = os.environ["DINGTALK_INSTALLATION_ID"]
     database = os.environ["DATABASE_URL"]
@@ -158,7 +158,7 @@ def main():
                                                  sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:
-            logging.error("Worker database unavailable")
+            logging.error("Worker database unavailable", extra=log_fields("worker_database_unavailable"))
             time.sleep(3)
 
 
