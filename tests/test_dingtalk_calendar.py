@@ -389,3 +389,14 @@ def test_calendar_view_excludes_non_overlapping_events(monkeypatch):
     result = SOURCE.list_events(ACTOR, DATES)
     assert result.status == "partial"
     assert [item.ref for item in result.events] == ["overlap"]
+
+
+def test_partial_empty_calendar_reply_does_not_imply_free_time():
+    from eureka.integrations.dingtalk.calendar import CalendarResult
+    from eureka.tasks.calendar_read_reply import format_calendar_reply
+
+    day = date(2026, 11, 28)
+    text = format_calendar_reply(CalendarResult("partial"), authorized=True, date_range=(day, day), today=day)
+    assert "查询不完整" in text
+    assert "无法确认是否空闲" in text
+    assert "没有日程" not in text

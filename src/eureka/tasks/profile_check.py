@@ -299,7 +299,10 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             authorized = (calendar.status in {"ok", "no_match", "partial"}
                           and cipher.credential_is_current(conn, principal, credential_ref))
         body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range)
-        summary = "已查询日程" if authorized else "日程查询未完成"
+        if authorized:
+            summary = "日程查询结果不完整" if calendar.status == "partial" else "已查询日程"
+        else:
+            summary = "日程查询未完成"
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():

@@ -31,7 +31,9 @@ def format_calendar_reply(result, *, authorized: bool,
     label, multi_day = _range_label(date_range, today)
     subject = f"{label}" if label == "今天" else f"{label} "
     if authorized:
-        if result.status == "no_match":
+        if result.status == "partial" and not result.events:
+            lines = [f"{subject}主日历查询不完整，暂未查到可展示的日程，无法确认是否空闲。"]
+        elif result.status == "no_match":
             lines = [f"{subject}主日历没有日程（北京时间）。"]
         else:
             lines = [f"{subject}主日历的日程（北京时间）。"]
