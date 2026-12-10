@@ -1,14 +1,29 @@
 """Persist and fence a single external write without performing the provider call."""
 import hashlib
 import json
+import logging
 import secrets
 from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
 from psycopg.pq import TransactionStatus
 
+from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.identity.authorization import Principal
 from eureka.tasks.leases import _lock_active_installation, _require_owner
+
+logger = logging.getLogger(__name__)
+
+
+def _log_write_transition(operation_id, status, **task_fields):
+    logger.info("write_transition_staged", extra=log_fields(
+        "write_transition_staged", operation_id=str(operation_id), state=status, **task_fields,
+    ))
+
+
+def _log_leased_transition(lease, operation_id, status):
+    with task_log_context(lease):
+        _log_write_transition(operation_id, status)
 
 
 @dataclass(frozen=True)
@@ -62,6 +77,7 @@ def offer_write(conn, lease, plan, credential_ref, cipher):
         UPDATE tasks SET status='WAITING_CONFIRMATION' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
     """, lease.key)
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    _log_leased_transition(lease, offer.operation_id, "WAITING")
     return offer
 
 
@@ -80,6 +96,7 @@ def load_write_plan(conn, lease, cipher):
     operation_id, credential_ref, digest, status, dispatch_lease = row
     if status == "DISPATCHED" and dispatch_lease != lease.token:
         conn.execute("UPDATE write_operations SET status='UNKNOWN' WHERE operation_id=%s", (operation_id,))
+        _log_leased_transition(lease, operation_id, "UNKNOWN")
     principal = Principal(lease.tenant, lease.installation, actor)
     if status not in ("CONFIRMED", "VERIFYING") or not _grant_current(conn, principal, credential_ref):
         return None
@@ -141,7 +158,7 @@ def confirm_write_digest(conn, principal, conversation, plan_digest: bytes, offe
     if not _lock_active_installation(conn, *principal.scope[:2]):
         return False
     row = conn.execute("""
-        SELECT w.task_id, w.credential_ref FROM write_operations w
+        SELECT w.task_id, w.credential_ref, t.trace_id FROM write_operations w
         JOIN tasks t USING (tenant_id, installation_id, task_id)
         WHERE w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
           AND w.operation_id=%s AND w.conversation_ref=%s AND w.plan_hash=%s
@@ -162,6 +179,7 @@ def confirm_write_digest(conn, principal, conversation, plan_digest: bytes, offe
     conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
     conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s",
                  (offer.operation_id,))
+    _log_write_transition(offer.operation_id, "CONFIRMED", task_id=row[0], trace_id=row[2])
     return True
 
 
@@ -177,7 +195,7 @@ def cancel_write(conn, principal, conversation, offer: WriteConfirmation):
     if not _lock_active_installation(conn, *principal.scope[:2]):
         return False
     row = conn.execute("""
-        SELECT w.task_id FROM write_operations w
+        SELECT w.task_id, t.trace_id FROM write_operations w
         JOIN tasks t USING (tenant_id, installation_id, task_id)
         WHERE w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s
           AND w.operation_id=%s AND w.conversation_ref=%s
@@ -198,6 +216,7 @@ def cancel_write(conn, principal, conversation, offer: WriteConfirmation):
     conn.execute("DELETE FROM eureka_secrets.write_plans WHERE operation_id=%s", (offer.operation_id,))
     conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s",
                  (offer.operation_id,))
+    _log_write_transition(offer.operation_id, "CANCELLED", task_id=row[0], trace_id=row[1])
     return True
 
 
@@ -219,6 +238,7 @@ def reserve_write(conn, lease, plan):
         operation_id, credential_ref, status, dispatch_lease = row
         if status == "DISPATCHED" and dispatch_lease != lease.token:
             conn.execute("UPDATE write_operations SET status='UNKNOWN' WHERE operation_id=%s", (operation_id,))
+            _log_leased_transition(lease, operation_id, "UNKNOWN")
         if status != "CONFIRMED" or not _grant_current(conn, Principal(lease.tenant, lease.installation, actor),
                                                         credential_ref):
             return None
@@ -226,6 +246,8 @@ def reserve_write(conn, lease, plan):
             UPDATE write_operations SET status='DISPATCHED', dispatch_lease=%s
             WHERE operation_id=%s AND expires_at>clock_timestamp() RETURNING operation_id
         """, (lease.token, operation_id)).fetchone()
+        if reserved:
+            _log_leased_transition(lease, operation_id, "DISPATCHED")
         return reserved[0] if reserved else None
 
 
@@ -238,13 +260,17 @@ def record_write_receipt(conn, lease, operation_id, receipt):
     actor, conversation, kind, _ = _require_owner(conn, lease)
     if kind != "private":
         return False
-    return conn.execute("""
+    status = "UNKNOWN" if receipt is None else "VERIFYING"
+    recorded = conn.execute("""
         UPDATE write_operations SET status=%s, receipt=%s
         WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND operation_id=%s
           AND actor_ref=%s AND conversation_ref=%s AND dispatch_lease=%s AND status='DISPATCHED'
         RETURNING operation_id
-    """, ("UNKNOWN" if receipt is None else "VERIFYING", receipt, *lease.key, operation_id,
+    """, (status, receipt, *lease.key, operation_id,
           actor, conversation, lease.token)).fetchone() is not None
+    if recorded:
+        _log_leased_transition(lease, operation_id, status)
+    return recorded
 
 
 @dataclass(frozen=True)
@@ -281,4 +307,5 @@ def record_write_readback(conn, lease, plan, operation_id, evidence: WriteReadba
         WHERE operation_id=%s
     """, (operation_id,))
     conn.execute("DELETE FROM eureka_secrets.write_plans WHERE operation_id=%s", (operation_id,))
+    _log_leased_transition(lease, operation_id, "VERIFIED")
     return True

@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-10T18:54:02+08:00",
+  "checked_at": "2026-12-10T18:55:20+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-005 write handoffs share a durable root trace with reply delivery",
-  "last_tests": "42 targeted tests passed",
+  "tasks": "E-011 write ledger transitions carry task trace and run identifiers",
+  "last_tests": "93 targeted tests passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."

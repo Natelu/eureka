@@ -744,6 +744,7 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
 
     caplog.set_level(logging.INFO, logger="eureka.tasks.profile_check")
     caplog.set_level(logging.INFO, logger="eureka.tasks.delivery")
+    caplog.set_level(logging.INFO, logger="eureka.tasks.write_operations")
 
     cipher = _cipher(b"3")
     question_cipher = _cipher(b"4")
@@ -820,7 +821,8 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
     sender = Mock()
     sender.send_todo_confirmation.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=cipher, todo_pilot_actor="A")
-    handoff, delivery = [record.agent_event for record in caplog.records if hasattr(record, "agent_event")]
+    handoff, delivery = [record.agent_event for record in caplog.records
+                         if record.name in {"eureka.tasks.profile_check", "eureka.tasks.delivery"}]
     assert handoff["trace_id"] == delivery["trace_id"] == str(task)
     assert handoff["child_task_id"] == delivery["task_id"] == str(child)
     assert handoff["event"] == "agent_write_handoff_staged" and delivery["event"] == "reply_send_finished"
@@ -848,6 +850,15 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
                               admitted=True, pilot_actor="A") is None
     post.assert_called_once()
     assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFIED",)
+    transitions = [record.agent_event for record in caplog.records
+                   if record.name == "eureka.tasks.write_operations"]
+    assert [event["state"] for event in transitions] == ["WAITING", "CONFIRMED", "DISPATCHED", "VERIFYING", "VERIFIED"]
+    assert {event["trace_id"] for event in transitions} == {str(task)}
+    assert {event["task_id"] for event in transitions} == {str(child)}
+    assert len({event["operation_id"] for event in transitions}) == 1
+    assert transitions[0]["run_id"] != transitions[-1]["run_id"]
+    assert all(secret not in json.dumps(transitions, ensure_ascii=False)
+               for secret in ("检查压测指标", "synthetic-A", "synthetic-todo", confirm))
 
 
 @pytest.mark.parametrize("saved_observation", [True, False])
