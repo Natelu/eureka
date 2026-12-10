@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-10T15:38:40+08:00",
+  "checked_at": "2026-12-10T15:40:29+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-012 natural group-to-todo input and private clarification verified locally",
-  "last_tests": "35 targeted tests passed",
+  "tasks": "E-009 group discussion summaries cite conclusions, dissent, and actions",
+  "last_tests": "46 targeted tests passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."

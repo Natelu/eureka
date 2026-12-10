@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES
-from eureka.agent.skills import group_review_guidance, is_review_request
+from eureka.agent.skills import group_review_guidance, group_summary_kind
 from eureka.agent.telemetry import log_fields
 
 from eureka.tools.calendar_tools import (
@@ -174,14 +174,14 @@ class ChatPlanner:
         elif lookup_kind == "person":
             tools = [CONTACT_SEARCH]
 
-        scoped_review = (group_messages_enabled and lookup_kind is None and not conditional_calendar
-                         and "群" in question and is_review_request(question))
-        if scoped_review:
+        scoped_summary = (group_messages_enabled and lookup_kind is None and not conditional_calendar
+                          and group_summary_kind(question) is not None)
+        if scoped_summary:
             tools = [MESSAGE_SEARCH]
         if conditional_calendar:
             tools = [CALENDAR_RANGE] if calendar_enabled else []
         allowed_tools = {tool.name: tool for tool in tools}
-        if calendar_enabled and lookup_kind is None and not scoped_review:
+        if calendar_enabled and lookup_kind is None and not scoped_summary:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
         batch_create_hint = (
@@ -216,7 +216,7 @@ class ChatPlanner:
             if contact_search_enabled and lookup_kind != "group"
             else "For requests about another person, do not call any tool. "
         )
-        if scoped_review:
+        if scoped_summary:
             group_rule = group_review_guidance() + "\n"
         elif group_messages_enabled and lookup_kind is None:
             search_hint = (
@@ -260,8 +260,8 @@ class ChatPlanner:
         )
         def parse(body):
             proposal = parse_tool_proposal(body, allowed_tools)
-            if scoped_review and proposal is not None and not proposal.group_query:
-                raise PlanningFailed("scoped review search requires a group")
+            if scoped_summary and proposal is not None and not proposal.group_query:
+                raise PlanningFailed("scoped summary search requires a group")
             return proposal
 
         def dispatch():

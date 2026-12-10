@@ -546,7 +546,7 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
         {"success": True, "result": {"cliAuthEnabled": True}},
     ))
     sample_date = datetime.now(SHANGHAI).date().isoformat()
-    question = "找试点群最近的评审结论，有不同意见就列出处。"
+    review_question = "找试点群最近的评审结论，有不同意见就列出处。"
     model_calls, tool_calls = [], []
     initial_usage = {"prompt_tokens": 1200, "completion_tokens": 100}
     followup_usage = {"prompt_tokens": 400, "completion_tokens": 50}
@@ -570,7 +570,8 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                 return _json_resp(selection(keyword="评审") | {"usage": followup_usage})
             assert "# Group message review" in json["messages"][0]["content"]
             assert [tool["function"]["name"] for tool in json["tools"]] == [MESSAGE_SEARCH.name]
-            return _json_resp(selection(keyword="评审结论", group_name="试点群") | {"usage": initial_usage})
+            topic = "压测" if case == "D11" else "评审结论"
+            return _json_resp(selection(keyword=topic, group_name="试点群") | {"usage": initial_usage})
         assert headers["x-user-access-token"] == "synthetic-A"
         if url == DEFAULT_CONTACT_MCP_URL:
             return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
@@ -603,6 +604,9 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
             texts = ("与首轮冲突的说法", "测试背景", evidence[0]) if case == "D09" else evidence
             if case == "D10":
                 texts = ("冲突分页版本乙",) if args["cursor"] else ("冲突分页版本甲", evidence[0])
+        elif case == "D11":
+            assert keyword == "压测"
+            texts = ("讨论结论：沿用现有压测方案", "行动项：补齐指标采样", "异议：先核验样本")
         else:
             assert keyword == "评审" and case == "D05"
             texts = ()
@@ -626,7 +630,8 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
     for mode in ("single", "fixed", "loop"):
         planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
         measurements[mode] = {}
-        for case in ("D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10"):
+        for case in ("D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10", "D11"):
+            question = "总结试点群里关于压测的讨论" if case == "D11" else review_question
             samples = []
             for repeat in range(3):
                 cards = _FakeAICardSender()
@@ -643,7 +648,19 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                 ) == task
                 samples.append((perf_counter() - started) * 1000)
                 result = cards.updates[-1][1]
-                if case in {"D01", "D02", "D06"}:
+                if case == "D11":
+                    assert len(model_calls) == len(tool_calls) == 1
+                    assert "群「试点群」" in result
+                    correct = all(fragment in result for fragment in (
+                        "原文标注的讨论结论\n• 〔1〕",
+                        "11:20:00 测试员工0：讨论结论：沿用现有压测方案",
+                        "原文标注的异议\n• 〔2〕",
+                        "11:22:00 测试员工2：异议：先核验样本",
+                        "原文标注的后续事项\n• 〔3〕",
+                        "11:21:00 测试员工1：行动项：补齐指标采样",
+                    ))
+                    assert correct
+                elif case in {"D01", "D02", "D06"}:
                     correct = all(text in result for text in ("批准测试方案", "异议：保留验证环节", "测试员工"))
                     assert correct == (case == "D01" or mode != "single")
                     if case == "D02" and mode != "single":

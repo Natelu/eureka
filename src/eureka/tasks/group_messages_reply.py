@@ -12,23 +12,29 @@ _REVIEW_SECTIONS = (
     ("原文标注的评审结论", ("评审结论：", "评审结论:")),
     ("原文标注的异议", ("异议：", "异议:")),
 )
-_REVIEW_QUOTES_PER_SECTION = 4
+_DISCUSSION_SECTIONS = (
+    ("原文标注的讨论结论", ("结论：", "结论:", "讨论结论：", "讨论结论:")),
+    _REVIEW_SECTIONS[1],
+    ("原文标注的后续事项", ("后续事项：", "后续事项:", "行动项：", "行动项:", "待办：", "待办:")),
+)
 
 
-def _review_section(snippet: str) -> str:
+def _summary_section(snippet, labels):
     text = snippet.strip()
-    for title, prefixes in _REVIEW_SECTIONS:
+    for title, prefixes in labels:
         if any(text.startswith(prefix) and text[len(prefix):].strip() for prefix in prefixes):
             return title
     return "其他线索"
 
 
-def _review_hits(hits):
-    sections = {title: [] for title, _ in _REVIEW_SECTIONS}
+def _summary_hits(hits, kind):
+    labels = _REVIEW_SECTIONS if kind == "review" else _DISCUSSION_SECTIONS
+    sections = {title: [] for title, _ in labels}
     sections["其他线索"] = []
+    per_section = MAX_DISPLAYED_HITS // len(sections)
     for hit in hits:
-        section = sections[_review_section(hit.snippet)]
-        if len(section) < _REVIEW_QUOTES_PER_SECTION:
+        section = sections[_summary_section(hit.snippet, labels)]
+        if len(section) < per_section:
             section.append(hit)
     return sections
 
@@ -148,7 +154,7 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
             "建议缩小日期范围、指定具体群名或换更精确的关键词重试）。"
         )
 
-    sections = (_review_hits(outcome.hits) if outcome.review_summary
+    sections = (_summary_hits(outcome.hits, outcome.summary_kind) if outcome.summary_kind
                 else {"": outcome.hits[:MAX_DISPLAYED_HITS]})
     total = len(outcome.hits)
     count_hint = f"命中 {total} 条" if outcome.status == "ok" else f"已命中 {total} 条（部分结果）"
@@ -176,7 +182,7 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
         lines.append("找到讨论线索，评审结论和异议仍待核实。")
     elif outcome.status == "partial":
         lines.append("当前搜索结果不完整，可缩小时间范围或指定群名以更精准定位。")
-    if outcome.review_summary and total > number:
+    if outcome.summary_kind and total > number:
         lines.append(f"本次展示 {number}/{total} 条命中消息，可补充更具体的关键词或日期缩小范围。")
     elif total > number and outcome.status == "ok":
         lines.append(f"仅展示最新的 {MAX_DISPLAYED_HITS} 条命中消息，可补充更具体的关键词或日期缩小范围。")

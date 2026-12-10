@@ -638,7 +638,7 @@ def test_c08_message_search_tool_parser_and_formatting():
     dissent = replace(hits[-1], sender="赵五", snippet="异议：需要补充验证")
     review = MessageSearchOutcome(
         "partial", keyword="部署", group_name="项目评审群", date_range=(today, today),
-        hits=(*hits[:-1], dissent), review_summary=True,
+        hits=(*hits[:-1], dissent), summary_kind="review",
     )
     summary = format_message_search_reply(review, authorized=True, today=today)
     assert "原文标注的异议\n• 〔1〕2026-12-08 10:13:00 赵五：异议：需要补充验证" in summary

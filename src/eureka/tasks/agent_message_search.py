@@ -7,7 +7,7 @@ import re
 from time import monotonic
 
 from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed, parse_tool_proposal
-from eureka.agent.skills import is_review_request
+from eureka.agent.skills import group_summary_kind, is_review_request
 from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
 from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
@@ -50,6 +50,7 @@ def _decode_search(saved):
         for item in saved["hits"]
     )
     saved["conflicting_keys"] = tuple(tuple(key) for key in saved.get("conflicting_keys", ()))
+    saved.pop("review_summary", None)
     return MessageSearchOutcome(**saved)
 
 
@@ -104,8 +105,8 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
         )
         if _review_reference(execution.question, result) is not None:
             result = replace(result, status="partial", review_unverified=True)
-    if result.group_ref and is_review_request(execution.question):
-        result = replace(result, review_summary=True)
+    if result.group_ref:
+        result = replace(result, summary_kind=group_summary_kind(execution.question))
     logger.info("group_message_search_finished", extra=log_fields(
         "message_search_finished", mode=mode.value, outcome=result.status, evidence_count=len(result.hits),
     ))
