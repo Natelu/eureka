@@ -170,7 +170,7 @@ def test_card_update_distinguishes_rejection_from_unknown_result(response, statu
         assert sender.update_confirmation_card(card_biz_id="op-1", card_data={}) == status
 
 
-@pytest.mark.parametrize("refresh", [(1,), None])
+@pytest.mark.parametrize("refresh", [(True,), (False,), None])
 def test_card_callback_http_route(refresh):
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
     settings = CardCallbackSettings(
@@ -214,7 +214,11 @@ def test_card_callback_http_route(refresh):
         updater.update_confirmation_card.assert_not_called()
     else:
         updater.update_confirmation_card.assert_called_once()
-        assert updater.update_confirmation_card.call_args.kwargs["card_biz_id"] == str(op_id)
+        update = updater.update_confirmation_card.call_args.kwargs
+        assert update["card_biz_id"] == str(op_id)
+        body = update["card_data"]["contents"][0]["text"]
+        assert (outcome.spec.subject in body) is refresh[0]
+        assert ("个人授权已失效" in body) is not refresh[0]
 
     updater.reset_mock()
     with (patch("eureka.apps.card_callback.psycopg.connect", return_value=mock_conn),

@@ -135,7 +135,13 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
                 # finishes before the Worker updates the card to its final state.
                 with conn.transaction():
                     refresh = conn.execute("""
-                        SELECT 1 FROM eureka_secrets.confirmation_cards c
+                        SELECT EXISTS (
+                            SELECT 1 FROM personal_grants g
+                            JOIN eureka_secrets.delegated_tokens d USING (credential_ref)
+                            WHERE (g.tenant_id,g.installation_id,g.actor_ref,g.credential_ref)
+                                = (w.tenant_id,w.installation_id,w.actor_ref,w.credential_ref)
+                              AND g.expires_at>clock_timestamp()
+                        ) FROM eureka_secrets.confirmation_cards c
                         JOIN write_operations w USING (operation_id)
                         JOIN tasks t USING (tenant_id, installation_id, task_id)
                         WHERE c.operation_id=%s AND t.status NOT IN ('SUCCEEDED', 'FAILED', 'UNKNOWN')
@@ -143,7 +149,11 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
                     """, (outcome.operation_id,)).fetchone()
                     updated = refresh is not None and updater.update_confirmation_card(
                         card_biz_id=str(outcome.operation_id),
-                        card_data=build_resolved_card(outcome.spec, status_label=outcome.status_label),
+                        card_data=build_resolved_card(
+                            outcome.spec, include_details=refresh[0],
+                            status_label=(outcome.status_label if refresh[0]
+                                          else "个人授权已失效，请在钉钉核对操作状态。"),
+                        ),
                     ) == "ACCEPTED"
         except PermissionError:
             logger.warning("card callback outcome=rejected shape=%s", _safe_payload_shape(payload))
