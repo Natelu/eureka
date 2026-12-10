@@ -46,11 +46,14 @@ def invoke(conn, lease, tool_id, arguments, *, version, admitted_scopes, cipher)
 
 
 def resolve_active_delegated_token(conn, oauth, principal: Principal,
-                                   *, refresh_window: timedelta = timedelta(minutes=5)) -> tuple[UUID, str]:
+                                   *, expected_ref: UUID | None = None,
+                                   refresh_window: timedelta = timedelta(minutes=5)) -> tuple[UUID, str]:
     """Return a valid E-004 delegated (credential_ref, access_token), refreshing safely if needed."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delegated token resolution requires its own transactions")
     ref, expires_at, access_token, refresh_token = oauth.cipher.read_delegated_grant(conn, principal)
+    if expected_ref is not None and ref != expected_ref:
+        raise PermissionError("delegated credential was replaced")
     now = datetime.now(timezone.utc)
     if expires_at is not None and expires_at > now + refresh_window:
         return ref, access_token

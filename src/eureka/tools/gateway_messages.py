@@ -82,16 +82,14 @@ def read_group_messages(
     span = (start_date, end_date)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
-    if oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
+    if credential_ref is None or oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
         return GroupMessagesOutcome("denied", query.name, date_range=span)
     try:
-        ref, token = resolve_active_delegated_token(conn, oauth, principal)
+        ref, token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=credential_ref)
     except PermissionError:
         return GroupMessagesOutcome("denied", query.name, date_range=span)
     except AuthorizationUnavailable:
         return GroupMessagesOutcome("unavailable", query.name, date_range=span)
-    if ref != credential_ref:
-        return GroupMessagesOutcome("denied", query.name, date_range=span)
 
     def current():
         with conn.transaction():
@@ -197,16 +195,14 @@ def search_messages(
 
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
-    if oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
+    if credential_ref is None or oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
         return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
     try:
-        ref, token = resolve_active_delegated_token(conn, oauth, principal)
+        ref, token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=credential_ref)
     except PermissionError:
         return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
     except AuthorizationUnavailable:
         return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
-    if ref != credential_ref:
-        return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
 
     def current():
         with conn.transaction():

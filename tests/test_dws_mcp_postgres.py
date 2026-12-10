@@ -147,10 +147,17 @@ def test_refresh_rotation_and_revocation_race(conn, database, monkeypatch):
             return _mock_http({"errcode": 0, "result": {"userid": "A", "contact_type": 0}})
         raise AssertionError(f"unexpected POST {url}")
 
-    monkeypatch.setattr("requests.post", fake_post)
-    monkeypatch.setattr("requests.get", Mock(return_value=_mock_http({"unionId": "u-A"})))
+    post = Mock(side_effect=fake_post)
+    get = Mock(return_value=_mock_http({"unionId": "u-A"}))
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("requests.get", get)
 
-    got_ref, got_token = resolve_active_delegated_token(conn, oauth, ACTOR_A)
+    with pytest.raises(PermissionError, match="replaced"):
+        resolve_active_delegated_token(conn, oauth, ACTOR_A, expected_ref=uuid4())
+    post.assert_not_called()
+    get.assert_not_called()
+
+    got_ref, got_token = resolve_active_delegated_token(conn, oauth, ACTOR_A, expected_ref=ref)
     assert got_ref == ref and got_token == "rotated-access-a"
 
     # Stored secrets rotated in place under the same credential_ref.

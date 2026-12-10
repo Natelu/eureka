@@ -14,16 +14,14 @@ def search_visible_groups(conn, oauth, lease, name: str, *, dws_mcp, credential_
     query = parse_query({"kind": "group", "name": name})
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
-    if oauth is None or dws_mcp is None or not dws_mcp.allows_group_search(principal):
+    if credential_ref is None or oauth is None or dws_mcp is None or not dws_mcp.allows_group_search(principal):
         return Resolution("denied")
     try:
-        ref, token = resolve_active_delegated_token(conn, oauth, principal)
+        ref, token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=credential_ref)
     except PermissionError:
         return Resolution("denied")
     except AuthorizationUnavailable:
         return Resolution("unavailable")
-    if ref != credential_ref:
-        return Resolution("denied")
 
     def current():
         with conn.transaction():
