@@ -580,7 +580,7 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
         assert args["openConversationId"] == "cid-review"
         keyword = args["keyword"]
         tool_calls.append(args)
-        evidence = ("批准测试方案", "异议：保留验证环节")
+        evidence = ("评审结论：批准测试方案", "异议：保留验证环节")
         if keyword == "评审结论":
             texts = {
                 "D01": evidence,
@@ -645,8 +645,11 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                     if case == "D02" and mode != "single":
                         assert "待确认讨论编号 DEC-4821" in result
                         assert "按引用「DEC-4821」续查" in result
+                        assert "原文标注的评审结论\n• 〔" in result
+                        assert "原文标注的异议\n• 〔" in result
                     if case in {"D02", "D06"} and mode == "single":
                         assert "评审结论和异议仍待核实" in result
+                        assert "本次检索的消息中未找到原文标注的异议" in result
                 elif case == "D03":
                     correct = "找到多个" in result
                     assert not tool_calls and correct

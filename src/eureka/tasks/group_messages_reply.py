@@ -8,6 +8,29 @@ from eureka.tasks.group_read_reply import MAX_DISPLAYED_GROUPS, TEMPLATE as GROU
 MAX_DISPLAYED_MESSAGES = 15
 MAX_DISPLAYED_HITS = 12
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+_REVIEW_SECTIONS = (
+    ("原文标注的评审结论", ("评审结论：", "评审结论:")),
+    ("原文标注的异议", ("异议：", "异议:")),
+)
+_REVIEW_QUOTES_PER_SECTION = 4
+
+
+def _review_section(snippet: str) -> str:
+    text = snippet.strip()
+    for title, prefixes in _REVIEW_SECTIONS:
+        if any(text.startswith(prefix) and text[len(prefix):].strip() for prefix in prefixes):
+            return title
+    return "其他线索"
+
+
+def _review_hits(hits):
+    sections = {title: [] for title, _ in _REVIEW_SECTIONS}
+    sections["其他线索"] = []
+    for hit in hits:
+        section = sections[_review_section(hit.snippet)]
+        if len(section) < _REVIEW_QUOTES_PER_SECTION:
+            section.append(hit)
+    return sections
 
 
 def _span_label(date_range: tuple[date, date] | None, today: date | None = None) -> tuple[str, bool]:
@@ -125,27 +148,37 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
             "建议缩小日期范围、指定具体群名或换更精确的关键词重试）。"
         )
 
-    shown = outcome.hits[:MAX_DISPLAYED_HITS]
+    sections = (_review_hits(outcome.hits) if outcome.review_summary
+                else {"": outcome.hits[:MAX_DISPLAYED_HITS]})
     total = len(outcome.hits)
     count_hint = f"命中 {total} 条" if outcome.status == "ok" else f"已命中 {total} 条（部分结果）"
     terms = f"「{keyword}」"
     if outcome.followup_keyword:
         terms += f"，并按引用「{outcome.followup_keyword}」续查"
     lines = [f"在 {label} 的{filter_desc}中搜索{terms}（北京时间，{count_hint}）："]
-    for number, hit in enumerate(shown, start=1):
-        local = hit.occurred_at.astimezone(SHANGHAI)
-        ts = local.strftime("%Y-%m-%d %H:%M:%S")
-        source_prefix = ""
-        if not group_title:
-            chat_label = f"单聊·{hit.conversation_title}" if hit.single_chat else hit.conversation_title
-            source_prefix = f"[{chat_label}] "
-        lines.append(f"• 〔{number}〕{ts} {source_prefix}{hit.sender}：{hit.snippet}")
+    number = 0
+    for title, hits in sections.items():
+        if title and hits:
+            lines.append(title)
+        elif title and not hits and title != "其他线索":
+            lines.append(f"本次检索的消息中未找到{title}。")
+        for hit in hits:
+            number += 1
+            local = hit.occurred_at.astimezone(SHANGHAI)
+            ts = local.strftime("%Y-%m-%d %H:%M:%S")
+            source_prefix = ""
+            if not group_title:
+                chat_label = f"单聊·{hit.conversation_title}" if hit.single_chat else hit.conversation_title
+                source_prefix = f"[{chat_label}] "
+            lines.append(f"• 〔{number}〕{ts} {source_prefix}{hit.sender}：{hit.snippet}")
 
     if outcome.review_unverified:
         lines.append("找到讨论线索，评审结论和异议仍待核实。")
     elif outcome.status == "partial":
         lines.append("当前搜索结果不完整，可缩小时间范围或指定群名以更精准定位。")
-    elif total > MAX_DISPLAYED_HITS:
+    if outcome.review_summary and total > number:
+        lines.append(f"本次展示 {number}/{total} 条命中消息，可补充更具体的关键词或日期缩小范围。")
+    elif total > number and outcome.status == "ok":
         lines.append(f"仅展示最新的 {MAX_DISPLAYED_HITS} 条命中消息，可补充更具体的关键词或日期缩小范围。")
     return "\n".join(lines)
 

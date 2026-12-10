@@ -1,4 +1,5 @@
 """Unit tests for C07 historical group message retrieval, planning, and formatting."""
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 import json
 from unittest.mock import Mock
@@ -633,6 +634,17 @@ def test_c08_message_search_tool_parser_and_formatting():
     assert f"仅展示最新的 {MAX_DISPLAYED_HITS} 条" in text
     assert "〔1〕2026-12-08 10:00:00 [项目评审群] 张三：部署说明0" in text
     assert "cid-1" not in text and "m-0" not in text
+
+    dissent = replace(hits[-1], sender="赵五", snippet="异议：需要补充验证")
+    review = MessageSearchOutcome(
+        "partial", keyword="部署", group_name="项目评审群", date_range=(today, today),
+        hits=(*hits[:-1], dissent), review_summary=True,
+    )
+    summary = format_message_search_reply(review, authorized=True, today=today)
+    assert "原文标注的异议\n• 〔1〕2026-12-08 10:13:00 赵五：异议：需要补充验证" in summary
+    assert "本次检索的消息中未找到原文标注的评审结论" in summary
+    assert "本次展示 5/14 条" in summary
+    assert "赵五" not in format_message_search_reply(review, authorized=False, today=today)
 
     # Revoked formatting never leaks snippets
     revoked_text = format_message_search_reply(

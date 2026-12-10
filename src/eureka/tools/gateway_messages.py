@@ -62,6 +62,7 @@ class MessageSearchOutcome:
     followup_keyword: str = field(default="", repr=False)
     review_unverified: bool = False
     conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    review_summary: bool = False
 
 
 def read_group_messages(

@@ -63,21 +63,24 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
     scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
     stream.start_step(escape_card_markdown(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」"))
     if mode is not ExecutionMode.SINGLE_STEP:
-        return search_with_followup(
+        result = search_with_followup(
             conn, lease, execution.principal, question_cipher, execution.credential_ref,
             planner=planner, question=execution.question, proposal=proposal, oauth=oauth, dws_mcp=dws_mcp,
             reference_day=reference_day, model_followup=mode is ExecutionMode.BOUNDED_LOOP,
             on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
         )
-    first = search_messages(
-        conn, oauth, lease, proposal.message_keyword,
-        group_name=proposal.group_query, sender_name=proposal.message_sender,
-        start_date=proposal.start_date, end_date=proposal.end_date,
-        dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
-    )
-    if _review_reference(execution.question, first) is not None:
-        return replace(first, status="partial", review_unverified=True)
-    return first
+    else:
+        result = search_messages(
+            conn, oauth, lease, proposal.message_keyword,
+            group_name=proposal.group_query, sender_name=proposal.message_sender,
+            start_date=proposal.start_date, end_date=proposal.end_date,
+            dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
+        )
+        if _review_reference(execution.question, result) is not None:
+            result = replace(result, status="partial", review_unverified=True)
+    if result.group_ref and is_review_request(execution.question):
+        return replace(result, review_summary=True)
+    return result
 
 
 def _fixed_followup(checkpoint, keyword):
