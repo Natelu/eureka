@@ -3982,9 +3982,15 @@ def test_model_query_quota_isolates_employee_backlogs(conn, database):
 
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
 
-    def queue(actor, key, conversation):
-        return receive(conn, InboundEvent("T", "I", key, actor, conversation, "private", "model_query"),
+    def queue(actor, key, conversation, scope=("T", "I")):
+        return receive(conn, InboundEvent(*scope, key, actor, conversation, "private", "model_query"),
                        question="我今天有什么日程？", cipher=cipher)
+
+    independent_scopes = (("T", "J"), ("U", "I"))
+    separate_jobs = {}
+    for scope in independent_scopes:
+        conn.execute("INSERT INTO installations (tenant_id, installation_id, active) VALUES (%s,%s,true)", scope)
+        separate_jobs[scope] = queue("A", "a1", "private-a", scope)
 
     first = queue("A", "a1", "private-a")
     second = queue("A", "a2", "private-a")
@@ -3997,6 +4003,10 @@ def test_model_query_quota_isolates_employee_backlogs(conn, database):
             # A's admission is still uncommitted. Do not claim a different job by A.
             with b.transaction():
                 assert claim(b, "T", "I", command="model_query") is None
+                for scope, task_id in separate_jobs.items():
+                    independent = claim(b, *scope, command="model_query")
+                    assert independent.task_id == task_id
+                    finish_with_reply(b, independent, template="help_v1")
         with b.transaction():
             lease_b = claim(b, "T", "I", command="model_query")
             assert lease_b.task_id == other
