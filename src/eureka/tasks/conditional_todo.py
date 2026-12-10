@@ -34,15 +34,13 @@ def execute_conditional_todo(conn, lease, execution, proposal, *, oauth, calenda
         return read_todo_list(conn, oauth, lease, is_done=False, pilot_actor=todo_actor, dws_mcp=dws_mcp)
 
     decide = partial(planner.plan_conditional_todo, execution.question) if model_followup else None
-    stream.start_step("核对今天下午的本人日历")
-    message, ok = run_conditional_todo(
-        conn, lease, execution.principal, question_cipher, execution.credential_ref, day=day,
+    afternoon = "今天下午" if day == datetime.now(CALENDAR_ZONE).date() else f"{day.isoformat()} 下午"
+    stream.start_step(f"核对{afternoon}的本人日历")
+    return run_conditional_todo(
+        conn, lease, execution.principal, question_cipher, execution.credential_ref, day=day, afternoon=afternoon,
         read_calendar=calendar, read_todos=todos, decide=decide,
         on_todo=lambda: stream.start_step("查询本人未完成待办"),
     )
-    if day != datetime.now(CALENDAR_ZONE).date():
-        message = message.replace("今天下午", f"{day.isoformat()} 下午")
-    return message, ok
 
 
 def afternoon_status(result, day):
@@ -68,7 +66,7 @@ def _fixed_todo_step(checkpoint):
     return checkpoint(dispatch, lambda body: parse_tool_proposal(body, {TODO_LIST.name: TODO_LIST.tool_id}))
 
 
-def run_conditional_todo(conn, lease, principal, cipher, credential_ref, *, day, read_calendar, read_todos,
+def run_conditional_todo(conn, lease, principal, cipher, credential_ref, *, day, afternoon, read_calendar, read_todos,
                          decide, on_todo):
     def observe(step, call):
         return checkpoint_observation(
@@ -78,18 +76,18 @@ def run_conditional_todo(conn, lease, principal, cipher, credential_ref, *, day,
         )
 
     observation = observe(1, lambda: {"status": afternoon_status(read_calendar(), day), "day": day.isoformat()})
-    status = observation["status"]
+    status = observation["status"] if observation.get("day") == day.isoformat() else "unavailable"
     if status == "busy":
-        return "今天下午已有日程安排，本次未查询待办。", True
-    if status != "free" or observation.get("day") != day.isoformat():
-        return "无法确认今天下午是否空闲，本次未查询待办。", False
+        return f"{afternoon}已有日程安排，本次未查询待办。", True
+    if status != "free":
+        return f"无法确认{afternoon}是否空闲，本次未查询待办。", False
     checkpoint = take_followup(conn, lease, principal, cipher, credential_ref)
     try:
         proposal = (decide(checkpoint=checkpoint) if decide else _fixed_todo_step(checkpoint)) if checkpoint else None
     except PlanningFailed:
         proposal = None
     if proposal is None or proposal.tool_id != TODO_LIST.tool_id or proposal.todo_is_done is not False:
-        return "今天下午没有日程安排，未能完成待办查询。", False
+        return f"{afternoon}没有日程安排，未能完成待办查询。", False
 
     def get_todo():
         on_todo()
@@ -99,5 +97,5 @@ def run_conditional_todo(conn, lease, principal, cipher, credential_ref, *, day,
 
     todo = observe(2, get_todo)
     if "reply" not in todo:
-        return "今天下午没有日程安排，未能完成待办查询。", False
-    return f"今天下午没有日程安排。\n\n{todo['reply']}", todo["status"] in {"ok", "no_match", "partial"}
+        return f"{afternoon}没有日程安排，未能完成待办查询。", False
+    return f"{afternoon}没有日程安排。\n\n{todo['reply']}", todo["status"] in {"ok", "no_match", "partial"}
