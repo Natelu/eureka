@@ -61,6 +61,7 @@ class MessageSearchOutcome:
     group_ref: str | None = field(default=None, repr=False)
     followup_keyword: str = field(default="", repr=False)
     review_unverified: bool = False
+    conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 def read_group_messages(
@@ -263,5 +264,5 @@ def search_messages(
         )
     return MessageSearchOutcome(
         res.status, cleaned_kw, resolved_group_label or raw_group_label, cleaned_sender,
-        hits=res.hits, date_range=span, group_ref=resolved_group_id,
+        hits=res.hits, date_range=span, group_ref=resolved_group_id, conflicting_keys=res.conflicting_keys,
     )

@@ -34,6 +34,7 @@ def _decode_search(saved):
         MessageSearchHit(**{**item, "occurred_at": datetime.fromisoformat(item["occurred_at"])})
         for item in saved["hits"]
     )
+    saved["conflicting_keys"] = tuple(tuple(key) for key in saved.get("conflicting_keys", ()))
     return MessageSearchOutcome(**saved)
 
 
@@ -141,15 +142,14 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
         return second
     if second.group_ref != first.group_ref or second.date_range != first.date_range:
         return MessageSearchOutcome("unavailable")
-    hits = {}
-    conflicting = False
+    hits = dict.fromkeys((*first.conflicting_keys, *second.conflicting_keys))
     for hit in (*first.hits, *second.hits):
         key = (hit.open_conversation_id, hit.open_message_id)
         if key not in hits:
             hits[key] = hit
         elif hits[key] != hit:
             hits[key] = None
-            conflicting = True
+    conflicting = any(hit is None for hit in hits.values())
     visible = (hit for hit in hits.values() if hit is not None)
     return replace(
         first, status="partial" if conflicting else second.status, followup_keyword=keyword,

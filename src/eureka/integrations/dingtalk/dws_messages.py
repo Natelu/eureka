@@ -262,6 +262,7 @@ class MessageSearchHit:
 class MessageSearchResult:
     status: str  # "ok", "no_match", "partial", "denied", "unavailable"
     hits: tuple[MessageSearchHit, ...] = ()
+    conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 def _parse_keyword_search_page(
@@ -394,7 +395,6 @@ def search_messages_by_keyword_mcp(
     cursor = ""
     seen_cursors: set[str] = set()
     seen_hits: dict[tuple[str, str], MessageSearchHit | None] = {}
-    conflicting_hits = False
     complete = False
 
     for page_num in range(page_budget):
@@ -445,7 +445,6 @@ def search_messages_by_keyword_mcp(
                 added += 1
             elif seen_hits[key] != hit:
                 seen_hits[key] = None
-                conflicting_hits = True
 
         if not has_more:
             complete = True
@@ -460,12 +459,12 @@ def search_messages_by_keyword_mcp(
         return MessageSearchResult("denied")
 
     collected = [hit for hit in seen_hits.values() if hit is not None]
-    complete = complete and not conflicting_hits
+    conflicts = tuple(key for key, hit in seen_hits.items() if hit is None)
+    complete = complete and not conflicts
     if isinstance(sender_name, str) and sender_name.strip():
         sender_cf = sender_name.strip().casefold()
         collected = [hit for hit in collected if sender_cf in hit.sender.casefold()]
 
     collected.sort(key=lambda hit: hit.occurred_at, reverse=True)
-    if not collected:
-        return MessageSearchResult("no_match" if complete else "partial")
-    return MessageSearchResult("ok" if complete else "partial", tuple(collected))
+    status = "partial" if not complete else "ok" if collected else "no_match"
+    return MessageSearchResult(status, tuple(collected), conflicts)

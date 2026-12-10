@@ -495,6 +495,7 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
     )
     assert res.status == ("partial" if conflicting else "ok")
     assert [h.open_message_id for h in res.hits] == (["msg-1"] if conflicting else ["msg-2", "msg-1"])
+    assert tuple(message for _, message in res.conflicting_keys) == (("msg-2",) if conflicting else ())
     assert res.hits[0].conversation_title == "项目群"
     # Verify exact upstream MCP arguments
     p1_args = post_mock.call_args_list[1].kwargs["json"]["params"]["arguments"]

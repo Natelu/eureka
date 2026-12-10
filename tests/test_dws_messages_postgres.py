@@ -589,21 +589,27 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                 "D07": ("待确认讨论编号 DEC-4821",),
                 "D08": ("待确认讨论编号 DEC-4821",),
                 "D09": ("待确认讨论编号 DEC-4821", "测试背景"),
+                "D10": ("待确认讨论编号 DEC-4821",),
             }[case]
         elif keyword == "DEC-4821":
             if case == "D08":
                 return _json_resp({}, status=503)
             texts = ("与首轮冲突的说法", "测试背景", evidence[0]) if case == "D09" else evidence
+            if case == "D10":
+                texts = ("冲突分页版本乙",) if args["cursor"] else ("冲突分页版本甲", evidence[0])
         else:
             assert keyword == "评审" and case == "D05"
             texts = ()
         rows = [{
-            "openMessageId": f"shared-{i}" if case == "D09" and i < 2 else f"{keyword}-{i}",
+            "openMessageId": (
+                f"shared-{i}" if (case == "D09" and i < 2) or (case == "D10" and i == 0) else f"{keyword}-{i}"
+            ),
             "openConversationId": "cid-review",
             "createTime": f"{sample_date} 11:2{i}:00", "sender": f"测试员工{i}", "content": text,
         } for i, text in enumerate(texts)]
+        next_page = case == "D10" and keyword == "DEC-4821" and not args["cursor"]
         return _mcp_resp(json["id"], {"success": True, "result": {
-            "hasMore": case == "D04", "nextCursor": "",
+            "hasMore": case == "D04" or next_page, "nextCursor": "page-2" if next_page else "",
             "conversationMessagesList": [{
                 "openConversationId": "cid-review", "title": "试点群", "singleChat": False, "messages": rows,
             }] if rows else [],
@@ -614,7 +620,7 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
     for mode in ("single", "fixed", "loop"):
         planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
         measurements[mode] = {}
-        for case in ("D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09"):
+        for case in ("D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10"):
             samples = []
             for repeat in range(3):
                 cards = _FakeAICardSender()
@@ -656,6 +662,15 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                     assert len(tool_calls) == (1 if mode == "single" else 2)
                     correct = "部分结果" in result and "评审结论和异议仍待核实" in result
                     assert correct
+                elif case == "D10":
+                    assert ("待确认讨论编号 DEC-4821" in result) == (mode == "single")
+                    assert "冲突分页版本" not in result
+                    assert ("批准测试方案" in result) == (mode != "single")
+                    assert len(tool_calls) == (1 if mode == "single" else 3)
+                    if mode != "single":
+                        assert {**tool_calls[1], "cursor": "page-2"} == tool_calls[2]
+                    correct = "部分结果" in result and "评审结论和异议仍待核实" in result
+                    assert correct
                 else:
                     assert "待确认讨论编号 DEC-4821" in result
                     assert len(model_calls) == (2 if mode == "loop" else 1)
@@ -667,9 +682,9 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                     assert ("评审结论和异议仍待核实" in result) != completed
                     correct = completed or "部分结果" in result
                     assert correct
-                if len(tool_calls) == 2:
+                if len(tool_calls) >= 2:
                     assert {**tool_calls[0], "keyword": tool_calls[1]["keyword"]} == tool_calls[1]
-                assert len(model_calls) <= 2 and len(tool_calls) <= 2
+                assert len(model_calls) <= 2 and len(tool_calls) <= (3 if case == "D10" else 2)
                 expected_usage = [initial_usage, followup_usage][:len(model_calls)]
                 assert model_usage() == expected_usage
             measurements[mode][case] = {
