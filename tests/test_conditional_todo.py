@@ -8,7 +8,11 @@ from eureka.tasks import conditional_todo
 
 def test_cross_day_condition_preserves_todo_title(monkeypatch):
     monkeypatch.setattr(conditional_todo, "checkpoint_observation", lambda *args, **kwargs: args[-1]())
-    monkeypatch.setattr(conditional_todo, "take_followup", lambda *args: lambda dispatch, parse: parse(dispatch()))
+    def local_followup(*args, model_dispatch):
+        assert model_dispatch is False
+        return lambda dispatch, parse: parse(dispatch())
+
+    monkeypatch.setattr(conditional_todo, "take_followup", local_followup)
     message, ok = conditional_todo.run_conditional_todo(
         None, None, None, None, None, day=date(2026, 12, 9), afternoon="2026-12-09 下午",
         read_calendar=lambda: CalendarResult("no_match"),

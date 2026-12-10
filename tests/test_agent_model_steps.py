@@ -29,7 +29,9 @@ def test_model_checkpoint_replay_requires_original_grant(monkeypatch, saved_ref)
     dispatch.assert_not_called()
 
 
-def test_model_dispatch_requires_remaining_lease_time(monkeypatch):
+@pytest.mark.parametrize("model_dispatch", [True, False])
+def test_model_dispatch_requires_remaining_lease_time(monkeypatch, model_dispatch):
+    from eureka.agent.budget import MIN_TOOL_DISPATCH_SECONDS
     from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 
     principal = Principal("tenant", "installation", "employee")
@@ -40,8 +42,10 @@ def test_model_dispatch_requires_remaining_lease_time(monkeypatch):
     dispatch = Mock()
     parse = Mock()
     with pytest.raises(PlanningFailed, match="insufficient task lease time"):
-        checkpoint_model_selection(conn, lease, principal, Mock(), "grant", 2, None, dispatch, parse)
-    assert conn.execute.call_args.args[1] == (*lease.key, lease.token, MODEL_DISPATCH_RESERVE_SECONDS)
+        checkpoint_model_selection(conn, lease, principal, Mock(), "grant", 2, None, dispatch, parse,
+                                   model_dispatch=model_dispatch)
+    reserve = MODEL_DISPATCH_RESERVE_SECONDS if model_dispatch else MIN_TOOL_DISPATCH_SECONDS
+    assert conn.execute.call_args.args[1] == (*lease.key, lease.token, reserve)
     dispatch.assert_not_called()
     parse.assert_not_called()
 

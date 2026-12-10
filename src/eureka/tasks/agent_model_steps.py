@@ -46,7 +46,7 @@ def take_model_input(conn, lease, principal, cipher, credential_ref, *, document
                              document_workspace=document_workspace)
 
 
-def take_followup(conn, lease, principal, cipher, credential_ref):
+def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispatch=True):
     """Reserve the last dispatch; recover a completed decision without another model request."""
     with conn.transaction():
         if principal.scope[:2] != lease.key[:2] or profile_subject(conn, lease) != principal.actor:
@@ -71,7 +71,8 @@ def take_followup(conn, lease, principal, cipher, credential_ref):
             result, = row
             if result is None:
                 return None
-    return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, MAX_AGENT_STEPS, result)
+    return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, MAX_AGENT_STEPS, result,
+                   model_dispatch=model_dispatch)
 
 
 def has_dispatch_time(conn, lease, minimum_seconds):
@@ -89,7 +90,7 @@ def has_dispatch_time(conn, lease, minimum_seconds):
 
 
 def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse,
-                               *, document_workspace=None):
+                               *, document_workspace=None, model_dispatch=True):
     if type(step_no) is not int or not 1 <= step_no <= MAX_AGENT_STEPS:
         raise PlanningFailed("agent step budget exceeded")
     with conn.transaction():
@@ -97,7 +98,8 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             raise PermissionError("model step requires the original requester")
         if not cipher.credential_is_current(conn, principal, credential_ref):
             raise DelegationChanged("model step requires the current delegation")
-        if result is None and not has_dispatch_time(conn, lease, MODEL_DISPATCH_RESERVE_SECONDS):
+        reserve = MODEL_DISPATCH_RESERVE_SECONDS if model_dispatch else MIN_TOOL_DISPATCH_SECONDS
+        if result is None and not has_dispatch_time(conn, lease, reserve):
             raise PlanningFailed("insufficient task lease time for model dispatch")
     if result is not None:
         saved = cipher.open_model_step(principal, lease.task_id, step_no, result)

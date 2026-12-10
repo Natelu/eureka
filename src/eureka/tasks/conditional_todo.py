@@ -81,7 +81,7 @@ def run_conditional_todo(conn, lease, principal, cipher, credential_ref, *, day,
         return f"{afternoon}已有日程安排，本次未查询待办。", True
     if status != "free":
         return f"无法确认{afternoon}是否空闲，本次未查询待办。", False
-    checkpoint = take_followup(conn, lease, principal, cipher, credential_ref)
+    checkpoint = take_followup(conn, lease, principal, cipher, credential_ref, model_dispatch=decide is not None)
     try:
         proposal = (decide(checkpoint=checkpoint) if decide else _fixed_todo_step(checkpoint)) if checkpoint else None
     except PlanningFailed:
