@@ -5,6 +5,7 @@ import json
 import re
 
 from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed, parse_tool_proposal
+from eureka.agent.skills import is_review_request
 from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
 from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.agent_policy import ExecutionMode
@@ -19,8 +20,7 @@ _DECISION_REF = re.compile(r"(?<![A-Za-z0-9-])(?:ADR|DEC)-[0-9]{1,8}(?![A-Za-z0-
 
 
 def _review_reference(question, first):
-    if (first.status != "ok" or "评审" not in question
-            or not any(term in question for term in ("不同意见", "异议", "反对"))):
+    if first.status != "ok" or not is_review_request(question):
         return None
     refs = {ref for hit in first.hits for ref in _DECISION_REF.findall(hit.snippet)}
     return next(iter(refs)) if len(refs) == 1 else None

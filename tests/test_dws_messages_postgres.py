@@ -564,6 +564,8 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                 return _json_resp(selection(**arguments) | {"usage": followup_usage})
             if "zero results" in json["messages"][0]["content"]:
                 return _json_resp(selection(keyword="评审") | {"usage": followup_usage})
+            assert "# Group message review" in json["messages"][0]["content"]
+            assert [tool["function"]["name"] for tool in json["tools"]] == [MESSAGE_SEARCH.name]
             return _json_resp(selection(keyword="评审结论", group_name="试点群") | {"usage": initial_usage})
         assert headers["x-user-access-token"] == "synthetic-A"
         if url == DEFAULT_CONTACT_MCP_URL:

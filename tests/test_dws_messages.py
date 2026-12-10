@@ -325,8 +325,9 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     }))
     monkeypatch.setattr("requests.post", post_disabled)
     with pytest.raises(PlanningFailed):
-        planner.plan_tool("找一下项目评审群关于评审的消息", group_messages_enabled=False)
+        planner.plan_tool("找项目评审群的评审结论和异议", group_messages_enabled=False)
     sent_names = {t["function"]["name"] for t in post_disabled.call_args.kwargs["json"]["tools"]}
+    assert "# Group message review" not in post_disabled.call_args.kwargs["json"]["messages"][0]["content"]
     assert MESSAGE_SEARCH.name not in sent_names
     assert GROUP_MESSAGES.name not in sent_names
 
@@ -343,6 +344,7 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     monkeypatch.setattr("requests.post", post_enabled)
     proposal = planner.plan_tool("找一下项目评审群张三发过的评审方案", group_messages_enabled=True)
     enabled_names = {t["function"]["name"] for t in post_enabled.call_args.kwargs["json"]["tools"]}
+    assert "# Group message review" not in post_enabled.call_args.kwargs["json"]["messages"][0]["content"]
     assert MESSAGE_SEARCH.name in enabled_names
     assert GROUP_MESSAGES.name not in enabled_names
     assert proposal is not None

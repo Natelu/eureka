@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES
+from eureka.agent.skills import group_review_guidance, is_review_request
 
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE,
@@ -172,8 +173,8 @@ class ChatPlanner:
         elif lookup_kind == "person":
             tools = [CONTACT_SEARCH]
 
-        scoped_review = (group_messages_enabled and lookup_kind is None and "群" in question
-                         and "评审" in question and any(term in question for term in ("不同意见", "异议", "反对")))
+        scoped_review = (group_messages_enabled and lookup_kind is None and not conditional_calendar
+                         and "群" in question and is_review_request(question))
         if scoped_review:
             tools = [MESSAGE_SEARCH]
         if conditional_calendar:
@@ -214,7 +215,9 @@ class ChatPlanner:
             if contact_search_enabled and lookup_kind != "group"
             else "For requests about another person, do not call any tool. "
         )
-        if group_messages_enabled and lookup_kind is None:
+        if scoped_review:
+            group_rule = group_review_guidance() + "\n"
+        elif group_messages_enabled and lookup_kind is None:
             search_hint = (
                 "Use search_group_messages DIRECTLY whenever the user wants to find, locate, or search specific chat/group "
                 "messages by keyword, topic, sender, group, or date (NEVER call search_visible_groups or search_org_contacts "
