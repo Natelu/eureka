@@ -400,9 +400,7 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
             finish_with_reply(conn, lease, template="calendar_verified_v1")
             return True
 
-    detail_path = plan.resource if plan.tool == UPDATE_TOOL else plan.resource + "/" + _segment(receipt)
-    body = (fetch_calendar_event_detail(source, receipt) if "meeting_guard" in plan.arguments
-            else _provider_json(requests.get, source, detail_path))
+    body = fetch_calendar_event_detail(source, receipt)
     observed = observed_calendar_plan(source, plan, receipt, body)
     if observed is None:
         return False

@@ -485,8 +485,7 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
             return "unknown", "结果待核对"
         if source.grant_is_current() is not True:
             return "unknown", "已提交但授权失效，回查未确认"
-        detail = (fetch_calendar_event_detail(source, req["event_id"]) if "meeting_guard" in plan.arguments
-                  else _provider_json(requests.get, source, plan.resource))
+        detail = fetch_calendar_event_detail(source, req["event_id"])
         if _verify_event_detail(source, plan, req["event_id"], detail):
             return "verified", "已修改并回查确认"
         return "unknown", "已提交但回查未确认"
@@ -506,7 +505,7 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         return "unknown", "结果待核对"
     if source.grant_is_current() is not True:
         return "unknown", "已提交但授权失效，回查未确认"
-    detail = _provider_json(requests.get, source, plan.resource + "/" + _segment(event_id))
+    detail = fetch_calendar_event_detail(source, event_id)
     if _verify_event_detail(source, plan, event_id, detail):
         return "verified", "已创建并回查确认"
     return "unknown", "已提交但回查未确认"
