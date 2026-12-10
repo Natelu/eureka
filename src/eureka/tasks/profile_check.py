@@ -16,10 +16,11 @@ from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
-from eureka.tasks.agent_message_search import execute_message_search
+from eureka.tasks.agent_message_search import execute_message_search, search_message_for_todo
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
+from eureka.tasks.message_todo import checkpoint_message_todo_search, draft_message_todo, message_todo_request
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
@@ -538,6 +539,24 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             contact_search_enabled = dws_mcp_enabled
             group_search_enabled = dws_mcp_enabled and dws_mcp.allows_group_search(principal)
             group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
+            message_todo = message_todo_request(question)
+            if message_todo is not None:
+                if not group_messages_enabled or not todo_write_enabled or checkpoint is None:
+                    return _OfficeNoticeOutcome(
+                        "从群消息创建个人待办需要群消息查询和待办创建权限。", credential_ref, ok=False,
+                    ), None
+                try:
+                    proposal = checkpoint_message_todo_search(checkpoint, message_todo)
+                    outcome = search_message_for_todo(conn, oauth, lease, execution, proposal, question_cipher, dws_mcp)
+                    payload = draft_message_todo(outcome)
+                except ValueError:
+                    payload = None
+                if payload is None:
+                    return _OfficeNoticeOutcome(
+                        "本次未能定位唯一可引用的群消息。请核对群名，或用更具体的关键词重试。",
+                        credential_ref, ok=False,
+                    ), None
+                return _WriteHandoff("todo", payload, credential_ref, todo_pilot), None
             if not group_search_enabled and is_group_lookup_request(question):
                 return _GroupReadOutcome(Resolution("denied"), credential_ref, enabled=False), None
             if is_todo_status_change_request(question):

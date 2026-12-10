@@ -710,3 +710,84 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                 "median_worker_ms": round(median(samples), 2), "fixture_token_usage": {key: sum(row[key] for row in model_usage()) for key in initial_usage},
             }
     print(json.dumps(measurements, sort_keys=True))
+
+
+@pytest.mark.parametrize("case", ["unique", "ambiguous", "partial", "not_admitted", "revoked"])
+def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, database, monkeypatch, case):
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.authorization import revoke
+    from eureka.integrations.dingtalk.todo import OwnTodoSource
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, accept_callback
+    from eureka.tasks.todo_jobs import process_todo_write
+    from eureka.tools.gateway_messages import MessageSearchHit, MessageSearchOutcome
+
+    cipher = _cipher(b"3")
+    question_cipher = _cipher(b"4")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), group_messages_enabled=True)
+    ref = _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
+    pilot = WritePilot("B" if case == "not_admitted" else "A", cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+    hit = MessageSearchHit("m-1", "cid-review", "试点群", False, datetime.now(timezone.utc), "测试员工", "检查压测指标")
+    hits = (hit, MessageSearchHit("m-2", "cid-review", "试点群", False,
+                                  hit.occurred_at, "测试员工", "另一条压测消息")) if case == "ambiguous" else (hit,)
+    search = Mock(return_value=MessageSearchOutcome(
+        "partial" if case == "partial" else "ok", keyword="压测", group_name="试点群", hits=hits, group_ref="cid-review",
+    ))
+    if case == "revoked":
+        def revoke_before_handoff(*_args, **_kwargs):
+            revoke(conn, ACTOR_A)
+            return search.return_value
+
+        search.side_effect = revoke_before_handoff
+    monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", search)
+    post = Mock()
+    monkeypatch.setattr("requests.post", post)
+    question = "把「试点群」里关于「压测」的消息加到我的待办"
+    task = receive(conn, InboundEvent("T", "I", "message-todo", "A", "dm-A", "private", "model_query"),
+                   question=question, cipher=question_cipher)
+
+    assert process_model_query(conn, "T", "I", cipher, planner, question_cipher,
+                               oauth=oauth, dws_mcp=dws, todo_pilot=pilot) == task
+    assert process_model_query(conn, "T", "I", cipher, planner, question_cipher,
+                               oauth=oauth, dws_mcp=dws, todo_pilot=pilot) is None
+    post.assert_not_called()
+    if case == "not_admitted":
+        search.assert_not_called()
+    else:
+        search.assert_called_once()
+        assert search.call_args.kwargs["group_name"] == "试点群"
+        assert search.call_args.kwargs["credential_ref"] == ref
+    if case != "unique":
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_requests").fetchone() == (0,)
+        return
+
+    source = OwnTodoSource(ACTOR_A, "union-a", "synthetic-A", lambda: True, ref)
+    child = process_todo_write(conn, "T", "I", cipher, lambda _principal: source, admitted=True, pilot_actor="A")
+    sender = Mock()
+    sender.send_todo_confirmation.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=cipher, todo_pilot_actor="A")
+    _, preview = sender.send_todo_confirmation.call_args.args
+    assert "跟进群消息：压测" in preview and "原文摘录：检查压测指标" in preview
+    post.assert_not_called()
+    confirm = next(line for line in preview.splitlines() if line.startswith("/confirm-todo "))
+    callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                    senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId="message-todo-confirm",
+                    conversationId="dm-A", msgtype="text", text={"content": confirm})
+    assert accept_callback(conn, oauth.binding, BOT_TOPIC, callback,
+                           todo_confirmation_cipher=cipher, todo_pilot_actor="A") == child
+    assert accept_callback(conn, oauth.binding, BOT_TOPIC, dict(callback, msgId="message-todo-confirm-repeat"),
+                           todo_confirmation_cipher=cipher, todo_pilot_actor="A") is None
+    post.return_value = _json_resp({"taskId": "synthetic-todo"})
+    body = {"id": "synthetic-todo", "subject": "跟进群消息：压测", "creatorId": "union-a",
+            "executorIds": ["union-a"], "participantIds": [], "done": False}
+    get = Mock(side_effect=lambda *_args, **_kwargs: _json_resp(
+        body | {"description": post.call_args.kwargs["json"]["description"]},
+    ))
+    monkeypatch.setattr("requests.get", get)
+    assert process_todo_write(conn, "T", "I", cipher, lambda _principal: source,
+                              admitted=True, pilot_actor="A") == child
+    assert process_todo_write(conn, "T", "I", cipher, lambda _principal: source,
+                              admitted=True, pilot_actor="A") is None
+    post.assert_called_once()
+    assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFIED",)
