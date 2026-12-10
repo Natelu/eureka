@@ -1,5 +1,5 @@
 """Resolve searchable entities only after binding them to the requesting employee."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 from eureka.identity.authorization import Principal
@@ -36,7 +36,9 @@ class EntitySource(Protocol):
     def visible(self, actor: Principal, candidate: Candidate) -> bool | None: ...
 
 
-def resolve_entities(source: EntitySource, actor: Principal, query: QuerySpec, *, page_budget=3):
+def resolve_entities(
+    source: EntitySource, actor: Principal, query: QuerySpec, *, page_budget=3, search_name: str | None = None,
+):
     """Never resolve a fuzzy match or a unique candidate from an incomplete search."""
     if type(page_budget) is not int or page_budget < 1:
         raise ValueError("a positive page budget is required")
@@ -48,8 +50,9 @@ def resolve_entities(source: EntitySource, actor: Principal, query: QuerySpec, *
     complete = False
     cursor = None
     visited = set()
+    source_query = query if search_name is None else replace(query, name=search_name)
     for _ in range(page_budget):
-        page = source.search(actor, query, cursor)
+        page = source.search(actor, source_query, cursor)
         if page.status == "denied":
             return Resolution("denied")
         if page.status != "ok":
@@ -74,6 +77,8 @@ def resolve_entities(source: EntitySource, actor: Principal, query: QuerySpec, *
         cursor = page.cursor
 
     needle = name_key(query.name)
+    if query.kind == "group":
+        needle = needle.replace(" ", "")
     exact = []
     similar = []
     for candidate in unique.values():
@@ -83,6 +88,8 @@ def resolve_entities(source: EntitySource, actor: Principal, query: QuerySpec, *
             unknown_visibility |= visible is not False
             continue
         label = name_key(candidate.label)
+        if query.kind == "group":
+            label = label.replace(" ", "")
         if label == needle:
             exact.append(candidate)
         elif needle in label:

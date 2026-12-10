@@ -840,6 +840,38 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
     - 「帮我总结一下」（`has_quote=True` → `quote`；`has_quote=False` → `handoff_private(scope='personal')`）；
   - 待验证项与回滚：待负责人在真实钉钉群聊复测本群检索/总结/群详情/全群拉会与敏感词转私聊闭环（完成前 C02/C06/C08/C13 维持 `UNVERIFIED`）；回滚命令：`helm rollback alpha-eureka-v2 42 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
 
+### 2026-12-10 E-003/E-004/E-007/E-008 群搜回复、群名空格与双员工权限回归
+
+- **IN_PROGRESS**。本轮在群路由、消息/会议 Gateway 和 DWS 群解析中补齐 C02/C04/C06–C08/C13 的本地回归。真机双账号验收待执行，使用获准的测试群与合成消息。钉钉返回的员工历史可见性仍需真机核实。
+- 普通本群搜索使用原会话 ID 与请求员工的委托，在允许直出的群内回复。对「搜一下本群关于某主题的消息」这类明确的查询，模型误转私聊或无决策时可按原群执行。在关键词、备选词、按发件人或类型扫描和历史总结路径中排除原请求，优先比较 Stream/DWS ID，必要时比较规范化文本。授权失效时给出私聊 `/authorize` 指引。
+- 个人数据及会议确认在私聊处理。敏感的本群请求或命中敏感消息时，仅将请求交给原员工在私聊接续，并保留原群会话 ID。群配置禁止直出、引用归属未确认以及请求明确指向其他会话时也走私聊接续。
+- 群名原词完整空查后，可用更短的片段再查一轮，每轮最多 3 页。候选保留钉钉显示名，匹配时忽略空格，只有完整且唯一的同组织可见匹配才能直接使用。群详情、历史、关键词搜索和按群拉会共用该解析。
+
+#### 历史可见性
+
+B 使用自己的授权搜索本群。合成 DWS 按 B 的可见性隐藏入群前消息，补发后只显示入群后匹配项。验证群内原会话回显、触发消息排除，并用额外合成结果验证私聊及其他群隔离。真机复测需先确认 B 在钉钉原生界面能看到哪些历史消息，再比较 Eureka 的结果。
+
+#### 撤权拦截
+
+B 仍是群成员并通过 Eureka 单聊 `/revoke` 撤权。之后的群搜和私聊接续的全群拉会均给出重授权提示。记录到零 DWS 调用、零日历任务及零写入账本。钉钉侧撤销 OAuth 的真机复测单独记录。
+
+#### 退群后历史可见性
+
+B 保持有效的个人授权。退群后，单聊按群名搜索在当前可见群解析处停止。使用退群前已排队的原会话 ID 接续全群拉会时，完整成员列表必须能确认 B 仍是成员。按群名发起的新全群会议同样无法继续。未产生确认账本。
+
+- 本地定向套件 126 项通过，使用临时 PostgreSQL 与合成模型和钉钉 HTTP。调整投递前敏感内容检查以后，群聊与群详情定向复跑 31 项通过。两次均有 FastAPI 测试客户端弃用提示。零新增依赖、迁移或权限。本轮未构建或部署。部署后如需回滚，恢复本次改动前的应用版本即可。
+
+```powershell
+$runRoot = Join-Path ([IO.Path]::GetTempPath()) ('eureka-group-regression-' + [guid]::NewGuid().ToString('N'))
+$testFiles = @(
+  'tests/test_dws_groups.py', 'tests/test_group_interaction.py', 'tests/test_group_interaction_postgres.py',
+  'tests/test_dws_group_details.py', 'tests/test_group_details_postgres.py', 'tests/test_dws_messages.py',
+  'tests/test_dws_messages_postgres.py', 'tests/test_workplace_entities.py', 'tests/test_robot_replies.py',
+  'tests/test_meeting_invite_postgres.py'
+)
+.\.venv\Scripts\python.exe -m pytest -q --tb=short --basetemp $runRoot @testFiles
+```
+
 
 
 

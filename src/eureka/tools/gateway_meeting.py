@@ -10,13 +10,12 @@ from eureka.integrations.dingtalk.calendar_freebusy import (
 )
 from eureka.integrations.dingtalk.dws_contacts import DwsContactMcpSource, resolve_contact_search
 from eureka.integrations.dingtalk.dws_group_details import resolve_group_member_staff_mcp
-from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource, GROUP_PAGE_BUDGET
+from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.batch_selection import BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS
 from eureka.tasks.calendar_request import MAX_ATTENDEES, parse_calendar_request, serialize_calendar_request
 from eureka.tasks.leases import _require_owner, profile_subject
 from eureka.tools.gateway_delegated import gateway_dep, resolve_active_delegated_token
-from eureka.workplace.entities import resolve_entities
 from eureka.workplace.query import parse_query
 
 
@@ -331,7 +330,7 @@ def resolve_group_meeting_proposal(
             return "notice", "群名格式无效，请提供要邀请的内部群名称。"
         group_label = query.name
         group_source = DwsGroupMcpSource(principal, dws_mcp, access_token, current)
-        group_res = resolve_entities(group_source, principal, query, page_budget=GROUP_PAGE_BUDGET)
+        group_res = group_source.resolve(query)
         if not current() or group_res.status == "denied":
             return "error", "查询群聊缺少有效个人授权，请发送 /authorize 后重试。"
         if group_res.status == "unavailable":
@@ -364,6 +363,8 @@ def resolve_group_meeting_proposal(
         return "error", "读取群成员缺少有效个人授权，请发送 /authorize 后重试。"
     if member_res.status == "unavailable":
         return "error", "暂时无法读取该群的成员列表，请稍后重试。"
+    if member_res.status == "membership_unverified":
+        return "notice", "当前无法确认你是该群成员，无法发起全群会议。"
 
     resolved_title = (member_res.info.title if member_res.info is not None else "") or group_label or "该群"
     if member_res.status == "partial":

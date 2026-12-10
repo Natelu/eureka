@@ -1,6 +1,7 @@
 """Read only the conversation bound by the trusted group event."""
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import re
 
 from eureka.integrations.dingtalk.dws_group_details import GroupDetailResult, fetch_group_detail_mcp
 from eureka.integrations.dingtalk.dws_messages import (
@@ -50,12 +51,28 @@ def _format_span(start_utc: datetime, end_utc: datetime) -> str:
     return f"{s_day.isoformat()} 至 {e_day.isoformat()}"
 
 
-def _filter_hits(hits, *, group_id: str, msg_type: str, trigger_id: str):
+_EUREKA_MENTION = re.compile(r"^@Eureka(?:Local)?(?![a-z0-9_])\s*", re.I)
+
+
+def _message_text(text: str) -> str:
+    body = " ".join(text.split())
+    return _EUREKA_MENTION.sub("", body).removeprefix("/ask ").removesuffix(" 由 AI 代发").strip()
+
+
+def _is_trigger(request, message_id: str, snippet: str) -> bool:
+    if message_id and message_id in (request.trigger_message_id, request.trigger_open_message_id):
+        return True
+    # The Stream msgId and DWS openMessageId can differ, including on queued legacy requests.
+    body = _message_text(snippet)
+    return bool(body) and body == _message_text(request.question)
+
+
+def _filter_hits(hits, *, request, msg_type: str):
     out = []
     for row in hits:
-        if row.single_chat or row.open_conversation_id != group_id:
+        if row.single_chat or row.open_conversation_id != request.group:
             continue
-        if trigger_id and row.open_message_id == trigger_id:
+        if _is_trigger(request, row.open_message_id, row.snippet):
             continue
         if msg_type != "all" and msg_type not in getattr(row, "msg_types", frozenset()):
             continue
@@ -68,13 +85,13 @@ def _search_group_with_slots(
     principal,
     settings,
     access_token: str,
-    group_id: str,
+    request,
     slots: GroupSearchSlots,
     start_utc: datetime,
     end_utc: datetime,
     grant_is_current,
-    trigger_id: str = "",
 ):
+    group_id = request.group
     now_utc = datetime.now(timezone.utc)
     bounded_end = min(end_utc, now_utc)
     span_label = _format_span(start_utc, bounded_end)
@@ -102,7 +119,7 @@ def _search_group_with_slots(
             return GroupMaterial("denied")
         if res.status not in ("ok", "partial", "no_match"):
             return GroupMaterial(res.status)
-        filtered = _filter_hits(res.hits, group_id=group_id, msg_type=slots.msg_type, trigger_id=trigger_id)
+        filtered = _filter_hits(res.hits, request=request, msg_type=slots.msg_type)
         evidence = tuple(GroupEvidence(row.snippet, row.occurred_at, row.sender) for row in filtered)
         status = res.status if evidence or res.status == "partial" else "no_match"
         return GroupMaterial(status, evidence, span_label=span_label, sort_by="latest")
@@ -132,7 +149,7 @@ def _search_group_with_slots(
             return GroupMaterial("unavailable")
         if res.status == "partial":
             partial = True
-        for row in _filter_hits(res.hits, group_id=group_id, msg_type=slots.msg_type, trigger_id=trigger_id):
+        for row in _filter_hits(res.hits, request=request, msg_type=slots.msg_type):
             by_id.setdefault(row.open_message_id, row)
             match_counts[row.open_message_id] = match_counts.get(row.open_message_id, 0) + 1
 
@@ -158,7 +175,7 @@ def _search_group_with_slots(
             return GroupMaterial("unavailable")
         if fb_res.status == "partial":
             partial = True
-        for row in _filter_hits(fb_res.hits, group_id=group_id, msg_type=slots.msg_type, trigger_id=trigger_id):
+        for row in _filter_hits(fb_res.hits, request=request, msg_type=slots.msg_type):
             by_id.setdefault(row.open_message_id, row)
             match_counts[row.open_message_id] = 1
         if by_id:
@@ -205,7 +222,7 @@ def read_group_interaction(
     try:
         ref, token = resolve_active_delegated_token(conn, oauth, principal)
     except PermissionError:
-        return GroupMaterial("denied")
+        return GroupMaterial("authorization_required")
     except AuthorizationUnavailable:
         return GroupMaterial("unavailable")
 
@@ -221,7 +238,9 @@ def read_group_interaction(
             conversation_id=request.group,
             grant_is_current=current,
         )
-        if not current() or detail.status == "denied":
+        if not current():
+            return GroupMaterial("authorization_required")
+        if detail.status == "denied":
             return GroupMaterial("denied")
         if detail.status == "unavailable" or detail.info is None:
             return GroupMaterial("unavailable")
@@ -236,7 +255,9 @@ def read_group_interaction(
         evidence = tuple(GroupEvidence(row.content, row.occurred_at, row.sender) for row in result.messages
                          if row.open_conversation_id == request.group and row.open_message_id == request.message_id)
         status = result.status if evidence or result.status != "ok" else "unconfirmed_quote"
-        if not current() or status == "denied":
+        if not current():
+            return GroupMaterial("authorization_required")
+        if status == "denied":
             return GroupMaterial("denied")
         return GroupMaterial(status, evidence, ref)
 
@@ -260,14 +281,15 @@ def read_group_interaction(
             principal=principal,
             settings=settings,
             access_token=token,
-            group_id=request.group,
+            request=request,
             slots=effective_slots,
             start_utc=start_local.astimezone(timezone.utc),
             end_utc=end_local.astimezone(timezone.utc),
             grant_is_current=current,
-            trigger_id=request.trigger_message_id,
         )
-        if not current() or material.status == "denied":
+        if not current():
+            return GroupMaterial("authorization_required")
+        if material.status == "denied":
             return GroupMaterial("denied")
         if material.status not in ("ok", "partial", "no_match"):
             return GroupMaterial(material.status)
@@ -297,10 +319,12 @@ def read_group_interaction(
     evidence = tuple(
         GroupEvidence(row.snippet, row.occurred_at, row.title)
         for row in result.items
-        if row.scope == scope and (not request.trigger_message_id or row.resource_ref != request.trigger_message_id)
+        if row.scope == scope and not _is_trigger(request, row.resource_ref, row.snippet)
     )
     status = result.status
-    if not current() or status == "denied":
+    if not current():
+        return GroupMaterial("authorization_required")
+    if status == "denied":
         return GroupMaterial("denied")
     if status not in ("ok", "partial", "no_match"):
         return GroupMaterial(status)

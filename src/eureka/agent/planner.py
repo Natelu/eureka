@@ -481,6 +481,7 @@ class ChatPlanner:
             f"(the server locks the group scope). {quote_note} "
             "Call EXACTLY ONE tool matching the user's primary intent. "
             "Distinguish carefully: searching past meeting notes -> search_group_messages; "
+            "An ordinary request to find messages about a topic in this group -> search_group_messages; "
             "searching messages sent by an admin -> search_group_messages; "
             "listing who is in the group -> read_group_detail; "
             "inviting everyone in the group to a NEW meeting -> schedule_group_meeting; "

@@ -309,3 +309,15 @@ def test_all_groups_natural_search_and_sensitive_bound_private_and_busy_fallback
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
     busy_reply = take_group_delivery(conn, "T", "I", t_busy, "group", GROUP, "group_interaction_v1", CIPHER, None, all_groups)
     assert busy_reply[0] == ROUTER_BUSY
+
+
+def test_explicit_current_group_search_stays_in_group_when_model_chooses_handoff(conn, monkeypatch):
+    reader = Mock(return_value=GroupMaterial("ok", (GroupEvidence("灰度方案已更新"),)))
+    monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
+    planner = _planner(GroupRouteDecision("handoff_private", handoff_scope="current_group"))
+    task = _send(conn, "ordinary-group-search", "搜一下本群关于灰度方案的讨论")
+    assert _process(conn, planner=planner, public_groups={GROUP}) == task
+    assert reader.call_args.args[4].group == GROUP
+    assert reader.call_args.kwargs == {"private": False, "slots": GroupSearchSlots(keywords=("灰度方案",))}
+    assert conn.execute("SELECT conversation_kind,destination_ref FROM reply_outbox WHERE task_id=%s",
+                        (task,)).fetchall() == [("group", GROUP)]

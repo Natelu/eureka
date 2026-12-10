@@ -5,9 +5,8 @@ import psycopg
 
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource, GROUP_PAGE_BUDGET, MAX_GROUP_NAME
+from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource, MAX_GROUP_NAME
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
-from eureka.workplace.entities import resolve_entities
 from eureka.workplace.query import parse_query
 
 
@@ -44,7 +43,7 @@ def main():
 
         source = DwsGroupMcpSource(principal, settings, token, current)
         query = parse_query({"kind": "group", "name": keyword})
-        result = resolve_entities(source, principal, query, page_budget=GROUP_PAGE_BUDGET)
+        result = source.resolve(query)
         if not current():
             raise SystemExit("The personal grant changed during the probe")
     print(f"group_search_status={result.status} candidate_count={len(result.candidates)}")

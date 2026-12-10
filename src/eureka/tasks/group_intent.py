@@ -21,7 +21,7 @@ MAX_GROUP_HISTORY_DAYS = 14
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 RESUME = re.compile(r"(?:/continue|继续处理)(?:\s+([a-fA-F0-9-]{36}))?")
 SENSITIVE = re.compile(
-    r"(身份证|银行账号|银行卡号|社保账号|手机号码|手机号|家庭住址|工资|薪资|薪酬|绩效|体检|病历|"
+    r"(身份证|银行账号|银行卡号|社保账号|手机号码|手机号|家庭住址|工资|薪资|薪酬|薪水|绩效|体检|病历|"
     r"个人授权|我的(?:日程|待办|文档|邮件|未读)|(?<!\d)1[3-9]\d{9}(?!\d)|"
     r"(?<!\d)\d{17}[\dXx](?!\d)|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})",
     re.I,
@@ -29,6 +29,12 @@ SENSITIVE = re.compile(
 # Used ONLY when Layer 1 SENSITIVE triggers in a group, to keep current-group queries bound to request.group in DM.
 CURRENT_GROUP_REF = re.compile(r"(?:本群|这个群|当前群|这群|咱群|群里|群内|群中)")
 _OTHER_GROUP_GUARD = re.compile(r"(?:其他群|别的群|另外(?:一个)?群)")
+_PERSONAL_DATA_REQUEST = re.compile(
+    r"我(?:今天|明天|后天|昨天|本周|下周|这周)?(?:的|有什么|有哪些)(?:日程|待办|文档|邮件|未读)"
+)
+_GROUP_SEARCH_PREFIX = re.compile(r"(?:帮我)?(?:搜(?:索)?|查(?:找)?|找)(?:一下)?\s*(?:本群|当前群|这个群)\s*(?:里)?")
+_EXPLICIT_SEARCH_TOPIC = re.compile(r"\s*关于\s*(?P<keyword>[^。！？?!，,；;\n]+?)\s*的(?:消息|讨论|内容)[。！？?!]?")
+_PRIVATE_REPLY_REQUEST = re.compile(r"私聊|单聊|私下|私信|仅发给我|只发给我|保密|机密")
 
 GroupIntent = Literal[
     "quote",
@@ -254,6 +260,18 @@ def references_current_group(question: str) -> bool:
     return bool(CURRENT_GROUP_REF.search(question))
 
 
+def explicit_group_search(question: str) -> GroupRouteDecision | None:
+    if _OTHER_GROUP_GUARD.search(question) or _PRIVATE_REPLY_REQUEST.search(question):
+        return None
+    prefix = _GROUP_SEARCH_PREFIX.match(question)
+    match = _EXPLICIT_SEARCH_TOPIC.fullmatch(question, prefix.end()) if prefix else None
+    if match:
+        keyword = " ".join(match["keyword"].strip(" 「」『』\"“”").split())
+        if keyword and len(keyword) <= MAX_KEYWORD_CHARS and keyword.isprintable():
+            return GroupRouteDecision("search", search_slots=GroupSearchSlots(keywords=(keyword,)))
+    return None
+
+
 @dataclass(frozen=True)
 class GroupRequest:
     action: str
@@ -266,6 +284,7 @@ class GroupRequest:
     end: str = ""
     trigger_message_id: str = ""
     calendar_request: str = ""
+    trigger_open_message_id: str = ""
 
     def encode(self):
         return json.dumps(self.__dict__, ensure_ascii=False)
@@ -279,7 +298,7 @@ class GroupRequest:
 def _extract_trigger_id(data: object) -> str:
     if not isinstance(data, dict):
         return ""
-    return _identifier(data.get("msgId") or data.get("openMessageId"))
+    return _identifier(data.get("msgId"))
 
 
 def parse_group_request(command, data, group, *, now=None):
@@ -295,18 +314,18 @@ def parse_group_request(command, data, group, *, now=None):
     quoted = _quoted_message(data)
     q_text, q_id, q_group = quoted if quoted is not None else ("", "", "")
 
-    if SENSITIVE.search(cleaned):
+    action = "route"
+    personal_data = bool(_PERSONAL_DATA_REQUEST.search(cleaned))
+    if personal_data and not _GROUP_SEARCH_PREFIX.match(cleaned):
+        action = "private"
+    elif personal_data or SENSITIVE.search(cleaned):
         action = "bound_private" if references_current_group(cleaned) else "private"
-        return GroupRequest(
-            action, group, question=cleaned,
-            quote=q_text, message_id=q_id, quote_group=q_group,
-            trigger_message_id=trigger_id,
-        )
 
     return GroupRequest(
-        "route", group, question=cleaned,
+        action, group, question=cleaned,
         quote=q_text, message_id=q_id, quote_group=q_group,
         trigger_message_id=trigger_id,
+        trigger_open_message_id=_identifier(data.get("openMessageId")) if isinstance(data, dict) else "",
     )
 
 

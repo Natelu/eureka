@@ -1,16 +1,18 @@
 """Resolve visible internal groups over the employee-scoped DWS IM search tool."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import re
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpClient, DwsMcpSettings, SERVER_IM
-from eureka.workplace.entities import Candidate, Page
+from eureka.workplace.entities import Candidate, Page, Resolution, resolve_entities
 from eureka.workplace.query import QuerySpec
 
 MCP_TOOL_SEARCH_GROUPS = "search_groups"
 GROUP_PAGE_SIZE = 20
 GROUP_PAGE_BUDGET = 3
 MAX_GROUP_NAME = 100
+_KEYWORD_BOUNDARY = re.compile(r"\s+|(?<=[A-Za-z0-9])(?=[^\x00-\x7f])|(?<=[^\x00-\x7f])(?=[A-Za-z0-9])")
 
 
 @dataclass
@@ -21,6 +23,19 @@ class DwsGroupMcpSource:
     grant_is_current: Callable[[], bool] = field(repr=False)
     _verified: bool = field(default=False, init=False, repr=False)
     _visible_refs: set[str] = field(default_factory=set, init=False, repr=False)
+
+    def resolve(self, query: QuerySpec) -> Resolution:
+        result = resolve_entities(self, self.principal, query, page_budget=GROUP_PAGE_BUDGET)
+        if result.status != "no_match":
+            return result
+        # DWS may return no candidates for a keyword that omits whitespace in the title.
+        # Discover candidates by a shorter term, then match the original full name locally.
+        parts = _KEYWORD_BOUNDARY.split(query.name)
+        if len(parts) == 1:
+            return result
+        return resolve_entities(
+            self, self.principal, query, page_budget=GROUP_PAGE_BUDGET, search_name=max(parts, key=len),
+        )
 
     def search(self, actor: Principal, query: QuerySpec, cursor: str | None) -> Page:
         allowed = self.settings.allows_group_search(actor) or self.settings.allows_group_messages(actor)

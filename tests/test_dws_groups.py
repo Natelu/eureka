@@ -93,6 +93,22 @@ def test_group_search_denies_wrong_installation_user_disabled_or_midflight_revoc
     assert resolve_entities(source, ACTOR, QUERY).status == "denied"
 
 
+@pytest.mark.parametrize(("groups", "has_more", "expected", "refs"), [
+    ([group("target", title="Eureka 测试团队"), group("foreign", title="Eureka 测试团队", corp="other"),
+      group("similar", title="Eureka 测试团队备份")], False, "resolved", ["target"]),
+    ([group("a", title="Eureka 测试团队"), group("b", title="Eureka　测试团队")], False, "clarify", ["a", "b"]),
+    ([group("target", title="Eureka 测试团队")], True, "partial", ["target"]),
+])
+def test_group_search_retries_with_shorter_keyword_and_checks_full_title(monkeypatch, groups, has_more, expected, refs):
+    source, client = source_for(monkeypatch, page([]), page(groups, has_more=has_more))
+    query = parse_query({"kind": "group", "name": "Eureka测试团队"})
+    result = source.resolve(query)
+    assert (result.status, [item.ref for item in result.candidates]) == (expected, refs)
+    assert [call.args[2]["keyword"] for call in client.call_tool.call_args_list] == ["Eureka测试团队", "Eureka"]
+    assert all(call.args[3] == "token-A" for call in client.call_tool.call_args_list)
+    client.verify_self_identity.assert_called_once_with(ACTOR, "token-A")
+
+
 def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monkeypatch):
     def respond(*_, json=None, **kwargs):
         names = {tool["function"]["name"] for tool in json["tools"]}

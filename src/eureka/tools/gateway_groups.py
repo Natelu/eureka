@@ -6,11 +6,11 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_group_details import (
     GroupInfo, GroupMember, fetch_group_detail_mcp,
 )
-from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource, GROUP_PAGE_BUDGET
+from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
-from eureka.workplace.entities import Candidate, Resolution, resolve_entities
+from eureka.workplace.entities import Candidate, Resolution
 from eureka.workplace.query import parse_query
 
 GROUP_SEARCH_TOOL = "workplace.groups.search"
@@ -57,7 +57,7 @@ def search_visible_groups(conn, oauth, lease, name: str, *, dws_mcp, credential_
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
     source = DwsGroupMcpSource(principal, dws_mcp, token, current)
-    result = resolve_entities(source, principal, query, page_budget=GROUP_PAGE_BUDGET)
+    result = source.resolve(query)
     return result if current() else Resolution("denied")
 
 
@@ -98,7 +98,7 @@ def read_group_detail(
     target_label = raw_label
     if query is not None:
         group_source = DwsGroupMcpSource(principal, dws_mcp, token, current)
-        group_res = resolve_entities(group_source, principal, query, page_budget=GROUP_PAGE_BUDGET)
+        group_res = group_source.resolve(query)
         if not current() or group_res.status == "denied":
             return GroupDetailOutcome("denied", raw_label)
         if group_res.status == "unavailable":

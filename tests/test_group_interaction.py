@@ -13,6 +13,7 @@ from eureka.tasks.group_intent import (
     GroupRequest,
     GroupRouteDecision,
     GroupSearchSlots,
+    explicit_group_search,
     parse_group_request,
     parse_group_route_decision,
     parse_group_search_slots,
@@ -53,11 +54,24 @@ def test_layer1_ingress_extracts_quote_and_enforces_guardrails_only():
 
     # Layer 1 PII/compliance redlines stay private immediately, keeping group binding for current-group refs
     assert parse_group_request("查我的待办", {}, "group-A").action == "private"
+    assert parse_group_request("帮我看一下我明天的日程安排", {}, "group-A").action == "private"
+    assert parse_group_request("在群里查我明天有什么日程", {}, "group-A").action == "private"
+    assert parse_group_request("搜本群关于我的日程的消息", {}, "group-A").action == "bound_private"
     assert parse_group_request("我的手机号 13800138000", {}, "group-A").action == "private"
     bound = parse_group_request("找本群今天「张三的工资」", {}, "group-A")
     assert bound.action == "bound_private" and bound.group == "group-A"
     assert parse_group_request("查其他群里张三的工资", {}, "group-A").action == "private"
 
+
+@pytest.mark.parametrize("question", [
+    "搜一下本群关于灰度清单的消息，私下发给我",
+    "搜一下本群关于其他群项目的内容",
+    "搜本群关于保密事项的消息",
+])
+def test_explicit_group_search_fallback_preserves_private_and_other_group_requests(question):
+    assert explicit_group_search(question) is None
+
+def test_layer1_defers_normal_intents_to_model():
     # Normal business intents are NOT regex-matched in Layer 1; all go to Layer 2 ('route')
     for text in (
         "总结本群今天的讨论",
@@ -67,7 +81,6 @@ def test_layer1_ingress_extracts_quote_and_enforces_guardrails_only():
         "搜一下本群管理员昨天发的公告",
         "本群有哪些人",
         "明天下午3点给群里所有人拉个交流会",
-        "我明天有什么日程",
         "帮我总结一下",
         "写个年终总结",
     ):
@@ -298,6 +311,7 @@ def test_gateway_group_search_slots_multi_keyword_fallback_and_excludes_dm_and_t
         return MessageSearchResult("ok", (
             MessageSearchHit("m-trigger", "group-A", "测试群", False, now, "甲", "搜本群关于柠檬水的内容"),
             MessageSearchHit("m-dm", "dm-A", "单聊", True, now, "甲", "单聊里的柠檬"),
+            MessageSearchHit("m-other", "group-B", "其他群", False, now, "甲", "其他群里的柠檬"),
             MessageSearchHit("m-hit", "group-A", "测试群", False, now, "乙", "订了六杯柠檬茶"),
         ))
 

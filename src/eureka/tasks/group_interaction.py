@@ -11,7 +11,7 @@ from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.group_intent import (
     SENSITIVE, SHANGHAI, GroupRequest, GroupRouteDecision,
-    group_attendees_prompt, resolve_date_window,
+    explicit_group_search, group_attendees_prompt, resolve_date_window,
 )
 from eureka.tasks.group_read_reply import format_group_detail_reply
 from eureka.tasks.inbox import InboundEvent, _receive
@@ -40,6 +40,7 @@ GROUP_HELP = (
 )
 CONTINUE_UNAVAILABLE = "没有可接续的请求。若有多条待处理请求，请使用私聊卡片或通知里的完整命令。"
 ROUTER_BUSY = "服务暂时繁忙，请稍后重试，或在私聊中直接告诉我。"
+AUTHORIZE_NOTICE = "需要有效的个人授权，请在与 Eureka 的单聊发送 /authorize 后重试。"
 
 
 def _conservative_group_fallback(request: GroupRequest) -> GroupRouteDecision | None:
@@ -129,6 +130,8 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                     decision = planner.route_group_request(request.question, has_quote=has_quote)
                 except PlanningFailed:
                     decision = None
+            if request.action == "route" and not has_quote and (decision is None or decision.intent == "handoff_private"):
+                decision = explicit_group_search(request.question) or decision
             if decision is None:
                 decision = _conservative_group_fallback(request)
             if decision is None:
@@ -202,10 +205,15 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             material = read_group_interaction(
                 conn, oauth, dws_mcp, principal, request, **read_kwargs,
             )
-            if not private and (
+            if material.status == "authorization_required":
+                message, credential, handoff_request = AUTHORIZE_NOTICE, None, None
+            elif not private and (
                 material.status in ("denied", "unconfirmed_quote")
                 or (request.action == "quote" and not material.evidence)
-                or any(SENSITIVE.search(item.content) for item in material.evidence)
+                or any(SENSITIVE.search(f"{item.sender} {item.content}") for item in material.evidence)
+                or (material.used_fallback and any(
+                    SENSITIVE.search(term) for term in (*material.searched_keywords, material.used_fallback)
+                ))
             ):
                 message, credential = None, None
             else:
@@ -213,8 +221,9 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
 
     with conn.transaction():
         if credential is not None and not oauth.cipher.credential_is_current(conn, principal, credential):
-            message = "授权已失效，请在私聊发送 /authorize 后重试。" if private else None
+            message = AUTHORIZE_NOTICE
             credential = None
+            handoff_request = None
         _finish(conn, lease, principal, cipher, message, credential=credential, handoff=handoff_request)
     return lease.task_id
 
@@ -524,7 +533,7 @@ def take_group_delivery(conn, tenant, installation, task_id, kind, destination, 
     if kind == "group" and reply["public_data"] and not _group_is_public(group, public_groups):
         return (GROUP_NOTICE, None)
     if credential is not None and (not oauth or not oauth.cipher.credential_is_current(conn, principal, credential)):
-        return ("授权已失效，请在私聊发送 /authorize 后重试。" if kind == "private" else GROUP_NOTICE, None)
+        return (AUTHORIZE_NOTICE, None)
     return (reply["text"], None)
 
 

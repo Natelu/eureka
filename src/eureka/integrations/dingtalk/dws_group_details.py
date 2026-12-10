@@ -59,7 +59,7 @@ class GroupDetailResult:
 
 @dataclass(frozen=True)
 class GroupStaffResolution:
-    status: str  # "ok", "partial", "no_other_members", "too_many_members", "unresolved_members", "denied", "unavailable"
+    status: str  # Includes "membership_unverified" when the requester is absent from the complete member list.
     info: GroupInfo | None = field(default=None, repr=False)
     resolved_staff: tuple[dict, ...] = field(default=(), repr=False)
     unresolved_names: tuple[str, ...] = field(default=(), repr=False)
@@ -358,6 +358,8 @@ def resolve_group_member_staff_mcp(
             total_other_members=len(others),
             members_complete=False,
         )
+    if not any(member.is_self for member in detail.members):
+        return GroupStaffResolution("membership_unverified")
     if not others:
         return GroupStaffResolution("no_other_members", info=detail.info, total_other_members=0)
     if len(others) > max_attendees:

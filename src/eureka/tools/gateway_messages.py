@@ -5,7 +5,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource, GROUP_PAGE_BUDGET
+from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource
 from eureka.integrations.dingtalk.dws_messages import (
     DEFAULT_MENTION_DAYS,
     DEFAULT_SEARCH_DAYS,
@@ -30,7 +30,7 @@ from eureka.integrations.dingtalk.dws_messages import (
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
-from eureka.workplace.entities import Candidate, resolve_entities
+from eureka.workplace.entities import Candidate
 from eureka.workplace.query import DateRange, parse_query
 from eureka.workplace.retrieval import Evidence, SearchRequest, SearchScope, retrieve
 
@@ -133,7 +133,7 @@ def read_group_messages(
 
     # 1. Resolve target group strictly within the requester's visible internal org groups.
     group_source = DwsGroupMcpSource(principal, dws_mcp, token, current)
-    group_res = resolve_entities(group_source, principal, query, page_budget=GROUP_PAGE_BUDGET)
+    group_res = group_source.resolve(query)
     if not current() or group_res.status == "denied":
         return GroupMessagesOutcome("denied", query.name, date_range=span)
     if group_res.status == "unavailable":
@@ -250,7 +250,7 @@ def search_messages(
     resolved_group_label = ""
     if group_query is not None:
         group_source = DwsGroupMcpSource(principal, dws_mcp, token, current)
-        group_res = resolve_entities(group_source, principal, group_query, page_budget=GROUP_PAGE_BUDGET)
+        group_res = group_source.resolve(group_query)
         if not current() or group_res.status == "denied":
             return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
         if group_res.status == "unavailable":

@@ -14,7 +14,7 @@ import pytest
 
 from eureka.apps.write_pilot import WritePilot
 from eureka.identity.authorization import (
-    Principal, begin_authorization, complete_authorization, revoke,
+    Principal, begin_authorization, complete_authorization, process_revocation, revoke,
 )
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
@@ -27,12 +27,13 @@ from eureka.integrations.dingtalk.dws_group_details import (
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.delivery import deliver_one
-from eureka.tasks.group_intent import GroupRouteDecision
-from eureka.tasks.group_interaction import process_group_interaction
+from eureka.tasks.group_intent import GroupRouteDecision, GroupSearchSlots
+from eureka.tasks.group_interaction import AUTHORIZE_NOTICE, REPLY, process_group_interaction, take_group_delivery
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.profile_check import process_model_query
 from eureka.tools.calendar_tools import CALENDAR_PROPOSE_TOOL
 from eureka.tools.gateway import GROUP_DETAIL_TOOL, run_calendar_pilot
+from eureka.tools.gateway_messages import MESSAGE_SEARCH_TOOL
 from eureka.tools.proposals import ToolProposal
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
@@ -82,7 +83,7 @@ def _grant_actor(conn, actor="A"):
     return ref
 
 
-def _send(conn, event_key, content, *, actor="A", private=False, mention=True):
+def _send(conn, event_key, content, *, actor="A", private=False, mention=True, open_message_id=None):
     data = dict(
         senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId=event_key,
         senderId=f"s-{actor}", chatbotUserId="robot", senderStaffId=actor,
@@ -90,6 +91,8 @@ def _send(conn, event_key, content, *, actor="A", private=False, mention=True):
         conversationType="1" if private else "2", msgtype="text", isInAtList=mention,
         text={"content": content},
     )
+    if open_message_id is not None:
+        data["openMessageId"] = open_message_id
     return accept_callback(
         conn, BINDING, BOT_TOPIC, data,
         authorization_enabled=True, profile_enabled=True,
@@ -120,6 +123,177 @@ def _admission_ok():
     resp = Mock(status_code=200, headers={"content-type": "application/json"}, text=text)
     resp.iter_content = Mock(return_value=iter([text.encode("utf-8")]))
     return resp
+
+
+@pytest.fixture
+def group_access(conn, monkeypatch):
+    for actor in ("A", "B"):
+        _grant_actor(conn, actor)
+    oauth = SimpleNamespace(binding=BINDING, cipher=OAUTH_CIPHER, client_id="cid", client_secret="sec")
+    dws = DwsMcpSettings(BINDING, frozenset({"A", "B"}), group_search_enabled=True, group_messages_enabled=True)
+    calls = []
+    remaining_members = {"A", "B"}
+    group_messages = [("old", "入群前的灰度清单", 24 * 60)]
+    now = datetime.now(timezone.utc)
+
+    def fake_post(url, *, headers, json, **kwargs):
+        actor = headers["x-user-access-token"].removeprefix("token-")
+        tool = json["params"]["name"]
+        args = json["params"]["arguments"]
+        calls.append((actor, tool, args))
+
+        def respond(result):
+            return _mcp_resp({"success": True, "result": result}, req_id=json["id"])
+
+        if tool == "get_current_user_profile":
+            return respond([{"orgEmployeeModel": {"corpId": "T", "userId": actor, "openDingTalkId": f"oid-{actor}"}}])
+        if tool == "search_groups":
+            assert args["groupType"] == "INTERNAL"
+            return respond({"hasMore": False, "groups": [
+                {"corpId": "T", "openConversationId": GROUP_CID, "title": "回归 测试群", "memberCount": 2},
+            ] if actor in remaining_members else []})
+        if tool == MCP_TOOL_CONVERSATION_INFO:
+            assert args == {"openConversationId": GROUP_CID}
+            return respond({"conversationInfo": {
+                "corpId": "T", "openConversationId": GROUP_CID, "title": "回归 测试群",
+                "memberCount": len(remaining_members), "singleChat": False,
+            }})
+        if tool == MCP_TOOL_GROUP_MEMBERS:
+            return respond({"hasMore": False, "list": [
+                {"openDingtalkId": f"oid-{member}", "memberEmpName": member} for member in sorted(remaining_members)
+            ]})
+        if tool == "search_messages_by_keyword":
+            assert args["openConversationId"] == GROUP_CID and args["keyword"] == "灰度清单"
+            rows = [
+                ("dws-trigger", "触发消息的替代回显", 1),
+                ("unknown-trigger-id", "@Eureka 搜一下本群关于灰度清单的消息", 1),
+            ]
+            rows.extend(row for row in group_messages if actor == "A" or row[0] != "old")
+            return respond({"hasMore": False, "conversationMessagesList": [{
+                "openConversationId": GROUP_CID, "singleChat": False,
+                "messages": [
+                    {"openMessageId": ref, "content": content, "sender": "测试成员",
+                     "createTime": int((now - timedelta(minutes=minutes)).timestamp() * 1000)}
+                    for ref, content, minutes in rows
+                ] if actor in remaining_members else [],
+            }]})
+        raise AssertionError(f"unexpected delegated tool {tool}")
+
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: _admission_ok())
+    monkeypatch.setattr("requests.post", fake_post)
+    return SimpleNamespace(
+        oauth=oauth, dws=dws, calls=calls, members=remaining_members, messages=group_messages, now=now,
+    )
+
+
+def test_group_history_uses_new_members_visibility_and_excludes_trigger(conn, group_access):
+    now = group_access.now
+    planner = Mock()
+    planner.route_group_request.return_value = GroupRouteDecision(
+        "search", search_slots=GroupSearchSlots(
+            keywords=("灰度清单",),
+            start_date=(now - timedelta(days=2)).date(),
+            end_date=(now + timedelta(days=1)).date(),
+        ),
+    )
+    def search(event_key):
+        task = _send(conn, event_key, "搜一下本群关于灰度清单的消息", actor="B", open_message_id="dws-trigger")
+        assert process_group_interaction(
+            conn, "T", "I", QUESTION_CIPHER, Mock(), oauth=group_access.oauth, dws_mcp=group_access.dws,
+            public_groups={GROUP_CID}, planner=planner,
+        ) == task
+        assert conn.execute("SELECT conversation_kind, destination_ref FROM reply_outbox WHERE task_id=%s",
+                            (task,)).fetchall() == [("group", GROUP_CID)]
+        reply, _ = take_group_delivery(conn, "T", "I", task, "group", GROUP_CID, REPLY,
+                                       QUESTION_CIPHER, group_access.oauth, {GROUP_CID})
+        assert "入群前的灰度清单" not in reply
+        assert "触发消息的替代回显" not in reply and "搜一下本群" not in reply
+        return reply
+
+    assert "未找到符合条件的消息" in search("history-before-new-message")
+    group_access.messages.append(("recent", "新成员同步：跟进灰度清单", 15))
+    assert "新成员同步" in search("history-after-new-message")
+    assert [actor for actor, tool, _ in group_access.calls if tool == "search_messages_by_keyword"] == ["B", "B"]
+
+
+def test_revoked_employee_cannot_search_group_or_queue_calendar_confirmation(conn, group_access):
+    oauth, dws = group_access.oauth, group_access.dws
+    revoke_task = _send(conn, "revoke-b", "/revoke", actor="B", private=True)
+    assert process_revocation(conn, "T", "I") == revoke_task
+    planner = Mock()
+    planner.route_group_request.return_value = GroupRouteDecision("handoff_private")
+    pilot = WritePilot(actor="B", cipher=CAL_CIPHER)
+
+    def run():
+        return process_group_interaction(
+            conn, "T", "I", QUESTION_CIPHER, Mock(), oauth=oauth, dws_mcp=dws,
+            public_groups={GROUP_CID}, planner=planner, calendar_pilot=pilot,
+        )
+
+    search_task = _send(conn, "revoked-search", "搜一下本群关于灰度清单的消息", actor="B")
+    assert run() == search_task
+    assert take_group_delivery(conn, "T", "I", search_task, "group", GROUP_CID, REPLY,
+                               QUESTION_CIPHER, oauth, {GROUP_CID}) == (AUTHORIZE_NOTICE, None)
+    planner.route_group_request.return_value = GroupRouteDecision("group_meeting")
+    meeting_task = _send(conn, "revoked-meeting", "帮我拉全群开会", actor="B")
+    assert run() == meeting_task
+    private_task = run()
+    assert private_task is not None and private_task != meeting_task
+    reply, _ = take_group_delivery(conn, "T", "I", private_task, "private", "B", REPLY,
+                                   QUESTION_CIPHER, oauth, {GROUP_CID})
+    assert "/authorize" in reply
+    assert group_access.calls == []
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM event_inbox WHERE command='calendar_write'").fetchone() == (0,)
+
+
+def test_former_group_member_cannot_search_by_name_or_resume_whole_group_meeting(conn, group_access):
+    oauth, dws = group_access.oauth, group_access.dws
+    planner = Mock()
+    calendar_request = "2026-12-10T15:00:00+08:00 2026-12-10T16:00:00+08:00 Asia/Shanghai 交流会"
+    planner.route_group_request.return_value = GroupRouteDecision("group_meeting", calendar_request=calendar_request)
+    pilot = WritePilot(actor="B", cipher=CAL_CIPHER)
+
+    def run_group():
+        return process_group_interaction(
+            conn, "T", "I", QUESTION_CIPHER, Mock(), oauth=oauth, dws_mcp=dws,
+            public_groups={GROUP_CID}, planner=planner, calendar_pilot=pilot,
+        )
+
+    group_task = _send(conn, "meeting-before-leaving", "明天给群里所有人拉个会", actor="B")
+    assert run_group() == group_task
+    group_access.members.remove("B")
+    private_task = run_group()
+    assert private_task is not None and private_task != group_task
+    reply, _ = take_group_delivery(conn, "T", "I", private_task, "private", "B", REPLY,
+                                   QUESTION_CIPHER, oauth, {GROUP_CID})
+    assert "无法确认你是该群成员" in reply
+
+    search = _send(conn, "search-after-leaving", "找回归测试群的灰度清单", actor="B", private=True)
+    planner.plan_tool.return_value = ToolProposal(MESSAGE_SEARCH_TOOL, group_query="回归测试群", message_keyword="灰度清单")
+    assert process_model_query(
+        conn, "T", "I", OAUTH_CIPHER, planner, QUESTION_CIPHER, oauth=oauth, dws_mcp=dws,
+    ) == search
+    named_meeting = _send(conn, "meeting-after-leaving", "明天给回归测试群所有人拉个会", actor="B", private=True)
+    planner.plan_tool.return_value = ToolProposal(
+        CALENDAR_PROPOSE_TOOL, calendar_request=calendar_request, calendar_attendee_group_name="回归测试群",
+    )
+    assert process_model_query(
+        conn, "T", "I", OAUTH_CIPHER, planner, QUESTION_CIPHER, oauth=oauth, dws_mcp=dws, calendar_pilot=pilot,
+    ) == named_meeting
+    sender = Mock()
+    sender.send_group_read_result.return_value = ("ACCEPTED", "synthetic-search")
+    sender.send_group_interaction.return_value = ("ACCEPTED", "synthetic-group")
+    while deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=dws.actors,
+                      group_cipher=QUESTION_CIPHER, public_groups={GROUP_CID}):
+        pass
+    sender.send_group_read_result.assert_called_once()
+    assert sender.send_group_read_result.call_args.args[0] == "B"
+    assert "未找到「回归测试群」" in sender.send_group_read_result.call_args.args[1]
+    assert {actor for actor, _, _ in group_access.calls} == {"B"}
+    assert not any(tool == "search_messages_by_keyword" for _, tool, _ in group_access.calls)
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM event_inbox WHERE command='calendar_write'").fetchone() == (0,)
 
 
 def test_group_at_bot_whole_group_meeting_resolves_members_and_creates_private_confirmation_card(conn, monkeypatch):
@@ -259,13 +433,16 @@ def test_private_dm_group_detail_and_group_meeting_with_revocation(conn, monkeyp
         if tool == "get_current_user_profile":
             return _mcp_resp({"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "userId": "A", "openDingTalkId": "oid-A"}}]}, req_id=rid)
         if tool == "search_groups":
+            keyword = kw["json"]["params"]["arguments"]["keyword"]
+            assert keyword in ("Eureka回归测试群", "Eureka")
             return _mcp_resp({"success": True, "result": {
                 "hasMore": False,
-                "groups": [{"corpId": "T", "openConversationId": GROUP_CID, "title": "项目测试群", "memberCount": 2}],
+                "groups": [{"corpId": "T", "openConversationId": GROUP_CID, "title": "Eureka 回归测试群",
+                            "memberCount": 2}] if keyword == "Eureka" else [],
             }}, req_id=rid)
         if tool == MCP_TOOL_CONVERSATION_INFO:
             return _mcp_resp({"success": True, "result": {"conversationInfo": {
-                "openConversationId": GROUP_CID, "corpId": "T", "title": "项目测试群",
+                "openConversationId": GROUP_CID, "corpId": "T", "title": "Eureka 回归测试群",
                 "memberCount": 2, "ownerNick": "本人甲", "createAt": "2026-12-01 09:00:00", "singleChat": False,
             }}}, req_id=rid)
         if tool == MCP_TOOL_GROUP_MEMBERS:
@@ -279,8 +456,8 @@ def test_private_dm_group_detail_and_group_meeting_with_revocation(conn, monkeyp
 
     # 1. Private DM: read group detail & members via Outbox
     planner = Mock()
-    planner.plan_tool.return_value = ToolProposal(GROUP_DETAIL_TOOL, group_query="项目测试群")
-    t1 = _send(conn, "dm-detail-1", "项目测试群有哪些人", actor="A", private=True)
+    planner.plan_tool.return_value = ToolProposal(GROUP_DETAIL_TOOL, group_query="Eureka回归测试群")
+    t1 = _send(conn, "dm-detail-1", "Eureka回归测试群有哪些人", actor="A", private=True)
     assert process_model_query(
         conn, "T", "I", OAUTH_CIPHER, planner, QUESTION_CIPHER,
         oauth=oauth, dws_mcp=dws_mcp, calendar_pilot=cal_pilot,
@@ -293,7 +470,7 @@ def test_private_dm_group_detail_and_group_meeting_with_revocation(conn, monkeyp
         group_search_actors=dws_mcp.actors, group_messages_actors=dws_mcp.actors,
     )
     sent_text = sender.send_group_read_result.call_args.args[1]
-    assert "项目测试群" in sent_text and "本人甲（群主 · 本人）" in sent_text and "同事乙" in sent_text
+    assert "Eureka 回归测试群" in sent_text and "本人甲（群主 · 本人）" in sent_text and "同事乙" in sent_text
     assert GROUP_CID not in sent_text
 
     # 2. Private DM: schedule whole-group meeting by group name (attendee_group_name)
@@ -331,9 +508,9 @@ def test_private_dm_group_detail_and_group_meeting_with_revocation(conn, monkeyp
     planner.plan_tool.return_value = ToolProposal(
         CALENDAR_PROPOSE_TOOL,
         calendar_request="2026-12-10T15:00:00+08:00 2026-12-10T16:00:00+08:00 Asia/Shanghai 项目例会",
-        calendar_attendee_group_name="项目测试群",
+        calendar_attendee_group_name="Eureka回归测试群",
     )
-    t_meet = _send(conn, "dm-group-meet-1", "明天下午3点给项目测试群所有人拉个项目例会", actor="A", private=True)
+    t_meet = _send(conn, "dm-group-meet-1", "明天下午3点给Eureka回归测试群所有人拉个项目例会", actor="A", private=True)
     assert process_model_query(
         conn, "T", "I", OAUTH_CIPHER, planner, QUESTION_CIPHER,
         oauth=oauth, dws_mcp=dws_mcp, calendar_pilot=cal_pilot,

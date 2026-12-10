@@ -292,9 +292,8 @@ def _parse_message_page(request: SearchRequest, payloads, *, anchor_ms: int) -> 
     for row in rows:
         if not isinstance(row, dict):
             return Page(status="unavailable")
-        msg_id = row.get("openMessageId") or row.get("messageId")
-        if (not isinstance(msg_id, str) or not msg_id.strip() or len(msg_id) > 256
-                or any(ch.isspace() or not ch.isprintable() for ch in msg_id)):
+        msg_id = _extract_message_id(row)
+        if msg_id is None:
             return Page(status="unavailable")
         row_cid = row.get("openConversationId")
         if isinstance(row_cid, str) and row_cid.strip() and row_cid != scope.container_ref:
@@ -394,6 +393,8 @@ def _parse_message_search_page(
             if resolved_group_id is not None and conv_cid != resolved_group_id:
                 return "unavailable", [], False, None
         single_chat = bool(conv.get("singleChat", False))
+        if resolved_group_id is not None and single_chat:
+            return "unavailable", [], False, None
         raw_title = conv.get("title")
         if isinstance(raw_title, str) and raw_title.strip():
             conv_title = _clean_text(raw_title, max_len=MAX_CONV_TITLE_CHARS)
@@ -408,9 +409,8 @@ def _parse_message_search_page(
         for row in rows:
             if not isinstance(row, dict):
                 return "unavailable", [], False, None
-            msg_id = row.get("openMessageId") or row.get("messageId")
-            if (not isinstance(msg_id, str) or not msg_id.strip() or len(msg_id) > 256
-                    or any(ch.isspace() or not ch.isprintable() for ch in msg_id)):
+            msg_id = _extract_message_id(row)
+            if msg_id is None:
                 return "unavailable", [], False, None
             row_cid = row.get("openConversationId") or conv_cid
             if (not isinstance(row_cid, str) or not row_cid.strip() or len(row_cid) > 256
