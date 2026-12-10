@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-09T16:38:22+08:00",
+  "checked_at": "2026-12-10T09:12:59+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "Natural-language document search integrated locally",
-  "last_tests": "478 passed",
+  "tasks": "Todo partial-result feedback validated locally; E-005 live acceptance pending",
+  "last_tests": "533 passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."

@@ -266,3 +266,13 @@ def test_todo_pagination_drops_conflicting_statuses(monkeypatch):
     result = source.list_org_tasks(actor)
     assert result.status == "partial"
     assert [item.ref for item in result.items] == ["stable"]
+
+
+def test_partial_empty_todo_reply_reports_incomplete_coverage():
+    from eureka.integrations.dingtalk.todo import TodoListResult
+    from eureka.tasks.todo_read_reply import format_todo_reply
+
+    text = format_todo_reply(TodoListResult("partial", coverage="personal_org_delegated"), authorized=True)
+    assert "在本组织的未完成待办查询不完整" in text
+    assert "暂未查到可展示的条目" in text
+    assert "完整待办请查看钉钉待办" in text

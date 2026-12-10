@@ -232,7 +232,10 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             authorized = (result.result.status in {"ok", "no_match", "partial"}
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = format_todo_reply(result.result, authorized=authorized, is_done=result.is_done)
-        summary = "已查询待办" if authorized else "待办查询未完成"
+        if authorized:
+            summary = "待办查询结果不完整" if result.result.status == "partial" else "已查询待办"
+        else:
+            summary = "待办查询未完成"
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():

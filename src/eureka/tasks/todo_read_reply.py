@@ -19,7 +19,10 @@ def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False)
     coverage = getattr(result, "coverage", "org_only")
     personal_org = coverage in {"personal_org", "personal_org_delegated"}
     if authorized:
-        if result.status == "no_match":
+        if result.status == "partial" and not result.items:
+            scope = "你在本组织的" if personal_org else "你的企业"
+            lines = [f"{scope}{label}待办查询不完整，暂未查到可展示的条目。完整待办请查看钉钉待办。"]
+        elif result.status == "no_match":
             if personal_org:
                 lines = [f"当前未查到你在本组织的{label}待办。"]
             else:
