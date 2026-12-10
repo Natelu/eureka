@@ -840,3 +840,65 @@ def test_group_message_to_todo_requires_unique_evidence_and_confirmation(conn, d
                               admitted=True, pilot_actor="A") is None
     post.assert_called_once()
     assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFIED",)
+
+
+@pytest.mark.parametrize("saved_observation", [True, False])
+def test_single_message_search_resumes_without_reissuing_provider_call(conn, database, monkeypatch, saved_observation):
+    from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
+    from eureka.tasks import profile_check
+    from eureka.tools.gateway_messages import MessageSearchOutcome
+
+    cipher = _cipher(b"3")
+    question_cipher = _cipher(b"4")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), group_messages_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+    model = Mock(return_value=_json_resp({"choices": [{
+        "finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {
+                "name": MESSAGE_SEARCH.name, "arguments": '{"group_name":"试点群","keyword":"压测"}',
+            },
+        }]},
+    }]}))
+    monkeypatch.setattr("requests.post", model)
+    hit = MessageSearchHit("m-1", "cid", "试点群", False, datetime.now(timezone.utc), "合成员工", "合成压测证据")
+    search = Mock(return_value=MessageSearchOutcome(
+        "ok", keyword="压测", group_name="试点群", group_ref="cid", hits=(hit,),
+    ))
+    monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", search)
+    task = receive(conn, InboundEvent("T", "I", "single-recovery", "A", "dm-A", "private", "model_query"),
+                   question="查试点群的压测消息", cipher=question_cipher)
+    cards = _FakeAICardSender()
+
+    def run(worker):
+        return process_model_query(
+            worker, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=cards,
+        )
+
+    with monkeypatch.context() as interrupted:
+        if saved_observation:
+            interrupted.setattr(profile_check, "_deliver_read_via_ai_card",
+                                Mock(side_effect=RuntimeError("synthetic worker interruption")))
+        else:
+            interrupted.setattr(search, "side_effect", RuntimeError("synthetic worker interruption"))
+        with pytest.raises(RuntimeError, match="synthetic worker interruption"):
+            run(conn)
+    started, ciphertext = conn.execute("""
+        SELECT observation_started, observation_ciphertext
+        FROM eureka_secrets.agent_model_steps WHERE task_id=%s AND step_no=1
+    """, (task,)).fetchone()
+    assert started
+    assert (ciphertext is not None) is saved_observation
+    if ciphertext is not None:
+        assert "合成压测证据".encode() not in ciphertext
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
+    with psycopg.connect(database, autocommit=True) as replacement:
+        assert run(replacement) == task
+    model.assert_called_once()
+    search.assert_called_once()
+    result = cards.updates[-1][1]
+    if saved_observation:
+        assert "合成压测证据" in result
+    else:
+        assert "暂时无法搜索聊天消息" in result and "合成压测证据" not in result

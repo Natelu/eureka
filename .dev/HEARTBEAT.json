@@ -1,9 +1,9 @@
 {
-  "checked_at": "2026-12-10T15:43:01+08:00",
+  "checked_at": "2026-12-10T15:44:22+08:00",
   "check_source": "manual development turn",
   "goal_status": "active",
-  "tasks": "E-005 static tool schema registry shared by planning and continuation",
-  "last_tests": "122 targeted tests passed",
+  "tasks": "E-005 single-step message search resumes via encrypted observation checkpoint",
+  "last_tests": "30 targeted tests passed",
   "last_deployment": "Last recorded: revision 26; this change not deployed",
   "current_probe": "K8s and dependent live tests suspended at user request due to security group",
   "watchdog_status": "Codex heartbeat interval verified at 30 minutes. Existing manual pause retained."

@@ -82,10 +82,11 @@ def search_message_for_todo(conn, oauth, lease, execution, proposal, question_ci
 
 def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, cipher, question_cipher,
                            planner, policy, stream):
+    checkpoint_ready = execution.checkpoint is not None
     mode = policy.for_message_search(
-        checkpoint_ready=execution.checkpoint is not None, group_scoped=bool(proposal.group_query),
+        checkpoint_ready=checkpoint_ready, group_scoped=bool(proposal.group_query),
     )
-    if mode is ExecutionMode.SINGLE_STEP:
+    if mode is ExecutionMode.SINGLE_STEP and not checkpoint_ready:
         require_tool_dispatch(conn, lease, execution, cipher)
     reference_day = execution.received_at.astimezone(CALENDAR_ZONE).date()
     scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
@@ -98,12 +99,17 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
             on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
         )
     else:
-        result = _search_with_telemetry(
-            conn, oauth, lease, proposal.message_keyword, step_id=1,
-            group_name=proposal.group_query, sender_name=proposal.message_sender,
-            start_date=proposal.start_date, end_date=proposal.end_date,
-            dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
-        )
+        def search():
+            return _search_with_telemetry(
+                conn, oauth, lease, proposal.message_keyword, step_id=1,
+                group_name=proposal.group_query, sender_name=proposal.message_sender,
+                start_date=proposal.start_date, end_date=proposal.end_date,
+                dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
+            )
+
+        result = (_checkpoint_search(
+            conn, lease, execution.principal, question_cipher, execution.credential_ref, 1, search,
+        ) if checkpoint_ready else search())
         if _review_reference(execution.question, result) is not None:
             result = replace(result, status="partial", review_unverified=True)
     if result.group_ref:
