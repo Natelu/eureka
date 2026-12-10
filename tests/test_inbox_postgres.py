@@ -4038,17 +4038,17 @@ def test_model_query_quota_isolates_employee_backlogs(conn, database):
         with a.transaction():
             current = claim(a, "T", "I", command="model_query")
             assert current.task_id == first
-            # A's admission is still uncommitted. Do not claim a different job by A.
+            # A's admission is still uncommitted. Skip A's backlog and claim B in the same poll.
+            with b.transaction():
+                lease_b = claim(b, "T", "I", command="model_query")
+                assert lease_b.task_id == other
+                finish_with_reply(b, lease_b, template="help_v1")
             with b.transaction():
                 assert claim(b, "T", "I", command="model_query") is None
                 for scope, task_id in separate_jobs.items():
                     independent = claim(b, *scope, command="model_query")
                     assert independent.task_id == task_id
                     finish_with_reply(b, independent, template="help_v1")
-        with b.transaction():
-            lease_b = claim(b, "T", "I", command="model_query")
-            assert lease_b.task_id == other
-            finish_with_reply(b, lease_b, template="help_v1")
         with b.transaction():
             assert claim(b, "T", "I", command="model_query") is None
         conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (first,))

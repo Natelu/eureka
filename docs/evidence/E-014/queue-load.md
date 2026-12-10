@@ -19,3 +19,7 @@
 在批准的 `kubernetes-admin@kubernetes / eureka-dev` 中，使用已预载的 `73d353e` 运行时镜像和 `scripts/smoke-migration.py --queue-load --image <已预载的镜像及 manifest digest> --node <批准的测试节点>` 生成隔离 Job。先做服务端 dry-run，再提交并等待 Complete。查看 `check` 容器的 `Queue load` 行。首轮 Job 为 `eureka-v2-queue-load-ca4e30964583`，复跑使用相同配置并添加 `-r2` 名称后缀。
 
 该负载覆盖应用与数据库队列、线程并发和模拟出站故障。实际 Stream 传输、钉钉限流及网络、长期高负载和真实业务写入的并发均待实测。表中时延以单批采样描述环境内行为。
+
+## 员工积压碰撞
+
+`test_model_query_quota_isolates_employee_backlogs` 用独立 PostgreSQL 连接保留员工 A 的未提交领取事务。另一个 Worker 在同一轮领取中绕过 A 的其他排队任务，领取员工 B 的任务。同名员工在其他安装和企业仍可领取。A 旧租约到期后由新 Worker 接手，排队任务按顺序继续。本地用例验证领取行为，未测真实模型的并发吞吐或端到端延迟。
