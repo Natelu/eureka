@@ -872,6 +872,14 @@ $testFiles = @(
 .\.venv\Scripts\python.exe -m pytest -q --tb=short --basetemp $runRoot @testFiles
 ```
 
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 44，`2026-12-10`）：
+  - 基于 `codex/pre-agent-loop` 提交 `c33a02fa9acbbb38603c52aa5734cc0bfa6b4ed9`（含 `4cd9902` 委托授权闲置 2 小时过期与迁移 `0037_delegated_idle_expiry`，以及 `c33a02f` 本群检索范围与成员校验修复；不含已关闭的 Agent Loop 代码）构建并推送 `linux/amd64` 不可变镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:c096ed0e850aff73443a6cbae7c2213cba0e8a87272049167b29c007a230b35e`；
+  - 部署前本地复测：定向单元测试 `102 passed, 11 skipped`，受影响 PostgreSQL 16 集成测试（`test_dws_mcp_postgres.py`、`test_group_details_postgres.py`、`test_group_interaction_postgres.py`、`test_dws_messages_postgres.py`）`27 passed`，`helm lint deploy/helm/eureka` `0 failed`；
+  - 依次执行迁移 Job `alpha-eureka-v2-migrate-c096ed0e850a`（`alembic_version = 0037_delegated_idle_expiry`，`public.personal_grants.idle_expires_at` 已生效）与运行时授权 Job `alpha-eureka-v2-grant-k4q2d`（`eureka_alpha_runtime`），均 `Completed`；
+  - Helm 服务端预演通过后以 `--reuse-values --atomic --wait` 升级至 Revision 44：`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），`/health/live` 与 `/health/ready` 均返回 `200`，Bot 隔离校验通过（`bot_has_dws=False, bot_has_model=False, bot_has_agent_loop=False`），Worker 与 Bot 启动日志无异常；
+  - 待验证项与回滚：因 `0037` 将历史个人授权 `idle_expires_at` 置为 `-infinity`，测试用户需在钉钉单聊重新 `/authorize`，再开展真实双账号群搜、成员校验与 2 小时闲置过期验收；如需回滚应用，可执行 `helm rollback alpha-eureka-v2 43 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（不自动降级数据库，新增可空/带默认值列向后兼容旧版）。
+
+
 
 
 
