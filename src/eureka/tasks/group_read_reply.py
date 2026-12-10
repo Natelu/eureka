@@ -1,5 +1,4 @@
 """Format authorized group candidates and group details for the original private requester."""
-from eureka.tasks.contact_read_reply import stage_lookup_reply
 
 TEMPLATE = "group_read_v1"
 MAX_DISPLAYED_GROUPS = 10
@@ -26,14 +25,6 @@ def format_group_reply(result, *, authorized: bool, enabled: bool = True) -> str
     if len(result.candidates) > MAX_DISPLAYED_GROUPS:
         lines.append("此处仅显示部分候选，请补充更准确的群名缩小范围。")
     return "\n".join(lines)
-
-
-def stage_group_reply(conn, lease, principal, result, credential_ref, cipher, *, enabled=True):
-    authorized = (enabled and result.status in {"resolved", "clarify", "no_match", "partial"}
-                  and cipher.credential_is_current(conn, principal, credential_ref))
-    message = format_group_reply(result, authorized=authorized, enabled=enabled)
-    stage_lookup_reply(conn, lease, principal, message, credential_ref if authorized else None,
-                       cipher, template=TEMPLATE)
 
 
 def format_group_detail_reply(outcome, *, authorized: bool) -> str:
@@ -88,12 +79,3 @@ def format_group_detail_reply(outcome, *, authorized: bool) -> str:
     if not outcome.members_complete or outcome.status == "partial":
         lines.append("（提示：群成员列表未完整获取，以上仅为部分成员。）")
     return "\n".join(lines)
-
-
-def stage_group_detail_reply(conn, lease, principal, outcome, credential_ref, cipher):
-    ok_statuses = {"ok", "partial", "clarify_group", "group_partial", "group_not_found"}
-    authorized = (outcome.status in ok_statuses
-                  and cipher.credential_is_current(conn, principal, credential_ref))
-    message = format_group_detail_reply(outcome, authorized=authorized)
-    stage_lookup_reply(conn, lease, principal, message, credential_ref if authorized else None,
-                       cipher, template=TEMPLATE)

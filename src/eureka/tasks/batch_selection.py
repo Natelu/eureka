@@ -21,7 +21,9 @@ from eureka.integrations.dingtalk.todo import (
     parse_todo_request, personal_todo_plan,
 )
 from eureka.tasks.calendar_request import parse_calendar_request
-from eureka.tasks.leases import LeasedJob, _lock_active_installation, _require_owner, finish_with_reply
+from eureka.tasks.leases import (
+    LeasedJob, _lock_active_installation, _require_owner, discard_model_question, finish_with_reply,
+)
 from eureka.tasks.write_operations import _grant_current
 
 COMMAND = "calendar_batch"
@@ -296,10 +298,7 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
     conn.execute("UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
                  lease.key)
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
-    conn.execute("""
-        DELETE FROM eureka_secrets.model_questions
-        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
-    """, lease.key)
+    discard_model_question(conn, lease)
     return True
 
 

@@ -882,7 +882,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     from eureka.identity.authorization import Principal, begin_authorization, complete_authorization, revoke
     from eureka.identity.vault import CredentialCipher
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
-    from eureka.tasks.profile_check import process_model_query
+    from eureka.tasks.model_query import process_model_query
 
     vault = CredentialCipher(b64encode(bytes(32)).decode())
     prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
@@ -963,10 +963,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
                 "项目周会",
             )
             read = Mock(return_value=CalendarResult("ok", (event,)))
-            monkeypatch.setattr("eureka.tasks.profile_check.read_calendar_range", read)
+            monkeypatch.setattr("eureka.tasks.model_query.read_calendar_range", read)
         else:
             read = Mock(return_value=CalendarResult("no_match"))
-            monkeypatch.setattr("eureka.tasks.profile_check.read_today_calendar", read)
+            monkeypatch.setattr("eureka.tasks.model_query.read_today_calendar", read)
         oauth = SimpleNamespace(cipher=vault)
         assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
                                    oauth=oauth, calendar_actor="A") == task
@@ -1034,7 +1034,7 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     from eureka.integrations.dingtalk.todo import OwnTodoSource
     from eureka.tasks.calendar_jobs import process_calendar_write
     from eureka.tasks.delivery import deliver_one
-    from eureka.tasks.profile_check import process_model_query
+    from eureka.tasks.model_query import process_model_query
     from eureka.tasks.todo_jobs import process_todo_write
 
     vault = CredentialCipher(b64encode(bytes(32)).decode())
@@ -1241,7 +1241,7 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, monkeypatch
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
     from eureka.integrations.dingtalk.todo import OwnTodoSource
     from eureka.tasks.delivery import deliver_one
-    from eureka.tasks.profile_check import process_model_query
+    from eureka.tasks.model_query import process_model_query
     from eureka.tasks.todo_jobs import process_todo_write
 
     vault = CredentialCipher(b64encode(bytes(32)).decode())
@@ -1399,7 +1399,7 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
     from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings, send_todo_mcp_invitation
     from eureka.tasks.delivery import deliver_one
-    from eureka.tasks.profile_check import process_model_query
+    from eureka.tasks.model_query import process_model_query
 
     vault = CredentialCipher(b64encode(bytes(32)).decode())
     prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())

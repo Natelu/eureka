@@ -1,0 +1,135 @@
+"""Describe private read results independently of their delivery channel."""
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import partial
+from uuid import UUID
+
+from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
+from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, format_calendar_reply
+from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_REPLY, format_contact_reply
+from eureka.tasks.doc_read_reply import format_doc_read_reply, format_doc_search_reply
+from eureka.tasks.group_messages_reply import (
+    format_group_messages_reply, format_message_search_reply, format_unread_chats_reply,
+)
+from eureka.tasks.group_read_reply import TEMPLATE as GROUP_REPLY, format_group_detail_reply, format_group_reply
+from eureka.tasks.profile_check import profile_reply_template
+from eureka.tasks.todo_read_reply import TEMPLATE as TODO_REPLY, format_todo_reply
+
+_QUERY_OK = frozenset({"ok", "no_match", "partial"})
+_LOOKUP_OK = frozenset({"resolved", "clarify", "no_match", "partial"})
+_GROUP_DETAIL_OK = frozenset({"ok", "partial", "clarify_group", "group_partial", "group_not_found"})
+_GROUP_MESSAGE_OK = _GROUP_DETAIL_OK | {"no_match"}
+_DOC_READ_OK = frozenset({"ok", "clarify", "no_match", "unsupported_type", "file_too_large", "empty_text", "not_found"})
+
+
+@dataclass(frozen=True)
+class ReadOutcome:
+    status: str
+    ok_statuses: frozenset[str]
+    credential_ref: UUID | None = field(repr=False)
+    template: str
+    render: Callable[[bool], tuple[str, str]] = field(repr=False)
+
+    def is_authorized(self, conn, principal, cipher) -> bool:
+        return (self.status in self.ok_statuses
+                and self.credential_ref is not None
+                and cipher.credential_is_current(conn, principal, self.credential_ref))
+
+
+def _formatted(status, credential_ref, template, ok_statuses, body, summaries):
+    def render(authorized):
+        success, failure = summaries
+        return (success if authorized else failure), body(authorized=authorized)
+
+    return ReadOutcome(status, ok_statuses, credential_ref, template, render)
+
+
+def calendar_outcome(result, credential_ref, date_range):
+    return _formatted(result.status, credential_ref, CALENDAR_REPLY, _QUERY_OK,
+                      partial(format_calendar_reply, result, date_range=date_range),
+                      ("已查询日程", "日程查询未完成"))
+
+
+def todo_outcome(result, credential_ref, is_done):
+    return _formatted(result.status, credential_ref, TODO_REPLY, _QUERY_OK,
+                      partial(format_todo_reply, result, is_done=is_done),
+                      ("已查询待办", "待办查询未完成"))
+
+
+def contact_outcome(result, credential_ref, query_name):
+    return _formatted(result.status, credential_ref, CONTACT_REPLY, _LOOKUP_OK,
+                      partial(format_contact_reply, result, query_name=query_name),
+                      ("已查询通讯录", "通讯录查询未完成"))
+
+
+def group_outcome(result, credential_ref, *, enabled=True):
+    return _formatted(result.status, credential_ref, GROUP_REPLY, _LOOKUP_OK if enabled else frozenset(),
+                      partial(format_group_reply, result, enabled=enabled),
+                      ("已查询群聊", "群聊查询未完成"))
+
+
+def group_detail_outcome(result, credential_ref):
+    return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_DETAIL_OK,
+                      partial(format_group_detail_reply, result),
+                      ("已查询群详情与成员", "群详情查询未完成"))
+
+
+def group_messages_outcome(result, credential_ref):
+    return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_MESSAGE_OK,
+                      partial(format_group_messages_reply, result),
+                      ("已读取群历史消息", "群历史消息读取未完成"))
+
+
+def message_search_outcome(result, credential_ref):
+    summaries = (("已查询 @ 你的消息", "未完成 @ 提及查询") if result.keyword is None
+                 else ("已定位相关消息", "消息搜索未完成"))
+    return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_MESSAGE_OK,
+                      partial(format_message_search_reply, result), summaries)
+
+
+def unread_chats_outcome(result, credential_ref):
+    return _formatted(result.status, credential_ref, GROUP_REPLY, frozenset({"ok", "no_match"}),
+                      partial(format_unread_chats_reply, result),
+                      ("已查询未读会话", "未读会话查询未完成"))
+
+
+def doc_search_outcome(result, credential_ref):
+    return _formatted(result.status, credential_ref, GROUP_REPLY, _QUERY_OK,
+                      partial(format_doc_search_reply, result), ("已搜索文档", "文档搜索未完成"))
+
+
+def doc_read_outcome(result, credential_ref):
+    if result.status == "ok":
+        summary = "已在文档中完成检索" if result.content_keyword else "已读取文档内容"
+    elif result.status == "no_match":
+        summary = "未找到匹配文档"
+    else:
+        summary = "已定位文档"
+    return _formatted(result.status, credential_ref, GROUP_REPLY, _DOC_READ_OK,
+                      partial(format_doc_read_reply, result), (summary, "文档读取未完成"))
+
+
+def notice_outcome(status, message, credential_ref, *, template):
+    def render(authorized):
+        # A successful notice can contain matching employee names or event titles.
+        if status == "notice" and not authorized:
+            return "", PROFILE_REPLIES["profile_denied_v1"]
+        return "", message
+
+    return ReadOutcome(status, frozenset({"notice"}), credential_ref, template, render)
+
+
+def profile_outcome(status, credential_ref=None):
+    def render(authorized):
+        code = "CredentialRevoked" if status == "OK" and not authorized else status
+        template = profile_reply_template(code)
+        return _PROFILE_SUMMARIES[template], PROFILE_REPLIES[template]
+
+    return ReadOutcome(status, frozenset({"OK"}), credential_ref, profile_reply_template(status), render)
+
+
+_PROFILE_SUMMARIES = {
+    "profile_ok_v1": "已核验个人授权",
+    "profile_denied_v1": "个人授权核验未通过",
+    "profile_unavailable_v1": "个人授权核验暂不可用",
+}

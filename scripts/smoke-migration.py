@@ -57,7 +57,8 @@ from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.document_jobs import process_document_search
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
-from eureka.tasks.profile_check import process_model_query, process_profile_check
+from eureka.tasks.model_query import process_model_query
+from eureka.tasks.profile_check import process_profile_check
 from eureka.tasks.todo_jobs import process_todo_write
 from eureka.tasks.write_operations import confirm_write, discard_expired_write_plans, offer_write
 from eureka.tools.gateway import run_calendar_pilot, run_todo_pilot

@@ -30,7 +30,7 @@ from eureka.tasks.confirmation_card import (
 )
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
-from eureka.tasks.profile_check import process_model_query
+from eureka.tasks.model_query import process_model_query
 from eureka.tools.gateway import run_calendar_batch_pilot, run_todo_pilot
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"

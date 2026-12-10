@@ -53,31 +53,14 @@ def format_calendar_reply(result, *, authorized: bool,
     return "\n".join(lines)
 
 
-def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher, *,
-                         date_range: tuple[date, date] | None = None, today: date | None = None):
-    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
-    message = format_calendar_reply(result, authorized=authorized, date_range=date_range, today=today)
+def stage_calendar_message(conn, lease, principal, message, credential_ref, cipher):
     sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
         VALUES (%s,%s,%s,%s,%s)
-    """, (*lease.key, credential_ref if authorized else None, sealed))
-    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
-
-
-def stage_calendar_notice(conn, lease, principal, message: str, credential_ref, cipher, *, ok=True):
-    """Stage an encrypted private calendar notice (e.g. disambiguation or no-match message)."""
-    authorized = ok and credential_ref is not None and cipher.credential_is_current(conn, principal, credential_ref)
-    sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
-    conn.execute("""
-        INSERT INTO eureka_secrets.calendar_read_replies
-            (tenant_id, installation_id, task_id, credential_ref, ciphertext)
-        VALUES (%s,%s,%s,%s,%s)
-    """, (*lease.key, credential_ref if authorized else None, sealed))
-    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
+    """, (*lease.key, credential_ref, sealed))
+    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if credential_ref is not None else "FAILED")
 
 
 def take_calendar_reply(conn, principal, task_id, cipher):

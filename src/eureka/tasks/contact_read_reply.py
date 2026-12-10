@@ -51,15 +51,6 @@ def format_contact_reply(result, *, authorized: bool, query_name: str) -> str:
     return "\n".join(lines)
 
 
-def stage_contact_reply(conn, lease, principal, result, credential_ref, cipher, *, query_name: str):
-    authorized = result.status in {"resolved", "clarify", "no_match", "partial"} and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
-    message = format_contact_reply(result, authorized=authorized, query_name=query_name)
-    stage_lookup_reply(conn, lease, principal, message, credential_ref if authorized else None,
-                       cipher, template=TEMPLATE)
-
-
 def stage_lookup_reply(conn, lease, principal, message, credential_ref, cipher, *, template):
     # The original contact-reply storage also binds group lookup replies to the private task and grant.
     sealed = cipher.seal_contact_reply(principal, lease.task_id, message)

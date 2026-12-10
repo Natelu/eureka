@@ -1,9 +1,7 @@
-"""Format and stage C09 document search and C10 document content replies for the private requester."""
+"""Format C09 document search and C10 document content replies for the private requester."""
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from eureka.tasks.contact_read_reply import stage_lookup_reply
-from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_TEMPLATE
 
 MAX_DISPLAYED_DOCS = 10
 MAX_DISPLAYED_KEYWORD_MATCHES = 3
@@ -71,18 +69,6 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
     if any(item.is_readable_markdown for item in shown):
         lines.append("如需阅读某篇在线文档的正文，可以直接说「读一下《文档标题》的内容」。")
     return "\n".join(lines)
-
-
-def stage_doc_search_reply(conn, lease, principal, outcome, credential_ref, cipher):
-    authorized = (
-        outcome.status in {"ok", "no_match", "partial"}
-        and cipher.credential_is_current(conn, principal, credential_ref)
-    )
-    message = format_doc_search_reply(outcome, authorized=authorized)
-    stage_lookup_reply(
-        conn, lease, principal, message, credential_ref if authorized else None,
-        cipher, template=GROUP_READ_TEMPLATE,
-    )
 
 
 def format_doc_read_reply(outcome, *, authorized: bool) -> str:
@@ -178,16 +164,3 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
             f"…（正文较长，已截断展示前 {MAX_CARD_DOC_EXCERPT_CHARS} 字，完整内容请{end_tip}。）",
         ))
     return "\n".join(lines)
-
-
-def stage_doc_read_reply(conn, lease, principal, outcome, credential_ref, cipher):
-    ok_statuses = {"ok", "clarify", "no_match", "unsupported_type", "file_too_large", "empty_text", "not_found"}
-    authorized = (
-        outcome.status in ok_statuses
-        and cipher.credential_is_current(conn, principal, credential_ref)
-    )
-    message = format_doc_read_reply(outcome, authorized=authorized)
-    stage_lookup_reply(
-        conn, lease, principal, message, credential_ref if authorized else None,
-        cipher, template=GROUP_READ_TEMPLATE,
-    )

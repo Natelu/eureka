@@ -30,7 +30,7 @@ from eureka.tasks.delivery import deliver_one
 from eureka.tasks.group_intent import SHANGHAI, GroupRouteDecision, GroupSearchSlots
 from eureka.tasks.group_interaction import AUTHORIZE_NOTICE, REPLY, process_group_interaction, take_group_delivery
 from eureka.tasks.inbox import InboundEvent, receive
-from eureka.tasks.profile_check import process_model_query
+from eureka.tasks.model_query import process_model_query
 from eureka.tools.calendar_tools import CALENDAR_PROPOSE_TOOL
 from eureka.tools.gateway import GROUP_DETAIL_TOOL, run_calendar_pilot
 from eureka.tools.gateway_messages import MESSAGE_SEARCH_TOOL

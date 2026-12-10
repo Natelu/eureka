@@ -124,3 +124,11 @@ def profile_subject(conn, lease):
     if kind != "private" or command not in ("self_profile", "model_query"):
         raise PermissionError("self-profile requires its original private task")
     return actor
+
+
+def discard_model_question(conn, lease):
+    """Remove the encrypted prompt in the same transaction as model task completion."""
+    conn.execute("""
+        DELETE FROM eureka_secrets.model_questions
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+    """, lease.key)

@@ -1,9 +1,8 @@
-"""Format and stage message history, search and mention replies for the private requester."""
+"""Format message history, search and mention replies for the private requester."""
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from eureka.tasks.contact_read_reply import stage_lookup_reply
-from eureka.tasks.group_read_reply import MAX_DISPLAYED_GROUPS, TEMPLATE as GROUP_READ_TEMPLATE
+from eureka.tasks.group_read_reply import MAX_DISPLAYED_GROUPS
 
 MAX_DISPLAYED_MESSAGES = 15
 MAX_DISPLAYED_HITS = 12
@@ -72,18 +71,6 @@ def format_group_messages_reply(outcome, *, authorized: bool, today: date | None
     return "\n".join(lines)
 
 
-def stage_group_messages_reply(conn, lease, principal, outcome, credential_ref, cipher):
-    ok_statuses = {"ok", "no_match", "partial", "clarify_group", "group_partial", "group_not_found"}
-    authorized = outcome.status in ok_statuses and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
-    message = format_group_messages_reply(outcome, authorized=authorized)
-    stage_lookup_reply(
-        conn, lease, principal, message, credential_ref if authorized else None,
-        cipher, template=GROUP_READ_TEMPLATE,
-    )
-
-
 def format_message_search_reply(outcome, *, authorized: bool, today: date | None = None) -> str:
     label, multi_day = _span_label(outcome.date_range, today)
     mentions_only = outcome.keyword is None
@@ -149,18 +136,6 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
     return "\n".join(lines)
 
 
-def stage_message_search_reply(conn, lease, principal, outcome, credential_ref, cipher):
-    ok_statuses = {"ok", "no_match", "partial", "clarify_group", "group_partial", "group_not_found"}
-    authorized = outcome.status in ok_statuses and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
-    message = format_message_search_reply(outcome, authorized=authorized)
-    stage_lookup_reply(
-        conn, lease, principal, message, credential_ref if authorized else None,
-        cipher, template=GROUP_READ_TEMPLATE,
-    )
-
-
 def format_unread_chats_reply(outcome, *, authorized: bool, today: date | None = None) -> str:
     if not authorized:
         if outcome.status == "unavailable":
@@ -195,15 +170,3 @@ def format_unread_chats_reply(outcome, *, authorized: bool, today: date | None =
         lines.append(f"仅展示前 {MAX_DISPLAYED_UNREAD_CHATS} 个未读会话。")
     lines.append("仅展示有未读消息的会话列表，不会将消息标记为已读。")
     return "\n".join(lines)
-
-
-def stage_unread_chats_reply(conn, lease, principal, outcome, credential_ref, cipher):
-    authorized = (
-        outcome.status in {"ok", "no_match"}
-        and cipher.credential_is_current(conn, principal, credential_ref)
-    )
-    message = format_unread_chats_reply(outcome, authorized=authorized)
-    stage_lookup_reply(
-        conn, lease, principal, message, credential_ref if authorized else None,
-        cipher, template=GROUP_READ_TEMPLATE,
-    )

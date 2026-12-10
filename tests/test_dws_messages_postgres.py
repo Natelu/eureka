@@ -29,7 +29,7 @@ from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accep
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim
-from eureka.tasks.profile_check import process_model_query
+from eureka.tasks.model_query import process_model_query
 from eureka.tools.gateway_messages import (
     GROUP_MESSAGES_TOOL,
     MESSAGE_SEARCH_TOOL,

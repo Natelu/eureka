@@ -27,7 +27,7 @@ from eureka.tasks.batch_selection import ParsedFormCallback, handle_batch_form_c
 from eureka.tasks.calendar_request import serialize_calendar_request
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
-from eureka.tasks.profile_check import process_model_query
+from eureka.tasks.model_query import process_model_query
 from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
@@ -540,6 +540,28 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     assert deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors) is True
     assert len(text_replies) == 1
     assert "• 李明（研发一部）" in text_replies[0]
+
+    with monkeypatch.context() as during_fallback:
+        def reject_after_revoke(**kwargs):
+            during_fallback.setattr(oauth_cipher, "credential_is_current", lambda *_: False)
+            return "FAILED"
+
+        during_fallback.setattr(fallback_sender, "finish_ai_card", reject_after_revoke)
+        task_id_fallback = receive(
+            conn, InboundEvent("T", "I", "m-read-revoked-fallback", "A", "dm-A", "private", "model_query"),
+            question="帮我找李明", cipher=q_cipher,
+        )
+        assert process_model_query(
+            conn, "T", "I", oauth_cipher, planner, q_cipher,
+            oauth=oauth, dws_mcp=dws, ai_card_sender=fallback_sender,
+        ) == task_id_fallback
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task_id_fallback,)).fetchone() == ("FAILED",)
+        assert conn.execute("""
+            SELECT 1 FROM eureka_secrets.model_questions WHERE task_id=%s
+        """, (task_id_fallback,)).fetchone() is None
+        assert deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
+        assert len(text_replies) == 2
+        assert "李明" not in text_replies[-1] and "研发一部" not in text_replies[-1]
 
     # 3. Mid-flight revocation right before AI card finalize -> MUST NOT leak colleague data!
     revoked_events = []

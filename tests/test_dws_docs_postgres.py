@@ -27,7 +27,7 @@ from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim
-from eureka.tasks.profile_check import process_model_query
+from eureka.tasks.model_query import process_model_query
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH
 from eureka.tools.gateway_documents import (
     list_my_doc_nodes,

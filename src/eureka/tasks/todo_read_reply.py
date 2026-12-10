@@ -56,30 +56,14 @@ def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False)
     return "\n".join(lines)
 
 
-def stage_todo_notice(conn, lease, principal, message: str, credential_ref, cipher, *, ok: bool = True):
-    """Persist a short-lived encrypted notice (e.g. no-match / safety guard / fallback) on todo_read_v1."""
-    authorized = ok and cipher.credential_is_current(conn, principal, credential_ref)
+def stage_todo_message(conn, lease, principal, message, credential_ref, cipher):
     sealed = cipher.seal_todo_reply(principal, lease.task_id, message)
     conn.execute("""
         INSERT INTO eureka_secrets.todo_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
         VALUES (%s,%s,%s,%s,%s)
-    """, (*lease.key, credential_ref if authorized else None, sealed))
-    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
-
-
-def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False):
-    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
-        conn, principal, credential_ref,
-    )
-    message = format_todo_reply(result, authorized=authorized, is_done=is_done)
-    sealed = cipher.seal_todo_reply(principal, lease.task_id, message)
-    conn.execute("""
-        INSERT INTO eureka_secrets.todo_read_replies
-            (tenant_id, installation_id, task_id, credential_ref, ciphertext)
-        VALUES (%s,%s,%s,%s,%s)
-    """, (*lease.key, credential_ref if authorized else None, sealed))
-    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
+    """, (*lease.key, credential_ref, sealed))
+    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if credential_ref is not None else "FAILED")
 
 
 def take_todo_reply(conn, principal, task_id, cipher):

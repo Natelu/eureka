@@ -33,7 +33,8 @@ from eureka.tasks.delivery import deliver_one, verify_one
 from eureka.tasks.document_jobs import discard_expired_document_payloads, process_document_search
 from eureka.tasks.help_reply import process_help
 from eureka.tasks.group_interaction import discard_group_payloads, parse_public_groups, process_group_interaction
-from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
+from eureka.tasks.model_query import discard_expired_questions, process_model_query
+from eureka.tasks.profile_check import process_profile_check
 from eureka.tasks.todo_jobs import discard_expired_todo_requests
 from eureka.tasks.write_operations import discard_expired_write_plans
 from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot, run_todo_pilot
