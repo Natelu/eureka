@@ -303,15 +303,15 @@ def take_batch_selection_card(conn, principal: Principal, task_id: UUID, cipher)
 def take_batch_result(conn, principal: Principal, task_id: UUID, cipher):
     """Consume the encrypted batch execution summary for in-place card update or text fallback."""
     row = conn.execute("""
-        SELECT b.batch_id, p.sealed_result
+        SELECT b.batch_id, b.credential_ref, p.sealed_result
         FROM batch_selections b
         JOIN eureka_secrets.batch_selection_payloads p USING (batch_id)
         WHERE b.tenant_id=%s AND b.installation_id=%s AND b.actor_ref=%s AND b.task_id=%s
-          AND b.status='DONE' AND p.sealed_result IS NOT NULL
+          AND b.status='DONE' AND p.sealed_result IS NOT NULL AND p.expires_at>clock_timestamp()
     """, (*principal.scope, task_id)).fetchone()
-    if row is None:
+    if row is None or not _grant_current(conn, principal, row[1]):
         return None
-    batch_id, sealed = row
+    batch_id, _, sealed = row
     text = cipher.open_batch_payload(principal, batch_id, sealed, part="result")
     conn.execute("UPDATE eureka_secrets.batch_selection_payloads SET sealed_result=NULL WHERE batch_id=%s",
                  (batch_id,))

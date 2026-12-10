@@ -3491,6 +3491,14 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
         crash_delete.assert_not_called()
         assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (crash_task,)).fetchone() == ("UNKNOWN",)
 
+        # A queued result must not disclose data after grant expiry, even before cleanup.
+        from eureka.tasks.batch_selection import take_batch_result
+
+        with runtime.transaction():
+            runtime.execute("UPDATE personal_grants SET expires_at=clock_timestamp() WHERE actor_ref='A'")
+            assert take_batch_result(runtime, principal, crash_task, cal_cipher) is None
+            runtime.execute("UPDATE personal_grants SET expires_at=clock_timestamp()+interval '5 minutes' WHERE actor_ref='A'")
+
         # 5. Expiry cleanup closes overdue WAITING batches and removes encrypted payloads
         _stage_model_batch(runtime, "expire", del_spec)
         exp_batch_id, = conn.execute(
