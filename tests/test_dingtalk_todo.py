@@ -7,20 +7,24 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import OwnTodoSource
 
 
-@pytest.mark.parametrize(("changes", "status"), [
-    ({}, "ok"),
-    ({"participantIds": ["fixture/user"], "tenantType": "user", "tenantId": "fixture/user", "priority": 20, "dueTime": 0}, "ok"),
-    ({"id": "different"}, "mismatch"),
-    ({"subject": "different"}, "mismatch"),
-    ({"creatorId": "other"}, "mismatch"),
-    ({"executorIds": ["fixture/user", "other"]}, "mismatch"),
-    ({"participantIds": ["other"]}, "mismatch"),
-    ({"participantIds": ["fixture/user", "other"]}, "mismatch"),
-    ({"tenantId": "other"}, "mismatch"),
-    ({"tenantType": "user", "tenantId": "other"}, "mismatch"),
-    ({"done": 0}, "mismatch"),
+@pytest.mark.parametrize(("changes", "status", "expected_executors"), [
+    ({}, "ok", None),
+    ({"participantIds": ["fixture/user"], "tenantType": "user", "tenantId": "fixture/user", "priority": 20, "dueTime": 0}, "ok", None),
+    ({"id": "different"}, "mismatch", None),
+    ({"subject": "different"}, "mismatch", None),
+    ({"creatorId": "other"}, "mismatch", None),
+    ({"executorIds": ["fixture/user", "other"]}, "mismatch", None),
+    ({"participantIds": ["other"]}, "mismatch", None),
+    ({"participantIds": ["fixture/user", "other"]}, "mismatch", None),
+    ({"tenantId": "other"}, "mismatch", None),
+    ({"tenantType": "user", "tenantId": "other"}, "mismatch", None),
+    ({"done": 0}, "mismatch", None),
+    ({"executorIds": ["b"]}, "mismatch", ["c", "b"]),
+    ({"executorIds": ["b", "c", "d"]}, "mismatch", ["c", "b"]),
+    ({"executorIds": ["b", "b"]}, "mismatch", ["c", "b"]),
+    ({"executorIds": ["b", "c"]}, "ok", ["c", "b"]),
 ])
-def test_todo_readback_checks_identity_and_observed_fields(monkeypatch, changes, status):
+def test_todo_readback_checks_identity_and_observed_fields(monkeypatch, changes, status, expected_executors):
     actor = Principal("T", "I", "A")
     source = OwnTodoSource(actor, "fixture/user", "fixture-access", lambda: True)
     body = {"id": "task/1", "subject": "fixture todo", "creatorId": "fixture/user",
@@ -28,7 +32,7 @@ def test_todo_readback_checks_identity_and_observed_fields(monkeypatch, changes,
     body.update(changes)
     get = Mock(return_value=Mock(status_code=200, json=lambda: body))
     monkeypatch.setattr("requests.get", get)
-    result = source.read_back(actor, "task/1", "fixture todo")
+    result = source.read_back(actor, "task/1", "fixture todo", expected_executor_ids=expected_executors)
     assert result.status == status
     if status == "ok":
         assert (result.ref, result.subject, result.done) == ("task/1", "fixture todo", False)
@@ -48,17 +52,6 @@ def test_todo_readback_distinguishes_permission_and_unverified_results(monkeypat
     monkeypatch.setattr("requests.get", get)
     assert source.read_back(actor, "task-1", "fixture todo").status == status
     get.assert_called_once()
-
-
-@pytest.mark.parametrize("observed", [["b"], ["b", "c", "d"], ["b", "b"], ["b", "c"]])
-def test_assigned_todo_readback_requires_the_exact_confirmed_executors(monkeypatch, observed):
-    actor = Principal("T", "I", "A")
-    source = OwnTodoSource(actor, "creator", "fixture-access", lambda: True)
-    body = {"id": "task", "subject": "fixture todo", "creatorId": "creator",
-            "executorIds": observed, "participantIds": [], "done": False}
-    monkeypatch.setattr("requests.get", Mock(return_value=Mock(status_code=200, json=lambda: body)))
-    result = source.read_back(actor, "task", "fixture todo", expected_executor_ids=["c", "b"])
-    assert result.status == ("ok" if observed == ["b", "c"] else "mismatch")
 
 
 def test_todo_readback_checks_current_grant_before_and_after_network(monkeypatch):

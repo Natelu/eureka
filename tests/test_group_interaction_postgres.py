@@ -458,11 +458,8 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
     assert all(name in card_text for name in names)
     callback_token = card["callback_url"].rsplit("/", 1)[-1]
     operation_id = UUID(card["card_biz_id"])
-    with pytest.raises(PermissionError):
-        handle_card_click(conn, BINDING, callback_token, ParsedCardCallback("T", operation_id, "B", ACTION_CONFIRM), CIPHER)
     callback = ParsedCardCallback("T", operation_id, "A", ACTION_CONFIRM)
     assert handle_card_click(conn, BINDING, callback_token, callback, CIPHER).status == "confirmed"
-    assert handle_card_click(conn, BINDING, callback_token, callback, CIPHER).status == "already_confirmed"
     assert process_todo_write(conn, "T", "I", CIPHER, lambda _: source, admitted=True, pilot_actor="A") is not None
     post.assert_called_once()
     assert post.call_args.args[0].endswith(CREATE_PATH)

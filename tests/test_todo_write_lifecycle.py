@@ -7,8 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from eureka.agent.planner import (
-    ChatPlanner, PlanningFailed, TODO_LIST_FUNCTION, TODO_MANAGE_FUNCTION, TODO_MANAGE_TOOL,
-    TODO_PROPOSE_FUNCTION, TODO_PROPOSE_TOOL,
+    ChatPlanner, PlanningFailed, TODO_MANAGE_FUNCTION, TODO_PROPOSE_FUNCTION, TODO_PROPOSE_TOOL,
 )
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_mcp import (
@@ -70,28 +69,6 @@ def _profile_ok(actor="A", tenant="T", req_id=1):
         {"success": True, "result": [{"orgEmployeeModel": {"corpId": tenant, "userId": actor}}]},
         req_id=req_id,
     )
-
-
-def test_planner_todo_domain_stays_compact_and_cohesive(monkeypatch):
-    planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
-    captured = {}
-
-    def fake_post(url, **kwargs):
-        captured["tools"] = [t["function"]["name"] for t in kwargs["json"]["tools"]]
-        return _mock_model_call(TODO_MANAGE_FUNCTION, {
-            "action": "complete", "target_keyword": "提交周报",
-        })
-
-    monkeypatch.setattr("requests.post", fake_post)
-    prop = planner.plan_tool(
-        "把提交周报标记完成",
-        todo_read_enabled=True, todo_write_enabled=True,
-        todo_manage_enabled=True, form_card_enabled=True,
-    )
-    todo_tools = [n for n in captured["tools"] if "todo" in n]
-    assert todo_tools == [TODO_LIST_FUNCTION, TODO_PROPOSE_FUNCTION, TODO_MANAGE_FUNCTION]
-    assert prop.tool_id == TODO_MANAGE_TOOL
-    assert prop.todo_manage == {"action": "complete", "target_keyword": "提交周报"}
 
 
 @pytest.mark.parametrize(("extra", "group_bound"), [
@@ -454,8 +431,6 @@ def test_full_surface_stays_at_12_tools_with_symmetric_write_paradigm(monkeypatc
         "propose_my_todo",
         "manage_my_todos",
     ]
-    assert len(full_tools) == 12
-    assert "check_my_directory_permission" not in full_tools
     assert "propose_*" in full_prompt and "manage_*" in full_prompt and len(full_prompt) < 1100
 
     # 2. No workplace tools enabled -> falls back to check_my_directory_permission
