@@ -171,6 +171,25 @@ def test_quote_write_route_requires_metadata_and_current_group_scope(reason):
     )
 
 
+def test_quoted_write_context_accepts_an_older_payload_without_source_time():
+    import json
+    from datetime import datetime
+
+    from eureka.tasks.quoted_write import QuotedWrite, decode_question, encode_question
+
+    request = "按引用开会"
+    sent = datetime.fromisoformat("2026-12-10T18:00:00+08:00")
+    quote = QuotedWrite("calendar", "安排项目评审", sent, quoted_at=sent)
+    encoded = encode_question(request, quote)
+    assert decode_question(encoded) == (request, quote)
+    prefix, payload = encoded.split(":", 1)
+    data = json.loads(payload)
+    del data["quote"]["quoted_at"]
+    assert decode_question(f"{prefix}:{json.dumps(data)}") == (
+        request, QuotedWrite("calendar", "安排项目评审", sent),
+    )
+
+
 def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypatch):
     captured = []
 

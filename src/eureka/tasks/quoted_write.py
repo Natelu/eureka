@@ -15,6 +15,7 @@ class QuotedWrite:
     text: str = field(repr=False)
     requested_at: datetime
     credential_ref: UUID | None = field(default=None, repr=False)
+    quoted_at: datetime | None = None
 
 
 def encode_question(question: str, quoted_write: QuotedWrite | None) -> str:
@@ -27,6 +28,7 @@ def encode_question(question: str, quoted_write: QuotedWrite | None) -> str:
             "text": quoted_write.text,
             "requested_at": quoted_write.requested_at.isoformat(),
             "credential_ref": str(quoted_write.credential_ref) if quoted_write.credential_ref else None,
+            "quoted_at": quoted_write.quoted_at.isoformat() if quoted_write.quoted_at else None,
         }
     return _PREFIX + json.dumps({"question": question, "quote": quote}, ensure_ascii=False)
 
@@ -43,10 +45,12 @@ def decode_question(payload: str) -> tuple[str, QuotedWrite | None]:
             return question, None
         kind, text = quote["kind"], quote["text"]
         requested_at = datetime.fromisoformat(quote["requested_at"])
+        quoted_at = datetime.fromisoformat(quote["quoted_at"]) if quote.get("quoted_at") is not None else None
         raw_ref = quote["credential_ref"]
         if (kind not in ("todo", "calendar") or not isinstance(text, str)
-                or not text.strip() or len(text) > 2500 or requested_at.utcoffset() is None):
+                or not text.strip() or len(text) > 2500 or requested_at.utcoffset() is None
+                or (quoted_at is not None and quoted_at.utcoffset() is None)):
             raise ValueError
-        return question, QuotedWrite(kind, text, requested_at, UUID(raw_ref) if raw_ref else None)
+        return question, QuotedWrite(kind, text, requested_at, UUID(raw_ref) if raw_ref else None, quoted_at)
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError("invalid quoted model question") from None

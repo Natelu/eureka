@@ -933,3 +933,10 @@ $testFiles = @(
 - 修改 `tasks/group_intent.py`、`tasks/group_interaction.py`、`tasks/inbox.py`、`tasks/model_query.py` 和 `agent/planner.py`，新增 `tasks/quoted_write.py` 封装加密提问载荷。引用只作为不可信业务材料，Planner 只收到匹配操作的单项创建工具，日程和待办执行继续要求私聊确认。
 - 本地 `python -m pytest -q --tb=short` 运行群聊、群详情、会议和待办回归，54 项通过。Inbox 与执行器定向回归 68 项通过。最终群聊选路及注册表单元复测 29 项通过。合成用例覆盖引用正文、按 ID 锁原群取证、跨群拒绝、原时间截止日期和确认前无写入。
 - 零新增依赖和迁移。本轮未发布或真人联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/quoted_write.py`。
+
+### 2026-12-11 E-010/E-011 引用会议补全日期与参会人
+
+- **IN_PROGRESS**。引用会议可提取主题、日期、起止时间、具名参会人、地点、备注、提醒和线上会议配置。用户指令优先。引用中的相对日期以可核实的原消息发送时间为准，指令本身的相对日期以发起时间为准。按 ID 补查时继续锁定原群，并保留发起时的引用文本。
+- 会议提案复用 `CALENDAR_MEETING_PROPOSE` 和现有具名参会人解析、忙闲查询及私聊确认。此前已入队的引用载荷可继续读取。改动涉及 `agent/planner.py`、`tasks/group_interaction.py` 和 `tasks/quoted_write.py`。
+- 本地执行 `python -m pytest -q --tb=short`。群聊、群详情、会议和待办回归 55 项通过，执行器及日程单元回归 34 项通过，最终引用专项复测 3 项通过。合成场景验证日期、地点、提醒、通讯录匹配及同一确认链路。
+- 零新增依赖和迁移。本轮未发布或真人联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/quoted_write.py`。

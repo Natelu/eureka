@@ -292,23 +292,39 @@ def _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planne
     )
 
 
+def _read_quoted_write_material(conn, oauth, dws_mcp, principal, request):
+    quoted = replace(request, action="quote")
+    if (request.action == "quote_meeting" and quoted.quote and quoted.message_id
+            and oauth and dws_mcp and dws_mcp.allows_group_messages(principal)):
+        # Inline quote text has no trusted send time. A scoped lookup can supply it.
+        resolved = read_group_interaction(
+            conn, oauth, dws_mcp, principal, replace(quoted, quote=""), private=True,
+        )
+        if resolved.status in ("authorization_required", "denied"):
+            return resolved
+        if resolved.status == "ok" and len(resolved.evidence) == 1:
+            evidence = replace(resolved.evidence[0], content=quoted.quote)
+            return replace(resolved, evidence=(evidence,))
+    return read_group_interaction(conn, oauth, dws_mcp, principal, quoted, private=True)
+
+
 def _handoff_quoted_write(conn, lease, principal, request, cipher, oauth, dws_mcp):
     unreadable = "暂时无法核实引用消息，请回原群重新引用文字消息后重试。"
     if not request.requested_at or (request.quote_group and request.quote_group != request.group):
         return unreadable
-    material = read_group_interaction(
-        conn, oauth, dws_mcp, principal, replace(request, action="quote"), private=True,
-    )
+    material = _read_quoted_write_material(conn, oauth, dws_mcp, principal, request)
     if material.status == "authorization_required":
         return AUTHORIZE_NOTICE
     if material.status != "ok" or len(material.evidence) != 1:
         return unreadable
-    text = material.evidence[0].content.strip()[:2500]
+    evidence = material.evidence[0]
+    text = evidence.content.strip()[:2500]
     if not text:
         return unreadable
     quote = QuotedWrite(
         "todo" if request.action == "quote_todo" else "calendar",
         text, datetime.fromisoformat(request.requested_at), material.credential,
+        quoted_at=evidence.time if evidence.time is not None and evidence.time.utcoffset() is not None else None,
     )
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
