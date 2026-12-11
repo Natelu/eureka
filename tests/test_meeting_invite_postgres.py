@@ -24,7 +24,8 @@ from eureka.integrations.dingtalk.dws_mcp import (
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.batch_selection import ParsedFormCallback, handle_batch_form_callback
-from eureka.tasks.calendar_request import MAX_EVENT_ATTENDEES, serialize_calendar_request
+from eureka.integrations.dingtalk.calendar_write import CALENDAR_DETAIL_ATTENDEE_LIMIT
+from eureka.tasks.calendar_request import serialize_calendar_request
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.profile_check import process_model_query
@@ -339,7 +340,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
         if url == DEFAULT_ADMISSION_URL:
             return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
         if url.endswith("/events/ev-meeting-1"):
-            assert kwargs["params"] == {"maxAttendees": MAX_EVENT_ATTENDEES}
+            assert kwargs["params"] == {"maxAttendees": CALENDAR_DETAIL_ATTENDEE_LIMIT}
             readback_calls["n"] += 1
             # 1st readback simulates missing王芳 (incomplete attendee list) -> must NOT verify!
             if readback_calls["n"] == 1:

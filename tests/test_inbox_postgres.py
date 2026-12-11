@@ -3969,11 +3969,11 @@ def test_batch_selection_form_card_end_to_end(conn, database, monkeypatch):
             return Mock(status_code=200, json=lambda: {"id": eid})
 
         def fake_get(url, **kwargs):
-            from eureka.tasks.calendar_request import MAX_EVENT_ATTENDEES
+            from eureka.integrations.dingtalk.calendar_write import CALENDAR_DETAIL_ATTENDEE_LIMIT
 
             for eid, b in created_bodies:
                 if url.endswith("/" + eid):
-                    assert kwargs["params"] == {"maxAttendees": MAX_EVENT_ATTENDEES}
+                    assert kwargs["params"] == {"maxAttendees": CALENDAR_DETAIL_ATTENDEE_LIMIT}
                     return Mock(status_code=200, json=lambda b=b, eid=eid: b | {"id": eid, "attendees": [{"self": True}]})
             return Mock(status_code=404)
 

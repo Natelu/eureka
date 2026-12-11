@@ -20,7 +20,8 @@ from eureka.integrations.dingtalk.calendar_freebusy import (
     AttendeeFreebusy, BusyInterval, FreebusyResult, with_reschedule_overlap,
 )
 from eureka.integrations.dingtalk.calendar_write import (
-    _request_body, calendar_delete_plan, calendar_meeting_guard, calendar_update_plan,
+    CALENDAR_DETAIL_ATTENDEE_LIMIT, _request_body, calendar_delete_plan, calendar_meeting_guard,
+    calendar_update_plan, fetch_calendar_event_detail,
 )
 from eureka.tasks.batch_selection import BatchOption, _execute_single_calendar_item
 from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
@@ -28,6 +29,23 @@ from eureka.tools.gateway import resolve_calendar_modification
 
 ACTOR = Principal("T", "I", "A")
 SOURCE = OwnCalendarSource(ACTOR, "union-a", "primary-cal", "tok-a", lambda: True)
+
+
+def test_calendar_event_detail_uses_provider_supported_attendee_limit(monkeypatch):
+    detail = {
+        "id": "evt-123", "summary": "测试会", "isAllDay": False,
+        "attendees": [{"self": True, "id": "union-a"}],
+    }
+    provider_json = Mock(return_value=detail)
+    monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write._provider_json", provider_json)
+
+    assert fetch_calendar_event_detail(SOURCE, "evt-123") == detail
+    assert CALENDAR_DETAIL_ATTENDEE_LIMIT == 500
+    assert provider_json.call_args.kwargs["params"] == {"maxAttendees": 500}
+
+    too_many = {**detail, "attendees": [{"id": f"user-{index}", "self": False}
+                                       for index in range(CALENDAR_DETAIL_ATTENDEE_LIMIT)]}
+    assert calendar_meeting_guard(SOURCE, too_many) is None
 
 
 def _mock_model_tool_call(name, arguments):

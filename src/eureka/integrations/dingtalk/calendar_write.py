@@ -10,7 +10,7 @@ import requests
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import _event
 from eureka.integrations.dingtalk.reply import ORIGIN
-from eureka.tasks.calendar_request import MAX_EVENT_ATTENDEES, parse_meeting_guard
+from eureka.tasks.calendar_request import parse_meeting_guard
 from eureka.tasks.leases import _require_owner, finish_with_reply
 from eureka.tasks.write_operations import (
     WritePlan, WriteReadback, record_write_readback, record_write_receipt, reserve_write, write_receipt_for_readback,
@@ -25,6 +25,9 @@ PROVIDER = "dingtalk-open-api"
 MAX_REMINDER_MINUTES = 40320
 MAX_ALL_DAY_SPAN = 14
 MAX_ATTENDEES = 10
+# The event-detail GET documents maxAttendees as [0, 500]. This is separate from
+# MAX_EVENT_ATTENDEES, which validates the larger count stored in a meeting guard.
+CALENDAR_DETAIL_ATTENDEE_LIMIT = 500
 
 
 def _segment(value):
@@ -242,7 +245,7 @@ def fetch_calendar_event_detail(source, event_id):
     if source.grant_is_current() is not True:
         return None
     path = _event_resource(source, event_id)
-    body = _provider_json(requests.get, source, path, params={"maxAttendees": MAX_EVENT_ATTENDEES})
+    body = _provider_json(requests.get, source, path, params={"maxAttendees": CALENDAR_DETAIL_ATTENDEE_LIMIT})
     if not isinstance(body, dict) or body.get("id") != event_id:
         return None
     if source.grant_is_current() is not True:
@@ -252,7 +255,9 @@ def fetch_calendar_event_detail(source, event_id):
 
 def _attendee_ids(source, detail):
     rows = detail.get("attendees")
-    if not isinstance(rows, list) or len(rows) >= MAX_EVENT_ATTENDEES:
+    # A response at the requested limit may be truncated, so it cannot prove the
+    # complete attendee snapshot required for a meeting mutation guard.
+    if not isinstance(rows, list) or len(rows) >= CALENDAR_DETAIL_ATTENDEE_LIMIT:
         return None
     identities = set()
     for row in rows:
