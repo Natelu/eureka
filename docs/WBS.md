@@ -948,6 +948,13 @@ $testFiles = @(
 - 本地 `python -m pytest -q --tb=short` 执行群聊、群详情、会议、待办、执行器、日程修改、批量操作和通讯录回归，共 110 项通过，其中 PostgreSQL 回归 34 项。合成模型响应覆盖原群名单、发起人指定参会范围、范围缺失或冲突时停止生成确认卡、非成员拒绝和缺少原群拒绝。
 - 零新增依赖或迁移。本轮未执行发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tools/calendar_tools.py`。
 
+### 2026-12-11 E-012/C15 单聊与群聊指派多人待办
+
+- **IN_PROGRESS**。私聊可点名多位同事。群内可直接指派或引用消息，支持点名和原群全员。全员包含发起人，单条最多 10 位执行人。原群绑定和私聊接续复用会议流程，通讯录同名或成员名单不完整时请发起人先明确人员。
+- `agent/planner.py` 和 `tools/todo_tools.py` 扩展现有提案工具。群聊接续和待办提案沿用加密 Inbox。确认卡列出全部执行人，回查按确认时的执行人集合严格核对。继续使用原有写入账本、确认绑定和撤权检查。
+- 本地 `python -m pytest -q --tb=short --ignore-glob='*_postgres.py' --ignore=tests/test_health.py` 结果为 353 项通过、15 项跳过。群聊、待办和会议 PostgreSQL 回归 34 项通过。旧 Inbox 待办回归 22 项通过、2 项跳过。使用合成模型与钉钉响应验证了原群绑定、非成员与同名拒绝、单张私聊确认卡、一次创建和完整名单回查。
+- 零新增依赖或迁移。多人在钉钉待办列表的可见性与真实详情回查待获准联调。未执行发布，可回滚至修改前应用版本。提交记录见 `git log -1 -- src/eureka/tools/todo_tools.py`。
+
 ### 2026-12-11 E-008/C10 零依赖 OOXML（PPTX / XLSX）本地文件解析补齐
 
 - **IN_PROGRESS**。基于 Python 标准库 `zipfile` + `xml.etree.ElementTree`（零新增依赖、纯内存解析、兼容 K8s `readOnlyRootFilesystem: true`）补齐 `.pptx` 与 `.xlsx` 本地/下载文件正文提取，并统一 `.docx` / `.pptx` / `.xlsx` 的共享流式防炸护栏。

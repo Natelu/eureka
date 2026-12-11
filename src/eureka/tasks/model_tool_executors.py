@@ -53,6 +53,7 @@ from eureka.tools.gateway import (
     search_visible_groups,
 )
 from eureka.tools.todo_tools import TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL
+from eureka.tools.gateway_todo import resolve_todo_assignment
 from eureka.workplace.entities import Resolution
 
 if TYPE_CHECKING:
@@ -272,6 +273,19 @@ def _exec_todo_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExecutio
         return BatchHandoff(spec, ctx.credential_ref, ctx.todo_pilot), None
     if not proposal.todo_subject:
         return profile_outcome("PermissionDenied"), None
+    if proposal.todo_assign_source_group or proposal.todo_executor_names:
+        if not ctx.caps.contact_search_enabled:
+            return profile_outcome("PermissionDenied"), None
+        if proposal.todo_assign_source_group and ctx.source_group is None:
+            return notice_outcome("error", "无法确认原群，请回原群重新发起全群待办。",
+                                  ctx.credential_ref, template=TODO_REPLY), None
+        kind, content = resolve_todo_assignment(
+            ctx.conn, ctx.oauth, ctx.lease, proposal.todo_subject,
+            pilot_actor=ctx.todo_pilot.actor, dws_mcp=ctx.dws_mcp,
+            executor_names=proposal.todo_executor_names, include_self=proposal.todo_include_self,
+            conversation_id=ctx.source_group if proposal.todo_assign_source_group else None,
+        )
+        return _wrap_write_resolution(ctx, "todo", ctx.todo_pilot, kind, content)
     return WriteHandoff("todo", proposal.todo_subject, ctx.credential_ref, ctx.todo_pilot), None
 
 

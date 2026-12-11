@@ -70,11 +70,15 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
         try:
             if status is None:
                 draft = conn.execute("""
-                    SELECT ciphertext FROM eureka_secrets.todo_requests
-                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND expires_at>clock_timestamp()
+                    SELECT r.ciphertext, t.event_key FROM eureka_secrets.todo_requests r
+                    JOIN tasks t USING (tenant_id,installation_id,task_id)
+                    WHERE r.tenant_id=%s AND r.installation_id=%s AND r.task_id=%s
+                      AND r.expires_at>clock_timestamp()
                 """, lease.key).fetchone()
                 if draft is not None:
                     subject = parse_todo_request(cipher.open_todo_request(principal, lease.task_id, draft[0]))
+                    if "executors" in subject and not draft[1].startswith("model-todo:"):
+                        raise PermissionError("todo executors require a resolved model handoff")
                 recovered = None
             else:
                 recovered = load_write_plan(conn, lease, cipher)

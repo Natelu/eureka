@@ -6,7 +6,7 @@ from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal, record_personal_activity
-from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, validate_todo_subject
+from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, parse_todo_request, serialize_todo_request
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, validate_document_keyword
 from eureka.tasks.quoted_write import encode_question
@@ -31,7 +31,7 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
     return _receive(connection, event, user_action=True, **payload)
 
 
-def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None,
+def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None, todo_draft=None,
              document_query=None, group_payload=None, quoted_write=None, cipher=None, user_action=False):
     if (event.command == "group_interaction") != (group_payload is not None):
         raise ValueError("unexpected group interaction payload")
@@ -53,10 +53,14 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
         if event.command != CALENDAR_COMMAND or event.conversation_kind != "private" or cipher is None:
             raise ValueError("unexpected calendar request")
         parse_calendar_request(calendar_request)
+    if todo_request is not None and todo_draft is not None:
+        raise ValueError("todo subject and draft are mutually exclusive")
     if todo_request is not None:
+        todo_draft = serialize_todo_request({"subject": todo_request})
+    if todo_draft is not None:
         if event.command != TODO_COMMAND or event.conversation_kind != "private" or cipher is None:
             raise ValueError("unexpected todo request")
-        validate_todo_subject(todo_request)
+        parse_todo_request(todo_draft)
     if (event.command == DOCUMENT_COMMAND) != (document_query is not None):
         raise ValueError("unexpected document task payload")
     if document_query is not None:
@@ -113,8 +117,8 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
                 INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)
             """, (*installation, task_id, sealed))
-        if todo_request is not None:
-            sealed = cipher.seal_todo_request(Principal(*installation, event.actor_ref), task_id, todo_request)
+        if todo_draft is not None:
+            sealed = cipher.seal_todo_request(Principal(*installation, event.actor_ref), task_id, todo_draft)
             connection.execute("""
                 INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)

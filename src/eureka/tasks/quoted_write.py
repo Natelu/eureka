@@ -1,4 +1,4 @@
-"""Carry a bound quoted message through the existing encrypted model question."""
+"""Carry the trusted origin and optional quoted message through the encrypted model question."""
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
@@ -6,13 +6,14 @@ from typing import Literal
 from uuid import UUID
 
 QUOTE_WRITE_ACTIONS = ("quote_todo", "quote_meeting")
+BOUND_WRITE_ACTIONS = (*QUOTE_WRITE_ACTIONS, "group_todo")
 _PREFIX = "\x1equote-write:"
 
 
 @dataclass(frozen=True)
 class QuotedWrite:
     kind: Literal["todo", "calendar"]
-    text: str = field(repr=False)
+    text: str | None = field(repr=False)
     requested_at: datetime
     credential_ref: UUID | None = field(default=None, repr=False)
     quoted_at: datetime | None = None
@@ -50,9 +51,13 @@ def decode_question(payload: str) -> tuple[str, QuotedWrite | None]:
         quoted_at = datetime.fromisoformat(quote["quoted_at"]) if quote.get("quoted_at") is not None else None
         source_group = quote.get("source_group")
         raw_ref = quote["credential_ref"]
-        if (kind not in ("todo", "calendar") or not isinstance(text, str)
-                or not text.strip() or len(text) > 2500 or requested_at.utcoffset() is None
+        if (kind not in ("todo", "calendar") or requested_at.utcoffset() is None
                 or (quoted_at is not None and quoted_at.utcoffset() is None)):
+            raise ValueError
+        if text is None:
+            if kind != "todo" or not source_group or quoted_at is not None:
+                raise ValueError
+        elif not isinstance(text, str) or not text.strip() or len(text) > 2500:
             raise ValueError
         if source_group is not None and (
             not isinstance(source_group, str) or not 1 <= len(source_group) <= 256

@@ -50,6 +50,17 @@ def test_todo_readback_distinguishes_permission_and_unverified_results(monkeypat
     get.assert_called_once()
 
 
+@pytest.mark.parametrize("observed", [["b"], ["b", "c", "d"], ["b", "b"], ["b", "c"]])
+def test_assigned_todo_readback_requires_the_exact_confirmed_executors(monkeypatch, observed):
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "creator", "fixture-access", lambda: True)
+    body = {"id": "task", "subject": "fixture todo", "creatorId": "creator",
+            "executorIds": observed, "participantIds": [], "done": False}
+    monkeypatch.setattr("requests.get", Mock(return_value=Mock(status_code=200, json=lambda: body)))
+    result = source.read_back(actor, "task", "fixture todo", expected_executor_ids=["c", "b"])
+    assert result.status == ("ok" if observed == ["b", "c"] else "mismatch")
+
+
 def test_todo_readback_checks_current_grant_before_and_after_network(monkeypatch):
     actor = Principal("T", "I", "A")
     current = Mock(side_effect=[True, False])

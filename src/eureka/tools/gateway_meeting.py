@@ -15,6 +15,7 @@ from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.batch_selection import BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS
 from eureka.tasks.calendar_request import MAX_ATTENDEES, parse_calendar_request, serialize_calendar_request
 from eureka.tasks.leases import _require_owner, profile_subject
+from eureka.tools.gateway_contacts import resolve_named_staff
 from eureka.tools.gateway_delegated import gateway_dep, resolve_active_delegated_token
 from eureka.workplace.query import parse_query
 
@@ -182,35 +183,15 @@ def resolve_meeting_proposal(
         with conn.transaction():
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
-    fixed_attendees: list[dict] = []
-    seen_fixed: set[str] = set()
-    ambiguous_groups: list[tuple[str, tuple]] = []
-    missing_names: list[str] = []
-    partial_names: list[str] = []
-
-    for raw_name in attendee_names:
-        source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
-        res = resolve_contact_search(source, principal, raw_name)
-        if res.status == "denied":
-            return "error", "通讯录查找缺少有效授权，请检查权限或发送 /authorize。"
-        if res.status == "unavailable":
-            return "error", "暂时无法查询本组织通讯录来确认参会人，请稍后重试。"
-        if res.status == "no_match":
-            missing_names.append(raw_name)
-            continue
-        if res.status == "resolved" and len(res.candidates) == 1:
-            cand = res.candidates[0]
-            if cand.ref not in seen_fixed:
-                seen_fixed.add(cand.ref)
-                fixed_attendees.append({"staff_id": cand.ref, "name": cand.label, "hint": cand.hint})
-            continue
-        # clarify or partial -> user must disambiguate explicitly
-        if res.status == "partial":
-            partial_names.append(raw_name)
-        if res.candidates:
-            ambiguous_groups.append((raw_name, res.candidates))
-        else:
-            missing_names.append(raw_name)
+    source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
+    matches = resolve_named_staff(source, principal, attendee_names, lookup=resolve_contact_search)
+    if matches.error == "denied":
+        return "error", "通讯录查找缺少有效授权，请检查权限或发送 /authorize。"
+    if matches.error == "unavailable":
+        return "error", "暂时无法查询本组织通讯录来确认参会人，请稍后重试。"
+    fixed_attendees = matches.staff
+    seen_fixed = {person["staff_id"] for person in fixed_attendees}
+    ambiguous_groups, missing_names, partial_names = matches.ambiguous, matches.missing, matches.partial
 
     if missing_names:
         joined = "、".join(missing_names)

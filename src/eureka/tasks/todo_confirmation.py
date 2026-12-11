@@ -107,7 +107,9 @@ def prepare_todo_confirmation(conn, lease, source, request, cipher):
     if not _matches_private_task(conn, lease, source):
         raise PermissionError("todo confirmation requires the original private task and grant")
     create_fields = {k: v for k, v in fields.items() if k != "action"}
-    plan = personal_todo_plan(source, **create_fields)
+    executors = create_fields.pop("executors", None)
+    executor_ids = [person["union_id"] for person in executors] if executors is not None else None
+    plan = personal_todo_plan(source, **create_fields, executor_ids=executor_ids)
     offer = offer_write(conn, lease, plan, source.credential_ref, cipher)
     details = []
     if "dueTime" in plan.arguments:
@@ -116,6 +118,10 @@ def prepare_todo_confirmation(conn, lease, source, request, cipher):
         details.append(f"优先级：{PRIORITY_LABELS[plan.arguments['priority']]}")
     if "description" in plan.arguments:
         details.append(f"描述：{plan.arguments['description']}")
+    notice = "执行人：本人。无其他参与人。请在 5 分钟内确认。"
+    if executors:
+        details.append("执行人：" + "、".join(person["name"] for person in executors))
+        notice = "确认后将向以上执行人创建同一条待办。请在 5 分钟内确认。"
     spec = ConfirmationCardSpec(
         task_command=COMMAND,
         tool=TOOL,
@@ -123,7 +129,7 @@ def prepare_todo_confirmation(conn, lease, source, request, cipher):
         title="请确认创建个人待办",
         subject=plan.arguments["subject"],
         details=tuple(details),
-        notice="执行人：本人。无其他参与人。请在 5 分钟内确认。",
+        notice=notice,
         confirm_command=CONFIRM_COMMAND,
     )
     store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)

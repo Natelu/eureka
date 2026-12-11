@@ -4,16 +4,18 @@ To keep the top-level tool surface compact and cohesive, todo writes are aggrega
 - ``propose_my_todo``: create 1 personal todo (or 2..10 via ``items`` when form cards are enabled)
 - ``manage_my_todos``: complete, reopen, update, or delete one or multiple existing todos
 """
+from dataclasses import replace
 from datetime import date
 import re
 
 from eureka.integrations.dingtalk.todo import (
-    ALLOWED_MUTATION_ACTIONS, ALLOWED_PRIORITIES, ALLOWED_REQUEST_KEYS,
+    ALLOWED_MUTATION_ACTIONS, ALLOWED_PRIORITIES, ALLOWED_REQUEST_KEYS, MAX_TODO_EXECUTORS,
     _validate_due_time, parse_todo_request, serialize_todo_request,
 )
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS
 from eureka.tools.gateway import TODO_LIST_TOOL
 from eureka.tools.proposals import ModelTool, ToolProposal
+from eureka.workplace.query import parse_people_names
 
 
 TODO_LIST_FUNCTION = "list_my_todos"
@@ -177,6 +179,56 @@ TODO_PROPOSE_WITH_BATCH = ModelTool(
     strict=False,
     parse_arguments=_parse_todo_proposal,
 )
+
+
+def todo_assignment_tool(*, group_bound: bool = False, form_card_enabled: bool = False) -> ModelTool:
+    """Extend single-todo creation with an explicitly selected assignment scope."""
+    base = TODO_PROPOSE_WITH_BATCH if form_card_enabled and not group_bound else TODO_PROPOSE
+    scopes = ["self", "named", "current_group"] if group_bound else ["self", "named"]
+    fields = {
+        **base.parameters["properties"],
+        "executor_scope": {"type": "string", "enum": scopes},
+        "executor_names": {
+            "type": "array", "minItems": 1, "maxItems": MAX_TODO_EXECUTORS,
+            "items": {"type": "string"}, "description": "Required only for named scope. Use colleague names.",
+        },
+        "include_self": {
+            "type": "boolean", "description": "Only for named scope, when the requester is also an executor.",
+        },
+    }
+
+    def parse(arguments) -> ToolProposal:
+        if not isinstance(arguments, dict) or not arguments.keys() <= fields.keys():
+            raise ValueError("unexpected todo assignment arguments")
+        if "items" in arguments:
+            return _parse_todo_proposal(arguments)
+        scope = arguments.get("executor_scope")
+        if scope not in scopes:
+            raise ValueError("invalid todo executor scope")
+        names = parse_people_names(arguments.get("executor_names"), max_people=MAX_TODO_EXECUTORS)
+        include_self = arguments.get("include_self", False)
+        if (type(include_self) is not bool or (scope == "named") != bool(names)
+                or scope != "named" and {"executor_names", "include_self"} & arguments.keys()):
+            raise ValueError("todo executor scope conflicts with the listed names")
+        item = {key: value for key, value in arguments.items() if key in ALLOWED_REQUEST_KEYS}
+        return replace(_parse_todo_proposal(item), todo_executor_names=names, todo_include_self=include_self,
+                       todo_assign_source_group=scope == "current_group")
+
+    description = (
+        "Draft one todo with a clear title and the intended executors. Set executor_scope='named' for named "
+        "colleagues, and include_self=true only when the requester should also do the task. Use self for a "
+        "requester-only todo. Always provide executor_scope for a single todo. Keep the title and optional "
+        "notes, deadline and priority faithful to the request. "
+        "If recipients are unclear or unsupported, call no tool. Never replace missing executors with the requester. "
+    )
+    if group_bound:
+        description += "For everyone in the source group, select current_group."
+    if base is TODO_PROPOSE_WITH_BATCH:
+        description += "Use only items for multiple requester-only todos. Assignment fields are for one todo."
+    parameters = {**base.parameters, "properties": fields}
+    if base is TODO_PROPOSE:
+        parameters["required"] = ["subject", "executor_scope"]
+    return replace(base, description=description, parse_arguments=parse, parameters=parameters)
 
 
 def _parse_iso_date(raw, label: str) -> str:

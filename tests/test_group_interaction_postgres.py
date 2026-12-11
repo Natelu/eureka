@@ -114,7 +114,8 @@ def test_group_handoff_is_private_atomic_and_bound(conn, monkeypatch):
 
 @pytest.mark.parametrize(("reason", "question", "source", "tool", "arguments", "template", "member_status"), [
     ("quote_todo", "给我创建个待办，今天晚上8点", "今晚把项目清单发群里",
-     "propose_my_todo", {"subject": "把项目清单发群里", "due_time": "2026-12-10T20:00:00+08:00"},
+     "propose_my_todo", {"subject": "把项目清单发群里", "due_time": "2026-12-10T20:00:00+08:00",
+                        "executor_scope": "self"},
      "todo_confirmation_v1", None),
     ("quote_meeting", "按这条引用给我安排会议",
      "后天下午3点到4点评审上线安排，参会人同事乙、同事丙，地点三号会议室，提前10分钟提醒",
@@ -322,6 +323,152 @@ def test_quoted_write_rejects_quote_bound_to_another_group(conn):
     reply = take_group_delivery(conn, "T", "I", continued, "private", "A", REPLY, CIPHER, None, ())
     assert "无法核实引用消息" in reply[0]
     assert "外部引用" not in reply[0]
+
+
+@pytest.mark.parametrize("mode", ["private_named", "group_named", "group_quoted", "group_all", "group_first_contact",
+                                  "group_left", "ambiguous"])
+def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, monkeypatch, mode):
+    from datetime import timezone
+    from uuid import UUID, uuid4
+
+    from eureka.agent.planner import ChatPlanner
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.authorization import begin_authorization, complete_authorization
+    from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
+    from eureka.integrations.dingtalk.todo import CREATE_PATH, OwnTodoSource
+    from eureka.tasks.confirmation_card import ACTION_CONFIRM, ParsedCardCallback, handle_card_click
+    from eureka.tasks.model_query import process_model_query
+    from eureka.tasks.todo_jobs import process_todo_write
+    from eureka.workplace.entities import Candidate, Resolution
+
+    principal = Principal("T", "I", "A")
+    ref = uuid4()
+    oauth = SimpleNamespace(cipher=CIPHER, client_id="fixture-app", client_secret="fixture-secret")
+    dws = DwsMcpSettings(BINDING, frozenset({"A"}), group_messages_enabled=True)
+    pilot = WritePilot("A", CIPHER)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture-key")
+    whole_group = mode in ("group_all", "group_first_contact", "group_left")
+    in_group = mode not in ("private_named", "ambiguous")
+    quoted = mode == "group_quoted"
+    question = "给本群所有人创建待办，核对清单" if whole_group else "给同事乙、同事丙创建同一条待办，核对清单"
+    names = {"同事乙": "B", "同事丙": "C"}
+
+    def authorize():
+        auth_task = receive(conn, InboundEvent("T", "I", "assign-auth", "A", "dm-A", "private", "authorize"))
+        redirect = "https://test.invalid/oauth"
+        state = begin_authorization(conn, principal, auth_task, redirect)
+        complete_authorization(conn, principal, state, redirect, ref, datetime.now(timezone.utc) + timedelta(hours=1),
+                               sealed_token=CIPHER.seal(principal, ref, "fixture-token"))
+
+    def completion(messages, tools, *, tool_choice, profile, operation):
+        if operation == "group_route":
+            function = "handoff_to_private"
+            reason = "quote_todo" if quoted else "group_todo"
+            arguments = {"scope": "current_group", "reason": reason}
+            handoff = next(schema["function"] for schema in tools if schema["function"]["name"] == function)
+            assert reason in handoff["parameters"]["properties"]["reason"]["enum"]
+        else:
+            assert operation == ("plan_quoted_write" if quoted else "plan_group_todo" if in_group else "plan_tool")
+            if quoted:
+                assert json.loads(messages[1]["content"])["quoted_message"] == "下周前核对清单"
+            function = "propose_my_todo"
+            parameters = next(t["function"]["parameters"] for t in tools if t["function"]["name"] == function)
+            assert "executor_scope" in parameters["required"]
+            assert ("current_group" in parameters["properties"]["executor_scope"]["enum"]) == in_group
+            assert GROUP not in json.dumps(messages, ensure_ascii=False)
+            arguments = {"subject": "核对清单", "executor_scope": "current_group" if whole_group else "named"}
+            if not whole_group:
+                arguments["executor_names"] = list(names)
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": function, "arguments": json.dumps(arguments)},
+        }]}}]}
+
+    def lookup(source, actor, name):
+        assert actor == principal and source.grant_is_current()
+        candidate = Candidate("T", "I", "person", names[name], name)
+        if mode == "ambiguous":
+            return Resolution("clarify", (candidate, Candidate("T", "I", "person", "other", name)))
+        return Resolution("resolved", (candidate,))
+
+    members = Mock(return_value=SimpleNamespace(
+        status="membership_unverified" if mode == "group_left" else "ok",
+        resolved_staff=tuple({"staff_id": staff, "name": name} for name, staff in names.items()),
+    ))
+    map_ids = Mock(side_effect=lambda _id, _secret, staff: {person: f"union-{person}" for person in staff})
+    monkeypatch.setattr(planner, "_post_chat_completions", completion)
+    monkeypatch.setattr("eureka.tools.gateway_todo.resolve_contact_search", lookup)
+    monkeypatch.setattr("eureka.tools.gateway_todo.resolve_group_member_staff_mcp", members)
+    monkeypatch.setattr("eureka.tools.gateway.resolve_staff_union_ids", map_ids)
+
+    if mode != "group_first_contact":
+        authorize()
+    text_extra = {"isReplyMsg": True, "repliedMsg": {
+        "conversationId": GROUP, "content": {"text": "下周前核对清单"},
+    }} if quoted else None
+    origin = _send(conn, "shared-todo", question, private=not in_group, text_extra=text_extra)
+    if in_group:
+        assert _process(conn, planner=planner, oauth=oauth, dws_mcp=dws) == origin
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        if mode == "group_first_contact":
+            assert set(conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (origin,)).fetchall()) == {
+                ("group_private_notice_v1",), ("group_handoff_v1",),
+            }
+            authorize()
+        if quoted or mode == "group_first_contact":
+            _send(conn, "continue-shared-todo", f"继续处理 {origin}", private=True)
+        assert _process(conn, planner=planner, oauth=oauth, dws_mcp=dws) is not None
+    assert process_model_query(conn, "T", "I", CIPHER, planner, CIPHER,
+                               oauth=oauth, todo_pilot=pilot, dws_mcp=dws) is not None
+    if whole_group:
+        assert members.call_args.kwargs["conversation_id"] == GROUP
+        assert members.call_args.kwargs["principal"] == principal
+    else:
+        members.assert_not_called()
+    if mode in ("group_left", "ambiguous"):
+        map_ids.assert_not_called()
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_requests").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM reply_outbox WHERE template='todo_read_v1'").fetchone() == (1,)
+        return
+
+    expected_ids = ["union-A", "union-B", "union-C"] if whole_group else ["union-B", "union-C"]
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"taskId": "created-assigned"}))
+    get = Mock(return_value=Mock(status_code=200, json=lambda: {
+        "id": "created-assigned", "subject": "核对清单", "creatorId": "union-A",
+        "executorIds": expected_ids[::-1], "participantIds": [], "done": False,
+    }))
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("requests.get", get)
+    source = OwnTodoSource(principal, "union-A", "fixture-token", lambda: True, ref)
+    assert process_todo_write(conn, "T", "I", CIPHER, lambda _: source, admitted=True, pilot_actor="A") is not None
+    post.assert_not_called()
+    get.assert_not_called()
+
+    card_sender = Mock()
+    card_sender.send_confirmation_card.return_value = ("ACCEPTED", "card-receipt")
+    card_sender.send_group_interaction.return_value = ("ACCEPTED", "notice-receipt")
+    while deliver_one(conn, "T", "I", card_sender, group_cipher=CIPHER, oauth=oauth,
+                      todo_confirmation_cipher=CIPHER, todo_pilot_actor="A",
+                      card_callback=SimpleNamespace(callback_url="https://test.invalid/card", cipher=CIPHER)):
+        pass
+    card_sender.send_confirmation_card.assert_called_once()
+    args, card = card_sender.send_confirmation_card.call_args
+    assert args == ("A",)
+    card_text = json.dumps(card["card_data"], ensure_ascii=False)
+    assert all(name in card_text for name in names)
+    callback_token = card["callback_url"].rsplit("/", 1)[-1]
+    operation_id = UUID(card["card_biz_id"])
+    with pytest.raises(PermissionError):
+        handle_card_click(conn, BINDING, callback_token, ParsedCardCallback("T", operation_id, "B", ACTION_CONFIRM), CIPHER)
+    callback = ParsedCardCallback("T", operation_id, "A", ACTION_CONFIRM)
+    assert handle_card_click(conn, BINDING, callback_token, callback, CIPHER).status == "confirmed"
+    assert handle_card_click(conn, BINDING, callback_token, callback, CIPHER).status == "already_confirmed"
+    assert process_todo_write(conn, "T", "I", CIPHER, lambda _: source, admitted=True, pilot_actor="A") is not None
+    post.assert_called_once()
+    assert post.call_args.args[0].endswith(CREATE_PATH)
+    assert post.call_args.kwargs["json"] == {"subject": "核对清单", "executorIds": expected_ids, "participantIds": []}
+    get.assert_called_once()
+    assert conn.execute("SELECT status FROM write_operations").fetchall() == [("VERIFIED",)]
 
 
 def test_incomplete_group_meeting_asks_for_details_in_group(conn, monkeypatch):

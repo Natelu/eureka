@@ -17,7 +17,7 @@ from eureka.tasks.group_intent import (
 from eureka.tasks.group_read_reply import format_group_detail_reply
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply
-from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS, QuotedWrite
+from eureka.tasks.quoted_write import BOUND_WRITE_ACTIONS, QUOTE_WRITE_ACTIONS, QuotedWrite
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.tools.gateway_group_interaction import read_group_interaction
 from eureka.tools.gateway_groups import GroupDetailOutcome
@@ -32,12 +32,14 @@ HANDOFF = "group_handoff_v1"
 CONTINUE_ACTION = "eureka_group_continue"
 GROUP_NOTICE = "请在与 Eureka 的单聊中发送「继续处理」。"
 GROUP_MEETING_NOTICE = "请在与 Eureka 的单聊中查看会议请求。"
+GROUP_TODO_NOTICE = "请在与 Eureka 的单聊中查看待办请求。"
 GROUP_HELP = (
     "Eureka 群聊用法\n"
     "• 引用一条文字消息，再 @Eureka 总结、创建待办或安排会议\n"
     "• @Eureka 总结本群讨论（默认本周，可指定今天、近 24 小时或日期范围）\n"
     "• @Eureka 搜本群关于某主题的内容（默认本周，支持发件人/文件/图片/链接）\n"
     "• @Eureka 查本群有哪些人 / 给群里所有人明天下午3点拉个会\n"
+    "• @Eureka 给本群所有人创建待办，周五前核对项目清单\n"
     "个人查询和确认操作请在私聊继续。"
 )
 CONTINUE_UNAVAILABLE = "没有可接续的请求。若有多条待处理请求，请使用私聊卡片或通知里的完整命令。"
@@ -45,7 +47,7 @@ ROUTER_BUSY = "服务暂时繁忙，请稍后重试，或在私聊中直接告�
 AUTHORIZE_NOTICE = "需要有效的个人授权，请在与 Eureka 的单聊发送 /authorize 后重试。"
 GROUP_REPLIES = {
     "greeting": "有需要可以再 @Eureka。",
-    "unsupported": "我可以搜索本群消息、总结讨论、查看群成员或协助发起全群会议。",
+    "unsupported": "我可以搜索本群消息、总结讨论、查看群成员、安排会议或创建待办。",
     "ambiguous": "请告诉我你要查的消息主题、时间，或想做的事。",
     "missing_quote": "请引用要总结的消息，或告诉我需要总结本群哪段时间的讨论。",
 }
@@ -127,6 +129,14 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             with conn.transaction():
                 _finish(conn, lease, principal, cipher, notice)
         return lease.task_id
+    if private and request.action == "group_todo":
+        if not request.requested_at:
+            with conn.transaction():
+                _finish(conn, lease, principal, cipher, "这条请求缺少原始发送时间，请回原群重试。")
+            return lease.task_id
+        context = QuotedWrite("todo", None, datetime.fromisoformat(request.requested_at), source_group=request.group)
+        _handoff_model_write(conn, lease, principal, request, cipher, oauth, context)
+        return lease.task_id
 
     handoff_request = request
     slots = request.search_slots
@@ -181,10 +191,15 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                         _finish(conn, lease, principal, cipher, GROUP_REPLIES["ambiguous"])
                     return lease.task_id
                 target_action = "bound_private" if decision.handoff_scope == "current_group" else "private"
-                if decision.handoff_reason in QUOTE_WRITE_ACTIONS:
+                if decision.handoff_reason in BOUND_WRITE_ACTIONS:
                     target_action = decision.handoff_reason
+                target = replace(request, action=target_action)
+                if target_action == "group_todo" and _queue_group_write_in_private(
+                    conn, lease, principal, target, cipher, notice=GROUP_TODO_NOTICE,
+                ):
+                    return lease.task_id
                 with conn.transaction():
-                    _finish(conn, lease, principal, cipher, None, handoff=replace(request, action=target_action))
+                    _finish(conn, lease, principal, cipher, None, handoff=target)
                 return lease.task_id
             elif decision.intent == "quote":
                 request = replace(request, action="quote")
@@ -225,7 +240,9 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
 
         # Layer 3 controlled dispatcher
         if request.action == "group_attendees":
-            if not private and _queue_group_meeting_in_private(conn, lease, principal, request, cipher):
+            if not private and _queue_group_write_in_private(
+                conn, lease, principal, request, cipher, notice=GROUP_MEETING_NOTICE,
+            ):
                 return lease.task_id
             if private and _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planner):
                 handled, message, credential = _handle_private_group_meeting(
@@ -268,16 +285,23 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
     return lease.task_id
 
 
-def _queue_group_meeting_in_private(conn, lease, principal, request, cipher):
-    # A recent direct conversation lets us move straight to the private meeting workflow.
+def _queue_group_write_in_private(conn, lease, principal, request, cipher, *, notice):
+    # A recent direct conversation lets us move straight to the private write workflow.
     with conn.transaction():
         conversation = _private_conversation(conn, principal)
         if conversation is None:
             return False
-        event = InboundEvent(lease.tenant, lease.installation, f"group-meeting:{lease.task_id}",
-                             lease.actor, conversation, "private", COMMAND)
+        if request.action == "group_todo":
+            (received_at,) = conn.execute("""
+                SELECT e.received_at FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
+                WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
+            """, lease.key).fetchone()
+            request = replace(request, requested_at=received_at.isoformat())
+        prefix = "group-todo" if request.action == "group_todo" else "group-meeting"
+        event = InboundEvent(lease.tenant, lease.installation, f"{prefix}:{lease.task_id}",
+                             lease.actor, conversation, "private", COMMAND, request.bot_user_ref)
         _receive(conn, event, cipher=cipher, group_payload=request)
-        _finish(conn, lease, principal, cipher, GROUP_MEETING_NOTICE)
+        _finish(conn, lease, principal, cipher, notice)
     return True
 
 
@@ -294,7 +318,7 @@ def _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planne
 
 def _read_quoted_write_material(conn, oauth, dws_mcp, principal, request):
     quoted = replace(request, action="quote")
-    if (request.action == "quote_meeting" and quoted.quote and quoted.message_id
+    if (quoted.quote and quoted.message_id
             and oauth and dws_mcp and dws_mcp.allows_group_messages(principal)):
         # Inline quote text has no trusted send time. A scoped lookup can supply it.
         resolved = read_group_interaction(
@@ -327,16 +351,21 @@ def _handoff_quoted_write(conn, lease, principal, request, cipher, oauth, dws_mc
         quoted_at=evidence.time if evidence.time is not None and evidence.time.utcoffset() is not None else None,
         source_group=request.group,
     )
+    return _handoff_model_write(conn, lease, principal, request, cipher, oauth, quote)
+
+
+def _handoff_model_write(conn, lease, principal, request, cipher, oauth, quote):
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
         if kind != "private" or command != COMMAND or actor != principal.actor:
-            raise PermissionError("quoted write requires its original private continuation")
+            raise PermissionError("group write requires its original private continuation")
         if quote.credential_ref is not None and not oauth.cipher.credential_is_current(
             conn, principal, quote.credential_ref,
         ):
             return AUTHORIZE_NOTICE
+        prefix = "model-group-todo" if quote.text is None else "quoted-write"
         event = InboundEvent(
-            lease.tenant, lease.installation, f"quoted-write:{lease.task_id}",
+            lease.tenant, lease.installation, f"{prefix}:{lease.task_id}",
             actor, conversation, "private", "model_query", request.bot_user_ref,
         )
         _receive(conn, event, question=request.question, quoted_write=quote, cipher=cipher)
@@ -559,7 +588,7 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
                 event.bot_user_ref or request.bot_user_ref,
             ), cipher=cipher, question=request.question, user_action=True)
         else:
-            if request.action in QUOTE_WRITE_ACTIONS:
+            if request.action in BOUND_WRITE_ACTIONS:
                 request = replace(request, requested_at=received_at.isoformat())
             queued = _receive(conn, event, cipher=cipher, group_payload=request, user_action=True)
         conn.execute("""
@@ -608,7 +637,7 @@ def take_group_delivery(conn, tenant, installation, task_id, kind, destination, 
         request = GroupRequest.decode(continuation["request"])
         text = f"请在这条私聊继续群里的请求。可发送「继续处理 {task_id}」。"
         # Group meetings reserve the only card for the final calendar confirmation.
-        return text, None if request.action == "group_attendees" else continuation["token"]
+        return text, None if request.action in ("group_attendees", "group_todo") else continuation["token"]
     if ((kind, destination) != (origin_kind, actor if kind == "private" else group)
             or sealed is None):
         return None
@@ -724,6 +753,7 @@ def _private_conversation(conn, principal):
         SELECT conversation_ref FROM event_inbox
         WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND conversation_kind='private'
           AND event_key NOT LIKE 'group-card:%%' AND event_key NOT LIKE 'group-meeting:%%'
+          AND event_key NOT LIKE 'group-todo:%%'
           AND event_key NOT LIKE 'model-%%'
         ORDER BY received_at DESC LIMIT 1
     """, principal.scope).fetchone()

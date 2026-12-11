@@ -29,10 +29,11 @@ HARD_PII_RE = re.compile(
 
 GroupEntityType = Literal["none", "email", "phone", "url", "code"]
 GroupReplyReason = Literal["greeting", "unsupported", "ambiguous", "missing_quote"]
-GroupHandoffReason = Literal["personal_data", "cross_group", "user_requested_dm", "quote_todo", "quote_meeting"]
+GroupHandoffReason = Literal["personal_data", "cross_group", "user_requested_dm", "quote_todo", "quote_meeting",
+                             "group_todo"]
 GROUP_ENTITY_TYPES = ("none", "email", "phone", "url", "code")
 GROUP_REPLY_REASONS = ("greeting", "unsupported", "ambiguous", "missing_quote")
-GROUP_HANDOFF_REASONS = ("personal_data", "cross_group", "user_requested_dm")
+GROUP_HANDOFF_REASONS = ("personal_data", "cross_group", "user_requested_dm", "group_todo")
 
 
 class GroupDateWindowError(ValueError):
@@ -248,7 +249,9 @@ def parse_group_route_decision(
             return GroupRouteDecision(intent="handoff_private", handoff_scope=scope, handoff_reason=reason)
         if scope not in ("personal", "current_group") or reason not in GROUP_HANDOFF_REASONS:
             raise ValueError("invalid handoff_to_private scope")
-        if scope == "current_group" and reason != "user_requested_dm":
+        if reason == "group_todo" and scope != "current_group":
+            raise ValueError("group todo requires the bound source group")
+        if scope == "current_group" and reason not in ("user_requested_dm", "group_todo"):
             raise ValueError("current-group handoff requires an explicit private reply request")
         return GroupRouteDecision(intent="handoff_private", handoff_scope=scope, handoff_reason=reason)
 

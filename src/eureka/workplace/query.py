@@ -24,6 +24,27 @@ def name_key(name):
     return " ".join(normalize("NFKC", name).casefold().split())
 
 
+def parse_people_names(raw, *, max_people: int) -> tuple[str, ...]:
+    """Validate model-proposed colleague names before resolving identities."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > max_people:
+        raise ValueError("invalid colleague names list")
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or "\n" in item or "\r" in item:
+            raise ValueError("invalid colleague name")
+        cleaned = item.strip()
+        key = name_key(cleaned)
+        if not key or len(cleaned) > 60:
+            raise ValueError("invalid colleague name")
+        if key not in seen:
+            seen.add(key)
+            names.append(cleaned)
+    return tuple(names)
+
+
 def parse_query(arguments, *, default_timezone=None):
     """Parse a calendar interval where the end date is exclusive."""
     allowed = {"kind", "name", "from_date", "until_date", "timezone"}

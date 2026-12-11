@@ -1,4 +1,6 @@
 """Organization contact search routing via DWS Contact MCP reusing E-004 delegated grants."""
+from dataclasses import dataclass, field
+
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
@@ -11,9 +13,41 @@ from eureka.integrations.dingtalk.dws_contacts import (
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway_delegated import gateway_dep, resolve_active_delegated_token
-from eureka.workplace.entities import Resolution
+from eureka.workplace.entities import Candidate, Resolution
 
 CONTACT_SEARCH_TOOL = "workplace.people.search"
+
+
+@dataclass
+class NamedStaffMatches:
+    staff: list[dict] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    ambiguous: list[tuple[str, tuple[Candidate, ...]]] = field(default_factory=list)
+    partial: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+def resolve_named_staff(source, principal: Principal, names: tuple[str, ...], *, lookup=resolve_contact_search):
+    """Resolve people in the requester's visible organization, preserving unresolved names for clarification."""
+    matches = NamedStaffMatches()
+    seen: set[str] = set()
+    for name in names:
+        res = lookup(source, principal, name)
+        if res.status in ("denied", "unavailable"):
+            matches.error = res.status
+            return matches
+        if res.status == "resolved" and len(res.candidates) == 1:
+            candidate = res.candidates[0]
+            if candidate.ref not in seen:
+                seen.add(candidate.ref)
+                matches.staff.append({"staff_id": candidate.ref, "name": candidate.label, "hint": candidate.hint})
+        elif res.candidates:
+            matches.ambiguous.append((name, res.candidates))
+            if res.status == "partial":
+                matches.partial.append(name)
+        else:
+            matches.missing.append(name)
+    return matches
 
 
 def search_org_contacts(conn, oauth, lease, name: str, *, dws_mcp=None) -> ContactSearchResult:

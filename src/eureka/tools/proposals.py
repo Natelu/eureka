@@ -17,6 +17,9 @@ class ToolProposal:
     calendar_batch_create: tuple[str, ...] | None = None
     calendar_modify: dict | None = None
     todo_subject: str | None = None
+    todo_executor_names: tuple[str, ...] = ()
+    todo_include_self: bool = False
+    todo_assign_source_group: bool = False
     todo_is_done: bool | None = None
     todo_batch_create: tuple[str, ...] | None = None
     todo_manage: dict | None = None

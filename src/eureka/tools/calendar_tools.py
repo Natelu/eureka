@@ -12,7 +12,7 @@ from eureka.tasks.calendar_request import (
 )
 from eureka.tools.gateway import CALENDAR_RANGE_TOOL, MAX_CALENDAR_DAYS
 from eureka.tools.proposals import ModelTool, ToolProposal
-from eureka.workplace.query import name_key
+from eureka.workplace.query import parse_people_names
 
 
 CALENDAR_FUNCTION = "list_my_calendar_today"
@@ -73,26 +73,6 @@ ALLOWED_CALENDAR_PROPOSE_KEYS = frozenset({
 ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS = ALLOWED_CALENDAR_PROPOSE_KEYS | frozenset({
     "attendee_names", "attendee_group_name",
 })
-
-
-def _parse_attendee_names(raw) -> tuple[str, ...]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, list) or len(raw) > MAX_ATTENDEES:
-        raise ValueError("invalid attendee_names list")
-    names: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str) or "\n" in item or "\r" in item:
-            raise ValueError("invalid attendee name")
-        cleaned = item.strip()
-        key = name_key(cleaned) if cleaned else ""
-        if not cleaned or len(cleaned) > 60 or not key:
-            raise ValueError("invalid attendee name")
-        if key not in seen:
-            seen.add(key)
-            names.append(cleaned)
-    return tuple(names)
 
 
 def _parse_attendee_group_name(raw) -> str | None:
@@ -182,7 +162,7 @@ def _parse_calendar_proposal(arguments) -> ToolProposal:
         return _parse_calendar_batch_create(arguments)
     if not set(arguments.keys()).issubset(ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS):
         raise ValueError("unexpected calendar proposal arguments")
-    attendee_names = _parse_attendee_names(arguments.get("attendee_names"))
+    attendee_names = parse_people_names(arguments.get("attendee_names"), max_people=MAX_ATTENDEES)
     attendee_group_name = _parse_attendee_group_name(arguments.get("attendee_group_name"))
     event_args = {
         k: v for k, v in arguments.items()

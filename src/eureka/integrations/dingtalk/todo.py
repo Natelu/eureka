@@ -28,6 +28,8 @@ MAX_LIST_PAGES = 3
 PRIORITY_LABELS = {10: "较低", 20: "普通", 30: "紧急", 40: "非常紧急"}
 ALLOWED_PRIORITIES = frozenset(PRIORITY_LABELS)
 ALLOWED_REQUEST_KEYS = frozenset({"subject", "description", "due_time", "priority"})
+MAX_TODO_EXECUTORS = 10
+_RESOLVED_CREATE_KEYS = ALLOWED_REQUEST_KEYS | {"executors"}
 ALLOWED_MUTATION_ACTIONS = frozenset({"complete", "reopen", "update", "delete"})
 ALLOWED_MUTATION_REQUEST_KEYS = frozenset({
     "action", "task_id", "subject", "due_time", "priority",
@@ -77,7 +79,8 @@ class OwnTodoSource:
     def read_back(self, actor: Principal, receipt: str, expected_subject: str, *,
                   expected_description: str | None = None,
                   expected_due_time: int | None = None,
-                  expected_priority: int | None = None) -> TodoReadback:
+                  expected_priority: int | None = None,
+                  expected_executor_ids: list[str] | None = None) -> TodoReadback:
         """Use the trusted receipt and confirmed fields, then independently verify their binding."""
         if actor != self.principal or self.grant_is_current() is not True:
             return TodoReadback("denied")
@@ -104,13 +107,18 @@ class OwnTodoSource:
             return TodoReadback("unavailable")
         participants = body.get("participantIds")
         participants_ok = participants in ([], [self.union_id])
+        try:
+            expected_ids = [self.union_id] if expected_executor_ids is None else _validate_executor_ids(expected_executor_ids)
+            executors_ok = sorted(_validate_executor_ids(body.get("executorIds"))) == sorted(expected_ids)
+        except ValueError:
+            executors_ok = False
         tenant_id = body.get("tenantId")
         tenant_ok = (
             (body.get("tenantType") == "user" and tenant_id == self.union_id)
             or tenant_id in (None, "", actor.tenant)
         )
         if (body.get("id") != receipt or body.get("subject") != expected_subject
-                or body.get("creatorId") != self.union_id or body.get("executorIds") != [self.union_id]
+                or body.get("creatorId") != self.union_id or not executors_ok
                 or not participants_ok or not tenant_ok
                 or type(body.get("done")) is not bool):
             return TodoReadback("mismatch")
@@ -214,6 +222,27 @@ def _identifier(value):
             and value not in (".", "..") and all(character.isprintable() for character in value))
 
 
+def _validate_executor_ids(values):
+    if (not isinstance(values, list) or not 1 <= len(values) <= MAX_TODO_EXECUTORS
+            or not all(_identifier(value) and not any(c.isspace() for c in value) for value in values)
+            or len(set(values)) != len(values)):
+        raise ValueError("invalid todo executor identities")
+    return values
+
+
+def _validate_executors(values):
+    if not isinstance(values, list) or not 1 <= len(values) <= MAX_TODO_EXECUTORS:
+        raise ValueError("invalid todo executors")
+    for item in values:
+        if not isinstance(item, dict) or item.keys() != {"union_id", "name"}:
+            raise ValueError("invalid todo executor")
+        name = item["name"]
+        if not isinstance(name, str) or not 1 <= len(name) <= 60 or not name.strip() or not name.isprintable():
+            raise ValueError("invalid todo executor name")
+    _validate_executor_ids([item["union_id"] for item in values])
+    return values
+
+
 def validate_todo_subject(subject):
     if (not isinstance(subject, str) or not 1 <= len(subject) <= 120
             or subject.strip() != subject or not subject.isprintable()):
@@ -305,7 +334,7 @@ def parse_todo_request(request: str) -> dict:
     if "action" in payload and payload["action"] != "create":
         return _parse_todo_mutation_request(payload)
     create_payload = {k: v for k, v in payload.items() if k != "action"}
-    if not set(create_payload.keys()).issubset(ALLOWED_REQUEST_KEYS):
+    if not create_payload.keys() <= _RESOLVED_CREATE_KEYS:
         raise ValueError("invalid personal todo request")
     subject = create_payload.get("subject")
     validate_todo_subject(subject)
@@ -316,6 +345,8 @@ def parse_todo_request(request: str) -> dict:
         parsed["due_time"] = _validate_due_time(create_payload["due_time"])
     if create_payload.get("priority") is not None:
         parsed["priority"] = _validate_priority(create_payload["priority"])
+    if "executors" in create_payload:
+        parsed["executors"] = _validate_executors(create_payload["executors"])
     return parsed
 
 
@@ -328,12 +359,13 @@ def serialize_todo_request(payload: dict) -> str:
         parse_todo_request(text)
         return text
     create_payload = {k: v for k, v in payload.items() if k != "action"}
-    if not set(create_payload.keys()).issubset(ALLOWED_REQUEST_KEYS):
+    if not create_payload.keys() <= _RESOLVED_CREATE_KEYS:
         raise ValueError("invalid personal todo request")
     if set(create_payload.keys()) == {"subject"}:
         subject = create_payload["subject"]
         validate_todo_subject(subject)
-        return subject
+        if not subject.startswith("{"):
+            return subject
     text = json.dumps(create_payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     parse_todo_request(text)
     return text
@@ -344,11 +376,12 @@ def format_due_time_beijing(due_time_ms: int) -> str:
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
-def personal_todo_plan(source, subject, *, description=None, due_time=None, priority=None):
+def personal_todo_plan(source, subject, *, description=None, due_time=None, priority=None, executor_ids=None):
     validate_todo_subject(subject)
     if not _identifier(source.union_id):
         raise ValueError("invalid personal todo owner")
-    args: dict = {"subject": subject, "executorIds": [source.union_id], "participantIds": []}
+    ids = [source.union_id] if executor_ids is None else sorted(_validate_executor_ids(executor_ids))
+    args: dict = {"subject": subject, "executorIds": ids, "participantIds": []}
     if description is not None:
         args["description"] = _validate_description(description)
     if due_time is not None:
@@ -376,6 +409,7 @@ def _matches_plan(source, plan):
             description=args.get("description"),
             due_time=args.get("dueTime"),
             priority=args.get("priority"),
+            executor_ids=args.get("executorIds"),
         )
     except (AttributeError, ValueError):
         return False
@@ -426,6 +460,7 @@ def verify_personal_todo(conn, lease, source, plan, operation, *, admitted):
         expected_description=plan.arguments.get("description"),
         expected_due_time=plan.arguments.get("dueTime"),
         expected_priority=plan.arguments.get("priority"),
+        expected_executor_ids=plan.arguments["executorIds"],
     )
     if observed.status != "ok":
         return False
@@ -436,6 +471,7 @@ def verify_personal_todo(conn, lease, source, plan, operation, *, admitted):
             description=observed.description,
             due_time=observed.due_time,
             priority=observed.priority,
+            executor_ids=plan.arguments["executorIds"],
         ),
     )
     with conn.transaction():

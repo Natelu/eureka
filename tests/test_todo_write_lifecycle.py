@@ -94,6 +94,22 @@ def test_planner_todo_domain_stays_compact_and_cohesive(monkeypatch):
     assert prop.todo_manage == {"action": "complete", "target_keyword": "提交周报"}
 
 
+@pytest.mark.parametrize(("extra", "group_bound"), [
+    ({}, True),
+    ({}, False),
+    ({"executor_scope": "current_group"}, False),
+    ({"executor_scope": "named"}, False),
+    ({"executor_scope": "self", "executor_names": ["同事乙"]}, True),
+    ({"executor_scope": "named", "executor_names": ["同事乙"], "executors": [{"union_id": "raw"}]}, True),
+])
+def test_todo_assignment_rejects_unbound_incomplete_or_raw_executors(extra, group_bound):
+    from eureka.tools.todo_tools import todo_assignment_tool
+
+    tool = todo_assignment_tool(group_bound=group_bound)
+    with pytest.raises(ValueError):
+        tool.parse_arguments({"subject": "核对清单", **extra})
+
+
 def test_propose_my_todo_supports_single_and_batch_items(monkeypatch):
     planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
 

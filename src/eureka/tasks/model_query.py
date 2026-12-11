@@ -1,6 +1,5 @@
 """Process one private model query and deliver its read result or proposal."""
 import time
-from uuid import uuid4
 
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
@@ -128,27 +127,10 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
         )
         _receive(conn, event, calendar_request=handoff.payload, cipher=handoff.pilot.cipher)
     else:
-        # Todo handoffs can contain serialized updates and deletes as well as new subjects.
-        inserted = conn.execute("""
-            INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
-                                     conversation_kind, command)
-            VALUES (%s,%s,%s,%s,%s,'private',%s)
-            ON CONFLICT DO NOTHING RETURNING event_key
-        """, (lease.tenant, lease.installation, event_key, actor, conversation, TODO_COMMAND)).fetchone()
-        if inserted is not None:
-            child_task_id = uuid4()
-            conn.execute("""
-                INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
-                VALUES (%s,%s,%s,%s,'QUEUED')
-            """, (lease.tenant, lease.installation, event_key, child_task_id))
-            conn.execute("""
-                INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
-            """, (lease.tenant, lease.installation, child_task_id))
-            sealed = handoff.pilot.cipher.seal_todo_request(principal, child_task_id, handoff.payload)
-            conn.execute("""
-                INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
-                VALUES (%s,%s,%s,%s)
-            """, (lease.tenant, lease.installation, child_task_id, sealed))
+        event = InboundEvent(
+            lease.tenant, lease.installation, event_key, actor, conversation, "private", TODO_COMMAND,
+        )
+        _receive(conn, event, todo_draft=handoff.payload, cipher=handoff.pilot.cipher)
     _finish_without_reply(conn, lease, "SUCCEEDED")
     return True
 
@@ -209,7 +191,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             proposal = planner.plan_quoted_write(question, quoted_write, meeting_invite_enabled=caps.meeting_invite_enabled)
             if proposal is None:
                 message = ("请明确会议主题、日期、起止时间和参会范围，再引用原消息发起会议。"
-                           if calendar else "请明确要创建的待办事项，再引用原消息重试。")
+                           if calendar else "请明确待办事项和执行人后重新发起。")
                 template = CALENDAR_REPLY if calendar else TODO_REPLY
                 return notice_outcome("error", message, credential_ref, template=template), None
         elif not caps.group_search_enabled and is_group_lookup_request(question):

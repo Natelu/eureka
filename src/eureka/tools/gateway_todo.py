@@ -8,6 +8,9 @@ from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import (
     PROVIDER_TODO_MCP, mcp_grant_is_current, read_active_mcp_grant, update_refreshed_mcp_grant,
 )
+from eureka.integrations.dingtalk.calendar_freebusy import resolve_staff_union_ids
+from eureka.integrations.dingtalk.dws_contacts import DwsContactMcpSource, resolve_contact_search
+from eureka.integrations.dingtalk.dws_group_details import resolve_group_member_staff_mcp
 from eureka.integrations.dingtalk.dws_mcp import (
     COVERAGE_PERSONAL_ORG_DELEGATED, DwsMcpClient, DwsTodoMcpSource,
 )
@@ -18,17 +21,94 @@ from eureka.integrations.dingtalk.oauth import (
     AuthorizationRejected, AuthorizationUnavailable, resolve_employee_union_id,
 )
 from eureka.integrations.dingtalk.todo import (
-    PRIORITY_LABELS, OwnTodoSource, TodoListResult,
+    MAX_TODO_EXECUTORS, PRIORITY_LABELS, OwnTodoSource, TodoListResult,
     format_due_time_beijing, parse_todo_request, serialize_todo_request,
 )
 from eureka.integrations.dingtalk.todo_mcp import TodoMcpSource, refresh_todo_mcp_token
 from eureka.tasks.batch_selection import BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS
 from eureka.tasks.leases import profile_subject
 from eureka.tasks.todo_jobs import process_todo_write
+from eureka.tools.gateway_contacts import resolve_named_staff
 from eureka.tools.gateway_delegated import gateway_dep, resolve_active_delegated_token
 
 TODO_LIST_TOOL = "workplace.todo.list_tasks"
 BEIJING = ZoneInfo("Asia/Shanghai")
+
+
+def resolve_todo_assignment(conn, oauth, lease, request: str, *, pilot_actor: str, dws_mcp,
+                            executor_names: tuple[str, ...], include_self: bool,
+                            conversation_id: str | None = None) -> tuple[str, str]:
+    """Resolve the complete roster before handing off one shared todo for private confirmation."""
+    subject_fn = gateway_dep("profile_subject", profile_subject)
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
+    if oauth is None or dws_mcp is None or principal.actor != pilot_actor or not dws_mcp.allows(principal):
+        return "error", "当前账号缺少指派待办所需的授权。"
+    if conversation_id is not None and not dws_mcp.allows_group_messages(principal):
+        return "error", "当前账号无法读取原群成员，请检查授权后重试。"
+    try:
+        ref, access_token = resolve_active_delegated_token(conn, oauth, principal)
+    except PermissionError:
+        return "error", "个人授权已失效，请先发送 /authorize 后重试。"
+    except AuthorizationUnavailable:
+        return "error", "钉钉授权服务暂时不可用，请稍后重试。"
+
+    def current():
+        with conn.transaction():
+            return oauth.cipher.credential_is_current(conn, principal, ref)
+
+    if conversation_id is not None:
+        roster = gateway_dep("resolve_group_member_staff_mcp", resolve_group_member_staff_mcp)(
+            principal=principal, settings=dws_mcp, access_token=access_token,
+            conversation_id=conversation_id, grant_is_current=current,
+            max_attendees=MAX_TODO_EXECUTORS - 1,
+        )
+        if roster.status == "membership_unverified":
+            return "notice", "当前无法确认你是原群成员，无法给全群指派待办。"
+        if roster.status == "too_many_members":
+            return "notice", f"原群人数超过单条待办的 {MAX_TODO_EXECUTORS} 人限制，请明确指定执行人。"
+        if roster.status == "denied":
+            return "error", "读取群成员缺少有效个人授权，请发送 /authorize 后重试。"
+        if roster.status not in ("ok", "no_other_members"):
+            return "notice", "无法核实完整群成员名单，请检查群成员或明确指定执行人。"
+        staff = list(roster.resolved_staff)
+        include_self = True
+    else:
+        source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
+        matches = resolve_named_staff(source, principal, executor_names, lookup=resolve_contact_search)
+        if matches.error == "denied":
+            return "error", "查询执行人缺少有效个人授权，请发送 /authorize 后重试。"
+        if matches.error:
+            return "error", "暂时无法查询组织通讯录，请稍后重试。"
+        if matches.missing:
+            return "notice", f"通讯录中未找到执行人：{'、'.join(matches.missing)}。请核对姓名后重试。"
+        if matches.ambiguous:
+            names = "、".join(name for name, _ in matches.ambiguous)
+            return "notice", f"无法唯一匹配执行人：{names}。请补充完整姓名或部门后重试。"
+        staff = matches.staff
+
+    if include_self and all(person["staff_id"] != principal.actor for person in staff):
+        staff.append({"staff_id": principal.actor, "name": "本人"})
+    if not 1 <= len(staff) <= MAX_TODO_EXECUTORS:
+        return "notice", f"请明确指定 1 至 {MAX_TODO_EXECUTORS} 位待办执行人。"
+    if not current():
+        return "error", "个人授权已失效，请先发送 /authorize 后重试。"
+    staff_ids = [person["staff_id"] for person in staff]
+    union_ids = gateway_dep("resolve_staff_union_ids", resolve_staff_union_ids)(
+        oauth.client_id, oauth.client_secret, staff_ids,
+    )
+    if not union_ids or any(not union_ids.get(staff_id) for staff_id in staff_ids):
+        return "error", "暂时无法核实全部执行人的钉钉身份，请稍后重试。"
+    if not current():
+        return "error", "个人授权已失效，请先发送 /authorize 后重试。"
+    try:
+        payload = parse_todo_request(request)
+        payload["executors"] = [
+            {"union_id": union_ids[person["staff_id"]], "name": person["name"]} for person in staff
+        ]
+        return "proposal", serialize_todo_request(payload)
+    except ValueError:
+        return "notice", "待办或执行人名单校验失败，请核对后重试。"
 
 
 def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor=None, todo_mcp=None, dws_mcp=None):
