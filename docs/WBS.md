@@ -920,3 +920,9 @@ $testFiles = @(
 - `tests/test_model_tool_executors.py` 覆盖 Planner 工具 ID、日程管理和会话收件箱的派生工具，以及未知工具拒绝。最终代码通过 `python -m pytest -q --tb=short tests/test_model_tool_executors.py tests/test_inbox_postgres.py -k "model_tool_executors or model_tool_path_keeps_identity"`，20 项通过。PostgreSQL 集成使用合成响应。
 - Windows 回归执行 `python -m pytest -q --tb=short --ignore=tests/test_health.py`，取消选择 `test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work` 和 `test_concurrent_queue_load_with_runtime_role`。515 项通过，17 项跳过，2 项取消选择。
 - 零新增依赖与数据库迁移。本轮未执行集群发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tasks/model_tool_executors.py`。
+
+### 2026-12-11 E-011 日程确认任务共用 Inbox 入队
+
+- **IN_PROGRESS**。单聊模型日程提案和全群拉会私聊接续在原有校验后调用 `tasks/inbox.py` 的事务内入队。继续使用 `model-calendar:<父任务 ID>` 和 `group-cal:<父任务 ID>`，同一来源任务重放时复用确认子任务及加密请求。父任务结算和子任务入队同事务提交，钉钉日程写入仍在单聊确认之后。
+- 本地执行 `python -m pytest -q --tb=short`。`test_group_details_postgres.py`、`test_group_interaction_postgres.py`、`test_meeting_invite_postgres.py`、`test_todo_write_postgres.py` 共 28 项通过，覆盖两个来源的入队重放、群成员资格、撤权和单卡确认。`test_inbox_postgres.py -k "calendar or replay or runtime_role_can_send"` 共 36 项通过。测试使用临时 PostgreSQL 和合成响应。
+- 零新增依赖和迁移。本轮未发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tasks/group_interaction.py src/eureka/tasks/model_query.py`。

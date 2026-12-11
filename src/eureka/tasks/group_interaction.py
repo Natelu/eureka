@@ -3,7 +3,7 @@ import hmac
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from eureka.agent.group_summary import MAX_EVIDENCE, SUMMARY_SECTIONS
 from eureka.agent.planner import PlanningFailed
@@ -290,27 +290,11 @@ def _handoff_group_calendar_proposal(conn, lease, principal, payload, credential
             raise PermissionError("group calendar handoff requires the admitted private requester")
         if not oauth.cipher.credential_is_current(conn, principal, credential_ref):
             return False
-        event_key = f"group-cal:{lease.task_id}"
-        inserted = conn.execute("""
-            INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
-                                     conversation_kind, command)
-            VALUES (%s,%s,%s,%s,%s,'private',%s)
-            ON CONFLICT DO NOTHING RETURNING event_key
-        """, (lease.tenant, lease.installation, event_key, actor, conversation, CALENDAR_COMMAND)).fetchone()
-        if inserted is not None:
-            child_task_id = uuid4()
-            conn.execute("""
-                INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
-                VALUES (%s,%s,%s,%s,'QUEUED')
-            """, (lease.tenant, lease.installation, event_key, child_task_id))
-            conn.execute("""
-                INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
-            """, (lease.tenant, lease.installation, child_task_id))
-            sealed = calendar_pilot.cipher.seal_calendar_request(principal, child_task_id, payload)
-            conn.execute("""
-                INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
-                VALUES (%s,%s,%s,%s)
-            """, (lease.tenant, lease.installation, child_task_id, sealed))
+        event = InboundEvent(
+            lease.tenant, lease.installation, f"group-cal:{lease.task_id}",
+            actor, conversation, "private", CALENDAR_COMMAND,
+        )
+        _receive(conn, event, calendar_request=payload, cipher=calendar_pilot.cipher)
         conn.execute(
             "UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
             lease.key,

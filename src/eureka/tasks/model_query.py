@@ -14,6 +14,7 @@ from eureka.tasks.batch_selection import stage_batch_selection
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, stage_calendar_message
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.contact_read_reply import stage_lookup_reply
+from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import _require_owner, claim, discard_model_question, profile_subject
 from eureka.tasks.model_read_outcomes import ReadOutcome, group_outcome, profile_outcome
 from eureka.tasks.model_tool_executors import BatchHandoff, ToolCapabilities, ToolContext, WriteHandoff, execute_tool
@@ -119,30 +120,29 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
         raise PermissionError("write proposal handoff requires the admitted private requester")
     if not cipher.credential_is_current(conn, principal, handoff.credential_ref):
         return False
-    target_command = CALENDAR_COMMAND if handoff.kind == "calendar" else TODO_COMMAND
     event_key = f"model-{handoff.kind}:{lease.task_id}"
-    inserted = conn.execute("""
-        INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
-                                 conversation_kind, command)
-        VALUES (%s,%s,%s,%s,%s,'private',%s)
-        ON CONFLICT DO NOTHING RETURNING event_key
-    """, (lease.tenant, lease.installation, event_key, actor, conversation, target_command)).fetchone()
-    if inserted is not None:
-        child_task_id = uuid4()
-        conn.execute("""
-            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
-            VALUES (%s,%s,%s,%s,'QUEUED')
-        """, (lease.tenant, lease.installation, event_key, child_task_id))
-        conn.execute("""
-            INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
-        """, (lease.tenant, lease.installation, child_task_id))
-        if handoff.kind == "calendar":
-            sealed = handoff.pilot.cipher.seal_calendar_request(principal, child_task_id, handoff.payload)
+    if handoff.kind == "calendar":
+        event = InboundEvent(
+            lease.tenant, lease.installation, event_key, actor, conversation, "private", CALENDAR_COMMAND,
+        )
+        _receive(conn, event, calendar_request=handoff.payload, cipher=handoff.pilot.cipher)
+    else:
+        # Todo handoffs can contain serialized updates and deletes as well as new subjects.
+        inserted = conn.execute("""
+            INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
+                                     conversation_kind, command)
+            VALUES (%s,%s,%s,%s,%s,'private',%s)
+            ON CONFLICT DO NOTHING RETURNING event_key
+        """, (lease.tenant, lease.installation, event_key, actor, conversation, TODO_COMMAND)).fetchone()
+        if inserted is not None:
+            child_task_id = uuid4()
             conn.execute("""
-                INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
-                VALUES (%s,%s,%s,%s)
-            """, (lease.tenant, lease.installation, child_task_id, sealed))
-        else:
+                INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
+                VALUES (%s,%s,%s,%s,'QUEUED')
+            """, (lease.tenant, lease.installation, event_key, child_task_id))
+            conn.execute("""
+                INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+            """, (lease.tenant, lease.installation, child_task_id))
             sealed = handoff.pilot.cipher.seal_todo_request(principal, child_task_id, handoff.payload)
             conn.execute("""
                 INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)

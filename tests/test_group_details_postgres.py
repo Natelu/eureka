@@ -429,6 +429,57 @@ def test_group_at_bot_whole_group_meeting_resolves_members_and_creates_private_c
     assert "空闲" in sent_cards[0]
 
 
+@pytest.mark.parametrize(("command", "prefix"), [
+    ("model_query", "model-calendar"),
+    ("group_interaction", "group-cal"),
+])
+def test_calendar_handoff_preserves_queued_child_on_replay(conn, command, prefix):
+    from eureka.tasks.group_intent import GroupRequest
+    from eureka.tasks.group_interaction import _handoff_group_calendar_proposal
+    from eureka.tasks.leases import claim
+    from eureka.tasks.model_query import _handoff_write_proposal
+    from eureka.tasks.model_tool_executors import WriteHandoff
+
+    credential_ref = _grant_actor(conn, "A")
+    principal = Principal("T", "I", "A")
+    pilot = WritePilot(actor="A", cipher=CAL_CIPHER)
+    parent_event = InboundEvent("T", "I", "parent", "A", "dm-A", "private", command)
+    if command == "model_query":
+        parent = receive(conn, parent_event, question="安排测试会议", cipher=QUESTION_CIPHER)
+    else:
+        request = GroupRequest("group_attendees", GROUP_CID)
+        parent = receive(conn, parent_event, group_payload=request, cipher=QUESTION_CIPHER)
+    child_event = InboundEvent("T", "I", f"{prefix}:{parent}", "A", "dm-A", "private", "calendar_write")
+    original = "2026-12-11T15:00:00+08:00 2026-12-11T16:00:00+08:00 Asia/Shanghai 测试会议"
+    child = receive(conn, child_event, calendar_request=original, cipher=CAL_CIPHER)
+    with conn.transaction():
+        lease = claim(conn, "T", "I", command=command)
+    assert lease.task_id == parent
+
+    replayed = original.replace("测试会议", "重放会议")
+    if command == "model_query":
+        with conn.transaction():
+            handoff = WriteHandoff("calendar", replayed, credential_ref, pilot)
+            assert _handoff_write_proposal(conn, lease, principal, handoff, OAUTH_CIPHER)
+    else:
+        oauth = SimpleNamespace(cipher=OAUTH_CIPHER)
+        assert _handoff_group_calendar_proposal(conn, lease, principal, replayed, credential_ref, oauth, pilot)
+
+    descendants = conn.execute("""
+        SELECT t.task_id, j.task_id, p.ciphertext
+        FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+        LEFT JOIN jobs j USING (tenant_id, installation_id, task_id)
+        LEFT JOIN eureka_secrets.calendar_requests p USING (tenant_id, installation_id, task_id)
+        WHERE e.command = 'calendar_write'
+    """).fetchall()
+    [(task_id, job_id, ciphertext)] = descendants
+    assert task_id == job_id == child
+    assert CAL_CIPHER.open_calendar_request(principal, child, ciphertext) == original
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (parent,)).fetchone() == ("SUCCEEDED",)
+    assert conn.execute("SELECT 1 FROM jobs WHERE task_id=%s", (parent,)).fetchone() is None
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
 def test_private_dm_group_detail_and_group_meeting_with_revocation(conn, monkeypatch):
     grant_ref = _grant_actor(conn, "A")
     oauth = SimpleNamespace(binding=BINDING, cipher=OAUTH_CIPHER, client_id="cid", client_secret="sec")
