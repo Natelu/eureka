@@ -940,3 +940,15 @@ $testFiles = @(
 - 会议提案复用 `CALENDAR_MEETING_PROPOSE` 和现有具名参会人解析、忙闲查询及私聊确认。此前已入队的引用载荷可继续读取。改动涉及 `agent/planner.py`、`tasks/group_interaction.py` 和 `tasks/quoted_write.py`。
 - 本地执行 `python -m pytest -q --tb=short`。群聊、群详情、会议和待办回归 55 项通过，执行器及日程单元回归 34 项通过，最终引用专项复测 3 项通过。合成场景验证日期、地点、提醒、通讯录匹配及同一确认链路。
 - 零新增依赖和迁移。本轮未发布或真人联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/quoted_write.py`。
+
+### 2026-12-11 E-008/C10 零依赖 OOXML（PPTX / XLSX）本地文件解析补齐
+
+- **IN_PROGRESS**。基于 Python 标准库 `zipfile` + `xml.etree.ElementTree`（零新增依赖、纯内存解析、兼容 K8s `readOnlyRootFilesystem: true`）补齐 `.pptx` 与 `.xlsx` 本地/下载文件正文提取，并统一 `.docx` / `.pptx` / `.xlsx` 的共享流式防炸护栏。
+- 实现变更：
+  - 新增 [ooxml.py](../src/eureka/integrations/dingtalk/ooxml.py)：统一 `_ZipBudget` + `_BudgetedStream` 共享 `8 MB` 解压上限与 `256` XML 条目上限、`.rels` 路径穿越拦截及 OLE2 魔数加密检测（`EncryptedOOXMLError`）；PPTX 按 `presentation.xml` + `.rels` 还原播放顺序（缺省自然排序）、支持组合图形 `p:grpSp` / 表格 `a:tbl` / `mc:AlternateContent` / 演讲者备注（过滤页码占位符）；XLSX 按 `workbook.xml` 还原多 Sheet 名称与顺序、以 `ET.iterparse` 流式解析 `sharedStrings.xml` 与 `sheet*.xml` 并及时释放节点、过滤 CJK `<rPh>` 拼音注音、解析 `styles.xml` 还原内置与自定义日期序列号（兼容 1900 闰年 Bug 与 1904 日期制）及单行 `256` 列稀疏列上限；同步将 `.docx` 迁入流式 `ET.iterparse` 与同一预算保护。
+  - 更新 [dws_docs.py](../src/eureka/integrations/dingtalk/dws_docs.py)（`DOWNLOADABLE_TEXT_EXTENSIONS` 纳入 `pptx`/`xlsx`，加密 OOXML 映射 `unsupported_type`、解压超限映射 `file_too_large`、空工作簿映射 `empty_text`）、[doc_read_reply.py](../src/eureka/tasks/doc_read_reply.py)（更新不支持类型提示文案）与 [doc_tools.py](../src/eureka/tools/doc_tools.py)（补充工具描述中的 `pptx`/`xlsx`，对外工具数 `+0`）。
+- 本地验证：
+  - 新增 [tests/test_ooxml.py](../tests/test_ooxml.py) 并扩展 [tests/test_dws_docs.py](../tests/test_dws_docs.py)、[tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py)；
+  - 全量单元测试：`.venv\Scripts\python.exe -m pytest --basetemp=<scratch> -q --tb=short --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` → `333 passed, 15 skipped`；
+  - 临时 PostgreSQL 16 集成测试：`$env:PYTHONUTF8='0'; .venv\Scripts\python.exe -m pytest --basetemp=<scratch> tests/test_dws_docs_postgres.py -q --tb=short` → `4 passed`（含 PPTX 单卡原位回复与 XLSX 关键词检索 Outbox 回退）。
+- 零新增依赖、零新增数据库迁移。本轮未构建镜像、未部署远端测试集群、未执行真机钉盘真实 PPTX/XLSX 联调，C10 保持 `UNVERIFIED`；代码回滚恢复本次提交前的应用版本。提交记录见 `git log -1 -- src/eureka/integrations/dingtalk/ooxml.py`。

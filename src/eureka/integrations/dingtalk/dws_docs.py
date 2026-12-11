@@ -18,6 +18,14 @@ from eureka.integrations.dingtalk.dws_mcp import (
     DwsMcpSettings,
     SERVER_DOC,
 )
+from eureka.integrations.dingtalk.ooxml import (
+    EncryptedOOXMLError,
+    MAX_OOXML_UNCOMPRESSED_BYTES,
+    OOXMLSecurityError,
+    extract_docx_text,
+    extract_pptx_text,
+    extract_xlsx_text,
+)
 
 MCP_TOOL_SEARCH_DOCS = "search_documents"
 MCP_TOOL_RECENT_DOCS = "get_recent_list"
@@ -40,14 +48,14 @@ MAX_DOC_TITLE_CHARS = 120
 MAX_DOC_CONTENT_CHARS = 8000
 MAX_SEARCHABLE_TEXT_CHARS = 150_000
 MAX_DOWNLOAD_FILE_BYTES = 8 * 1024 * 1024
-MAX_DOCX_XML_BYTES = 8 * 1024 * 1024
+MAX_DOCX_XML_BYTES = MAX_OOXML_UNCOMPRESSED_BYTES
 MAX_PDF_PAGES = 80
 MAX_KEYWORD_MATCHES = 8
 VALID_DOC_SCOPES = frozenset({"full", "outline", "section", "range"})
 VALID_RECENT_MODES = frozenset({"visited", "edited"})
 VALID_PERMISSION_ROLES = frozenset({"OWNER", "MANAGER", "EDITOR", "DOWNLOADER", "READER"})
 ONLINE_DOC_EXTENSIONS = frozenset({"adoc"})
-DOWNLOADABLE_TEXT_EXTENSIONS = frozenset({"pdf", "docx", "txt", "md", "markdown"})
+DOWNLOADABLE_TEXT_EXTENSIONS = frozenset({"pdf", "docx", "pptx", "xlsx", "txt", "md", "markdown"})
 READABLE_DOC_EXTENSIONS = ONLINE_DOC_EXTENSIONS | DOWNLOADABLE_TEXT_EXTENSIONS
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -444,32 +452,21 @@ def _extract_plain_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]
 
 
 def _extract_docx_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-        info = zf.getinfo("word/document.xml")
-        if info.file_size > MAX_DOCX_XML_BYTES:
-            raise OverflowError("docx xml exceeds memory budget")
-        with zf.open(info, "r") as stream:
-            xml_bytes = stream.read(MAX_DOCX_XML_BYTES + 1)
-        if len(xml_bytes) > MAX_DOCX_XML_BYTES:
-            raise OverflowError("docx xml exceeds memory budget")
+    raw_text, early_cut = extract_docx_text(raw_bytes, max_chars=max_chars)
+    cleaned, cut = _clean_markdown(raw_text, max_chars=max_chars)
+    return cleaned, (early_cut or cut)
 
-    root = ET.fromstring(xml_bytes)
-    paragraphs: list[str] = []
-    for elem in root.iter():
-        if elem.tag.endswith("}p") or elem.tag == "p":
-            parts: list[str] = []
-            for child in elem.iter():
-                tag = child.tag.rsplit("}", 1)[-1]
-                if tag == "t" and child.text:
-                    parts.append(child.text)
-                elif tag == "tab":
-                    parts.append("\t")
-                elif tag in ("br", "cr"):
-                    parts.append("\n")
-            line = "".join(parts).strip()
-            if line:
-                paragraphs.append(line)
-    return _clean_markdown("\n\n".join(paragraphs), max_chars=max_chars)
+
+def _extract_pptx_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
+    raw_text, early_cut = extract_pptx_text(raw_bytes, max_chars=max_chars)
+    cleaned, cut = _clean_markdown(raw_text, max_chars=max_chars)
+    return cleaned, (early_cut or cut)
+
+
+def _extract_xlsx_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
+    raw_text, early_cut = extract_xlsx_text(raw_bytes, max_chars=max_chars)
+    cleaned, cut = _clean_markdown(raw_text, max_chars=max_chars)
+    return cleaned, (early_cut or cut)
 
 
 def _extract_pdf_text(
@@ -530,13 +527,17 @@ def _extract_downloaded_file_text(
             text, truncated = _extract_plain_text(raw_bytes, max_chars=max_chars)
         elif ext == "docx":
             text, truncated = _extract_docx_text(raw_bytes, max_chars=max_chars)
+        elif ext == "pptx":
+            text, truncated = _extract_pptx_text(raw_bytes, max_chars=max_chars)
+        elif ext == "xlsx":
+            text, truncated = _extract_xlsx_text(raw_bytes, max_chars=max_chars)
         elif ext == "pdf":
             text, truncated, pages = _extract_pdf_text(raw_bytes, max_chars=max_chars)
         else:
             return "unsupported_type", "", False, ()
-    except OverflowError:
+    except (OOXMLSecurityError, OverflowError):
         return "file_too_large", "", False, ()
-    except PermissionError:
+    except (EncryptedOOXMLError, PermissionError):
         return "unsupported_type", "", False, ()
     except (zipfile.BadZipFile, KeyError, ET.ParseError, ValueError, Exception):
         return "unavailable", "", False, ()
@@ -779,7 +780,7 @@ def read_doc_content_dws_mcp(
             scope=scope,
         )
 
-    # 2a. Downloadable binary/text files (pdf / docx / txt / md): in-memory streaming with hard caps.
+    # 2a. Downloadable binary/text files (pdf / docx / pptx / xlsx / txt / md): in-memory streaming with hard caps.
     if info_ext in DOWNLOADABLE_TEXT_EXTENSIONS:
         if scope != "full" or history_version is not None:
             return DwsDocContentResult(

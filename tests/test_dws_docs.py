@@ -678,10 +678,111 @@ def test_c10_downloadable_pdf_docx_txt_limits_empty_text_and_linkless_reply(monk
     assert md_res.status == "ok" and "确认周四上线" in md_res.content
 
     # 6. UX reply copy: linkless file NEVER says "点击链接"
-    linkless_item = DwsDocItem(node_id="n-x", name="演示稿", doc_url="", extension="pptx", node_type="file")
-    msg_unsup = format_doc_read_reply(DocReadOutcome("unsupported_type", "演示稿", doc=linkless_item), authorized=True)
+    linkless_legacy = DwsDocItem(node_id="n-x", name="旧版演示稿", doc_url="", extension="ppt", node_type="file")
+    msg_unsup = format_doc_read_reply(DocReadOutcome("unsupported_type", "旧版演示稿", doc=linkless_legacy), authorized=True)
     assert "点击链接" not in msg_unsup and "请在钉钉文档或钉盘中打开查看" in msg_unsup
-    msg_big = format_doc_read_reply(DocReadOutcome("file_too_large", "超大", doc=linkless_item), authorized=True)
+    assert "PPT（pptx）/ Excel（xlsx）" in msg_unsup
+    msg_big = format_doc_read_reply(DocReadOutcome("file_too_large", "超大", doc=linkless_legacy), authorized=True)
     assert "超过 8 MB" in msg_big and "点击链接" not in msg_big
-    msg_empty = format_doc_read_reply(DocReadOutcome("empty_text", "扫描件", doc=linkless_item), authorized=True)
+    msg_empty = format_doc_read_reply(DocReadOutcome("empty_text", "扫描件", doc=linkless_legacy), authorized=True)
     assert "扫描版" in msg_empty and "点击链接" not in msg_empty
+
+
+def test_c10_downloadable_pptx_xlsx_encrypted_and_zip_bomb(monkeypatch):
+    from tests.test_ooxml import _sample_pptx_entries, _sample_xlsx_entries, _zip_bytes
+    from eureka.integrations.dingtalk.ooxml import _OLE2_MAGIC
+
+    s = _settings()
+    dl_url = "https://download.dingtalk.com/temp/file-ooxml"
+
+    # Readable extension classification
+    assert DwsDocItem(node_id="p1", name="汇报.pptx", extension="pptx").is_readable_markdown is True
+    assert DwsDocItem(node_id="x1", name="排期.xlsx", extension="xlsx").is_readable_markdown is True
+    assert DwsDocItem(node_id="p0", name="旧版.ppt", extension="ppt").is_readable_markdown is False
+    assert DwsDocItem(node_id="x0", name="旧版.xls", extension="xls").is_readable_markdown is False
+
+    # 1. PowerPoint (.pptx) in-memory extraction + keyword match
+    pptx_bytes = _zip_bytes(_sample_pptx_entries())
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(pptx_bytes)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-pptx", "name": "Q4汇报.pptx", "extension": "pptx", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(pptx_bytes)}),
+    ]))
+    pptx_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-pptx", grant_is_current=lambda: True,
+    )
+    assert pptx_res.status == "ok"
+    assert "## Slide 1\nQ4 汇报标题" in pptx_res.content
+    assert "交付\t98%" in pptx_res.content and "[备注] 强调稳定性指标" in pptx_res.content
+    pptx_hits = extract_doc_keyword_matches(pptx_res.content, "稳定性指标")
+    assert len(pptx_hits) == 1 and "强调稳定性指标" in pptx_hits[0].snippet
+
+    # 2. Excel (.xlsx) in-memory extraction (sheet name, date serial, rPh filtered)
+    xlsx_bytes = _zip_bytes(_sample_xlsx_entries())
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(xlsx_bytes)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-xlsx", "name": "排期表.xlsx", "extension": "xlsx", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(xlsx_bytes)}),
+    ]))
+    xlsx_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-xlsx", grant_is_current=lambda: True,
+    )
+    assert xlsx_res.status == "ok"
+    assert "## Sheet: 迭代排期" in xlsx_res.content
+    assert "2026-12-10\t解析补齐\tTRUE" in xlsx_res.content
+    assert "SHANGXIAN" not in xlsx_res.content
+
+    # 3. Encrypted OOXML (OLE2 magic) -> honest unsupported_type (not unavailable)
+    encrypted_xlsx = _OLE2_MAGIC + b"\x00" * 128
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(encrypted_xlsx)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-enc", "name": "加密排期.xlsx", "extension": "xlsx", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(encrypted_xlsx)}),
+    ]))
+    enc_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-enc", grant_is_current=lambda: True,
+    )
+    assert enc_res.status == "unsupported_type"
+
+    # 4. Empty workbook -> honest empty_text
+    empty_xlsx = _zip_bytes({
+        "xl/worksheets/sheet1.xml": '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>',
+    })
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(empty_xlsx)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-empty", "name": "空表.xlsx", "extension": "xlsx", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(empty_xlsx)}),
+    ]))
+    empty_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-empty", grant_is_current=lambda: True,
+    )
+    assert empty_res.status == "empty_text"
+
+    # 5. Zip Bomb (>8 MB uncompressed XML inside small compressed archive) -> file_too_large
+    bomb_xml = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        + ("<!--" + "x" * 1000 + "-->") * 8600
+        + "</sheetData></worksheet>"
+    )
+    bomb_xlsx = _zip_bytes({"xl/worksheets/sheet1.xml": bomb_xml})
+    assert len(bomb_xlsx) < 100_000  # tiny compressed size, >8.6 MB uncompressed
+    monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(bomb_xlsx)]))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodeId": "n-bomb", "name": "炸弹.xlsx", "extension": "xlsx", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "resourceUrl": dl_url, "headers": {}, "fileSize": len(bomb_xlsx)}),
+    ]))
+    bomb_res = read_doc_content_dws_mcp(
+        principal=ACTOR_A, settings=s, access_token="tok-A",
+        node_id="n-bomb", grant_is_current=lambda: True,
+    )
+    assert bomb_res.status == "file_too_large"
+

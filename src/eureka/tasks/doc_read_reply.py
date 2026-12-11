@@ -98,7 +98,8 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
         view_tip = "你可以点击链接在钉钉中查看。" if has_link else "请在钉钉文档或钉盘中打开查看。"
         return (
             f"已定位到 {doc_ref}（{type_label}），但当前仅支持读取钉钉在线文档（adoc）及 "
-            f"PDF / Word（docx）/ TXT / Markdown 文件正文，暂不支持直接解析{type_label}内容。{view_tip}"
+            f"PDF / Word（docx）/ PPT（pptx）/ Excel（xlsx）/ TXT / Markdown 文件正文，"
+            f"暂不支持直接解析{type_label}内容。{view_tip}"
         )
 
     if outcome.status == "file_too_large":

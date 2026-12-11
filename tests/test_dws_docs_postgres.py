@@ -548,3 +548,96 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors) is True
     actor, text = sender.send_group_read_result.call_args.args
     assert actor == "A" and expected_excerpt in text
+
+
+def test_c10_pptx_and_xlsx_end_to_end_ai_card_and_outbox(conn, database, monkeypatch):
+    import requests
+    from tests.test_ooxml import _sample_pptx_entries, _sample_xlsx_entries, _zip_bytes
+
+    pptx_bytes = _zip_bytes(_sample_pptx_entries())
+    xlsx_bytes = _zip_bytes(_sample_xlsx_entries())
+    cipher = _cipher(b"9")
+    question_cipher = _cipher(b"a")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), doc_search_enabled=True)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+
+    pptx_url = "https://download.dingtalk.com/temp/report.pptx"
+    xlsx_url = "https://download.dingtalk.com/temp/schedule.xlsx"
+    next_call = {"args": {"query": "Q4汇报"}}
+
+    def fake_get(url, **kwargs):
+        if url == DEFAULT_ADMISSION_URL:
+            return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+        data = pptx_bytes if url == pptx_url else xlsx_bytes
+        return Mock(status_code=200, headers={"content-length": str(len(data))},
+                    iter_content=Mock(return_value=iter([data])), close=Mock())
+
+    def fake_post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": DOC_READ.name,
+                    "arguments": __import__("json").dumps(next_call["args"], ensure_ascii=False),
+                },
+            }]}}]})
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        mcp_name = json["params"]["name"]
+        args = json["params"]["arguments"]
+        if mcp_name == "search_documents":
+            kw = args.get("keyword", "")
+            if kw == "Q4汇报":
+                return _mcp_resp(json["id"], {"success": True, "hasMore": False, "documents": [{
+                    "nodeId": "n-pptx", "name": "Q4汇报.pptx", "docUrl": "", "extension": "pptx", "nodeType": "file",
+                }]})
+            return _mcp_resp(json["id"], {"success": True, "hasMore": False, "documents": [{
+                "nodeId": "n-xlsx", "name": "迭代排期.xlsx", "docUrl": "", "extension": "xlsx", "nodeType": "file",
+            }]})
+        if mcp_name == "get_document_info":
+            if args["nodeId"] == "n-pptx":
+                return _mcp_resp(json["id"], {
+                    "success": True, "nodeId": "n-pptx", "name": "Q4汇报.pptx",
+                    "docUrl": "", "extension": "pptx", "nodeType": "file",
+                })
+            return _mcp_resp(json["id"], {
+                "success": True, "nodeId": "n-xlsx", "name": "迭代排期.xlsx",
+                "docUrl": "", "extension": "xlsx", "nodeType": "file",
+            })
+        if mcp_name == "download_file":
+            if args["nodeId"] == "n-pptx":
+                return _mcp_resp(json["id"], {
+                    "success": True, "resourceUrl": pptx_url, "headers": {}, "fileSize": len(pptx_bytes),
+                })
+            return _mcp_resp(json["id"], {
+                "success": True, "resourceUrl": xlsx_url, "headers": {}, "fileSize": len(xlsx_bytes),
+            })
+        raise AssertionError(f"unexpected {mcp_name}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    ai_cards = _FakeAICardSender()
+
+    # 1. PPTX via AI card
+    t1 = receive(conn, InboundEvent("T", "I", "pptx-a", "A", "dm-A", "private", "model_query"),
+                 question="读一下Q4汇报", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == t1
+    card1 = ai_cards.updates[-1][1]
+    assert "已读取文档内容" in card1 and "Q4 汇报标题" in card1 and "交付\t98%" in card1
+
+    # 2. XLSX keyword search via Outbox fallback
+    next_call["args"] = {"query": "迭代排期", "keyword": "2026-12-10"}
+    t2 = receive(conn, InboundEvent("T", "I", "xlsx-a", "A", "dm-A", "private", "model_query"),
+                 question="在迭代排期里找一下2026-12-10", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws,
+    ) == t2
+    sender = SimpleNamespace(send_group_read_result=Mock(return_value=("ACCEPTED", "rcpt")))
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors) is True
+    actor, text = sender.send_group_read_result.call_args.args
+    assert actor == "A" and "2026-12-10" in text and "解析补齐" in text and "SHANGXIAN" not in text
+
