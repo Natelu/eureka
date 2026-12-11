@@ -629,7 +629,16 @@ def test_c10_pptx_and_xlsx_end_to_end_ai_card_and_outbox(conn, database, monkeyp
     card1 = ai_cards.updates[-1][1]
     assert "已读取文档内容" in card1 and "Q4 汇报标题" in card1 and "交付\t98%" in card1
 
-    # 2. XLSX keyword search via Outbox fallback
+    # 2. PPTX keyword location follows playback order, which differs from the XML names.
+    next_call["args"] = {"query": "Q4汇报", "keyword": "第二页正文"}
+    pptx_lookup = receive(conn, InboundEvent("T", "I", "pptx-lookup", "A", "dm-A", "private", "model_query"),
+                          question="在 Q4 汇报里定位第二页正文", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == pptx_lookup
+    assert "【第 1 处 · 第 2 张幻灯片】" in ai_cards.updates[-1][1]
+
+    # 3. XLSX keyword location via Outbox fallback
     next_call["args"] = {"query": "迭代排期", "keyword": "2026-12-10"}
     t2 = receive(conn, InboundEvent("T", "I", "xlsx-a", "A", "dm-A", "private", "model_query"),
                  question="在迭代排期里找一下2026-12-10", cipher=question_cipher)
@@ -640,4 +649,5 @@ def test_c10_pptx_and_xlsx_end_to_end_ai_card_and_outbox(conn, database, monkeyp
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors) is True
     actor, text = sender.send_group_read_result.call_args.args
     assert actor == "A" and "2026-12-10" in text and "解析补齐" in text and "SHANGXIAN" not in text
+    assert "【第 1 处 · 工作表「迭代排期」】" in text
 

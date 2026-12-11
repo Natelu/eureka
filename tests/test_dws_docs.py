@@ -6,12 +6,16 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from requests.structures import CaseInsensitiveDict
 
 from eureka.agent.planner import ChatPlanner, PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_docs import (
+    MAX_DOC_CONTENT_CHARS,
+    MAX_SEARCHABLE_TEXT_CHARS,
     DocKeywordMatch,
     DwsDocItem,
+    _download_file_bytes,
     extract_doc_keyword_matches,
     list_doc_nodes_dws_mcp,
     list_doc_permissions_dws_mcp,
@@ -93,10 +97,11 @@ def read_title(monkeypatch):
     post = Mock()
     monkeypatch.setattr("requests.post", post)
 
-    def read(query, responses):
+    def read(query, responses, *, content_keyword=None):
         post.side_effect = [_profile_resp(), *responses]
         return gateway_documents.read_my_doc_by_query(
-            conn, oauth, lease, query, dws_mcp=_settings(), credential_ref="grant-A",
+            conn, oauth, lease, query, content_keyword=content_keyword,
+            dws_mcp=_settings(), credential_ref="grant-A",
         )
 
     return read, post, current
@@ -492,6 +497,27 @@ def test_keyword_preview_keeps_three_short_readable_excerpts():
     assert "【第 3 处 · PDF 第 3 页】" in reply and "第四个片段" not in reply
 
 
+@pytest.mark.parametrize("scan_truncated", [False, True])
+def test_keyword_scan_coverage_is_independent_of_returned_preview(read_title, scan_truncated):
+    read, _, _ = read_title
+    url = "https://alidocs.dingtalk.com/i/nodes/node-long"
+    prefix = MAX_SEARCHABLE_TEXT_CHARS if scan_truncated else MAX_DOC_CONTENT_CHARS
+    outcome = read(url, [
+        _mcp_resp(2, {"success": True, "nodeId": "node-long", "extension": "adoc"}),
+        _mcp_resp(3, {"success": True, "nodeId": "node-long", "markdown": "甲" * prefix + "验收"}),
+    ], content_keyword="验收")
+    assert outcome.status == "ok"
+    assert outcome.truncated and len(outcome.content) == MAX_DOC_CONTENT_CHARS
+    assert outcome.search_truncated is scan_truncated
+    reply = format_doc_read_reply(outcome, authorized=True)
+    if scan_truncated:
+        assert outcome.keyword_matches == ()
+        assert "已扫描的正文范围内未找到" in reply
+    else:
+        assert len(outcome.keyword_matches) == 1
+        assert "展示 1 条匹配片段" in reply and "扫描范围" not in reply
+
+
 def test_c10_url_direct_read_scoped_jsonml_outline_section_and_keyword_extract(monkeypatch):
     s = _settings()
     monkeypatch.setattr("requests.get", Mock(return_value=_admission_ok()))
@@ -534,6 +560,12 @@ def test_c10_url_direct_read_scoped_jsonml_outline_section_and_keyword_extract(m
         ["h2", {"id": "blk-2"}, "1.1 回滚方案"],
         ["p", {}, "执行 helm rollback alpha-eureka-v2 即可快速恢复。"],
         ["ul", {}, ["li", {}, "无需数据库降级"], ["li", {}, "验证探针返回 200"]],
+        ["table", {},
+         ["thead", ["tr", ["th", "指标"], ["th", "状态"]]],
+         ["tbody", ["tr", ["td", "A|B"], ["td", ["strong", "完成"]]]],
+         ["tfoot", ["tr", ["td", "合计"], ["td", "1"]]]],
+        ["p", "分隔段落"],
+        ["table", ["tr", ["td", "无表头"], ["td", "保留首行"]]],
     ], ensure_ascii=False)
     post_sec = Mock(side_effect=[
         _profile_resp("T", "A"),
@@ -546,6 +578,8 @@ def test_c10_url_direct_read_scoped_jsonml_outline_section_and_keyword_extract(m
         node_id="node-url-1", grant_is_current=lambda: True, scope="section", start_block_id="blk-2",
     )
     assert sec.status == "ok" and "## 1.1 回滚方案" in sec.content and "- 无需数据库降级" in sec.content
+    assert "| 指标 | 状态 |\n| --- | --- |\n| A\\|B | 完成 |\n| 合计 | 1 |" in sec.content
+    assert "分隔段落\n\n|  |  |\n| --- | --- |\n| 无表头 | 保留首行 |" in sec.content
     assert post_sec.call_args_list[2].kwargs["json"]["params"]["arguments"]["startBlockId"] == "blk-2"
 
     # section without start_block_id rejected without network
@@ -717,6 +751,16 @@ def _bin_resp(data: bytes, *, status=200, content_length: int | None = None):
     )
 
 
+@pytest.mark.parametrize(("length", "stream_started"), [("100", False), ("invalid", True)])
+def test_c10_download_checks_response_header_and_stream_budget(monkeypatch, length, stream_started):
+    response = Mock(status_code=200, headers=CaseInsensitiveDict({"Content-Length": length}))
+    response.iter_content.return_value = iter([b"abc", b"def"])
+    monkeypatch.setattr("requests.get", Mock(return_value=response))
+    assert _download_file_bytes("https://download.dingtalk.com/temp/file", max_bytes=5) == ("file_too_large", b"")
+    assert response.iter_content.called is stream_started
+    response.close.assert_called_once()
+
+
 def test_c10_downloadable_pdf_docx_txt_limits_empty_text_and_linkless_reply(monkeypatch):
     from eureka.integrations.dingtalk.dws_docs import MAX_DOWNLOAD_FILE_BYTES
 
@@ -833,7 +877,10 @@ def test_c10_downloadable_pptx_xlsx_encrypted_and_zip_bomb(monkeypatch):
     assert DwsDocItem(node_id="x0", name="旧版.xls", extension="xls").is_readable_markdown is False
 
     # 1. PowerPoint (.pptx) in-memory extraction + keyword match
-    pptx_bytes = _zip_bytes(_sample_pptx_entries())
+    pptx_entries = _sample_pptx_entries()
+    first_slide_path = "ppt/slides/slide2.xml"
+    pptx_entries[first_slide_path] = pptx_entries[first_slide_path].replace("Q4 ", "Q4\u200b ", 1)
+    pptx_bytes = _zip_bytes(pptx_entries)
     monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(pptx_bytes)]))
     monkeypatch.setattr("requests.post", Mock(side_effect=[
         _profile_resp("T", "A"),
@@ -847,8 +894,12 @@ def test_c10_downloadable_pptx_xlsx_encrypted_and_zip_bomb(monkeypatch):
     assert pptx_res.status == "ok"
     assert "## Slide 1\nQ4 汇报标题" in pptx_res.content
     assert "交付\t98%" in pptx_res.content and "[备注] 强调稳定性指标" in pptx_res.content
-    pptx_hits = extract_doc_keyword_matches(pptx_res.content, "稳定性指标")
-    assert len(pptx_hits) == 1 and "强调稳定性指标" in pptx_hits[0].snippet
+    pptx_hits = extract_doc_keyword_matches(
+        pptx_res.content, "稳定性指标|第二页正文", office_sections=pptx_res.office_sections,
+    )
+    assert [hit.slide_number for hit in pptx_hits] == [1, 2]
+    assert "强调稳定性指标" in pptx_hits[0].snippet and "第二页正文" not in pptx_hits[0].snippet
+    assert "第二页正文" in pptx_hits[1].snippet and "稳定性指标" not in pptx_hits[1].snippet
 
     # 2. Excel (.xlsx) in-memory extraction (sheet name, date serial, rPh filtered)
     xlsx_bytes = _zip_bytes(_sample_xlsx_entries())
@@ -866,6 +917,11 @@ def test_c10_downloadable_pptx_xlsx_encrypted_and_zip_bomb(monkeypatch):
     assert "## Sheet: 迭代排期" in xlsx_res.content
     assert "2026-12-10\t解析补齐\tTRUE" in xlsx_res.content
     assert "SHANGXIAN" not in xlsx_res.content
+    xlsx_hits = extract_doc_keyword_matches(
+        xlsx_res.content, "解析补齐|无高危风险|风险清单", office_sections=xlsx_res.office_sections,
+    )
+    assert [hit.sheet_name for hit in xlsx_hits] == ["迭代排期", "风险清单"]
+    assert xlsx_hits[1].snippet == "无高危风险"
 
     # 3. Encrypted OOXML (OLE2 magic) -> honest unsupported_type (not unavailable)
     encrypted_xlsx = _OLE2_MAGIC + b"\x00" * 128

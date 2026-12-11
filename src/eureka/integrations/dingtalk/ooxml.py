@@ -5,7 +5,7 @@ import datetime as dt
 import io
 import posixpath
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 import xml.etree.ElementTree as ET
@@ -47,6 +47,14 @@ class OOXMLSecurityError(OverflowError):
 
 class EncryptedOOXMLError(PermissionError):
     """Raised when an OOXML file is wrapped in an OLE2 encrypted container."""
+
+
+@dataclass(frozen=True)
+class OfficeSectionSpan:
+    start: int
+    end: int
+    slide_number: int | None = None
+    sheet_name: str = field(default="", repr=False)
 
 
 @dataclass
@@ -422,6 +430,7 @@ def extract_pptx_text(
     max_entries: int = MAX_OOXML_ENTRIES_READ,
     include_notes: bool = True,
     max_chars: int | None = None,
+    section_spans: list[OfficeSectionSpan] | None = None,
 ) -> tuple[str, bool]:
     """Extract slides in presentation order (shapes, tables, optional notes) under shared budget."""
     budget = _ZipBudget(max_bytes=max_bytes, max_entries=max_entries)
@@ -456,7 +465,12 @@ def extract_pptx_text(
                         break
 
             if lines:
-                section = f"## Slide {idx}\n" + "\n".join(lines)
+                heading = f"## Slide {idx}\n"
+                section = heading + "\n".join(lines)
+                if section_spans is not None:
+                    section_spans.append(OfficeSectionSpan(
+                        total_chars + len(heading), total_chars + len(section), slide_number=idx,
+                    ))
                 sections.append(section)
                 total_chars += len(section) + 2
                 if char_limit is not None and total_chars > char_limit:
@@ -714,6 +728,7 @@ def extract_xlsx_text(
     max_bytes: int = MAX_OOXML_UNCOMPRESSED_BYTES,
     max_entries: int = MAX_OOXML_ENTRIES_READ,
     max_chars: int | None = None,
+    section_spans: list[OfficeSectionSpan] | None = None,
 ) -> tuple[str, bool]:
     """Stream-extract sheets and tab-delimited rows from a .xlsx archive under shared budget."""
     budget = _ZipBudget(max_bytes=max_bytes, max_entries=max_entries)
@@ -740,7 +755,12 @@ def extract_xlsx_text(
                 char_limit=remaining_chars,
             )
             if rows:
-                section = f"## Sheet: {sheet_name}\n" + "\n".join(rows)
+                heading = f"## Sheet: {sheet_name}\n"
+                section = heading + "\n".join(rows)
+                if section_spans is not None:
+                    section_spans.append(OfficeSectionSpan(
+                        total_chars + len(heading), total_chars + len(section), sheet_name=sheet_name,
+                    ))
                 sections.append(section)
                 total_chars += len(section) + 2
             if sheet_truncated or (char_limit is not None and total_chars > char_limit):

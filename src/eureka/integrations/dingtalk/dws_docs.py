@@ -1,6 +1,6 @@
 """C09 document search, C10 scoped/full reading, and internal doc channels over DWS Doc MCP."""
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import io
 import json
@@ -20,6 +20,7 @@ from eureka.integrations.dingtalk.dws_mcp import (
 )
 from eureka.integrations.dingtalk.ooxml import (
     EncryptedOOXMLError,
+    OfficeSectionSpan,
     OOXMLSecurityError,
     extract_docx_text,
     extract_pptx_text,
@@ -83,7 +84,15 @@ def _clean_single_line(value: str, *, max_len: int) -> str:
 
 
 def _clean_markdown(value: str, *, max_chars: int) -> tuple[str, bool]:
-    cleaned = "".join(ch for ch in value if ch.isprintable() or ch in ("\n", "\t")).strip()
+    return _limit_markdown(_markdown_chars(value), max_chars)
+
+
+def _markdown_chars(value: str) -> str:
+    return "".join(ch for ch in value if ch.isprintable() or ch in ("\n", "\t"))
+
+
+def _limit_markdown(value: str, max_chars: int) -> tuple[str, bool]:
+    cleaned = value.strip()
     if len(cleaned) <= max_chars:
         return cleaned, False
     return cleaned[:max_chars].rstrip(), True
@@ -217,6 +226,7 @@ class DwsDocContentResult:
     scope: str = "full"
     outline: tuple[DwsDocHeading, ...] = field(default=(), repr=False)
     pdf_pages: tuple[DwsPdfPageSpan, ...] = ()
+    office_sections: tuple[OfficeSectionSpan, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -256,6 +266,8 @@ class DwsDocPermissionsResult:
 class DocKeywordMatch:
     snippet: str = field(repr=False)
     page_number: int | None = None
+    slide_number: int | None = None
+    sheet_name: str = field(default="", repr=False)
 
 
 def extract_doc_keyword_matches(
@@ -263,10 +275,11 @@ def extract_doc_keyword_matches(
     keyword: str,
     *,
     pdf_pages: tuple[DwsPdfPageSpan, ...] = (),
+    office_sections: tuple[OfficeSectionSpan, ...] | None = None,
     max_matches: int = MAX_KEYWORD_MATCHES,
     context_chars: int = 40,
 ) -> tuple[DocKeywordMatch, ...]:
-    """Collect literal keyword matches and keep PDF excerpts within their source page."""
+    """Collect literal keyword matches within their source page, slide or sheet."""
     if (not isinstance(markdown, str) or not markdown.strip() or not isinstance(keyword, str)
             or max_matches < 1 or context_chars < 0):
         return ()
@@ -274,11 +287,17 @@ def extract_doc_keyword_matches(
     if not terms:
         return ()
     pattern = re.compile("|".join(re.escape(term) for term in terms), re.IGNORECASE)
-    sections = ((page.page_number, markdown[page.start:page.end]) for page in pdf_pages) if pdf_pages else (
-        (None, markdown.strip()),
-    )
+    if pdf_pages:
+        sections = ((page.page_number, None, "", markdown[page.start:page.end]) for page in pdf_pages)
+    elif office_sections is not None:
+        sections = (
+            (None, section.slide_number, section.sheet_name, markdown[section.start:section.end])
+            for section in office_sections
+        )
+    else:
+        sections = ((None, None, "", markdown.strip()),)
     excerpts: list[DocKeywordMatch] = []
-    for page_number, text in sections:
+    for page_number, slide_number, sheet_name, text in sections:
         last_end = 0
         for match in pattern.finditer(text):
             if match.end() <= last_end:
@@ -288,7 +307,10 @@ def extract_doc_keyword_matches(
             snippet = text[start:end].strip()
             prefix = "…" if start else ""
             suffix = "…" if end < len(text) else ""
-            excerpts.append(DocKeywordMatch(f"{prefix}{snippet}{suffix}", page_number))
+            excerpts.append(DocKeywordMatch(
+                f"{prefix}{snippet}{suffix}", page_number=page_number,
+                slide_number=slide_number, sheet_name=sheet_name,
+            ))
             last_end = end
             if len(excerpts) >= max_matches:
                 return tuple(excerpts)
@@ -338,6 +360,39 @@ def _parse_jsonml_outline(raw_jsonml) -> tuple[tuple[DwsDocHeading, ...], str]:
     return tuple(headings), "\n".join(lines)
 
 
+def _jsonml_table_markdown(node: list) -> str:
+    rows: list[tuple[bool, list[str]]] = []
+
+    def collect(part, in_header=False):
+        if not isinstance(part, list) or not part:
+            return
+        tag = str(part[0]).lower()
+        start = 2 if len(part) > 1 and isinstance(part[1], dict) else 1
+        if tag in ("table", "thead", "tbody", "tfoot"):
+            for child in part[start:]:
+                collect(child, in_header=tag == "thead")
+        elif tag == "tr":
+            cells = [child for child in part[start:] if isinstance(child, list) and child
+                     and str(child[0]).lower() in ("td", "th")]
+            if cells:
+                has_header = in_header or any(str(cell[0]).lower() == "th" for cell in cells)
+                text = [_clean_single_line(_jsonml_plain_text(cell), max_len=200)
+                        .replace("\\", "\\\\").replace("|", "\\|") for cell in cells]
+                rows.append((has_header, text))
+
+    collect(node)
+    if not rows:
+        return ""
+    width = max(len(cells) for _, cells in rows)
+
+    def render(cells):
+        return "| " + " | ".join(cells) + " |"
+
+    header = rows.pop(0)[1] if rows[0][0] else []
+    header = header + [""] * (width - len(header))
+    return "\n".join([render(header), render(["---"] * width), *(render(cells) for _, cells in rows)])
+
+
 def _render_jsonml_markdown(raw_jsonml, *, max_chars: int) -> tuple[str, bool]:
     parsed = json.loads(raw_jsonml) if isinstance(raw_jsonml, str) else raw_jsonml
     if not isinstance(parsed, list):
@@ -349,9 +404,14 @@ def _render_jsonml_markdown(raw_jsonml, *, max_chars: int) -> tuple[str, bool]:
             return
         tag = str(node[0]).lower()
         start = 2 if len(node) > 1 and isinstance(node[1], dict) else 1
-        if tag in ("fragment", "root", "doc", "body", "section", "div", "ul", "ol", "tbody", "thead"):
+        if tag in ("fragment", "root", "doc", "body", "section", "div", "ul", "ol"):
             for child in node[start:]:
                 walk(child)
+            return
+        if tag in ("table", "thead", "tbody", "tfoot", "tr"):
+            table = _jsonml_table_markdown(node)
+            if table:
+                blocks.append(table)
             return
         if len(tag) == 2 and tag[0] == "h" and tag[1] in "123456":
             txt = _clean_single_line(_jsonml_plain_text(node), max_len=MAX_DOC_TITLE_CHARS)
@@ -362,14 +422,6 @@ def _render_jsonml_markdown(raw_jsonml, *, max_chars: int) -> tuple[str, bool]:
             txt = _clean_single_line(_jsonml_plain_text(node), max_len=500)
             if txt:
                 blocks.append(f"- {txt}")
-            return
-        if tag == "tr":
-            cells = []
-            for child in node[start:]:
-                if isinstance(child, list):
-                    cells.append(_clean_single_line(_jsonml_plain_text(child), max_len=200))
-            if any(cells):
-                blocks.append("| " + " | ".join(cells) + " |")
             return
         txt = _jsonml_plain_text(node).strip()
         if txt:
@@ -416,16 +468,20 @@ def _download_file_bytes(
             return "denied", b""
         if resp.status_code != 200:
             return "unavailable", b""
-        raw_len = resp.headers.get("content-length") if isinstance(resp.headers, dict) else None
-        if isinstance(raw_len, str) and raw_len.strip().isdigit() and int(raw_len.strip()) > max_bytes:
+        raw_len = resp.headers.get("content-length") if isinstance(resp.headers, Mapping) else None
+        try:
+            content_length = int(raw_len) if isinstance(raw_len, str) else 0
+        except ValueError:
+            content_length = 0
+        if content_length > max_bytes:
             return "file_too_large", b""
         buf = bytearray()
         for chunk in resp.iter_content(chunk_size=65536):
             if not chunk:
                 continue
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
+            if len(buf) + len(chunk) > max_bytes:
                 return "file_too_large", b""
+            buf.extend(chunk)
         return "ok", bytes(buf)
     except requests.RequestException:
         return "unavailable", b""
@@ -454,16 +510,33 @@ def _extract_docx_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
     return cleaned, (early_cut or cut)
 
 
-def _extract_pptx_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
-    raw_text, early_cut = extract_pptx_text(raw_bytes, max_chars=max_chars)
-    cleaned, cut = _clean_markdown(raw_text, max_chars=max_chars)
-    return cleaned, (early_cut or cut)
+def _extract_office_file_text(
+    raw_bytes: bytes, *, max_chars: int, extension: str,
+) -> tuple[str, bool, tuple[OfficeSectionSpan, ...]]:
+    raw_spans: list[OfficeSectionSpan] = []
+    extractor = extract_pptx_text if extension == "pptx" else extract_xlsx_text
+    raw_text, early_cut = extractor(raw_bytes, max_chars=max_chars, section_spans=raw_spans)
 
+    # Both extractors start with a generated heading. Clean each span with its preceding
+    # heading so removal of control characters cannot shift later keyword locations.
+    chunks: list[str] = []
+    spans: list[OfficeSectionSpan] = []
+    raw_end = clean_end = 0
+    for span in raw_spans:
+        heading = _markdown_chars(raw_text[raw_end:span.start])
+        body = _markdown_chars(raw_text[span.start:span.end])
+        chunks.extend((heading, body))
+        start = clean_end + len(heading)
+        clean_end = start + len(body)
+        raw_end = span.end
+        spans.append(replace(span, start=start, end=clean_end))
 
-def _extract_xlsx_text(raw_bytes: bytes, *, max_chars: int) -> tuple[str, bool]:
-    raw_text, early_cut = extract_xlsx_text(raw_bytes, max_chars=max_chars)
-    cleaned, cut = _clean_markdown(raw_text, max_chars=max_chars)
-    return cleaned, (early_cut or cut)
+    cleaned, cut = _limit_markdown("".join(chunks), max_chars)
+    visible_sections = tuple(
+        replace(span, end=min(span.end, len(cleaned)))
+        for span in spans if span.start < min(span.end, len(cleaned))
+    )
+    return cleaned, (early_cut or cut), visible_sections
 
 
 def _extract_pdf_text(
@@ -515,33 +588,36 @@ def _extract_downloaded_file_text(
     raw_bytes: bytes,
     *,
     max_chars: int,
-) -> tuple[str, str, bool, tuple[DwsPdfPageSpan, ...]]:
-    """Return a status, bounded text, truncation flag and optional PDF page positions."""
+) -> DwsDocContentResult:
+    """Extract bounded text and any source locations from the downloaded file."""
     ext = (extension or "").lower()
     pages: tuple[DwsPdfPageSpan, ...] = ()
+    office_sections: tuple[OfficeSectionSpan, ...] | None = None
     try:
         if ext in ("txt", "md", "markdown"):
             text, truncated = _extract_plain_text(raw_bytes, max_chars=max_chars)
         elif ext == "docx":
             text, truncated = _extract_docx_text(raw_bytes, max_chars=max_chars)
-        elif ext == "pptx":
-            text, truncated = _extract_pptx_text(raw_bytes, max_chars=max_chars)
-        elif ext == "xlsx":
-            text, truncated = _extract_xlsx_text(raw_bytes, max_chars=max_chars)
+        elif ext in ("pptx", "xlsx"):
+            text, truncated, office_sections = _extract_office_file_text(
+                raw_bytes, max_chars=max_chars, extension=ext,
+            )
         elif ext == "pdf":
             text, truncated, pages = _extract_pdf_text(raw_bytes, max_chars=max_chars)
         else:
-            return "unsupported_type", "", False, ()
+            return DwsDocContentResult("unsupported_type")
     except (OOXMLSecurityError, OverflowError):
-        return "file_too_large", "", False, ()
+        return DwsDocContentResult("file_too_large")
     except (EncryptedOOXMLError, PermissionError):
-        return "unsupported_type", "", False, ()
+        return DwsDocContentResult("unsupported_type")
     except (zipfile.BadZipFile, KeyError, ET.ParseError, ValueError, Exception):
-        return "unavailable", "", False, ()
+        return DwsDocContentResult("unavailable")
 
     if not text.strip():
-        return "empty_text", "", truncated, ()
-    return "ok", text, truncated, pages
+        return DwsDocContentResult("empty_text")
+    return DwsDocContentResult(
+        "ok", content=text, truncated=truncated, pdf_pages=pages, office_sections=office_sections,
+    )
 
 
 def _verify_principal(
@@ -832,23 +908,16 @@ def read_doc_content_dws_mcp(
             return DwsDocContentResult(
                 file_status, node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
             )
-        ext_status, extracted_text, truncated, pages = _extract_downloaded_file_text(info_ext, raw_bytes, max_chars=max_chars)
+        extracted = _extract_downloaded_file_text(info_ext, raw_bytes, max_chars=max_chars)
         if grant_is_current() is not True:
             return DwsDocContentResult("denied")
-        if ext_status != "ok":
-            return DwsDocContentResult(
-                ext_status, node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
-            )
-        return DwsDocContentResult(
-            "ok",
+        return replace(
+            extracted,
             node_id=resolved_id,
             title=info_title,
             doc_url=info_url,
             extension=info_ext,
-            content=extracted_text,
-            truncated=truncated,
             scope=scope,
-            pdf_pages=pages,
         )
 
     # 2b. DingTalk online document (adoc): fetch body under the still-valid personal grant.

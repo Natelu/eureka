@@ -82,6 +82,7 @@ class DocReadOutcome:
     keyword_matches: tuple[DocKeywordMatch, ...] = field(default=(), repr=False)
     clarify_reason: Literal["multiple_titles", "title_contains", "title_fuzzy", "body_only_fallback"] | None = None
     search_incomplete: bool = False
+    search_truncated: bool = False
 
 
 def _unwrap_doc_title(title: str) -> str:
@@ -435,7 +436,9 @@ def read_my_doc_by_query(
     )
     if body.status == "ok":
         kw_matches = (
-            extract_doc_keyword_matches(body.content, cleaned_ckw, pdf_pages=body.pdf_pages)
+            extract_doc_keyword_matches(
+                body.content, cleaned_ckw, pdf_pages=body.pdf_pages, office_sections=body.office_sections,
+            )
             if cleaned_ckw else ()
         )
         bounded_content = body.content[:max_chars].rstrip() if len(body.content) > max_chars else body.content
@@ -444,9 +447,10 @@ def read_my_doc_by_query(
             cleaned,
             doc=resolved_doc,
             content=bounded_content,
-            truncated=body.truncated if cleaned_ckw else (body.truncated or len(body.content) > max_chars),
+            truncated=body.truncated or len(body.content) > max_chars,
             content_keyword=cleaned_ckw,
             keyword_matches=kw_matches,
+            search_truncated=bool(cleaned_ckw) and body.truncated,
         )
     return DocReadOutcome(body.status, cleaned, doc=resolved_doc, content_keyword=cleaned_ckw)
 

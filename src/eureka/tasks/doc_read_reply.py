@@ -14,6 +14,17 @@ def _escape_md_label(text: str) -> str:
     return text.replace("[", "［").replace("]", "］")
 
 
+def _keyword_location(match) -> str:
+    if match.page_number is not None:
+        return f" · PDF 第 {match.page_number} 页"
+    if match.slide_number is not None:
+        return f" · 第 {match.slide_number} 张幻灯片"
+    if match.sheet_name:
+        name = "".join(char if char.isprintable() else " " for char in match.sheet_name)
+        return f" · 工作表「{_escape_md_label(name)}」"
+    return ""
+
+
 def _format_doc_line(item) -> str:
     title = _escape_md_label(item.name)
     label = f"[{title}]({item.doc_url})" if item.doc_url else title
@@ -143,29 +154,29 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
         header = f"{header} · [打开原文档]({doc_url})"
 
     content = (outcome.content or "").strip()
-    if not content:
-        return f"{header}\n\n当前文档正文为空。"
-
     content_kw = (getattr(outcome, "content_keyword", "") or "").strip()
     if content_kw:
         matches = getattr(outcome, "keyword_matches", ()) or ()
+        search_truncated = outcome.search_truncated
         if not matches:
-            note = "（注意：文档较长，仅在扫描范围内检索。）" if outcome.truncated else ""
-            return f"{header}\n\n在文档正文中未找到包含「{content_kw}」的片段。{note}"
+            scope = "已扫描的正文范围内" if search_truncated else "文档正文中"
+            return f"{header}\n\n在{scope}未找到包含「{content_kw}」的片段。"
         shown = matches[:MAX_DISPLAYED_KEYWORD_MATCHES]
         match_blocks: list[str] = []
         for idx, match in enumerate(shown, 1):
-            page = f" · PDF 第 {match.page_number} 页" if match.page_number is not None else ""
             snippet = " ".join(match.snippet.split())
-            match_blocks.append(f"【第 {idx} 处{page}】\n\n“{snippet}”")
+            match_blocks.append(f"【第 {idx} 处{_keyword_location(match)}】\n\n“{snippet}”")
         blocks = [header, f"关键词「{content_kw}」 · 展示 {len(shown)} 条匹配片段",
                   KEYWORD_MATCH_SEPARATOR.join(match_blocks)]
         if len(matches) > len(shown):
             blocks.append("另有匹配片段未展示。")
-        if outcome.truncated:
+        if search_truncated:
             end_tip = "点击上方链接查看原文档" if doc_url else "在钉钉中打开原文件查看"
             blocks.append(f"（文档较长，仅在扫描范围内检索，完整内容请{end_tip}。）")
         return "\n\n".join(blocks)
+
+    if not content:
+        return f"{header}\n\n当前文档正文为空。"
 
     display_truncated = outcome.truncated or len(content) > MAX_CARD_DOC_EXCERPT_CHARS
     excerpt = content[:MAX_CARD_DOC_EXCERPT_CHARS].rstrip() if len(content) > MAX_CARD_DOC_EXCERPT_CHARS else content
@@ -174,6 +185,6 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
         end_tip = "点击上方链接查看原文档" if doc_url else "在钉钉中打开原文件查看"
         lines.extend((
             "",
-            f"…（正文较长，已截断展示前 {MAX_CARD_DOC_EXCERPT_CHARS} 字，完整内容请{end_tip}。）",
+            f"…（正文较长，已截断展示前 {len(excerpt)} 字，完整内容请{end_tip}。）",
         ))
     return "\n".join(lines)
