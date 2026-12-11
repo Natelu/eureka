@@ -7,6 +7,7 @@ from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS
 from eureka.tools.calendar_tools import ALLOWED_CALENDAR_PROPOSE_KEYS, CALENDAR_PROPOSE
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -28,7 +29,7 @@ HARD_PII_RE = re.compile(
 
 GroupEntityType = Literal["none", "email", "phone", "url", "code"]
 GroupReplyReason = Literal["greeting", "unsupported", "ambiguous", "missing_quote"]
-GroupHandoffReason = Literal["personal_data", "cross_group", "user_requested_dm"]
+GroupHandoffReason = Literal["personal_data", "cross_group", "user_requested_dm", "quote_todo", "quote_meeting"]
 GROUP_ENTITY_TYPES = ("none", "email", "phone", "url", "code")
 GROUP_REPLY_REASONS = ("greeting", "unsupported", "ambiguous", "missing_quote")
 GROUP_HANDOFF_REASONS = ("personal_data", "cross_group", "user_requested_dm")
@@ -241,6 +242,10 @@ def parse_group_route_decision(
             raise ValueError("unexpected handoff_to_private arguments")
         scope = arguments.get("scope")
         reason = arguments["reason"]
+        if reason in QUOTE_WRITE_ACTIONS:
+            if not has_quote or scope != "current_group":
+                raise ValueError("quoted writes require bound quote metadata")
+            return GroupRouteDecision(intent="handoff_private", handoff_scope=scope, handoff_reason=reason)
         if scope not in ("personal", "current_group") or reason not in GROUP_HANDOFF_REASONS:
             raise ValueError("invalid handoff_to_private scope")
         if scope == "current_group" and reason != "user_requested_dm":
@@ -319,6 +324,7 @@ class GroupRequest:
     bot_user_ref: str | None = None
     search_slots: GroupSearchSlots | None = None
     last_24_hours: bool = False
+    requested_at: str = ""
 
     def encode(self):
         return json.dumps(asdict(self), default=date.isoformat, ensure_ascii=False)

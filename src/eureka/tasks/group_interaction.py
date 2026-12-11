@@ -17,6 +17,7 @@ from eureka.tasks.group_intent import (
 from eureka.tasks.group_read_reply import format_group_detail_reply
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply
+from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS, QuotedWrite
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.tools.gateway_group_interaction import read_group_interaction
 from eureka.tools.gateway_groups import GroupDetailOutcome
@@ -33,7 +34,7 @@ GROUP_NOTICE = "请在与 Eureka 的单聊中发送「继续处理」。"
 GROUP_MEETING_NOTICE = "请在与 Eureka 的单聊中查看会议请求。"
 GROUP_HELP = (
     "Eureka 群聊用法\n"
-    "• 引用一条文字消息，再 @Eureka 说「总结这条消息」\n"
+    "• 引用一条文字消息，再 @Eureka 总结、创建待办或安排会议\n"
     "• @Eureka 总结本群讨论（默认本周，可指定今天、近 24 小时或日期范围）\n"
     "• @Eureka 搜本群关于某主题的内容（默认本周，支持发件人/文件/图片/链接）\n"
     "• @Eureka 查本群有哪些人 / 给群里所有人明天下午3点拉个会\n"
@@ -120,6 +121,13 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
     if not private and request.group != lease.conversation:
         raise PermissionError("group request does not match its original conversation")
 
+    if private and request.action in QUOTE_WRITE_ACTIONS:
+        notice = _handoff_quoted_write(conn, lease, principal, request, cipher, oauth, dws_mcp)
+        if notice is not None:
+            with conn.transaction():
+                _finish(conn, lease, principal, cipher, notice)
+        return lease.task_id
+
     handoff_request = request
     slots = request.search_slots
 
@@ -173,6 +181,8 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                         _finish(conn, lease, principal, cipher, GROUP_REPLIES["ambiguous"])
                     return lease.task_id
                 target_action = "bound_private" if decision.handoff_scope == "current_group" else "private"
+                if decision.handoff_reason in QUOTE_WRITE_ACTIONS:
+                    target_action = decision.handoff_reason
                 with conn.transaction():
                     _finish(conn, lease, principal, cipher, None, handoff=replace(request, action=target_action))
                 return lease.task_id
@@ -282,6 +292,41 @@ def _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planne
     )
 
 
+def _handoff_quoted_write(conn, lease, principal, request, cipher, oauth, dws_mcp):
+    unreadable = "暂时无法核实引用消息，请回原群重新引用文字消息后重试。"
+    if not request.requested_at or (request.quote_group and request.quote_group != request.group):
+        return unreadable
+    material = read_group_interaction(
+        conn, oauth, dws_mcp, principal, replace(request, action="quote"), private=True,
+    )
+    if material.status == "authorization_required":
+        return AUTHORIZE_NOTICE
+    if material.status != "ok" or len(material.evidence) != 1:
+        return unreadable
+    text = material.evidence[0].content.strip()[:2500]
+    if not text:
+        return unreadable
+    quote = QuotedWrite(
+        "todo" if request.action == "quote_todo" else "calendar",
+        text, datetime.fromisoformat(request.requested_at), material.credential,
+    )
+    with conn.transaction():
+        actor, conversation, kind, command = _require_owner(conn, lease)
+        if kind != "private" or command != COMMAND or actor != principal.actor:
+            raise PermissionError("quoted write requires its original private continuation")
+        if quote.credential_ref is not None and not oauth.cipher.credential_is_current(
+            conn, principal, quote.credential_ref,
+        ):
+            return AUTHORIZE_NOTICE
+        event = InboundEvent(
+            lease.tenant, lease.installation, f"quoted-write:{lease.task_id}",
+            actor, conversation, "private", "model_query", request.bot_user_ref,
+        )
+        _receive(conn, event, question=request.question, quoted_write=quote, cipher=cipher)
+        _finish_group_child(conn, lease)
+    return None
+
+
 def _handoff_group_calendar_proposal(conn, lease, principal, payload, credential_ref, oauth, calendar_pilot) -> bool:
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
@@ -295,16 +340,20 @@ def _handoff_group_calendar_proposal(conn, lease, principal, payload, credential
             actor, conversation, "private", CALENDAR_COMMAND,
         )
         _receive(conn, event, calendar_request=payload, cipher=calendar_pilot.cipher)
-        conn.execute(
-            "UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
-            lease.key,
-        )
-        conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
-        conn.execute("""
-            DELETE FROM eureka_secrets.group_interaction_payloads
-            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND part='request'
-        """, lease.key)
+        _finish_group_child(conn, lease)
     return True
+
+
+def _finish_group_child(conn, lease):
+    conn.execute(
+        "UPDATE tasks SET status='SUCCEEDED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+        lease.key,
+    )
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    conn.execute("""
+        DELETE FROM eureka_secrets.group_interaction_payloads
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND part='request'
+    """, lease.key)
 
 
 def _handle_private_group_meeting(
@@ -460,7 +509,7 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
                 return previous
 
         rows = conn.execute("""
-            SELECT t.task_id,p.ciphertext
+            SELECT t.task_id,p.ciphertext,e.received_at
             FROM eureka_secrets.group_interaction_payloads p
             JOIN tasks t USING (tenant_id,installation_id,task_id)
             JOIN event_inbox e USING (tenant_id,installation_id,event_key)
@@ -479,7 +528,7 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
                 return previous
             return _receive(conn, event, cipher=cipher,
                             group_payload=GroupRequest("resume_unavailable", event.conversation_ref))
-        task_id, sealed = rows[0]
+        task_id, sealed, received_at = rows[0]
         continuation = json.loads(cipher.open_group_payload(principal, task_id, "handoff", sealed))
         if card_token is not None and not hmac.compare_digest(continuation["token"], card_token):
             raise PermissionError("invalid handoff callback token")
@@ -493,6 +542,8 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
                 event.bot_user_ref or request.bot_user_ref,
             ), cipher=cipher, question=request.question, user_action=True)
         else:
+            if request.action in QUOTE_WRITE_ACTIONS:
+                request = replace(request, requested_at=received_at.isoformat())
             queued = _receive(conn, event, cipher=cipher, group_payload=request, user_action=True)
         conn.execute("""
             DELETE FROM eureka_secrets.group_interaction_payloads

@@ -159,6 +159,18 @@ def test_layer2_parse_group_route_decision_validates_all_seven_tools():
         parse_group_route_decision("reply_in_group", {"reason": "greeting", "text": "自由回复"})
 
 
+@pytest.mark.parametrize("reason", ["quote_todo", "quote_meeting"])
+def test_quote_write_route_requires_metadata_and_current_group_scope(reason):
+    arguments = {"scope": "current_group", "reason": reason}
+    with pytest.raises(ValueError):
+        parse_group_route_decision("handoff_to_private", arguments)
+    with pytest.raises(ValueError):
+        parse_group_route_decision("handoff_to_private", {**arguments, "scope": "personal"}, has_quote=True)
+    assert parse_group_route_decision("handoff_to_private", arguments, has_quote=True) == GroupRouteDecision(
+        "handoff_private", handoff_scope="current_group", handoff_reason=reason,
+    )
+
+
 def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypatch):
     captured = []
 

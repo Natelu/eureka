@@ -926,3 +926,10 @@ $testFiles = @(
 - **IN_PROGRESS**。单聊模型日程提案和全群拉会私聊接续在原有校验后调用 `tasks/inbox.py` 的事务内入队。继续使用 `model-calendar:<父任务 ID>` 和 `group-cal:<父任务 ID>`，同一来源任务重放时复用确认子任务及加密请求。父任务结算和子任务入队同事务提交，钉钉日程写入仍在单聊确认之后。
 - 本地执行 `python -m pytest -q --tb=short`。`test_group_details_postgres.py`、`test_group_interaction_postgres.py`、`test_meeting_invite_postgres.py`、`test_todo_write_postgres.py` 共 28 项通过，覆盖两个来源的入队重放、群成员资格、撤权和单卡确认。`test_inbox_postgres.py -k "calendar or replay or runtime_role_can_send"` 共 36 项通过。测试使用临时 PostgreSQL 和合成响应。
 - 零新增依赖和迁移。本轮未发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tasks/group_interaction.py src/eureka/tasks/model_query.py`。
+
+### 2026-12-11 E-003/E-011/E-012 从群聊引用创建待办和会议
+
+- **IN_PROGRESS**。群聊显式引用用于创建个人待办或会议时，沿用原请求人专属的私聊接续，群内只发接续提示。私聊使用原群引用作为提案材料。只有消息 ID 时按原群和消息 ID 读取，引用明确来自其他群时拒绝。用户指令中的相对时间以原群请求的接收时间为基准。
+- 修改 `tasks/group_intent.py`、`tasks/group_interaction.py`、`tasks/inbox.py`、`tasks/model_query.py` 和 `agent/planner.py`，新增 `tasks/quoted_write.py` 封装加密提问载荷。引用只作为不可信业务材料，Planner 只收到匹配操作的单项创建工具，日程和待办执行继续要求私聊确认。
+- 本地 `python -m pytest -q --tb=short` 运行群聊、群详情、会议和待办回归，54 项通过。Inbox 与执行器定向回归 68 项通过。最终群聊选路及注册表单元复测 29 项通过。合成用例覆盖引用正文、按 ID 锁原群取证、跨群拒绝、原时间截止日期和确认前无写入。
+- 零新增依赖和迁移。本轮未发布或真人联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/quoted_write.py`。

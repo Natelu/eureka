@@ -9,6 +9,7 @@ from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, validate_todo_subject
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, validate_document_keyword
+from eureka.tasks.quoted_write import encode_question
 
 
 @dataclass(frozen=True)
@@ -31,7 +32,7 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
 
 
 def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None,
-             document_query=None, group_payload=None, cipher=None, user_action=False):
+             document_query=None, group_payload=None, quoted_write=None, cipher=None, user_action=False):
     if (event.command == "group_interaction") != (group_payload is not None):
         raise ValueError("unexpected group interaction payload")
     if group_payload is not None and (
@@ -41,6 +42,8 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
         raise ValueError("invalid group interaction")
     if (event.command == "model_query") != (question is not None):
         raise ValueError("unexpected task payload")
+    if quoted_write is not None and question is None:
+        raise ValueError("quoted write requires a private model question")
     if question is not None and (
         event.conversation_kind != "private" or cipher is None
         or not isinstance(question, str) or not 1 <= len(question.encode()) <= 2048
@@ -98,7 +101,8 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
             INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s, %s, %s)
         """, (*installation, task_id))
         if question is not None:
-            sealed = cipher.seal_question(Principal(*installation, event.actor_ref), task_id, question)
+            packed = encode_question(question, quoted_write)
+            sealed = cipher.seal_question(Principal(*installation, event.actor_ref), task_id, packed)
             connection.execute("""
                 INSERT INTO eureka_secrets.model_questions (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)

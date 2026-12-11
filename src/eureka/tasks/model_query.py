@@ -16,9 +16,10 @@ from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.contact_read_reply import stage_lookup_reply
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import _require_owner, claim, discard_model_question, profile_subject
-from eureka.tasks.model_read_outcomes import ReadOutcome, group_outcome, profile_outcome
+from eureka.tasks.model_read_outcomes import ReadOutcome, group_outcome, notice_outcome, profile_outcome
 from eureka.tasks.model_tool_executors import BatchHandoff, ToolCapabilities, ToolContext, WriteHandoff, execute_tool
 from eureka.tasks.profile_check import finish_profile_reply, read_profile, record_profile_check
+from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.todo_read_reply import TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tools.gateway import resolve_active_delegated_token
 from eureka.tools.group_tools import is_group_lookup_request
@@ -183,6 +184,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             return profile_outcome("InvalidArgument"), None
     if question is None:
         return profile_outcome("InvalidArgument"), None
+    try:
+        question, quoted_write = decode_question(question)
+    except ValueError:
+        return profile_outcome("InvalidArgument"), None
     started_at = time.monotonic()
     stream = AICardStreamReporter(
         ai_card_sender, actor, lease.task_id,
@@ -194,9 +199,23 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             principal, oauth, calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
             todo_pilot=todo_pilot, todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
         )
-        if not caps.group_search_enabled and is_group_lookup_request(question):
+        if quoted_write is not None:
+            if quoted_write.credential_ref is not None and quoted_write.credential_ref != credential_ref:
+                return profile_outcome("CredentialRevoked"), None
+            calendar = quoted_write.kind == "calendar"
+            enabled = caps.calendar_write_enabled if calendar else caps.todo_write_enabled
+            if not enabled:
+                return profile_outcome("PermissionDenied"), None
+            proposal = planner.plan_quoted_write(question, quoted_write, meeting_invite_enabled=caps.meeting_invite_enabled)
+            if proposal is None:
+                message = ("请补充会议主题、日期和起止时间，再引用原消息发起会议。"
+                           if calendar else "请明确要创建的待办事项，再引用原消息重试。")
+                template = CALENDAR_REPLY if calendar else TODO_REPLY
+                return notice_outcome("error", message, credential_ref, template=template), None
+        elif not caps.group_search_enabled and is_group_lookup_request(question):
             return group_outcome(Resolution("denied"), credential_ref, enabled=False), None
-        proposal = planner.plan_tool(question, **caps.to_planner_kwargs())
+        else:
+            proposal = planner.plan_tool(question, **caps.to_planner_kwargs())
         if proposal is None:
             return profile_outcome("Unsupported"), None
         ctx = ToolContext(
