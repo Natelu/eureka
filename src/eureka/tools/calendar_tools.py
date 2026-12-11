@@ -1,5 +1,6 @@
 """Model-facing tools for reading and proposing changes to the employee's calendar."""
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 import re
 
@@ -280,6 +281,47 @@ CALENDAR_MEETING_PROPOSE = ModelTool(
     strict=False,
     parse_arguments=_parse_calendar_proposal,
 )
+
+
+def quoted_calendar_tool(*, meeting_invite_enabled: bool) -> ModelTool:
+    """Require an explicit audience decision for a single event drafted from a quote."""
+    fields = dict(_CALENDAR_EVENT_ITEM_SCHEMA["properties"])
+    scopes = ["organizer_only", "current_group"]
+    if meeting_invite_enabled:
+        scopes.append("named")
+        fields["attendee_names"] = {
+            **_CALENDAR_MEETING_SCHEMA["properties"]["attendee_names"],
+            "description": "Names of explicitly requested invitees. Required for named, optional for "
+                           "current_group when the request adds specific people, omitted for organizer_only.",
+        }
+    fields["attendee_scope"] = {
+        "type": "string", "enum": scopes,
+        "description": "Explicit decision about who should attend the event.",
+    }
+
+    def parse(arguments) -> ToolProposal:
+        if not isinstance(arguments, dict) or not arguments.keys() <= fields.keys():
+            raise ValueError("unexpected quoted calendar proposal arguments")
+        scope = arguments.get("attendee_scope")
+        if scope not in scopes:
+            raise ValueError("invalid quoted meeting attendee scope")
+        proposal = _parse_calendar_proposal({k: v for k, v in arguments.items() if k != "attendee_scope"})
+        if (scope == "named" and not proposal.calendar_attendee_names
+                or scope == "organizer_only" and proposal.calendar_attendee_names):
+            raise ValueError("attendee names conflict with quoted meeting attendee scope")
+        return replace(proposal, calendar_invite_source_group=scope == "current_group")
+
+    return replace(
+        CALENDAR_PROPOSE,
+        description="Prepare one calendar confirmation from the request and its quoted message.",
+        parameters={
+            **_CALENDAR_EVENT_ITEM_SCHEMA,
+            "properties": fields,
+            "required": [*_CALENDAR_EVENT_ITEM_SCHEMA["required"], "attendee_scope"],
+        },
+        parse_arguments=parse,
+    )
+
 
 _CALENDAR_BATCH_EVENTS_PROPERTY = {
     "type": "array",

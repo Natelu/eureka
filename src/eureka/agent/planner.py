@@ -1,6 +1,6 @@
 """Bounded Chat Completions tool selection for the opt-in model pilot."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime, time
 import json
 import logging
@@ -23,7 +23,7 @@ from eureka.tasks.group_intent import (
     parse_group_route_decision,
     parse_group_search_slots,
 )
-from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS, QuotedWrite, invites_source_group
+from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS, QuotedWrite
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE,
     CALENDAR_BATCH_CREATE_FUNCTION as CALENDAR_BATCH_CREATE_FUNCTION,
@@ -46,6 +46,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE,
     CALENDAR_UPDATE_FUNCTION as CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
+    quoted_calendar_tool,
 )
 from eureka.tools.doc_tools import (
     DOC_READ,
@@ -314,15 +315,7 @@ class ChatPlanner:
         if quote.kind == "todo":
             tool = TODO_PROPOSE
         else:
-            tool = CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE
-        schema = tool.function_schema()
-        if quote.kind == "calendar":
-            fields = schema["function"]["parameters"]["properties"]
-            fields["attendee_group_name"] = {
-                "type": "string", "enum": ["本群"],
-                "description": "Set to 本群 when everyone in the original quoted message's group is invited. "
-                               "Omit for a meeting with named invitees only or a requester-only event.",
-            }
+            tool = quoted_calendar_tool(meeting_invite_enabled=meeting_invite_enabled)
         time_note = _format_time_note(None, quote.requested_at)
         quote_time = (
             "Original quoted message sent at "
@@ -336,12 +329,15 @@ class ChatPlanner:
             "Use a clear title, date and start/end times (or an explicit all-day range). "
             "Extract named invitees, location, description, reminder or online meeting preference when stated "
             "in the request or quoted meeting details. Distinguish invitees from senders and people merely mentioned. "
-            "If the user delegates to quoted details such as '所有人参加' or '全员参会', set attendee_group_name "
-            "to 本群 so the server can resolve the members of the original group. The requester's explicit "
-            "choice of invitees takes precedence. Use no other group name. "
+            "Choose the required attendee_scope from the audience intended by the request and the quote. "
+            "Use current_group when the invitation is for everyone in the original group, named when it is "
+            "limited to specified people, and organizer_only only when the intended event is clearly personal. "
+            "The requester's explicit choice of invitees takes precedence over the quoted audience. "
+            "Do not assume organizer_only from missing names. If the audience is ambiguous or refers to a "
+            "different group, call no tool. "
         )
         if quote.kind == "calendar" and not meeting_invite_enabled:
-            meeting_rules += "If named invitees are needed, call no tool. Keep the 本群 field for whole-group requests. "
+            meeting_rules += "If specific named invitees are needed but attendee_names is unavailable, call no tool. "
         rules = (
             f"{time_note} at the time of the original request. Resolve relative dates in the request against that time. "
             f"{quote_time}"
@@ -357,21 +353,19 @@ class ChatPlanner:
             [{"role": "system", "content": rules}, {"role": "user", "content": json.dumps(
                 {"request": question, "quoted_message": quote.text}, ensure_ascii=False,
             )}],
-            [schema], tool_choice="auto", profile=PLAN_PROFILE, operation="plan_quoted_write",
+            [tool.function_schema()], tool_choice="auto", profile=PLAN_PROFILE, operation="plan_quoted_write",
         )
-        proposal = parse_tool_proposal(body, {tool.name: tool.tool_id})
+        try:
+            proposal = parse_tool_proposal(body, {tool.name: tool.tool_id}, definitions={tool.tool_id: tool})
+        except PlanningFailed:
+            if quote.kind == "calendar":
+                LOGGER.warning("planner_validation operation=plan_quoted_write reason=invalid_calendar_proposal")
+                return None
+            raise
         if proposal is None:
             return None
-        if (proposal.tool_id != tool.tool_id or proposal.calendar_batch_create or proposal.todo_batch_create
-                or proposal.calendar_attendee_group_name not in (None, "本群")):
+        if proposal.tool_id != tool.tool_id or proposal.calendar_batch_create or proposal.todo_batch_create:
             raise PlanningFailed("quoted write must draft one event or personal todo")
-        if quote.kind == "calendar":
-            invite_source_group = invites_source_group(
-                question, quote.text, selected=proposal.calendar_attendee_group_name == "本群",
-                named_attendees=proposal.calendar_attendee_names,
-            )
-            return replace(proposal, calendar_attendee_group_name=None,
-                           calendar_invite_source_group=invite_source_group)
         return proposal
 
     def extract_meeting_request(
@@ -708,7 +702,7 @@ class ChatPlanner:
             raise PlanningFailed("group search slot extraction unavailable") from None
 
 
-def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
+def parse_tool_proposal(body, allowed_tools=None, *, definitions=None) -> ToolProposal | None:
     if allowed_tools is None:
         allowed_tools = {FUNCTION: SELF_PROFILE.tool_id}
     try:
@@ -720,7 +714,7 @@ def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
             return None
         name, arguments = _decode_tool_call(calls, allowed_tools)
         tool_id = allowed_tools[name]
-        tool = _TOOLS_BY_ID.get(tool_id)
+        tool = (_TOOLS_BY_ID if definitions is None else definitions).get(tool_id)
         if tool is not None and tool.parse_arguments is not None:
             return tool.parse_arguments(arguments)
         if arguments != {}:

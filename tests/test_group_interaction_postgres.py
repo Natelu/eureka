@@ -120,18 +120,23 @@ def test_group_handoff_is_private_atomic_and_bound(conn, monkeypatch):
      "后天下午3点到4点评审上线安排，参会人同事乙、同事丙，地点三号会议室，提前10分钟提醒",
      "propose_my_calendar_event",
      {"summary": "上线安排评审", "start_at": "2026-12-11T15:00:00+08:00",
-      "end_at": "2026-12-11T16:00:00+08:00", "attendee_names": ["同事乙", "同事丙"],
+      "end_at": "2026-12-11T16:00:00+08:00", "attendee_scope": "named", "attendee_names": ["同事乙", "同事丙"],
       "location": "三号会议室", "reminder_minutes": 10},
      "calendar_confirmation_v1", None),
     ("quote_meeting", "根据这个拉个会", "后天下午4点评审项目方案，所有人参加",
      "propose_my_calendar_event",
-     {"summary": "项目方案评审", "start_at": "2026-12-11T16:00:00+08:00", "end_at": "2026-12-11T17:00:00+08:00"},
+     {"summary": "项目方案评审", "start_at": "2026-12-11T16:00:00+08:00", "end_at": "2026-12-11T17:00:00+08:00",
+      "attendee_scope": "current_group"},
      "calendar_confirmation_v1", "ok"),
     ("quote_meeting", "根据这个拉个会", "后天下午4点评审项目方案，所有人参加",
      "propose_my_calendar_event",
      {"summary": "项目方案评审", "start_at": "2026-12-11T16:00:00+08:00", "end_at": "2026-12-11T17:00:00+08:00",
-      "attendee_group_name": "本群"},
+      "attendee_scope": "current_group"},
      "calendar_confirmation_v1", "membership_unverified"),
+    ("quote_meeting", "根据这个拉个会", "后天下午4点评审项目方案，所有人参加",
+     "propose_my_calendar_event",
+     {"summary": "项目方案评审", "start_at": "2026-12-11T16:00:00+08:00", "end_at": "2026-12-11T17:00:00+08:00"},
+     "calendar_confirmation_v1", None),
 ])
 def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, reason, question, source,
                                                         tool, arguments, template, member_status):
@@ -180,9 +185,12 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
             assert [schema["function"]["name"] for schema in tools] == [tool]
             if reason == "quote_meeting":
                 assert "2026-12-09T18:05:00+08:00" in messages[0]["content"]
-                fields = tools[0]["function"]["parameters"]["properties"]
+                parameters = tools[0]["function"]["parameters"]
+                fields = parameters["properties"]
                 assert {"attendee_names", "location", "reminder_minutes"} <= fields.keys()
-                assert fields["attendee_group_name"]["enum"] == ["本群"]
+                assert "attendee_group_name" not in fields
+                assert "attendee_scope" in parameters["required"]
+                assert set(fields["attendee_scope"]["enum"]) == {"organizer_only", "current_group", "named"}
                 assert GROUP not in json.dumps(messages, ensure_ascii=False)
             name, args = tool, arguments
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -265,14 +273,19 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
             members.assert_called_once()
             assert members.call_args.kwargs["conversation_id"] == GROUP
             assert members.call_args.kwargs["principal"] == principal
-        if member_status == "membership_unverified":
+        unresolved = (
+            "请明确会议主题、日期、起止时间和参会范围" if "attendee_scope" not in arguments else
+            "无法确认你是该群成员" if member_status == "membership_unverified" else None
+        )
+        if unresolved:
             assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+            assert conn.execute("SELECT count(*) FROM reply_outbox WHERE template=%s", (template,)).fetchone() == (0,)
             [(denial_task,)] = conn.execute(
                 "SELECT task_id FROM reply_outbox WHERE template='calendar_read_v1'",
             ).fetchall()
             with conn.transaction():
                 reply = take_calendar_reply(conn, principal, denial_task, CIPHER)
-            assert "无法确认你是该群成员" in reply
+            assert unresolved in reply
             freebusy.assert_not_called()
             return
         freebusy.assert_called_once()

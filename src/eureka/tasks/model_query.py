@@ -208,7 +208,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return profile_outcome("PermissionDenied"), None
             proposal = planner.plan_quoted_write(question, quoted_write, meeting_invite_enabled=caps.meeting_invite_enabled)
             if proposal is None:
-                message = ("请补充会议主题、日期和起止时间，再引用原消息发起会议。"
+                message = ("请明确会议主题、日期、起止时间和参会范围，再引用原消息发起会议。"
                            if calendar else "请明确要创建的待办事项，再引用原消息重试。")
                 template = CALENDAR_REPLY if calendar else TODO_REPLY
                 return notice_outcome("error", message, credential_ref, template=template), None

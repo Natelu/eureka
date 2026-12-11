@@ -2,21 +2,11 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
-import re
 from typing import Literal
 from uuid import UUID
 
 QUOTE_WRITE_ACTIONS = ("quote_todo", "quote_meeting")
 _PREFIX = "\x1equote-write:"
-_EVERYONE_ATTENDS = re.compile(
-    r"(?:^|[，,。；;：:\n])\s*(?:本群|群里)?(?:的)?(?:所有人|全员|全体成员|全群(?:成员)?)"
-    r"(?:都|均)?(?:参加|参会|出席)\s*(?=$|[，,。；;！!\n])"
-)
-_EXPLICIT_ATTENDEE_OVERRIDE = re.compile(
-    r"(?:只|仅)(?:安排|邀请|请|叫|约|拉|给|让|需|要)?(?:我(?:自己)?|本人)"
-    r"|(?:不|不要|不用|无需|不必)(?:再)?(?:邀请|叫|拉)(?:其他人|任何人|所有人|全群|群成员)"
-    r"|(?:只|仅|改成|改为|换成)(?:邀请|请|叫|约|拉)"
-)
 
 
 @dataclass(frozen=True)
@@ -27,18 +17,6 @@ class QuotedWrite:
     credential_ref: UUID | None = field(default=None, repr=False)
     quoted_at: datetime | None = None
     source_group: str | None = field(default=None, repr=False)
-
-
-def invites_source_group(question: str, quote: str, *, selected: bool, named_attendees: tuple[str, ...]) -> bool:
-    if _EVERYONE_ATTENDS.search(question):
-        return True
-    if _EXPLICIT_ATTENDEE_OVERRIDE.search(question):
-        return False
-    if selected:
-        return True
-    if named_attendees and all(name in question for name in named_attendees):
-        return False
-    return bool(_EVERYONE_ATTENDS.search(quote))
 
 
 def encode_question(question: str, quoted_write: QuotedWrite | None) -> str:

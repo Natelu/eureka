@@ -191,16 +191,44 @@ def test_quoted_write_context_accepts_an_older_payload_without_source_time():
     )
 
 
-@pytest.mark.parametrize(("question", "source", "selected", "expected"), [
-    ("根据这个拉个会", "评审项目方案，所有人参加", False, True),
-    ("根据这个拉个会，只给我自己安排", "评审项目方案，所有人参加", True, False),
-    ("根据这个拉个会，只邀请同事甲", "评审项目方案，所有人参加", True, False),
-    ("根据这个拉个会", "这不是所有人参加的会议", False, False),
+@pytest.mark.parametrize(("question", "attendees", "expected"), [
+    ("按引用安排会议", {"attendee_scope": "current_group"}, (True, ())),
+    ("照这个时间只给我留个日程", {"attendee_scope": "organizer_only"}, (False, ())),
+    ("这次与同事甲单独评审", {"attendee_scope": "named", "attendee_names": ["同事甲"]}, (False, ("同事甲",))),
+    ("按引用安排会议", {}, None),
+    ("按引用安排会议", {"attendee_scope": "other_group"}, None),
+    ("按引用安排会议", {"attendee_scope": "named"}, None),
+    ("按引用安排会议", {"attendee_scope": "organizer_only", "attendee_names": ["同事甲"]}, None),
+    ("按引用安排会议", {"attendee_scope": "current_group", "attendee_group_name": "另一个群"}, None),
 ])
-def test_quoted_meeting_preserves_explicit_attendee_scope(question, source, selected, expected):
-    from eureka.tasks.quoted_write import invites_source_group
+def test_quoted_meeting_requires_valid_model_attendee_scope(monkeypatch, question, attendees, expected):
+    from eureka.tasks.quoted_write import QuotedWrite
 
-    assert invites_source_group(question, source, selected=selected, named_attendees=()) is expected
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture-key")
+    sent = datetime(2026, 12, 11, 10, tzinfo=SHANGHAI)
+    quote = QuotedWrite("calendar", "今天下午四点评审项目方案，群里的伙伴都留出时间", sent,
+                        quoted_at=sent, source_group="original-group")
+
+    def completion(messages, tools, **_):
+        assert json.loads(messages[1]["content"]) == {"request": question, "quoted_message": quote.text}
+        tool = tools[0]["function"]
+        assert "attendee_scope" in tool["parameters"]["required"]
+        assert "attendee_group_name" not in tool["parameters"]["properties"]
+        arguments = {
+            "summary": "项目方案评审", "is_all_day": False,
+            "start_at": "2026-12-11T16:00:00+08:00", "end_at": "2026-12-11T17:00:00+08:00",
+            **attendees,
+        }
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": tool["name"], "arguments": json.dumps(arguments)},
+        }]}}]}
+
+    monkeypatch.setattr(planner, "_post_chat_completions", completion)
+    proposal = planner.plan_quoted_write(question, quote, meeting_invite_enabled=True)
+    if expected is None:
+        assert proposal is None
+    else:
+        assert (proposal.calendar_invite_source_group, proposal.calendar_attendee_names) == expected
 
 
 def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypatch):
