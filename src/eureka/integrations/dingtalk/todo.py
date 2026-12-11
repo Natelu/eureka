@@ -59,6 +59,7 @@ class TodoListResult:
     status: Literal["ok", "no_match", "denied", "partial", "unavailable"]
     items: tuple[TodoItem, ...] = field(default=(), repr=False)
     coverage: Literal["org_only", "personal_org", "personal_org_delegated"] = "org_only"
+    mcp_credential_ref: UUID | None = field(default=None, repr=False)
 
 
 class TodoPageResults:

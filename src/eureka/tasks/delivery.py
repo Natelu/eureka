@@ -11,6 +11,7 @@ from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
 from eureka.integrations.dingtalk.reply import (
     CALENDAR_OUTCOME_REPLIES, CALENDAR_VERIFIED_REPLY, TODO_OUTCOME_REPLIES, TODO_VERIFIED_REPLY,
 )
+from eureka.tasks.ai_card_stream import DEFAULT_AI_CARD_CONTENT_KEY, close_cancelled_progress_card
 from eureka.tasks.batch_selection import (
     FORM_CARD_TEMPLATE_ID, TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION,
     build_form_card_params, build_form_card_update, take_batch_result, take_batch_selection_card,
@@ -21,13 +22,13 @@ from eureka.tasks.confirmation_card import (
     VERIFIED_CARD_LABELS, ConfirmationMessage, build_pending_card, build_resolved_card,
     delete_confirmation_card, lock_result_card, register_confirmation_card,
 )
-from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply
+from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply, take_group_reply
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
-from eureka.tasks.request_cancellation import COMMAND as CANCEL_MODEL_QUERY, REPLIES as CANCELLATION_REPLIES
+from eureka.tasks.request_cancellation import REPLIES as REQUEST_CONTROL_REPLIES, REPLY_COMMANDS
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
-from eureka.tasks.todo_read_reply import TEMPLATE as TODO_READ_REPLY, take_todo_reply
+from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_READ_REPLY, TEMPLATE as TODO_READ_REPLY, take_todo_reply
 
 OUTCOMES = {
     "calendar_failed_v1": ("calendar_write", "FAILED"),
@@ -66,7 +67,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
                 dws_mcp_actors=None, document_pilot=None, oauth=None, calendar_read_actor=None,
                 card_callback=None, form_card_enabled=False, group_search_actors=(),
-                group_messages_actors=()):
+                group_messages_actors=(), ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -127,14 +128,25 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         status, receipt = "FAILED", None
         if active and template == "help_v1":
             status, receipt = sender.send_help(kind, destination)
-        elif active and kind == "private" and template in CANCELLATION_REPLIES:
+        elif active and kind == "private" and template in REQUEST_CONTROL_REPLIES:
             bound = conn.execute("""
-                SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+                SELECT (
+                    SELECT original.task_id FROM tasks original
+                    JOIN event_inbox source USING (tenant_id, installation_id, event_key)
+                    WHERE (original.tenant_id,original.installation_id,original.task_id)=
+                          (t.tenant_id,t.installation_id,t.cancelled_request_id)
+                      AND original.status='CANCELLED' AND original.ai_progress_reserved
+                      AND source.actor_ref=e.actor_ref AND source.conversation_ref=e.conversation_ref
+                      AND source.conversation_kind='private' AND source.command='model_query'
+                )
+                FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
                 WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
                   AND e.actor_ref=%s AND e.command=%s AND e.conversation_kind='private' AND t.status='SUCCEEDED'
-            """, (*key[:3], destination, CANCEL_MODEL_QUERY)).fetchone()
+            """, (*key[:3], destination, REPLY_COMMANDS[template])).fetchone()
             if bound is not None:
-                status, receipt = sender.send_request_cancellation(destination, CANCELLATION_REPLIES[template])
+                status, receipt = sender.send_request_cancellation(destination, REQUEST_CONTROL_REPLIES[template])
+                if bound[0] is not None:
+                    close_cancelled_progress_card(sender, bound[0], ai_card_content_key)
         elif active and kind == "private" and template == "revoked_v1":
             bound = conn.execute("""
                 SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
@@ -155,12 +167,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 message = None
             if message is not None:
                 status, receipt = sender.send_calendar_read_result(destination, message)
-        elif (active and kind == "private" and template == TODO_READ_REPLY
-              and oauth is not None
-              and (actor_admitted(destination, todo_pilot_actor) or destination == todo_mcp_actor
-                   or (dws_mcp_actors is not None and destination in dws_mcp_actors))):
+        elif (active and kind == "private" and oauth is not None
+              and ((template == TODO_MCP_READ_REPLY and destination == todo_mcp_actor)
+                   or (template == TODO_READ_REPLY
+                       and (actor_admitted(destination, todo_pilot_actor) or destination == todo_mcp_actor
+                            or (dws_mcp_actors is not None and destination in dws_mcp_actors))))):
             try:
-                message = take_todo_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher)
+                message = take_todo_reply(conn, Principal(tenant, installation, destination), row[0], oauth.cipher,
+                                          mcp_bound=template == TODO_MCP_READ_REPLY)
             except PermissionError:
                 message = None
             if message is not None:
@@ -176,10 +190,10 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 status, receipt = sender.send_contact_read_result(destination, message)
         elif active and kind == "private" and template == GROUP_READ_REPLY and oauth is not None:
             try:
-                message = take_contact_reply(
+                message = take_group_reply(
                     conn, Principal(tenant, installation, destination), row[0], oauth.cipher,
-                    include_authorized=(destination in group_search_actors
-                                        or destination in group_messages_actors),
+                    directory_allowed=destination in group_search_actors,
+                    messages_allowed=destination in group_messages_actors,
                 )
             except PermissionError:
                 message = None

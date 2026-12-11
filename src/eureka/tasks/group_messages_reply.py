@@ -1,49 +1,93 @@
 """Format and stage C07 historical group message replies for the original private requester."""
 from datetime import date, datetime
+import re
 from zoneinfo import ZoneInfo
 
-from eureka.tasks.contact_read_reply import stage_lookup_reply
+from eureka.tasks.contact_read_reply import GROUP_MESSAGES, stage_lookup_reply
 from eureka.tasks.group_read_reply import MAX_DISPLAYED_GROUPS, TEMPLATE as GROUP_READ_TEMPLATE
 
 MAX_DISPLAYED_MESSAGES = 15
 MAX_DISPLAYED_HITS = 12
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _REVIEW_SECTIONS = (
-    ("原文标注的评审结论", ("评审结论：", "评审结论:")),
-    ("原文标注的异议", ("异议：", "异议:")),
+    ("评审结论", ("评审结论：", "评审结论:"), "decision"),
+    ("异议", ("异议：", "异议:"), "dissent"),
 )
 _DISCUSSION_SECTIONS = (
-    ("原文标注的讨论结论", ("结论：", "结论:", "讨论结论：", "讨论结论:")),
+    ("讨论结论", ("结论：", "结论:", "讨论结论：", "讨论结论:"), "decision"),
     _REVIEW_SECTIONS[1],
-    ("原文标注的后续事项", ("后续事项：", "后续事项:", "行动项：", "行动项:", "待办：", "待办:")),
+    ("后续事项", ("后续事项：", "后续事项:", "行动项：", "行动项:", "待办：", "待办:"), "action"),
 )
+_DIRECT_STATEMENTS = {
+    "decision": re.compile(
+        r"(?:经讨论[，,]?(?:大家|我们)?(?:一致)?(?:决定|同意)|"
+        r"(?:大家|我们)(?:一致|最终)(?:决定|同意)|最终决定|已决定)\s*[：:,，]?\s*\S"
+    ),
+    "dissent": re.compile(r"我(?:(?:明确)?(?:不同意|反对)|对此有保留)"),
+    "action": re.compile(
+        r"(?:接下来)?我(?:来|负责|会(?:在[^，,。；;]{1,24}前)?)\s*"
+        r"(?:补|整理|更新|提交|发|跟进|确认|核验|复查|检查|测试|修复|安排|协调|汇总|同步|通知)"
+    ),
+}
+_CLAUSE_BOUNDARY = re.compile(r"(?<=[。；;！？!?])")
+_UNCERTAIN = re.compile(r"还没|未定|尚未|暂定|待确认|待定|待讨论|可能|如果|拟定|是否|就好了|吗[。！! ]*$")
 
 
 def _summary_section(snippet, labels):
     text = snippet.strip()
-    for title, prefixes in labels:
+    for title, prefixes, _ in labels:
         if any(text.startswith(prefix) and text[len(prefix):].strip() for prefix in prefixes):
-            return title
-    return "其他线索"
+            return title, False
+    for clause in _CLAUSE_BOUNDARY.split(text):
+        clause = clause.strip()
+        if clause.endswith(("?", "？")) or _UNCERTAIN.search(clause):
+            continue
+        for title, _, kind in labels:
+            if _DIRECT_STATEMENTS[kind].match(clause):
+                return title, True
+    return "其他线索", False
 
 
-def _summary_hits(hits, kind):
+def _summary_hits(hits, kind, inferred_label=None):
     labels = _REVIEW_SECTIONS if kind == "review" else _DISCUSSION_SECTIONS
-    sections = {title: [] for title, _ in labels}
+    sections = {title: [] for title, _, _ in labels}
+    titles = {kind: title for title, _, kind in labels}
     sections["其他线索"] = []
+    has_unlabelled = set()
     per_section = MAX_DISPLAYED_HITS // len(sections)
     for hit in hits:
-        section = sections[_summary_section(hit.snippet, labels)]
-        if len(section) < per_section:
-            section.append(hit)
-    return sections
+        title, unlabelled = _summary_section(hit.snippet, labels)
+        if inferred_label and title == "其他线索":
+            inferred = titles.get(inferred_label(hit))
+            if inferred is not None:
+                title, unlabelled = inferred, True
+        if len(sections[title]) < per_section:
+            sections[title].append(hit)
+            if unlabelled:
+                has_unlabelled.add(title)
+    return {
+        (f"{title}相关原话" if title in has_unlabelled else f"原文标注的{title}")
+        if title != "其他线索" else title: group
+        for title, group in sections.items()
+    }
 
 
 def displayed_message_sections(outcome):
     """Return the order used to number citations in the reply."""
     if outcome.summary_kind:
-        return _summary_hits(outcome.hits, outcome.summary_kind)
+        labels = dict(outcome.summary_labels)
+        return _summary_hits(outcome.hits, outcome.summary_kind, lambda hit: labels.get(hit.open_message_id))
     return {"": outcome.hits[:MAX_DISPLAYED_HITS]}
+
+
+def displayed_history_sections(outcome):
+    labels = dict(outcome.summary_labels)
+    return _summary_hits(reversed(outcome.messages), "discussion", lambda item: labels.get(item.resource_ref))
+
+
+def unclassified_messages(messages, kind):
+    labels = _REVIEW_SECTIONS if kind == "review" else _DISCUSSION_SECTIONS
+    return tuple(item for item in messages if item.snippet.strip() and _summary_section(item.snippet, labels)[0] == "其他线索")
 
 
 def _span_label(date_range: tuple[date, date] | None, today: date | None = None) -> tuple[str, bool]:
@@ -58,10 +102,12 @@ def _span_label(date_range: tuple[date, date] | None, today: date | None = None)
     return f"{start_day.isoformat()} 至 {end_day.isoformat()}", True
 
 
-def format_group_messages_reply(outcome, *, authorized: bool, today: date | None = None) -> str:
+def format_group_messages_reply(outcome, *, authorized: bool, today: date | None = None, summarize=False) -> str:
     label, multi_day = _span_label(outcome.date_range, today)
     group_title = (outcome.group_name or "该群").strip()
 
+    if outcome.status == "invalid_period":
+        return "请指定截至今天的日期范围，一次最多查询 14 天的群消息。"
     if not authorized:
         if outcome.status == "unavailable":
             return "暂时无法读取群历史消息，请稍后重试。"
@@ -87,6 +133,9 @@ def format_group_messages_reply(outcome, *, authorized: bool, today: date | None
     if outcome.status == "no_match" or (outcome.status == "ok" and not outcome.messages):
         return f"群「{group_title}」在 {label} 没有查到历史消息（北京时间）。"
 
+    if summarize:
+        return _format_history_summary(outcome, group_title, label)
+
     shown = outcome.messages[-MAX_DISPLAYED_MESSAGES:]
     total = len(outcome.messages)
     count_hint = f"共 {total} 条" if outcome.status == "ok" else f"已拉取 {total} 条"
@@ -107,19 +156,39 @@ def format_group_messages_reply(outcome, *, authorized: bool, today: date | None
     return "\n".join(lines)
 
 
-def stage_group_messages_reply(conn, lease, principal, outcome, credential_ref, cipher):
+def _format_history_summary(outcome, group_title, label):
+    total = len(outcome.messages)
+    lines = [f"群「{group_title}」{label} 的讨论要点（北京时间，已读取 {total} 条消息）："]
+    sections = displayed_history_sections(outcome)
+    number = 0
+    for title, items in sections.items():
+        if items:
+            lines.append(title)
+        for item in items:
+            number += 1
+            time = item.occurred_at.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S") if item.occurred_at else "--:--"
+            lines.append(f"• 〔{number}〕{time} {item.title or '成员'}：{item.snippet}")
+    if outcome.status == "partial":
+        lines.append("部分历史消息未能读取，摘要仅覆盖已取得的消息。")
+    if total > number:
+        lines.append(f"引用 {number}/{total} 条已读取消息，可缩小日期范围查看更多原文。")
+    return "\n".join(lines)
+
+
+def stage_group_messages_reply(conn, lease, principal, outcome, credential_ref, cipher, *, summarize=False):
     ok_statuses = {"ok", "no_match", "partial", "clarify_group", "group_partial", "group_not_found"}
     authorized = outcome.status in ok_statuses and cipher.credential_is_current(
         conn, principal, credential_ref,
     )
-    message = format_group_messages_reply(outcome, authorized=authorized)
+    message = format_group_messages_reply(outcome, authorized=authorized, summarize=summarize)
     stage_lookup_reply(
         conn, lease, principal, message, credential_ref if authorized else None,
-        cipher, template=GROUP_READ_TEMPLATE,
+        cipher, template=GROUP_READ_TEMPLATE, group_kind=GROUP_MESSAGES,
     )
 
 
-def format_message_search_reply(outcome, *, authorized: bool, today: date | None = None) -> str:
+def format_message_search_reply(outcome, *, authorized: bool, today: date | None = None,
+                                todo_selection: bool = False) -> str:
     label, _ = _span_label(outcome.date_range, today)
     keyword = (outcome.keyword or "").strip()
     group_title = (outcome.group_name or "").strip()
@@ -167,7 +236,10 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
     terms = f"「{keyword}」"
     if outcome.followup_keyword:
         terms += f"，并按引用「{outcome.followup_keyword}」续查"
-    lines = [f"在 {label} 的{filter_desc}中搜索{terms}（北京时间，{count_hint}）："]
+    if todo_selection:
+        lines = [f"{scope_desc}中有 {total} 条可转为待办的相关消息。回复「第 1 条」或其他编号选择："]
+    else:
+        lines = [f"在 {label} 的{filter_desc}中搜索{terms}（北京时间，{count_hint}）："]
     number = 0
     for title, hits in sections.items():
         if title and hits:
@@ -195,13 +267,13 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
     return "\n".join(lines)
 
 
-def stage_message_search_reply(conn, lease, principal, outcome, credential_ref, cipher):
+def stage_message_search_reply(conn, lease, principal, outcome, credential_ref, cipher, *, todo_selection=False):
     ok_statuses = {"ok", "no_match", "partial", "clarify_group", "group_partial", "group_not_found"}
     authorized = outcome.status in ok_statuses and cipher.credential_is_current(
         conn, principal, credential_ref,
     )
-    message = format_message_search_reply(outcome, authorized=authorized)
+    message = format_message_search_reply(outcome, authorized=authorized, todo_selection=todo_selection)
     stage_lookup_reply(
         conn, lease, principal, message, credential_ref if authorized else None,
-        cipher, template=GROUP_READ_TEMPLATE,
+        cipher, template=GROUP_READ_TEMPLATE, group_kind=GROUP_MESSAGES,
     )

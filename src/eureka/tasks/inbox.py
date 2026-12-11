@@ -9,7 +9,7 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, validate_todo_subject
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, validate_document_keyword
-from eureka.tasks.request_cancellation import COMMAND as CANCEL_MODEL_QUERY, cancel_pending_request
+from eureka.tasks.request_cancellation import COMMAND_WORDS, control_pending_request
 
 
 @dataclass(frozen=True)
@@ -54,8 +54,8 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
               event.actor_ref, event.conversation_ref)
     if not all(isinstance(value, str) and value.strip() for value in fields):
         raise ValueError("incomplete event identity")
-    if event.command == CANCEL_MODEL_QUERY and event.conversation_kind != "private":
-        raise ValueError("request cancellation requires a private chat")
+    if event.command in COMMAND_WORDS.values() and event.conversation_kind != "private":
+        raise ValueError("request controls require a private chat")
     installation = fields[:2]
     identity = fields[:3]
     content = (*fields, event.conversation_kind, event.command)
@@ -86,8 +86,8 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
             INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
             VALUES (%s, %s, %s, %s, 'QUEUED')
         """, (*identity, task_id))
-        if event.command == CANCEL_MODEL_QUERY:
-            cancel_pending_request(connection, event, task_id)
+        if event.command in COMMAND_WORDS.values():
+            control_pending_request(connection, event, task_id)
             return task_id
         connection.execute("""
             INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s, %s, %s)

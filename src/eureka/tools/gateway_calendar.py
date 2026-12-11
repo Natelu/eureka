@@ -68,11 +68,12 @@ def run_calendar_pilot(conn, oauth, pilot):
     """Run only the fixed calendar workflow with the configured installation and employee."""
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
 
-    def resolve(principal, _plan):
+    def resolve(principal, _plan, *, expected_ref=None):
         resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
         return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
                           admitted=(principal.scope[:2] == (tenant, installation)
-                                    and actor_admitted(principal.actor, pilot.actor)))
+                                    and actor_admitted(principal.actor, pilot.actor)),
+                          **({"expected_ref": expected_ref} if expected_ref is not None else {}))
 
     return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
 
@@ -362,7 +363,8 @@ def _build_modification_payload(source, match, detail: dict | None, spec: dict, 
     return serialize_calendar_request(payload), label, bool(meeting_guard)
 
 
-def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False, dws_mcp=None):
+def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False,
+                                  dws_mcp=None, expected_ref=None):
     """Locate editable event(s) on the requester's main calendar and build a single or batch confirmation draft."""
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
@@ -371,8 +373,9 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
             or not actor_admitted(principal.actor, pilot_actor)):
         return "denied", "当前未启用日程修改/取消试点，或缺少有效个人授权。"
     resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
-    source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret, admitted=True)
-    if source is None:
+    source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret, admitted=True,
+                        **({"expected_ref": expected_ref} if expected_ref is not None else {}))
+    if source is None or (expected_ref is not None and source.credential_ref != expected_ref):
         return "notice", "暂时无法访问本人主日历，请先检查个人授权或稍后重试。"
 
     zone = ZoneInfo("Asia/Shanghai")

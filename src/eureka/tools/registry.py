@@ -4,9 +4,9 @@ from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE, CALENDAR_CANCEL, CALENDAR_FUNCTION, CALENDAR_MEETING_PROPOSE,
     CALENDAR_PROPOSE, CALENDAR_RANGE, CALENDAR_UPDATE,
 )
-from eureka.tools.document_tools import DOCUMENT_SEARCH
+from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH
 from eureka.tools.gateway_calendar import CALENDAR_TODAY_TOOL
-from eureka.tools.group_tools import GROUP_MESSAGES, GROUP_SEARCH, MESSAGE_SEARCH
+from eureka.tools.group_tools import GROUP_MESSAGE_LABELS, GROUP_MESSAGES, GROUP_SEARCH, MESSAGE_SEARCH
 from eureka.tools.profile_tools import CONTACT_SEARCH, SELF_PROFILE
 from eureka.tools.proposals import ModelTool
 from eureka.tools.todo_tools import TODO_LIST, TODO_PROPOSE
@@ -17,9 +17,9 @@ from eureka.tools.todo_tools import TODO_LIST, TODO_PROPOSE
 _BY_ID = {
     tool.tool_id: tool
     for tool in (
-        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH,
+        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, GROUP_MESSAGE_LABELS,
         CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
-        TODO_LIST, TODO_PROPOSE, DOCUMENT_SEARCH,
+        TODO_LIST, TODO_PROPOSE, DOCUMENT_SEARCH, DOCUMENT_CONTENT,
     )
 }
 _LEGACY_TODAY = ModelTool(CALENDAR_FUNCTION, CALENDAR_TODAY_TOOL, "Legacy calendar-today selection", {})

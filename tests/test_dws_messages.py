@@ -357,6 +357,25 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     assert proposal.end_date == date(2026, 12, 8)
 
 
+def test_group_history_date_scope_uses_beijing_inbox_time_and_preserves_topic_routing():
+    from eureka.tasks.group_history_summary import GroupHistoryRequest, group_history_request
+
+    received_at = datetime(2026, 12, 6, 16, 15, tzinfo=timezone.utc)  # Monday, 00:15 Beijing.
+    assert group_history_request("总结一下「项目评审群」上周的聊天记录", received_at) == GroupHistoryRequest({
+        "group_name": "项目评审群", "start_date": "2026-11-30", "end_date": "2026-12-06",
+    }, summarize=True)
+    assert group_history_request("项目评审群今天聊了什么？", received_at) == GroupHistoryRequest({
+        "group_name": "项目评审群", "start_date": "2026-12-07", "end_date": "2026-12-07",
+    }, summarize=True)
+    assert group_history_request("帮我查看项目评审群最近3天的历史消息", received_at) == GroupHistoryRequest({
+        "group_name": "项目评审群", "start_date": "2026-12-05", "end_date": "2026-12-07",
+    }, summarize=False)
+    assert group_history_request("总结项目评审群里关于压测的讨论", received_at) is None
+    assert group_history_request("查看项目评审群关于压测的消息", received_at) is None
+    with pytest.raises(ValueError):
+        group_history_request("查看项目评审群最近15天的消息", received_at)
+
+
 def test_format_group_messages_reply_all_branches():
     today = date(2026, 12, 8)
     scope = SearchScope("T", "I", "message", "cid-alpha")

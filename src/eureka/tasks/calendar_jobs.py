@@ -7,7 +7,7 @@ from eureka.integrations.dingtalk.calendar_write import (
     submit_calendar_write, verify_calendar_write,
 )
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
-from eureka.tasks.calendar_request import COMMAND, parse_calendar_request
+from eureka.tasks.calendar_request import COMMAND, parse_queued_calendar_request
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, requeue_after
 from eureka.tasks.write_operations import load_write_plan
 
@@ -35,8 +35,11 @@ def discard_expired_calendar_requests(conn, tenant, installation):
         """, (tenant, installation))
 
 
-def _propose(conn, lease, principal, arguments, cipher, resolve_source):
-    source = resolve_source(principal, None)
+def _propose(conn, lease, principal, arguments, cipher, resolve_source, expected_ref):
+    if expected_ref is None:
+        source = resolve_source(principal, None)
+    else:
+        source = resolve_source(principal, None, expected_ref=expected_ref)
     with conn.transaction():
         _require_owner(conn, lease)
         pending = conn.execute("""
@@ -48,7 +51,8 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source):
             _park(conn, lease, "FAILED")
         elif not pending[0]:
             _park(conn, lease, "EXPIRED")
-        elif source is None or source.credential_ref is None:
+        elif (source is None or source.credential_ref is None
+              or (expected_ref is not None and source.credential_ref != expected_ref)):
             _park(conn, lease, "FAILED")
         else:
             try:
@@ -96,6 +100,7 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
                 return lease.task_id
         principal = Principal(tenant, installation, lease.actor)
         arguments = None
+        expected_ref = None
         if status is None:
             draft = conn.execute("""
                 SELECT CASE WHEN expires_at>clock_timestamp() THEN ciphertext END
@@ -106,7 +111,9 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
                     _park(conn, lease, "EXPIRED")
                     return lease.task_id
                 try:
-                    arguments = parse_calendar_request(cipher.open_calendar_request(principal, lease.task_id, draft[0]))
+                    arguments, expected_ref = parse_queued_calendar_request(
+                        cipher.open_calendar_request(principal, lease.task_id, draft[0]),
+                    )
                 except (PermissionError, ValueError):
                     _park(conn, lease, "FAILED")
                     return lease.task_id
@@ -115,7 +122,7 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
             return lease.task_id
 
     if arguments is not None:
-        _propose(conn, lease, principal, arguments, cipher, resolve_source)
+        _propose(conn, lease, principal, arguments, cipher, resolve_source, expected_ref)
         return lease.task_id
     operation_id, plan = recovered
     source = resolve_source(principal, plan)

@@ -2,16 +2,18 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+import json
 from uuid import UUID
 
 from eureka.agent.budget import MIN_TOOL_DISPATCH_SECONDS
-from eureka.agent.planner import ChatPlanner, PlanningFailed
+from eureka.agent.planner import ChatPlanner, PlanningFailed, parse_tool_proposal
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.agent_model_steps import DelegationChanged, has_dispatch_time, take_model_input
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway import resolve_active_delegated_token
+from eureka.tools.registry import admitted_tools
 
 
 class AgentContextError(Exception):
@@ -25,6 +27,25 @@ class AgentContext:
     question: str = field(repr=False)
     checkpoint: Callable | None = field(repr=False)
     received_at: datetime
+
+
+def checkpoint_fixed_tool(checkpoint, tool, arguments):
+    """Use the same validated checkpoint for a deterministic workflow decision."""
+    expected = tool.parse_arguments(arguments)
+
+    def select():
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function",
+            "function": {"name": tool.name, "arguments": json.dumps(arguments)},
+        }]}}]}
+
+    def parse(body):
+        selected = parse_tool_proposal(body, admitted_tools(tool))
+        if selected != expected:
+            raise PlanningFailed("fixed workflow tool or scope changed")
+        return selected
+
+    return checkpoint(select, parse)
 
 
 def require_tool_dispatch(conn, lease, execution: AgentContext, cipher):

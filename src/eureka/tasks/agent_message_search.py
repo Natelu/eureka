@@ -14,6 +14,8 @@ from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.agent_policy import ExecutionMode
 from eureka.tasks.agent_runtime import require_tool_dispatch
 from eureka.tasks.ai_card_stream import escape_card_markdown
+from eureka.tasks.group_messages_reply import unclassified_messages
+from eureka.tasks.group_summary_model import classify_message_excerpts
 from eureka.tools.gateway import MessageSearchOutcome, search_messages
 from eureka.tools.group_tools import MESSAGE_SEARCH
 from eureka.tools.registry import admitted_tools
@@ -52,6 +54,7 @@ def _decode_search(saved):
     )
     saved["conflicting_keys"] = tuple(tuple(key) for key in saved.get("conflicting_keys", ()))
     saved["followup_message_ids"] = tuple(saved.get("followup_message_ids", ()))
+    saved["summary_labels"] = tuple(tuple(entry) for entry in saved.get("summary_labels", ()))
     saved.pop("review_summary", None)
     return MessageSearchOutcome(**saved)
 
@@ -117,6 +120,15 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
             result = replace(result, status="partial", review_unverified=True)
     if result.group_ref:
         result = replace(result, summary_kind=group_summary_kind(execution.question))
+    if (checkpoint_ready and dws_mcp is not None and dws_mcp.group_summary_model_enabled and result.summary_kind
+            and result.status in {"ok", "partial"} and result.date_range is not None
+            and all(hit.open_conversation_id == result.group_ref and not hit.single_chat for hit in result.hits)):
+        excerpts = unclassified_messages(result.hits, result.summary_kind)
+        labels = classify_message_excerpts(
+            conn, lease, execution, planner=planner, question_cipher=question_cipher, group_ref=result.group_ref,
+            excerpts=((hit.open_message_id, hit.snippet) for hit in excerpts),
+        )
+        result = replace(result, summary_labels=labels)
     logger.info("group_message_search_finished", extra=log_fields(
         "message_search_finished", mode=mode.value, outcome=result.status, evidence_count=len(result.hits),
     ))

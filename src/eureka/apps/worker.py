@@ -148,6 +148,7 @@ def main():
                                        dws_mcp_actors=dws_mcp.actors if dws_mcp else None,
                                        group_search_actors=group_search_actors,
                                        group_messages_actors=group_messages_actors,
+                                       ai_card_content_key=ai_card_content_key,
                                        document_pilot=document_pilot, oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,

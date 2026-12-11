@@ -54,6 +54,8 @@ dwsMcp:
   enabled: false
   groupSearchEnabled: false
   groupMessagesEnabled: false
+  # Enable after the configured model is approved to process bounded group-message excerpts.
+  groupSummaryModelEnabled: false
   messageSearchFollowup: false
   messageSearchFollowupMode: loop
   secretName: ""

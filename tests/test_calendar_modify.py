@@ -221,6 +221,13 @@ def test_resolve_calendar_modification_matching_disambiguation_and_safety(monkey
         }, pilot_actor="A")
     assert kind == "proposal" and parse_calendar_request(payload)["event_id"] == "evt-1"
 
+    lookups = fake_source.list_events.call_count
+    fake_source.credential_ref = "replacement-ref"
+    kind, _ = resolve_calendar_modification(mock_conn, oauth, lease, {
+        "action": "delete", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04",
+    }, pilot_actor="A", expected_ref="original-ref")
+    assert kind == "notice" and fake_source.list_events.call_count == lookups
+
 
 @pytest.mark.parametrize("scenario", ["shift", "lost_attendee", "cancel", "changed", "location", "description", "not_organizer", "recurring"])
 def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeypatch, scenario):

@@ -113,7 +113,10 @@ class RobotReplies:
             if self.model_enabled:
                 commands.append("/ask <问题>  使用办公问答")
             if nl_ready:
-                commands.append("/cancel-request  撤回尚未开始的上一条请求")
+                commands.extend((
+                    "/pause-request /resume-request  暂停或继续上一条办公请求",
+                    "/cancel-request  撤回上一条尚未提交结果的请求",
+                ))
             commands.append("/help  查看帮助")
 
         if capabilities:

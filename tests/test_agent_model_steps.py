@@ -37,15 +37,15 @@ def test_model_dispatch_requires_remaining_lease_time(monkeypatch, model_dispatc
     principal = Principal("tenant", "installation", "employee")
     monkeypatch.setattr("eureka.tasks.agent_model_steps.profile_subject", lambda *_: principal.actor)
     conn = MagicMock()
-    conn.execute.return_value.fetchone.return_value = (False,)
+    reserve = MODEL_DISPATCH_RESERVE_SECONDS if model_dispatch else MIN_TOOL_DISPATCH_SECONDS
+    conn.execute.return_value.fetchone.return_value = (reserve - 1,)
     lease = Mock(key=("tenant", "installation", "task"))
     dispatch = Mock()
     parse = Mock()
     with pytest.raises(PlanningFailed, match="insufficient task lease time"):
         checkpoint_model_selection(conn, lease, principal, Mock(), "grant", 2, None, dispatch, parse,
                                    model_dispatch=model_dispatch)
-    reserve = MODEL_DISPATCH_RESERVE_SECONDS if model_dispatch else MIN_TOOL_DISPATCH_SECONDS
-    assert conn.execute.call_args.args[1] == (*lease.key, lease.token, reserve)
+    assert conn.execute.call_args.args[1] == (*lease.key, lease.token)
     dispatch.assert_not_called()
     parse.assert_not_called()
 
@@ -109,7 +109,7 @@ def test_unstarted_tool_observation_respects_request_deadline(monkeypatch):
     principal = Principal("tenant", "installation", "employee")
     monkeypatch.setattr("eureka.tasks.agent_model_steps.profile_subject", lambda *_: principal.actor)
     conn = MagicMock()
-    conn.execute.return_value.fetchone.side_effect = [(False, None), (False,)]
+    conn.execute.return_value.fetchone.side_effect = [(False, None), (MIN_TOOL_DISPATCH_SECONDS - 1,)]
     lease = Mock(key=("tenant", "installation", "task"))
     call = Mock()
     assert checkpoint_observation(
@@ -117,7 +117,7 @@ def test_unstarted_tool_observation_respects_request_deadline(monkeypatch):
         encode=Mock(), decode=Mock(), failed=lambda status: status,
     ) == "unavailable"
     assert conn.execute.call_count == 2
-    assert conn.execute.call_args.args[1] == (*lease.key, lease.token, MIN_TOOL_DISPATCH_SECONDS)
+    assert conn.execute.call_args.args[1] == (*lease.key, lease.token)
     call.assert_not_called()
 
 

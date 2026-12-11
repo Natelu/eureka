@@ -1,44 +1,68 @@
-"""Resolve explicit references to a recently delivered private group search."""
+"""Resolve references to recently delivered private group evidence."""
 
 import json
 
-from eureka.tasks.group_messages_reply import displayed_message_sections
+from eureka.tasks.group_messages_reply import SHANGHAI, displayed_history_sections, displayed_message_sections
 from eureka.tasks.group_read_reply import TEMPLATE
 from eureka.tasks.leases import _require_owner
 
 
-def store_message_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False):
+def store_message_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False,
+                          todo_selection=False):
     if (outcome.status != "ok" or not outcome.group_ref or not outcome.group_name
             or outcome.date_range is None or not outcome.hits):
         return
     hits = tuple(hit for section in displayed_message_sections(outcome).values() for hit in section)
     if any(hit.open_conversation_id != outcome.group_ref or hit.single_chat for hit in hits):
         return
-    actor, _, kind, command = _require_owner(conn, lease)
-    if actor != principal.actor or kind != "private" or command != "model_query":
-        raise PermissionError("message context requires the original private requester")
-    if not cipher.credential_is_current(conn, principal, credential_ref):
-        return
     start, end = outcome.date_range
     arguments = {"group_name": outcome.group_name, "keyword": outcome.keyword,
                  "start_date": start.isoformat(), "end_date": end.isoformat()}
     if outcome.sender_name:
         arguments["sender_name"] = outcome.sender_name
-    payload = json.dumps({
+    _store_context(conn, lease, principal, credential_ref, cipher, {
         "arguments": arguments, "group_ref": outcome.group_ref,
-        "message_ids": [hit.open_message_id for hit in hits], "implicit_allowed": len(outcome.hits) == 1,
+        "message_ids": [hit.open_message_id for hit in hits],
+        "implicit_allowed": not todo_selection and len(outcome.hits) == 1,
+        "todo_selection": todo_selection,
         "followup_keyword": outcome.followup_keyword,
         "followup_message_ids": [hit.open_message_id for hit in hits
                                  if hit.open_message_id in outcome.followup_message_ids],
-    })
+    }, card_accepted=card_accepted)
+
+
+def store_history_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False):
+    if outcome.status != "ok" or not outcome.group_name or not outcome.messages:
+        return
+    displayed = tuple(item for section in displayed_history_sections(outcome).values() for item in section)
+    scope = displayed[0].scope
+    if (scope.kind != "message" or (scope.tenant, scope.installation) != principal.scope[:2]
+            or any(item.scope != scope or item.occurred_at is None for item in displayed)):
+        return
+    _store_context(conn, lease, principal, credential_ref, cipher, {
+        "arguments": {"group_name": outcome.group_name},
+        "group_ref": scope.container_ref,
+        "message_ids": [item.resource_ref for item in displayed],
+        "history_dates": [item.occurred_at.astimezone(SHANGHAI).date().isoformat() for item in displayed],
+        "implicit_allowed": len(outcome.messages) == 1,
+    }, card_accepted=card_accepted)
+
+
+def _store_context(conn, lease, principal, credential_ref, cipher, context, *, card_accepted):
+    actor, _, kind, command = _require_owner(conn, lease)
+    if actor != principal.actor or kind != "private" or command != "model_query":
+        raise PermissionError("message context requires the original private requester")
+    if not cipher.credential_is_current(conn, principal, credential_ref):
+        return
+    sealed = cipher.seal_message_context(principal, lease.task_id, json.dumps(context))
     conn.execute("""
         INSERT INTO eureka_secrets.message_context
             (tenant_id, installation_id, task_id, credential_ref, ciphertext, card_accepted_at)
         VALUES (%s,%s,%s,%s,%s,CASE WHEN %s THEN clock_timestamp() END)
-    """, (*lease.key, credential_ref, cipher.seal_message_context(principal, lease.task_id, payload), card_accepted))
+    """, (*lease.key, credential_ref, sealed, card_accepted))
 
 
-def read_message_context(conn, lease, execution, cipher, *, position):
+def read_message_context(conn, lease, execution, cipher, *, position, require_todo_selection=False):
     principal = execution.principal
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
@@ -67,6 +91,8 @@ def read_message_context(conn, lease, execution, cipher, *, position):
             return None
         task_id, encrypted = row
         context = json.loads(cipher.open_message_context(principal, task_id, encrypted))
+        if require_todo_selection and not context.get("todo_selection"):
+            return None
         if "message_id" in context:
             return context if position in (0, 1) else None
         if position == 0 and not context["implicit_allowed"]:
@@ -76,6 +102,12 @@ def read_message_context(conn, lease, execution, cipher, *, position):
             return None
         message_id = context["message_ids"][index]
         arguments = context["arguments"]
+        if "history_dates" in context:
+            day = context["history_dates"][index]
+            return {
+                "arguments": {**arguments, "start_date": day, "end_date": day},
+                "group_ref": context["group_ref"], "message_id": message_id, "from_history": True,
+            }
         if message_id in context.get("followup_message_ids", ()) and context.get("followup_keyword"):
             arguments = {**arguments, "keyword": context["followup_keyword"]}
         return {"arguments": arguments, "group_ref": context["group_ref"], "message_id": message_id}

@@ -5,7 +5,10 @@ import json
 from eureka.agent.budget import MAX_AGENT_STEPS, MIN_TOOL_DISPATCH_SECONDS
 from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 from eureka.tasks.leases import profile_subject, remaining_agent_seconds
-from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
+from eureka.tasks.request_cancellation import CheckpointPaused, park_at_checkpoint
+from eureka.tools.document_tools import DOCUMENT_CONTENT_TOOL, DOCUMENT_SEARCH_TOOL
+
+_WORKSPACE_TOOLS = {DOCUMENT_SEARCH_TOOL, DOCUMENT_CONTENT_TOOL}
 
 
 class DelegationChanged(PermissionError):
@@ -46,7 +49,8 @@ def take_model_input(conn, lease, principal, cipher, credential_ref, *, document
                              document_workspace=document_workspace)
 
 
-def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispatch=True):
+def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispatch=True, document_workspace=None,
+                  observation_key=None):
     """Reserve the last dispatch; recover a completed decision without another model request."""
     with conn.transaction():
         if principal.scope[:2] != lease.key[:2] or profile_subject(conn, lease) != principal.actor:
@@ -72,7 +76,7 @@ def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispa
             if result is None:
                 return None
     return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, MAX_AGENT_STEPS, result,
-                   model_dispatch=model_dispatch)
+                   model_dispatch=model_dispatch, document_workspace=document_workspace, observation_key=observation_key)
 
 
 def has_dispatch_time(conn, lease, minimum_seconds):
@@ -81,7 +85,7 @@ def has_dispatch_time(conn, lease, minimum_seconds):
 
 
 def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse,
-                               *, document_workspace=None, model_dispatch=True):
+                               *, document_workspace=None, model_dispatch=True, observation_key=None):
     if type(step_no) is not int or not 1 <= step_no <= MAX_AGENT_STEPS:
         raise PlanningFailed("agent step budget exceeded")
     with conn.transaction():
@@ -99,8 +103,10 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             raise DelegationChanged("model checkpoint requires its original delegation")
         if step_no > 1 and envelope.get("model_dispatch") is not model_dispatch:
             raise PlanningFailed("agent continuation mode changed")
+        if envelope.get("observation_key") != observation_key:
+            raise PlanningFailed("agent continuation evidence changed")
         proposal = parse(envelope["response"])
-        if (proposal is not None and proposal.tool_id == DOCUMENT_SEARCH_TOOL
+        if (proposal is not None and proposal.tool_id in _WORKSPACE_TOOLS
                 and (not document_workspace or envelope.get("document_workspace") != document_workspace)):
             raise PlanningFailed("document checkpoint workspace changed")
         return proposal
@@ -114,8 +120,10 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
     ]
     saved = {"choices": [{"finish_reason": choice["finish_reason"], "message": {"tool_calls": calls}}]}
     envelope = {"credential_ref": str(credential_ref), "response": saved, "model_dispatch": model_dispatch}
-    if proposal is not None and proposal.tool_id == DOCUMENT_SEARCH_TOOL:
+    if proposal is not None and proposal.tool_id in _WORKSPACE_TOOLS:
         envelope["document_workspace"] = document_workspace
+    if observation_key is not None:
+        envelope["observation_key"] = observation_key
     encrypted = cipher.seal_model_step(principal, lease.task_id, step_no, json.dumps(envelope))
     with conn.transaction():
         if profile_subject(conn, lease) != principal.actor:
@@ -130,6 +138,9 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         """, (encrypted, *lease.key, step_no)).fetchone()
         if updated is None:
             raise PlanningFailed("model step no longer available")
+        paused = park_at_checkpoint(conn, lease)
+    if paused:
+        raise CheckpointPaused
     return proposal
 
 
@@ -179,4 +190,7 @@ def checkpoint_observation(conn, lease, principal, cipher, credential_ref, step_
             UPDATE eureka_secrets.agent_model_steps SET observation_ciphertext=%s
             WHERE (tenant_id, installation_id, task_id, step_no) = (%s,%s,%s,%s)
         """, (ciphertext, *lease.key, step_no))
+        paused = park_at_checkpoint(conn, lease)
+    if paused:
+        raise CheckpointPaused
     return outcome

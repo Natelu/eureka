@@ -12,7 +12,7 @@ from eureka.integrations.dingtalk.calendar_write import (
     _request_body, _segment, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
     fetch_calendar_event_detail, meeting_mutation_is_current, observed_calendar_plan,
 )
-from eureka.tasks.calendar_request import parse_calendar_request
+from eureka.tasks.calendar_request import bind_calendar_request, parse_calendar_request
 from eureka.tasks.leases import _lock_active_installation, _require_owner, claim, finish_with_reply
 from eureka.tasks.write_operations import _grant_current
 
@@ -251,9 +251,9 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
         child_task_id = uuid4()
         batch_id = uuid4()
         conn.execute("""
-            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
-            VALUES (%s,%s,%s,%s,'WAITING_CONFIRMATION')
-        """, (lease.tenant, lease.installation, event_key, child_task_id))
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
+            VALUES (%s,%s,%s,%s,'WAITING_CONFIRMATION',%s)
+        """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
         conn.execute("""
             INSERT INTO batch_selections
                 (tenant_id, installation_id, task_id, batch_id, actor_ref, conversation_ref,
@@ -526,7 +526,7 @@ def _batch_action_label(kind: str) -> str:
 
 
 def _handoff_calendar_confirmation(conn, lease, principal: Principal, batch_id: UUID,
-                                  request_json: str, cipher) -> None:
+                                  request_json: str, cipher, credential_ref: UUID) -> None:
     actor, conversation, kind, command = _require_owner(conn, lease)
     if kind != "private" or command != COMMAND or actor != principal.actor:
         raise PermissionError("meeting handoff requires the original private batch task")
@@ -540,13 +540,14 @@ def _handoff_calendar_confirmation(conn, lease, principal: Principal, batch_id: 
     if inserted is not None:
         child_task_id = uuid4()
         conn.execute("""
-            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
-            VALUES (%s,%s,%s,%s,'QUEUED')
-        """, (lease.tenant, lease.installation, event_key, child_task_id))
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
+            VALUES (%s,%s,%s,%s,'QUEUED',%s)
+        """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
         conn.execute("""
             INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
         """, (lease.tenant, lease.installation, child_task_id))
-        sealed = cipher.seal_calendar_request(principal, child_task_id, request_json)
+        request = bind_calendar_request(request_json, credential_ref)
+        sealed = cipher.seal_calendar_request(principal, child_task_id, request)
         conn.execute("""
             INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
             VALUES (%s,%s,%s,%s)
@@ -595,7 +596,8 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
                 _finish_batch(conn, lease, principal, batch_id,
                               "无法确定选中的会议，请重新发起。", cipher, task_status="FAILED")
             else:
-                _handoff_calendar_confirmation(conn, lease, principal, batch_id, selected_items[0].request_json, cipher)
+                _handoff_calendar_confirmation(conn, lease, principal, batch_id, selected_items[0].request_json, cipher,
+                                                credential_ref)
                 _finish_batch(conn, lease, principal, batch_id,
                               "已选定会议，请在确认卡片核对变更。", cipher, task_status="SUCCEEDED")
             return lease.task_id
@@ -640,7 +642,7 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
             outcome_kind, payload = resolve_meeting_handoff(conn, principal, base_request_json, combined)
         with conn.transaction():
             if outcome_kind == "proposal":
-                _handoff_calendar_confirmation(conn, lease, principal, batch_id, payload, cipher)
+                _handoff_calendar_confirmation(conn, lease, principal, batch_id, payload, cipher, credential_ref)
                 chosen = "、".join(item.label for item in selected_items)
                 _finish_batch(
                     conn, lease, principal, batch_id,

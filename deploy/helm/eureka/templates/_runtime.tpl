@@ -63,6 +63,10 @@
 {{- if .Values.dwsMcp.groupMessagesEnabled }}
 - name: EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED
   value: "1"
+{{- if .Values.dwsMcp.groupSummaryModelEnabled }}
+- name: EUREKA_GROUP_SUMMARY_MODEL_ENABLED
+  value: "1"
+{{- end }}
 {{- if .Values.dwsMcp.messageSearchFollowup }}
 - name: EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED
   value: "1"
@@ -70,7 +74,7 @@
   value: {{ .Values.dwsMcp.messageSearchFollowupMode | quote }}
 {{- end }}
 {{- end }}
-{{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" }}
+{{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" "EUREKA_DWS_MCP_DOCUMENT_URL" }}
 - name: {{ $key }}
   valueFrom:
     secretKeyRef:

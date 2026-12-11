@@ -144,7 +144,7 @@ def test_contact_search_same_name_different_departments_returns_clarify(monkeypa
 
 def test_contact_search_filters_inaccessible_stub_and_handles_empty(monkeypatch):
     # Matches observed DingTalk behavior for inaccessible/hidden employee IDs (stub with null fields).
-    monkeypatch.setattr(requests, "get", Mock(return_value=_admission_ok()))
+    monkeypatch.setattr(requests, "get", Mock(side_effect=lambda *_args, **_kwargs: _admission_ok()))
     monkeypatch.setattr(requests, "post", Mock(side_effect=[
         _profile_ok("T", "A"),
         _mcp_result({"userId": ["hidden-1", "visible-1"]}, req_id=2),
@@ -224,7 +224,7 @@ def test_contact_search_denies_revocation_wrong_corp_and_unadmitted_actor(monkey
 
     # 2. Mid-flight revocation after search call returns denied without calling detail
     checks = iter([True, True, True, False])
-    monkeypatch.setattr(requests, "get", Mock(return_value=_admission_ok()))
+    monkeypatch.setattr(requests, "get", Mock(side_effect=lambda *_args, **_kwargs: _admission_ok()))
     post_rev = Mock(side_effect=[
         _profile_ok("T", "A"),
         _mcp_result({"userId": ["staff-1"]}, req_id=2),

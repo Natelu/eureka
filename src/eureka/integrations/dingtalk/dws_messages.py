@@ -99,6 +99,7 @@ class DwsGroupMessagesMcpSource:
     resolved_group_id: str
     access_token: str = field(repr=False)
     grant_is_current: Callable[[], bool] = field(repr=False)
+    deadline: float | None = field(default=None, repr=False)
     _verified: bool = field(default=False, init=False, repr=False)
     _seen_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _request_seq: int = field(default=1, init=False, repr=False)
@@ -112,7 +113,7 @@ class DwsGroupMessagesMcpSource:
                 or not self.grant_is_current()):
             return False
         if not self._verified:
-            client = DwsMcpClient(self.settings)
+            client = DwsMcpClient(self.settings, deadline=self.deadline)
             admission = client.check_cli_admission(self.access_token)
             if admission != "allowed":
                 return False if admission == "denied" else None
@@ -144,7 +145,7 @@ class DwsGroupMessagesMcpSource:
             anchor_local = request.dates.end_utc.astimezone(SHANGHAI)
 
         self._request_seq += 1
-        client = DwsMcpClient(self.settings)
+        client = DwsMcpClient(self.settings, deadline=self.deadline)
         status, payloads = client.call_tool(
             SERVER_IM_MESSAGES,
             MCP_TOOL_LIST_MESSAGES,

@@ -33,11 +33,13 @@ class CredentialCipher:
     def open_todo_reply(self, principal, task_id, ciphertext):
         return self._open("todo-read-reply", principal, task_id, ciphertext)
 
-    def seal_contact_reply(self, principal, task_id, message):
-        return self._seal("contact-read-reply", principal, task_id, message)
+    def seal_contact_reply(self, principal, task_id, message, *, group_kind=None):
+        purpose = "contact-read-reply" if group_kind is None else f"group-read-reply-{group_kind}"
+        return self._seal(purpose, principal, task_id, message)
 
-    def open_contact_reply(self, principal, task_id, ciphertext):
-        return self._open("contact-read-reply", principal, task_id, ciphertext)
+    def open_contact_reply(self, principal, task_id, ciphertext, *, group_kind=None):
+        purpose = "contact-read-reply" if group_kind is None else f"group-read-reply-{group_kind}"
+        return self._open(purpose, principal, task_id, ciphertext)
 
     def seal_mcp_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("mcp-oauth-state", principal, task_id, state)
@@ -66,6 +68,18 @@ class CredentialCipher:
 
     def open_document_query(self, principal, task_id, ciphertext, *, workspace):
         return self._open(f"document-query:{workspace}", principal, task_id, ciphertext)
+
+    def seal_document_context(self, principal, task_id, text, *, workspace):
+        return self._seal(f"document-context:{workspace}", principal, task_id, text)
+
+    def open_document_context(self, principal, task_id, ciphertext, *, workspace):
+        return self._open(f"document-context:{workspace}", principal, task_id, ciphertext)
+
+    def seal_meeting_clarification(self, principal, task_id, text):
+        return self._seal("meeting-clarification", principal, task_id, text)
+
+    def open_meeting_clarification(self, principal, task_id, ciphertext):
+        return self._open("meeting-clarification", principal, task_id, ciphertext)
 
     def seal_document_payload(self, principal, task_id, text, *, workspace=None):
         purpose = f"document-reply:{workspace}" if workspace is not None else "document-query"

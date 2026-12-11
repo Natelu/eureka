@@ -44,11 +44,12 @@ GroupMessagesStatus = Literal[
 
 @dataclass(frozen=True)
 class GroupMessagesOutcome:
-    status: GroupMessagesStatus
+    status: GroupMessagesStatus | Literal["invalid_period"]
     group_name: str = field(default="", repr=False)
     group_candidates: tuple[Candidate, ...] = field(default=(), repr=False)
     messages: tuple[Evidence, ...] = field(default=(), repr=False)
     date_range: tuple[date, date] | None = None
+    summary_labels: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class MessageSearchOutcome:
     review_unverified: bool = False
     conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     summary_kind: str | None = None
+    summary_labels: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 def read_group_messages(
@@ -78,6 +80,7 @@ def read_group_messages(
     *,
     dws_mcp,
     credential_ref,
+    expected_group_ref: str | None = None,
 ) -> GroupMessagesOutcome:
     """Resolve one visible internal group via C06 and retrieve bounded history via C07."""
     if (type(start_date) is not date or type(end_date) is not date
@@ -87,8 +90,11 @@ def read_group_messages(
     span = (start_date, end_date)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+        deadline = monotonic() + min(MESSAGE_SEARCH_BUDGET_SECONDS, remaining_agent_seconds(conn, lease))
     if credential_ref is None or oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
         return GroupMessagesOutcome("denied", query.name, date_range=span)
+    if monotonic() >= deadline:
+        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
     try:
         ref, token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=credential_ref)
     except PermissionError:
@@ -101,7 +107,7 @@ def read_group_messages(
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
     # 1. Resolve target group strictly within the requester's visible internal org groups.
-    group_source = DwsGroupMcpSource(principal, dws_mcp, token, current)
+    group_source = DwsGroupMcpSource(principal, dws_mcp, token, current, deadline=deadline)
     group_res = resolve_entities(group_source, principal, query, page_budget=GROUP_PAGE_BUDGET)
     if not current() or group_res.status == "denied":
         return GroupMessagesOutcome("denied", query.name, date_range=span)
@@ -123,13 +129,15 @@ def read_group_messages(
         return GroupMessagesOutcome("unavailable", query.name, date_range=span)
 
     target = group_res.candidates[0]
+    if expected_group_ref is not None and target.ref != expected_group_ref:
+        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
     scope = SearchScope(principal.tenant, principal.installation, "message", target.ref)
     start_utc = datetime.combine(start_date, time.min, SHANGHAI).astimezone(timezone.utc)
     end_utc = datetime.combine(end_date + timedelta(days=1), time.min, SHANGHAI).astimezone(timezone.utc)
     dates = DateRange(start_utc, end_utc, SHANGHAI.key)
 
     # 2. Retrieve historical messages strictly bound to the resolved group & time interval.
-    msg_source = DwsGroupMessagesMcpSource(principal, dws_mcp, target.ref, token, current)
+    msg_source = DwsGroupMessagesMcpSource(principal, dws_mcp, target.ref, token, current, deadline=deadline)
     search_res = retrieve(msg_source, principal, SearchRequest(scope, dates), page_budget=MESSAGE_PAGE_BUDGET)
     if not current() or search_res.status == "denied":
         return GroupMessagesOutcome("denied", target.label, date_range=span)

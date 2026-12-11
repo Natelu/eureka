@@ -1,5 +1,5 @@
 """Format authorized group candidates for the original private requester."""
-from eureka.tasks.contact_read_reply import stage_lookup_reply
+from eureka.tasks.contact_read_reply import GROUP_DIRECTORY, stage_lookup_reply
 
 TEMPLATE = "group_read_v1"
 MAX_DISPLAYED_GROUPS = 10
@@ -32,4 +32,4 @@ def stage_group_reply(conn, lease, principal, result, credential_ref, cipher, *,
                   and cipher.credential_is_current(conn, principal, credential_ref))
     message = format_group_reply(result, authorized=authorized, enabled=enabled)
     stage_lookup_reply(conn, lease, principal, message, credential_ref if authorized else None,
-                       cipher, template=TEMPLATE)
+                       cipher, template=TEMPLATE, group_kind=GROUP_DIRECTORY)

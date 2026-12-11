@@ -22,6 +22,8 @@ class ToolProposal:
     message_keyword: str | None = None
     message_sender: str | None = None
     document_keyword: str | None = None
+    document_node: str | None = None
+    message_labels: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)

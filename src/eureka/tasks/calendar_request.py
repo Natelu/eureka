@@ -2,6 +2,7 @@
 from datetime import date, datetime, timedelta
 import json
 import re
+from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 COMMAND = "calendar_write"
@@ -19,6 +20,18 @@ ALLOWED_JSON_KEYS = frozenset({
     "attendees", "freebusy_note", "meeting_guard",
 })
 VALID_ACTIONS = frozenset({"create", "update", "delete"})
+_BOUND_DRAFT_PREFIX = "calendar-draft-v1\n"
+
+
+def bind_calendar_request(request, credential_ref):
+    return f"{_BOUND_DRAFT_PREFIX}{credential_ref}\n{request}"
+
+
+def parse_queued_calendar_request(request):
+    if not request.startswith(_BOUND_DRAFT_PREFIX):
+        return parse_calendar_request(request), None
+    credential, payload = request.removeprefix(_BOUND_DRAFT_PREFIX).split("\n", 1)
+    return parse_calendar_request(payload), UUID(credential)
 
 
 def _single_line(value, *, max_len):

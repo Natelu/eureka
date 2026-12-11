@@ -1,8 +1,12 @@
 """Stage and consume a short-lived todo list result for the original private task."""
+from uuid import UUID
+
+from eureka.identity.mcp_authorization import PROVIDER_TODO_MCP, mcp_grant_is_current
 from eureka.integrations.dingtalk.todo import PRIORITY_LABELS, format_due_time_beijing
 from eureka.tasks.leases import finish_with_reply
 
 TEMPLATE = "todo_read_v1"
+MCP_TEMPLATE = "todo_read_mcp_v1"
 SCOPE_NOTE = "钉钉开放平台接口仅覆盖企业集成待办，不含客户端手建的纯个人待办"
 
 
@@ -59,21 +63,35 @@ def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False)
     return "\n".join(lines)
 
 
-def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False):
-    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
+def todo_result_is_authorized(conn, principal, result, credential_ref, cipher):
+    if result.status not in {"ok", "no_match", "partial"} or not cipher.credential_is_current(
         conn, principal, credential_ref,
-    )
+    ):
+        return False
+    if result.coverage == "personal_org":
+        return result.mcp_credential_ref is not None and mcp_grant_is_current(
+            conn, principal, provider=PROVIDER_TODO_MCP, credential_ref=result.mcp_credential_ref,
+        )
+    return True
+
+
+def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False):
+    authorized = todo_result_is_authorized(conn, principal, result, credential_ref, cipher)
     message = format_todo_reply(result, authorized=authorized, is_done=is_done)
+    template = TEMPLATE
+    if authorized and result.coverage == "personal_org":
+        template = MCP_TEMPLATE
+        message = f"{result.mcp_credential_ref}\n{message}"
     sealed = cipher.seal_todo_reply(principal, lease.task_id, message)
     conn.execute("""
         INSERT INTO eureka_secrets.todo_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
         VALUES (%s,%s,%s,%s,%s)
     """, (*lease.key, credential_ref if authorized else None, sealed))
-    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
+    finish_with_reply(conn, lease, template=template, status="SUCCEEDED" if authorized else "FAILED")
 
 
-def take_todo_reply(conn, principal, task_id, cipher):
+def take_todo_reply(conn, principal, task_id, cipher, *, mcp_bound=False):
     row = conn.execute("""
         DELETE FROM eureka_secrets.todo_read_replies p USING tasks t, event_inbox e
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
@@ -86,4 +104,14 @@ def take_todo_reply(conn, principal, task_id, cipher):
     """, (*principal.scope, task_id)).fetchone()
     if row is None or (row[0] is not None and not cipher.credential_is_current(conn, principal, row[0])):
         return None
-    return cipher.open_todo_reply(principal, task_id, row[1])
+    message = cipher.open_todo_reply(principal, task_id, row[1])
+    if not mcp_bound:
+        return message
+    ref, separator, body = message.partition("\n")
+    if not separator or row[0] is None:
+        return None
+    try:
+        mcp_ref = UUID(ref)
+    except ValueError:
+        return None
+    return body if mcp_grant_is_current(conn, principal, provider=PROVIDER_TODO_MCP, credential_ref=mcp_ref) else None

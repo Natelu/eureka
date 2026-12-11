@@ -25,11 +25,14 @@ from eureka.integrations.dingtalk.dws_mcp import (
     IM_MCP_URL,
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
+from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.profile_check import process_model_query
 from eureka.tools.gateway import CONTACT_SEARCH_TOOL
 from eureka.tools.group_tools import GROUP_SEARCH
+from eureka.tools.profile_tools import CONTACT_SEARCH
+from eureka.workplace.entities import Candidate, Resolution
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
 ACTOR_A = Principal("T", "I", "A")
@@ -287,8 +290,18 @@ def test_group_search_private_delivery_isolated_by_org_employee_and_revocation(c
     assert all("3 人" in message and "外部群" not in message and "cid-" not in message for _, message in delivered)
 
     enqueue("B", "queued-before-disable")
-    assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=dws.actors)
     assert len(delivered) == 2
+
+    for suffix, both_enabled in [("one-capability", False), ("both-capabilities", True)]:
+        task = enqueue("B", "legacy-" + suffix)
+        legacy_body = cipher.seal_contact_reply(ACTOR_B, task, "旧版群回复")
+        conn.execute("UPDATE eureka_secrets.contact_read_replies SET group_kind=NULL, ciphertext=%s WHERE task_id=%s",
+                     (legacy_body, task))
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_search_actors=dws.actors,
+                           group_messages_actors=dws.actors if both_enabled else ())
+        assert len(delivered) == (3 if both_enabled else 2)
+    assert delivered.pop() == ("B", "旧版群回复")
 
     revoked_task = enqueue("A", "revoked-search")
     assert conn.execute("SELECT count(*) FROM eureka_secrets.contact_read_replies WHERE task_id=%s",
@@ -316,3 +329,79 @@ def test_direct_group_lookup_when_disabled_replies_without_contact_or_model_call
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
     sender.send_group_read_result.assert_called_once_with("A", "当前账号暂未开通找群功能。你可以发送 /help 查看可用功能。")
     sender.send_contact_read_result.assert_not_called()
+
+
+@pytest.mark.parametrize(("tool", "kind", "name", "query", "gateway", "stage", "send"), [
+    (CONTACT_SEARCH, "person", "李明", "帮我找李明", "search_org_contacts", "stage_contact_reply",
+     "send_contact_read_result"),
+    (GROUP_SEARCH, "group", "测试评审群", "帮我找测试评审群", "search_visible_groups", "stage_group_reply",
+     "send_group_read_result"),
+])
+@pytest.mark.parametrize("scenario", ["saved", "interrupted", "grant_changed"])
+def test_directory_checkpoint_worker_takeover(conn, database, monkeypatch, tool, kind, name, query, gateway,
+                                             stage, send, scenario):
+    import requests
+
+    cipher, question_cipher = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), group_search_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    task = receive(conn, InboundEvent("T", "I", "lookup", "A", "dm-A", "private", "model_query"),
+                   question=query, cipher=question_cipher)
+    model = Mock(return_value=_json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": tool.name, "arguments": json.dumps({"name": name})},
+    }]}}]}))
+    monkeypatch.setattr(requests, "post", model)
+
+    hint = "合成部门或人数提示"
+    result = Resolution("resolved", (Candidate("T", "I", kind, "private-candidate", name, hint),))
+    lookup = Mock(return_value=ContactSearchResult(result) if kind == "person" else result)
+    monkeypatch.setattr(f"eureka.tasks.agent_directory.{gateway}", lookup)
+
+    def run(connection):
+        return process_model_query(connection, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws)
+
+    error = RuntimeError("synthetic worker interruption")
+    with monkeypatch.context() as interrupted:
+        if scenario == "interrupted":
+            lookup.side_effect = error
+        else:
+            interrupted.setattr(f"eureka.tasks.profile_check.{stage}", Mock(side_effect=error))
+        with pytest.raises(RuntimeError, match="synthetic worker interruption"):
+            run(conn)
+
+    started, sealed = conn.execute("""
+        SELECT observation_started, observation_ciphertext FROM eureka_secrets.agent_model_steps WHERE task_id=%s
+    """, (task,)).fetchone()
+    assert started
+    if scenario == "interrupted":
+        assert sealed is None
+    else:
+        assert sealed and hint.encode() not in sealed and b"private-candidate" not in sealed
+
+    if scenario == "grant_changed":
+        _grant_employee(conn, ACTOR_A, cipher, access="new-token-A")
+    lookup.side_effect = AssertionError("directory lookup must not be replayed")
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
+    with psycopg.connect(database, autocommit=True) as resumed:
+        assert run(resumed) == task
+    model.assert_called_once()
+    lookup.assert_called_once()
+
+    status, = conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone()
+    assert status == ("SUCCEEDED" if scenario == "saved" else "FAILED")
+    sender = Mock()
+    send_result = getattr(sender, send)
+    send_result.return_value = "ACCEPTED", "receipt"
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors, group_search_actors=dws.actors)
+    if scenario == "grant_changed":
+        send_result.assert_not_called()
+    else:
+        send_result.assert_called_once()
+        actor, reply = send_result.call_args.args
+        assert actor == "A" and "private-candidate" not in reply
+        if scenario == "saved":
+            assert name in reply and hint in reply
+        else:
+            assert "请稍后重试" in reply and hint not in reply

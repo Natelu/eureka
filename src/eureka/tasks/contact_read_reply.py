@@ -3,6 +3,8 @@ from eureka.tasks.leases import finish_with_reply
 from eureka.workplace.entities import Candidate
 
 TEMPLATE = "contact_read_v1"
+GROUP_DIRECTORY = "directory"
+GROUP_MESSAGES = "messages"
 MAX_DISPLAYED_CANDIDATES = 10
 
 
@@ -60,28 +62,47 @@ def stage_contact_reply(conn, lease, principal, result, credential_ref, cipher, 
                        cipher, template=TEMPLATE)
 
 
-def stage_lookup_reply(conn, lease, principal, message, credential_ref, cipher, *, template):
-    # The original contact-reply storage also binds group lookup replies to the private task and grant.
-    sealed = cipher.seal_contact_reply(principal, lease.task_id, message)
+def stage_lookup_reply(conn, lease, principal, message, credential_ref, cipher, *, template, group_kind=None):
+    sealed = cipher.seal_contact_reply(principal, lease.task_id, message, group_kind=group_kind)
     conn.execute("""
         INSERT INTO eureka_secrets.contact_read_replies
-            (tenant_id, installation_id, task_id, credential_ref, ciphertext)
-        VALUES (%s,%s,%s,%s,%s)
-    """, (*lease.key, credential_ref, sealed))
+            (tenant_id, installation_id, task_id, credential_ref, ciphertext, group_kind)
+        VALUES (%s,%s,%s,%s,%s,%s)
+    """, (*lease.key, credential_ref, sealed, group_kind))
     finish_with_reply(conn, lease, template=template, status="SUCCEEDED" if credential_ref is not None else "FAILED")
 
 
-def take_contact_reply(conn, principal, task_id, cipher, *, include_authorized=True):
-    row = conn.execute("""
+def _take_lookup_payload(conn, principal, task_id):
+    return conn.execute("""
         DELETE FROM eureka_secrets.contact_read_replies p USING tasks t, event_inbox e
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
           AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
           AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s AND p.task_id=%s
           AND e.command='model_query' AND e.conversation_kind='private' AND p.expires_at>clock_timestamp()
-          AND ((%s AND t.status='SUCCEEDED' AND p.credential_ref IS NOT NULL)
+          AND ((t.status='SUCCEEDED' AND p.credential_ref IS NOT NULL)
             OR (t.status='FAILED' AND p.credential_ref IS NULL))
-        RETURNING p.credential_ref, p.ciphertext
-    """, (*principal.scope, task_id, include_authorized)).fetchone()
-    if row is None or (row[0] is not None and not cipher.credential_is_current(conn, principal, row[0])):
+        RETURNING p.credential_ref, p.ciphertext, p.group_kind
+    """, (*principal.scope, task_id)).fetchone()
+
+
+def _open_lookup_payload(conn, principal, task_id, cipher, row):
+    ref, ciphertext, group_kind = row
+    if ref is not None and not cipher.credential_is_current(conn, principal, ref):
         return None
-    return cipher.open_contact_reply(principal, task_id, row[1])
+    return cipher.open_contact_reply(principal, task_id, ciphertext, group_kind=group_kind)
+
+
+def take_contact_reply(conn, principal, task_id, cipher):
+    row = _take_lookup_payload(conn, principal, task_id)
+    return _open_lookup_payload(conn, principal, task_id, cipher, row) if row is not None and row[2] is None else None
+
+
+def take_group_reply(conn, principal, task_id, cipher, *, directory_allowed, messages_allowed):
+    row = _take_lookup_payload(conn, principal, task_id)
+    if row is None:
+        return None
+    allowed = {None: directory_allowed and messages_allowed,
+               GROUP_DIRECTORY: directory_allowed, GROUP_MESSAGES: messages_allowed}
+    if row[0] is not None and not allowed.get(row[2], False):
+        return None
+    return _open_lookup_payload(conn, principal, task_id, cipher, row)

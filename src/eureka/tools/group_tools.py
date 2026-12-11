@@ -19,6 +19,12 @@ GROUP_MESSAGES_FUNCTION = "read_group_messages"
 MESSAGE_SEARCH_FUNCTION = "search_group_messages"
 _ALLOWED_MESSAGE_SEARCH_KEYS = frozenset({"keyword", "group_name", "sender_name", "start_date", "end_date"})
 
+GROUP_MESSAGE_LABELS = ModelTool(
+    "report_group_message_labels", "summary.group_message_labels",
+    "Report evidence indexes and labels supported by the provided excerpts.",
+    {"type": "object", "properties": {"labels": {"type": "array"}},
+     "required": ["labels"], "additionalProperties": False},
+)
 
 _LOOKUP = re.compile(r"(?:请\s*)?(?:帮我\s*)?(?:查找|搜索|找(?:一下|下)?|搜(?:一下|下)?)\s*(.+)")
 _PERSON_LABEL = re.compile(r"(?:同事|联系人|人名|员工|人员|人)[\s：:]+")

@@ -113,7 +113,8 @@ def read_todo_mcp_pilot(conn, todo_mcp, principal, *, is_done=False):
         return mcp_grant_is_current(conn, principal, provider=PROVIDER_TODO_MCP, credential_ref=grant.credential_ref)
 
     source = TodoMcpSource(principal, todo_mcp.resource, access_token, current, grant.credential_ref)
-    return source.list_personal_todos(principal, is_done=is_done)
+    result = source.list_personal_todos(principal, is_done=is_done)
+    return replace(result, mcp_credential_ref=grant.credential_ref)
 
 
 def read_todo_pilot(conn, oauth, principal, *, is_done=False, pilot_actor, expected_ref=None):
