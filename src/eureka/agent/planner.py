@@ -1,6 +1,6 @@
 """Bounded Chat Completions tool selection for the opt-in model pilot."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 import json
 import logging
@@ -23,7 +23,7 @@ from eureka.tasks.group_intent import (
     parse_group_route_decision,
     parse_group_search_slots,
 )
-from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS, QuotedWrite
+from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS, QuotedWrite, invites_source_group
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE,
     CALENDAR_BATCH_CREATE_FUNCTION as CALENDAR_BATCH_CREATE_FUNCTION,
@@ -316,8 +316,13 @@ class ChatPlanner:
         else:
             tool = CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE
         schema = tool.function_schema()
-        # A quote is not an instruction to look up or invite a different group.
-        schema["function"]["parameters"]["properties"].pop("attendee_group_name", None)
+        if quote.kind == "calendar":
+            fields = schema["function"]["parameters"]["properties"]
+            fields["attendee_group_name"] = {
+                "type": "string", "enum": ["本群"],
+                "description": "Set to 本群 when everyone in the original quoted message's group is invited. "
+                               "Omit for a meeting with named invitees only or a requester-only event.",
+            }
         time_note = _format_time_note(None, quote.requested_at)
         quote_time = (
             "Original quoted message sent at "
@@ -331,10 +336,12 @@ class ChatPlanner:
             "Use a clear title, date and start/end times (or an explicit all-day range). "
             "Extract named invitees, location, description, reminder or online meeting preference when stated "
             "in the request or quoted meeting details. Distinguish invitees from senders and people merely mentioned. "
-            "Never invite a whole group from this tool. "
+            "If the user delegates to quoted details such as '所有人参加' or '全员参会', set attendee_group_name "
+            "to 本群 so the server can resolve the members of the original group. The requester's explicit "
+            "choice of invitees takes precedence. Use no other group name. "
         )
         if quote.kind == "calendar" and not meeting_invite_enabled:
-            meeting_rules += "If the meeting requires invitees, call no tool because invitation is unavailable. "
+            meeting_rules += "If named invitees are needed, call no tool. Keep the 本群 field for whole-group requests. "
         rules = (
             f"{time_note} at the time of the original request. Resolve relative dates in the request against that time. "
             f"{quote_time}"
@@ -353,11 +360,18 @@ class ChatPlanner:
             [schema], tool_choice="auto", profile=PLAN_PROFILE, operation="plan_quoted_write",
         )
         proposal = parse_tool_proposal(body, {tool.name: tool.tool_id})
-        if proposal is not None and (
-            proposal.tool_id != tool.tool_id or proposal.calendar_attendee_group_name
-            or proposal.calendar_batch_create or proposal.todo_batch_create
-        ):
+        if proposal is None:
+            return None
+        if (proposal.tool_id != tool.tool_id or proposal.calendar_batch_create or proposal.todo_batch_create
+                or proposal.calendar_attendee_group_name not in (None, "本群")):
             raise PlanningFailed("quoted write must draft one event or personal todo")
+        if quote.kind == "calendar":
+            invite_source_group = invites_source_group(
+                question, quote.text, selected=proposal.calendar_attendee_group_name == "本群",
+                named_attendees=proposal.calendar_attendee_names,
+            )
+            return replace(proposal, calendar_attendee_group_name=None,
+                           calendar_invite_source_group=invite_source_group)
         return proposal
 
     def extract_meeting_request(

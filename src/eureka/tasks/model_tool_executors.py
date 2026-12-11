@@ -143,6 +143,7 @@ class ToolContext:
     todo_pilot: WritePilot | None
     todo_mcp: TodoMcpSettings | None
     dws_mcp: DwsMcpSettings | None
+    source_group: str | None = None
 
 
 type WriteDomain = Literal["calendar", "todo"]
@@ -204,15 +205,19 @@ def _exec_calendar_range(ctx: ToolContext, proposal: ToolProposal) -> ToolExecut
 def _exec_calendar_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
     if not ctx.caps.calendar_write_enabled or not proposal.calendar_request:
         return profile_outcome("PermissionDenied"), None
-    if proposal.calendar_attendee_group_name:
+    if proposal.calendar_invite_source_group or proposal.calendar_attendee_group_name:
+        if proposal.calendar_invite_source_group and ctx.source_group is None:
+            return notice_outcome("error", "无法确认原群，请回原群重新引用消息发起全群会议。",
+                                  ctx.credential_ref, template=CALENDAR_REPLY), None
         if not (ctx.caps.meeting_invite_enabled and ctx.caps.group_messages_enabled):
             return profile_outcome("PermissionDenied"), None
+        group = ({"conversation_id": ctx.source_group} if proposal.calendar_invite_source_group
+                 else {"group_name": proposal.calendar_attendee_group_name})
         kind, content = resolve_group_meeting_proposal(
             ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_request,
-            group_name=proposal.calendar_attendee_group_name,
             extra_attendee_names=proposal.calendar_attendee_names,
             pilot_actor=ctx.calendar_pilot.actor, dws_mcp=ctx.dws_mcp,
-            form_card_enabled=ctx.caps.form_card_enabled,
+            form_card_enabled=ctx.caps.form_card_enabled, **group,
         )
         return _wrap_write_resolution(ctx, "calendar", ctx.calendar_pilot, kind, content)
     if proposal.calendar_attendee_names:

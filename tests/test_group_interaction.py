@@ -179,15 +179,28 @@ def test_quoted_write_context_accepts_an_older_payload_without_source_time():
 
     request = "按引用开会"
     sent = datetime.fromisoformat("2026-12-10T18:00:00+08:00")
-    quote = QuotedWrite("calendar", "安排项目评审", sent, quoted_at=sent)
+    quote = QuotedWrite("calendar", "安排项目评审", sent, quoted_at=sent, source_group="original-group")
     encoded = encode_question(request, quote)
     assert decode_question(encoded) == (request, quote)
     prefix, payload = encoded.split(":", 1)
     data = json.loads(payload)
     del data["quote"]["quoted_at"]
+    del data["quote"]["source_group"]
     assert decode_question(f"{prefix}:{json.dumps(data)}") == (
         request, QuotedWrite("calendar", "安排项目评审", sent),
     )
+
+
+@pytest.mark.parametrize(("question", "source", "selected", "expected"), [
+    ("根据这个拉个会", "评审项目方案，所有人参加", False, True),
+    ("根据这个拉个会，只给我自己安排", "评审项目方案，所有人参加", True, False),
+    ("根据这个拉个会，只邀请同事甲", "评审项目方案，所有人参加", True, False),
+    ("根据这个拉个会", "这不是所有人参加的会议", False, False),
+])
+def test_quoted_meeting_preserves_explicit_attendee_scope(question, source, selected, expected):
+    from eureka.tasks.quoted_write import invites_source_group
+
+    assert invites_source_group(question, source, selected=selected, named_attendees=()) is expected
 
 
 def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypatch):

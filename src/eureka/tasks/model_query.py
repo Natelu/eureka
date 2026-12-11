@@ -222,6 +222,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             conn=conn, lease=lease, credential_ref=credential_ref, cipher=cipher, oauth=oauth,
             stream=stream, caps=caps, calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
             todo_pilot=todo_pilot, todo_mcp=todo_mcp, dws_mcp=dws_mcp,
+            source_group=quoted_write.source_group if quoted_write is not None else None,
         )
         return execute_tool(ctx, proposal)
     except PlanningFailed:

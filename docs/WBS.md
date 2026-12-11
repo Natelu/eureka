@@ -941,6 +941,13 @@ $testFiles = @(
 - 本地执行 `python -m pytest -q --tb=short`。群聊、群详情、会议和待办回归 55 项通过，执行器及日程单元回归 34 项通过，最终引用专项复测 3 项通过。合成场景验证日期、地点、提醒、通讯录匹配及同一确认链路。
 - 零新增依赖和迁移。本轮未发布或真人联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/quoted_write.py`。
 
+### 2026-12-11 E-011/C13 引用会议保留全群参会范围
+
+- **IN_PROGRESS**。引用明确写明所有人参加时，私聊提案以原群会话 ID 解析成员，继续复用全群会议的资格、人数和名单完整性校验。模型选择参会范围，原群 ID 由 Worker 从加密接续中取得。发起人明确要求仅本人或缩小邀请范围时，以发起指令为准。原群缺失或成员无法核验时给出提示，避免生成单人日程确认。
+- 改动涉及 `agent/planner.py`、`tasks/quoted_write.py`、`tasks/group_interaction.py`、`tasks/model_query.py`、`tasks/model_tool_executors.py` 和 `tools/proposals.py`。涉及旧的待处理载荷时兼容缺失原群字段。
+- 本地 `python -m pytest -q --tb=short` 执行群聊、群详情、会议和待办回归，61 项通过。执行器、群成员和日程单元回归 27 项通过。合成回归覆盖引用中「所有人参加」、模型漏填名单时按原群取成员、确认卡名单、非成员拒绝以及缺少原群拒绝。
+- 零新增依赖或迁移。本轮未执行发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tasks/quoted_write.py`。
+
 ### 2026-12-11 E-008/C10 零依赖 OOXML（PPTX / XLSX）本地文件解析补齐
 
 - **IN_PROGRESS**。基于 Python 标准库 `zipfile` + `xml.etree.ElementTree`（零新增依赖、纯内存解析、兼容 K8s `readOnlyRootFilesystem: true`）补齐 `.pptx` 与 `.xlsx` 本地/下载文件正文提取，并统一 `.docx` / `.pptx` / `.xlsx` 的共享流式防炸护栏。

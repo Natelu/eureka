@@ -30,6 +30,7 @@ class ToolProposal:
     doc_extensions: tuple[str, ...] = ()
     doc_recent_mode: str | None = None
     doc_content_keyword: str | None = None
+    calendar_invite_source_group: bool = False
 
 
 @dataclass(frozen=True)

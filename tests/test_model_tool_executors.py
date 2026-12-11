@@ -46,3 +46,19 @@ def test_unregistered_proposal_returns_unsupported_without_using_context():
     assert result.status == "Unsupported"
     assert stream is None
     assert context.mock_calls == []
+
+
+def test_quoted_group_meeting_without_source_group_cannot_create_a_personal_event():
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from eureka.tools.calendar_tools import CALENDAR_PROPOSE_TOOL
+
+    context = SimpleNamespace(
+        caps=SimpleNamespace(calendar_write_enabled=True), source_group=None, credential_ref=uuid4(),
+    )
+    outcome, stream = execute_tool(context, ToolProposal(
+        CALENDAR_PROPOSE_TOOL, calendar_request="fixture", calendar_invite_source_group=True,
+    ))
+    assert stream is None and outcome.status == "error"
+    assert "无法确认原群" in outcome.render(False)[1]

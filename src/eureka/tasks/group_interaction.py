@@ -325,6 +325,7 @@ def _handoff_quoted_write(conn, lease, principal, request, cipher, oauth, dws_mc
         "todo" if request.action == "quote_todo" else "calendar",
         text, datetime.fromisoformat(request.requested_at), material.credential,
         quoted_at=evidence.time if evidence.time is not None and evidence.time.utcoffset() is not None else None,
+        source_group=request.group,
     )
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)

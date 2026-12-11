@@ -112,20 +112,29 @@ def test_group_handoff_is_private_atomic_and_bound(conn, monkeypatch):
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (1,)
 
 
-@pytest.mark.parametrize(("reason", "question", "source", "tool", "arguments", "template"), [
+@pytest.mark.parametrize(("reason", "question", "source", "tool", "arguments", "template", "member_status"), [
     ("quote_todo", "给我创建个待办，今天晚上8点", "今晚把项目清单发群里",
      "propose_my_todo", {"subject": "把项目清单发群里", "due_time": "2026-12-10T20:00:00+08:00"},
-     "todo_confirmation_v1"),
+     "todo_confirmation_v1", None),
     ("quote_meeting", "按这条引用给我安排会议",
      "后天下午3点到4点评审上线安排，参会人同事乙、同事丙，地点三号会议室，提前10分钟提醒",
      "propose_my_calendar_event",
      {"summary": "上线安排评审", "start_at": "2026-12-11T15:00:00+08:00",
       "end_at": "2026-12-11T16:00:00+08:00", "attendee_names": ["同事乙", "同事丙"],
       "location": "三号会议室", "reminder_minutes": 10},
-     "calendar_confirmation_v1"),
+     "calendar_confirmation_v1", None),
+    ("quote_meeting", "根据这个拉个会", "后天下午4点评审项目方案，所有人参加",
+     "propose_my_calendar_event",
+     {"summary": "项目方案评审", "start_at": "2026-12-11T16:00:00+08:00", "end_at": "2026-12-11T17:00:00+08:00"},
+     "calendar_confirmation_v1", "ok"),
+    ("quote_meeting", "根据这个拉个会", "后天下午4点评审项目方案，所有人参加",
+     "propose_my_calendar_event",
+     {"summary": "项目方案评审", "start_at": "2026-12-11T16:00:00+08:00", "end_at": "2026-12-11T17:00:00+08:00",
+      "attendee_group_name": "本群"},
+     "calendar_confirmation_v1", "membership_unverified"),
 ])
 def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, reason, question, source,
-                                                        tool, arguments, template):
+                                                        tool, arguments, template, member_status):
     from datetime import timezone
     from uuid import uuid4
 
@@ -137,6 +146,7 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
     from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
     from eureka.integrations.dingtalk.todo import OwnTodoSource, parse_todo_request
     from eureka.tasks.calendar_jobs import process_calendar_write
+    from eureka.tasks.calendar_read_reply import take_calendar_reply
     from eureka.tasks.calendar_request import parse_calendar_request
     from eureka.tasks.model_query import process_model_query
     from eureka.tasks.todo_jobs import process_todo_write
@@ -172,7 +182,8 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
                 assert "2026-12-09T18:05:00+08:00" in messages[0]["content"]
                 fields = tools[0]["function"]["parameters"]["properties"]
                 assert {"attendee_names", "location", "reminder_minutes"} <= fields.keys()
-                assert "attendee_group_name" not in fields
+                assert fields["attendee_group_name"]["enum"] == ["本群"]
+                assert GROUP not in json.dumps(messages, ensure_ascii=False)
             name, args = tool, arguments
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
@@ -196,6 +207,12 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
             return Resolution("resolved", (Candidate("T", "I", "person", staff_by_name[name], name),))
 
         freebusy = Mock(return_value=FreebusyResult("unavailable"))
+        members = Mock(return_value=SimpleNamespace(
+            status=member_status, info=SimpleNamespace(title="测试群"),
+            resolved_staff=tuple({"staff_id": ref, "name": name, "hint": ""}
+                                 for name, ref in staff_by_name.items()),
+        ))
+        monkeypatch.setattr("eureka.tools.gateway_meeting.resolve_group_member_staff_mcp", members)
         monkeypatch.setattr("eureka.tools.gateway_meeting.resolve_contact_search", resolve_contact)
         monkeypatch.setattr("eureka.tools.gateway.resolve_own_calendar", lambda *a, **k: source_binding)
         monkeypatch.setattr("eureka.tools.gateway.resolve_staff_union_ids",
@@ -241,7 +258,23 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
         assert process_todo_write(conn, "T", "I", CIPHER, lambda _: source_binding,
                                   admitted=True, pilot_actor="A") == write_task
     else:
-        assert requested_names == arguments["attendee_names"]
+        assert requested_names == arguments.get("attendee_names", [])
+        if member_status is None:
+            members.assert_not_called()
+        else:
+            members.assert_called_once()
+            assert members.call_args.kwargs["conversation_id"] == GROUP
+            assert members.call_args.kwargs["principal"] == principal
+        if member_status == "membership_unverified":
+            assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+            [(denial_task,)] = conn.execute(
+                "SELECT task_id FROM reply_outbox WHERE template='calendar_read_v1'",
+            ).fetchall()
+            with conn.transaction():
+                reply = take_calendar_reply(conn, principal, denial_task, CIPHER)
+            assert "无法确认你是该群成员" in reply
+            freebusy.assert_not_called()
+            return
         freebusy.assert_called_once()
         [(write_task, sealed)] = conn.execute("""
             SELECT task_id, ciphertext FROM eureka_secrets.calendar_requests
@@ -250,7 +283,8 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
         assert payload["summary"] == arguments["summary"]
         assert payload["start"] == datetime.fromisoformat(arguments["start_at"])
         assert payload["end"] == datetime.fromisoformat(arguments["end_at"])
-        assert payload["location"] == arguments["location"] and payload["reminder_minutes"] == 10
+        assert payload.get("location") == arguments.get("location")
+        assert payload.get("reminder_minutes") == arguments.get("reminder_minutes")
         assert [(person["name"], person["union_id"]) for person in payload["attendees"]] == [
             ("同事乙", "union-B"), ("同事丙", "union-C"),
         ]
