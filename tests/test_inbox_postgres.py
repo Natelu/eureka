@@ -963,10 +963,10 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
                 "项目周会",
             )
             read = Mock(return_value=CalendarResult("ok", (event,)))
-            monkeypatch.setattr("eureka.tasks.model_query.read_calendar_range", read)
+            monkeypatch.setattr("eureka.tasks.model_tool_executors.read_calendar_range", read)
         else:
             read = Mock(return_value=CalendarResult("no_match"))
-            monkeypatch.setattr("eureka.tasks.model_query.read_today_calendar", read)
+            monkeypatch.setattr("eureka.tasks.model_tool_executors.read_today_calendar", read)
         oauth = SimpleNamespace(cipher=vault)
         assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
                                    oauth=oauth, calendar_actor="A") == task

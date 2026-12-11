@@ -1,84 +1,27 @@
 """Process one private model query and deliver its read result or proposal."""
-from dataclasses import dataclass, field
 import time
-from uuid import UUID, uuid4
+from uuid import uuid4
 
-from eureka.agent.planner import (
-    CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL,
-    CALENDAR_UPDATE_TOOL, TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
-)
+from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.calendar import CalendarResult
-from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
-from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
-from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, TodoListResult
+from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID,
 )
-from eureka.tasks.batch_selection import BatchSelectionSpec, stage_batch_selection
+from eureka.tasks.batch_selection import stage_batch_selection
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, stage_calendar_message
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.contact_read_reply import stage_lookup_reply
 from eureka.tasks.leases import _require_owner, claim, discard_model_question, profile_subject
-from eureka.tasks.model_read_outcomes import (
-    ReadOutcome, calendar_outcome, contact_outcome, doc_read_outcome, doc_search_outcome,
-    group_detail_outcome, group_messages_outcome, group_outcome, message_search_outcome,
-    notice_outcome, profile_outcome, todo_outcome, unread_chats_outcome,
-)
+from eureka.tasks.model_read_outcomes import ReadOutcome, group_outcome, profile_outcome
+from eureka.tasks.model_tool_executors import BatchHandoff, ToolCapabilities, ToolContext, WriteHandoff, execute_tool
 from eureka.tasks.profile_check import finish_profile_reply, read_profile, record_profile_check
 from eureka.tasks.todo_read_reply import TEMPLATE as TODO_REPLY, stage_todo_message
-from eureka.tools.gateway import (
-    CALENDAR_RANGE_TOOL,
-    CALENDAR_TODAY_TOOL,
-    CONTACT_SEARCH_TOOL,
-    DOC_READ_TOOL,
-    DOC_SEARCH_TOOL,
-    GROUP_DETAIL_TOOL,
-    GROUP_MESSAGES_TOOL,
-    GROUP_SEARCH_TOOL,
-    MESSAGE_SEARCH_TOOL,
-    MY_MENTIONS_TOOL,
-    TODO_LIST_TOOL,
-    UNREAD_CHATS_TOOL,
-    build_calendar_batch_create_spec,
-    build_todo_batch_create_spec,
-    invoke,
-    list_unread_chats,
-    read_calendar_range,
-    read_group_detail,
-    read_group_messages,
-    read_my_doc_by_query,
-    read_todo_list,
-    read_today_calendar,
-    resolve_active_delegated_token,
-    resolve_calendar_modification,
-    resolve_group_meeting_proposal,
-    resolve_meeting_proposal,
-    resolve_todo_modification,
-    search_messages,
-    search_my_docs,
-    search_org_contacts,
-    search_visible_groups,
-)
+from eureka.tools.gateway import resolve_active_delegated_token
 from eureka.tools.group_tools import is_group_lookup_request
 from eureka.workplace.entities import Resolution
-
-
-@dataclass(frozen=True)
-class _WriteHandoff:
-    kind: str
-    payload: str = field(repr=False)
-    credential_ref: UUID = field(repr=False)
-    pilot: object = field(repr=False)
-
-
-@dataclass(frozen=True)
-class _BatchHandoff:
-    spec: BatchSelectionSpec = field(repr=False)
-    credential_ref: UUID = field(repr=False)
-    pilot: object = field(repr=False)
 
 
 def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
@@ -113,10 +56,10 @@ def _requester(conn, lease):
 
 
 def _stage_result(conn, lease, principal, cipher, result):
-    if isinstance(result, _WriteHandoff):
+    if isinstance(result, WriteHandoff):
         if _handoff_write_proposal(conn, lease, principal, result, cipher):
             return
-    elif isinstance(result, _BatchHandoff):
+    elif isinstance(result, BatchHandoff):
         if stage_batch_selection(conn, lease, principal, result.credential_ref,
                                  result.spec, result.pilot.cipher):
             return
@@ -247,251 +190,23 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
         started_at=started_at,
     )
     try:
-        calendar_enabled = oauth is not None and actor == calendar_actor
-        calendar_write_enabled = (oauth is not None and calendar_pilot is not None
-                                  and actor == calendar_pilot.actor)
-        todo_write_enabled = oauth is not None and todo_pilot is not None and actor == todo_pilot.actor
-        todo_mcp_enabled = oauth is not None and todo_mcp is not None and actor == todo_mcp.actor
-        dws_mcp_enabled = oauth is not None and dws_mcp is not None and dws_mcp.allows(principal)
-        todo_read_enabled = todo_write_enabled or todo_mcp_enabled or dws_mcp_enabled
-        contact_search_enabled = dws_mcp_enabled
-        group_search_enabled = dws_mcp_enabled and dws_mcp.allows_group_search(principal)
-        group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
-        doc_search_enabled = dws_mcp_enabled and dws_mcp.allows_doc_search(principal)
-        if not group_search_enabled and is_group_lookup_request(question):
-            return group_outcome(Resolution("denied"), credential_ref, enabled=False), None
-        todo_manage_enabled = todo_write_enabled and dws_mcp_enabled
-        meeting_invite_enabled = calendar_write_enabled and dws_mcp_enabled
-        proposal = planner.plan_tool(
-            question, calendar_enabled=calendar_enabled,
-            calendar_write_enabled=calendar_write_enabled,
-            todo_read_enabled=todo_read_enabled,
-            todo_write_enabled=todo_write_enabled,
-            todo_manage_enabled=todo_manage_enabled,
-            contact_search_enabled=contact_search_enabled,
-            group_search_enabled=group_search_enabled,
-            group_messages_enabled=group_messages_enabled,
-            doc_search_enabled=doc_search_enabled,
-            meeting_invite_enabled=meeting_invite_enabled,
-            form_card_enabled=form_card_enabled,
+        caps = ToolCapabilities.for_request(
+            principal, oauth, calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
+            todo_pilot=todo_pilot, todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
         )
+        if not caps.group_search_enabled and is_group_lookup_request(question):
+            return group_outcome(Resolution("denied"), credential_ref, enabled=False), None
+        proposal = planner.plan_tool(question, **caps.to_planner_kwargs())
         if proposal is None:
             return profile_outcome("Unsupported"), None
-        if proposal.tool_id == CALENDAR_TODAY_TOOL:
-            if not calendar_enabled:
-                return calendar_outcome(CalendarResult("denied"), credential_ref, None), None
-            stream.start_step("查询本人主日历（今天）")
-            cal_res = read_today_calendar(conn, oauth, lease, pilot_actor=calendar_actor)
-            return calendar_outcome(cal_res, credential_ref, None), stream
-        if proposal.tool_id == CALENDAR_RANGE_TOOL:
-            date_range = (proposal.start_date, proposal.end_date)
-            if not calendar_enabled:
-                return calendar_outcome(CalendarResult("denied"), credential_ref, date_range), None
-            span = (proposal.start_date.isoformat()
-                    if proposal.start_date == proposal.end_date
-                    else f"{proposal.start_date.isoformat()} 至 {proposal.end_date.isoformat()}")
-            stream.start_step(f"查询本人主日历（{span}）")
-            cal_res = read_calendar_range(
-                conn, oauth, lease, proposal.start_date, proposal.end_date,
-                pilot_actor=calendar_actor,
-            )
-            return calendar_outcome(cal_res, credential_ref, date_range), stream
-        # Write flows go directly to FormCard / StandardCard without an extra top AI progress card.
-        if proposal.tool_id == CALENDAR_PROPOSE_TOOL:
-            if not calendar_write_enabled or not proposal.calendar_request:
-                return profile_outcome("PermissionDenied"), None
-            if proposal.calendar_attendee_group_name:
-                if not (meeting_invite_enabled and group_messages_enabled):
-                    return profile_outcome("PermissionDenied"), None
-                kind, content = resolve_group_meeting_proposal(
-                    conn, oauth, lease, proposal.calendar_request,
-                    group_name=proposal.calendar_attendee_group_name,
-                    extra_attendee_names=proposal.calendar_attendee_names,
-                    pilot_actor=calendar_pilot.actor, dws_mcp=dws_mcp,
-                    form_card_enabled=form_card_enabled,
-                )
-                if kind == "proposal":
-                    return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None
-                if kind == "batch":
-                    return _BatchHandoff(content, credential_ref, calendar_pilot), None
-                return notice_outcome(kind, content, credential_ref, template=CALENDAR_REPLY), None
-            if proposal.calendar_attendee_names:
-                if not meeting_invite_enabled:
-                    return profile_outcome("PermissionDenied"), None
-                kind, content = resolve_meeting_proposal(
-                    conn, oauth, lease, proposal.calendar_request, proposal.calendar_attendee_names,
-                    pilot_actor=calendar_pilot.actor, dws_mcp=dws_mcp,
-                    form_card_enabled=form_card_enabled,
-                )
-                if kind == "proposal":
-                    return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None
-                if kind == "batch":
-                    return _BatchHandoff(content, credential_ref, calendar_pilot), None
-                return notice_outcome(kind, content, credential_ref, template=CALENDAR_REPLY), None
-            return _WriteHandoff("calendar", proposal.calendar_request, credential_ref, calendar_pilot), None
-        if proposal.tool_id == CALENDAR_BATCH_CREATE_TOOL:
-            if not (calendar_write_enabled and form_card_enabled and proposal.calendar_batch_create):
-                return profile_outcome("PermissionDenied"), None
-            spec = build_calendar_batch_create_spec(proposal.calendar_batch_create)
-            return _BatchHandoff(spec, credential_ref, calendar_pilot), None
-        if proposal.tool_id in (CALENDAR_UPDATE_TOOL, CALENDAR_CANCEL_TOOL):
-            if not calendar_write_enabled or not proposal.calendar_modify:
-                return profile_outcome("PermissionDenied"), None
-            kind, content = resolve_calendar_modification(
-                conn, oauth, lease, proposal.calendar_modify,
-                pilot_actor=calendar_pilot.actor, form_card_enabled=form_card_enabled, dws_mcp=dws_mcp,
-            )
-            if kind == "proposal":
-                return _WriteHandoff("calendar", content, credential_ref, calendar_pilot), None
-            if kind == "batch":
-                return _BatchHandoff(content, credential_ref, calendar_pilot), None
-            return notice_outcome(kind, content, credential_ref, template=CALENDAR_REPLY), None
-        if proposal.tool_id == TODO_LIST_TOOL:
-            if not todo_read_enabled:
-                return todo_outcome(TodoListResult("denied"), credential_ref, proposal.todo_is_done), None
-            stream.start_step("查询本组织及个人待办")
-            todo_res = read_todo_list(
-                conn, oauth, lease, is_done=proposal.todo_is_done,
-                pilot_actor=todo_pilot.actor if todo_pilot else None,
-                todo_mcp=todo_mcp if todo_mcp_enabled else None,
-                dws_mcp=dws_mcp if dws_mcp_enabled else None,
-            )
-            return todo_outcome(todo_res, credential_ref, proposal.todo_is_done), stream
-        if proposal.tool_id == TODO_PROPOSE_TOOL:
-            if not todo_write_enabled:
-                return profile_outcome("PermissionDenied"), None
-            if proposal.todo_batch_create:
-                if not form_card_enabled:
-                    return profile_outcome("PermissionDenied"), None
-                spec = build_todo_batch_create_spec(proposal.todo_batch_create)
-                return _BatchHandoff(spec, credential_ref, todo_pilot), None
-            if not proposal.todo_subject:
-                return profile_outcome("PermissionDenied"), None
-            return _WriteHandoff("todo", proposal.todo_subject, credential_ref, todo_pilot), None
-        if proposal.tool_id == TODO_MANAGE_TOOL:
-            if not todo_manage_enabled or not proposal.todo_manage:
-                return profile_outcome("PermissionDenied"), None
-            kind, content = resolve_todo_modification(
-                conn, oauth, lease, proposal.todo_manage,
-                pilot_actor=todo_pilot.actor, dws_mcp=dws_mcp,
-                form_card_enabled=form_card_enabled,
-            )
-            if kind == "proposal":
-                return _WriteHandoff("todo", content, credential_ref, todo_pilot), None
-            if kind == "batch":
-                return _BatchHandoff(content, credential_ref, todo_pilot), None
-            return notice_outcome(kind, content, credential_ref, template=TODO_REPLY), None
-        if proposal.tool_id == CONTACT_SEARCH_TOOL:
-            query_name = proposal.contact_query or ""
-            if not contact_search_enabled or not query_name:
-                return contact_outcome(ContactSearchResult(Resolution("denied")), credential_ref, query_name), None
-            stream.start_step(f"查询本组织通讯录：{query_name}")
-            contact_res = search_org_contacts(
-                conn, oauth, lease, query_name,
-                dws_mcp=dws_mcp if dws_mcp_enabled else None,
-            )
-            return contact_outcome(contact_res, credential_ref, query_name), stream
-        if proposal.tool_id == GROUP_SEARCH_TOOL:
-            if not group_search_enabled or not proposal.group_query:
-                return profile_outcome("PermissionDenied"), None
-            stream.start_step("查询本组织内部群")
-            groups = search_visible_groups(conn, oauth, lease, proposal.group_query,
-                                           dws_mcp=dws_mcp, credential_ref=credential_ref)
-            return group_outcome(groups, credential_ref), stream
-        if proposal.tool_id == GROUP_DETAIL_TOOL:
-            if not group_messages_enabled or not proposal.group_query:
-                return profile_outcome("PermissionDenied"), None
-            stream.start_step(f"查询群详情与成员：{proposal.group_query}")
-            detail = read_group_detail(
-                conn, oauth, lease, group_name=proposal.group_query,
-                dws_mcp=dws_mcp, credential_ref=credential_ref,
-            )
-            return group_detail_outcome(detail, credential_ref), stream
-        if proposal.tool_id == GROUP_MESSAGES_TOOL:
-            if (not group_messages_enabled or not proposal.group_query
-                    or proposal.start_date is None or proposal.end_date is None):
-                return profile_outcome("PermissionDenied"), None
-            span = (proposal.start_date.isoformat()
-                    if proposal.start_date == proposal.end_date
-                    else f"{proposal.start_date.isoformat()} 至 {proposal.end_date.isoformat()}")
-            stream.start_step(f"读取群历史消息：{proposal.group_query}（{span}）")
-            outcome = read_group_messages(
-                conn, oauth, lease, proposal.group_query,
-                proposal.start_date, proposal.end_date,
-                dws_mcp=dws_mcp, credential_ref=credential_ref,
-            )
-            return group_messages_outcome(outcome, credential_ref), stream
-        if proposal.tool_id in (MESSAGE_SEARCH_TOOL, MY_MENTIONS_TOOL):
-            mentions_only = proposal.tool_id == MY_MENTIONS_TOOL
-            if not group_messages_enabled or (not mentions_only and not proposal.message_keyword):
-                return profile_outcome("PermissionDenied"), None
-            scope_hint = f"群「{proposal.group_query}」" if proposal.group_query else "可见会话"
-            if mentions_only:
-                stream.start_step(f"在{scope_hint}查询 @ 你的消息")
-            else:
-                stream.start_step(f"在{scope_hint}搜索消息：「{proposal.message_keyword}」")
-            outcome = search_messages(
-                conn, oauth, lease, None if mentions_only else proposal.message_keyword,
-                group_name=proposal.group_query,
-                sender_name=None if mentions_only else proposal.message_sender,
-                start_date=proposal.start_date,
-                end_date=proposal.end_date,
-                dws_mcp=dws_mcp, credential_ref=credential_ref,
-            )
-            return message_search_outcome(outcome, credential_ref), stream
-        if proposal.tool_id == UNREAD_CHATS_TOOL:
-            if not group_messages_enabled:
-                return profile_outcome("PermissionDenied"), None
-            step_label = (
-                "查询未读会话（排除免打扰）"
-                if proposal.unread_exclude_muted
-                else "查询未读会话"
-            )
-            stream.start_step(step_label)
-            outcome = list_unread_chats(
-                conn, oauth, lease,
-                count=proposal.unread_count,
-                exclude_muted=proposal.unread_exclude_muted,
-                dws_mcp=dws_mcp, credential_ref=credential_ref,
-            )
-            return unread_chats_outcome(outcome, credential_ref), stream
-        if proposal.tool_id == DOC_SEARCH_TOOL:
-            if not doc_search_enabled:
-                return profile_outcome("PermissionDenied"), None
-            if proposal.doc_query:
-                step_label = f"搜索可见文档：「{proposal.doc_query}」"
-            elif proposal.doc_recent_mode == "edited":
-                step_label = "查询最近编辑的文档"
-            else:
-                step_label = "查询最近访问的文档"
-            stream.start_step(step_label)
-            outcome = search_my_docs(
-                conn, oauth, lease, proposal.doc_query,
-                extensions=proposal.doc_extensions or None,
-                recent_mode=proposal.doc_recent_mode,
-                dws_mcp=dws_mcp, credential_ref=credential_ref,
-            )
-            return doc_search_outcome(outcome, credential_ref), stream
-        if proposal.tool_id == DOC_READ_TOOL:
-            if not doc_search_enabled or not proposal.doc_query:
-                return profile_outcome("PermissionDenied"), None
-            if proposal.doc_content_keyword:
-                stream.start_step(f"在文档中检索：「{proposal.doc_content_keyword}」")
-            else:
-                stream.start_step("读取文档内容")
-            outcome = read_my_doc_by_query(
-                conn, oauth, lease, proposal.doc_query,
-                content_keyword=proposal.doc_content_keyword,
-                dws_mcp=dws_mcp, credential_ref=credential_ref,
-            )
-            return doc_read_outcome(outcome, credential_ref), stream
-        tool = proposal.tool_id
-        stream.start_step("核验个人授权状态")
+        ctx = ToolContext(
+            conn=conn, lease=lease, credential_ref=credential_ref, cipher=cipher, oauth=oauth,
+            stream=stream, caps=caps, calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
+            todo_pilot=todo_pilot, todo_mcp=todo_mcp, dws_mcp=dws_mcp,
+        )
+        return execute_tool(ctx, proposal)
     except PlanningFailed:
         return profile_outcome("Transient"), None
-    profile_res = invoke(conn, lease, tool, {}, version=1,
-                         admitted_scopes={SELF_PROFILE_SCOPE}, cipher=cipher)
-    return profile_outcome(profile_res.check.status, profile_res.credential_ref), stream
 
 
 def discard_expired_questions(conn, tenant, installation):

@@ -913,3 +913,10 @@ $testFiles = @(
 - `tasks/delivery_handlers.py` 注册出站模板，`tasks/delivery.py` 负责投递状态、回执、两阶段确认卡和崩溃恢复。确认卡先提交回调绑定，随后发送。发送结果未知时沿用 `UNKNOWN`，避免重复发送。
 - 本地执行 `python -m pytest -q --tb=short --ignore=tests/test_health.py`，沿用 Windows 已记录的两项 PostgreSQL 环境排除。509 项通过，17 项跳过，2 项取消选择。定向回归包含流式卡片降级期间撤权、批量交接、模型身份约束、确认卡及并发投递。使用临时 PostgreSQL 和合成响应。
 - 零新增依赖与迁移。本轮未部署或执行真机联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/model_query.py`。
+
+### 2026-12-11 E-006 单聊模型工具执行器注册表
+
+- **IN_PROGRESS**。本地重构完成，待真机联调。`tasks/model_query.py` 负责领取任务、解析可信身份和委托授权、调用 Planner 及结算任务。`tasks/model_tool_executors.py` 按工具 ID 分发，个人授权核验显式注册，未知 ID 返回不支持。日程、待办等写入解析复用提案、批量确认和提示转换。
+- `tests/test_model_tool_executors.py` 覆盖 Planner 工具 ID、日程管理和会话收件箱的派生工具，以及未知工具拒绝。最终代码通过 `python -m pytest -q --tb=short tests/test_model_tool_executors.py tests/test_inbox_postgres.py -k "model_tool_executors or model_tool_path_keeps_identity"`，20 项通过。PostgreSQL 集成使用合成响应。
+- Windows 回归执行 `python -m pytest -q --tb=short --ignore=tests/test_health.py`，取消选择 `test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work` 和 `test_concurrent_queue_load_with_runtime_role`。515 项通过，17 项跳过，2 项取消选择。
+- 零新增依赖与数据库迁移。本轮未执行集群发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tasks/model_tool_executors.py`。
