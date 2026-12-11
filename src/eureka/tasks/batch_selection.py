@@ -8,7 +8,7 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.calendar_write import (
-    CREATE_TOOL, DELETE_TOOL, UPDATE_TOOL, _provider_json, _provider_response,
+    _provider_json, _provider_response,
     _request_body, _segment, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
     fetch_calendar_event_detail, meeting_mutation_is_current, observed_calendar_plan,
 )

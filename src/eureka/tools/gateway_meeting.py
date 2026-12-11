@@ -374,43 +374,29 @@ def resolve_group_meeting_proposal(
     seen_fixed = {item["staff_id"] for item in fixed_attendees}
 
     if extra_attendee_names:
-        ambiguous_groups: list[tuple[str, tuple]] = []
-        missing_names: list[str] = []
-        partial_names: list[str] = []
-        for raw_name in extra_attendee_names:
-            source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
-            res = resolve_contact_search(source, principal, raw_name)
-            if res.status == "denied":
-                return "error", "通讯录查找缺少有效授权，请检查权限或发送 /authorize。"
-            if res.status == "unavailable":
-                return "error", "暂时无法查询本组织通讯录来确认额外参会人，请稍后重试。"
-            if res.status == "no_match":
-                missing_names.append(raw_name)
-                continue
-            if res.status == "resolved" and len(res.candidates) == 1:
-                cand = res.candidates[0]
-                if cand.ref != principal.actor and cand.ref not in seen_fixed:
-                    seen_fixed.add(cand.ref)
-                    fixed_attendees.append({"staff_id": cand.ref, "name": cand.label, "hint": cand.hint})
-                continue
-            if res.status == "partial":
-                partial_names.append(raw_name)
-            if res.candidates:
-                ambiguous_groups.append((raw_name, res.candidates))
-            else:
-                missing_names.append(raw_name)
-        if missing_names:
-            return "notice", f"在当前可见的本组织通讯录中未找到额外参会人：{'、'.join(missing_names)}。"
+        source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
+        matches = resolve_named_staff(source, principal, extra_attendee_names, lookup=resolve_contact_search)
+        if matches.error == "denied":
+            return "error", "通讯录查找缺少有效授权，请检查权限或发送 /authorize。"
+        if matches.error == "unavailable":
+            return "error", "暂时无法查询本组织通讯录来确认额外参会人，请稍后重试。"
+        if matches.missing:
+            return "notice", f"在当前可见的本组织通讯录中未找到额外参会人：{'、'.join(matches.missing)}。"
+        for person in matches.staff:
+            staff_id = person["staff_id"]
+            if staff_id != principal.actor and staff_id not in seen_fixed:
+                seen_fixed.add(staff_id)
+                fixed_attendees.append(person)
         if len(fixed_attendees) > MAX_ATTENDEES:
             return (
                 "notice",
                 f"合并群「{resolved_title}」成员与额外参会人后共 {len(fixed_attendees)} 人，"
                 f"超过单次会议最多邀请 {MAX_ATTENDEES} 人的限制。",
             )
-        if ambiguous_groups:
+        if matches.ambiguous:
             options: list[BatchOption] = []
             seen_opt_staff: set[str] = set()
-            for _, candidates in ambiguous_groups:
+            for _, candidates in matches.ambiguous:
                 for cand in candidates:
                     if cand.ref in seen_opt_staff or cand.ref in seen_fixed or cand.ref == principal.actor:
                         continue
@@ -431,13 +417,13 @@ def resolve_group_meeting_proposal(
                 if len(options) >= MAX_BATCH_ITEMS:
                     break
             if options:
-                ambiguous_label = "、".join(name for name, _ in ambiguous_groups)
+                ambiguous_label = "、".join(name for name, _ in matches.ambiguous)
                 desc_parts = [
                     f"待建会议：{_format_request_summary(req)}",
                     f"已包含群「{resolved_title}」成员等 {len(fixed_attendees)} 人",
                 ]
-                if partial_names:
-                    desc_parts.append(f"提示：「{'、'.join(partial_names)}」匹配较多，以下仅展示部分候选。")
+                if matches.partial:
+                    desc_parts.append(f"提示：「{'、'.join(matches.partial)}」匹配较多，以下仅展示部分候选。")
                 desc_parts.append(f"「{ambiguous_label}」存在多位候选，请勾选要追加邀请的同事：")
                 spec = BatchSelectionSpec(
                     kind="meeting_attendees",

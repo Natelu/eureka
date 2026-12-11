@@ -42,12 +42,6 @@ def take_confirmation_entry(conn, principal, task_id, cipher, *, task_command):
     return operation_id, conversation_ref, bytes(plan_hash), cipher.open_confirmation(task_command, principal, operation_id, ciphertext)
 
 
-def take_confirmation_message(conn, principal, task_id, cipher, *, task_command):
-    """Take a pending message only while its original private operation remains confirmable."""
-    entry = take_confirmation_entry(conn, principal, task_id, cipher, task_command=task_command)
-    return entry[3] if entry is not None else None
-
-
 def accept_confirmation(conn, principal, conversation, command, cipher, *, verb, task_command, tool, provider):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("confirmation must own its transaction")

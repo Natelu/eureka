@@ -201,10 +201,6 @@ class ChatPlanner:
                            operation, type(exc).__name__, (monotonic() - started) * 1000)
             raise PlanningFailed(f"{operation} unavailable") from None
 
-    def select_tool(self, question, *, calendar_enabled=False):
-        proposal = self.plan_tool(question, calendar_enabled=calendar_enabled)
-        return proposal.tool_id if proposal is not None else None
-
     def plan_tool(self, question, *, calendar_enabled=False, calendar_write_enabled=False,
                   todo_read_enabled=False, todo_write_enabled=False, todo_manage_enabled=False,
                   contact_search_enabled=False,

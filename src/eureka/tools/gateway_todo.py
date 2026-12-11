@@ -12,7 +12,7 @@ from eureka.integrations.dingtalk.calendar_freebusy import resolve_staff_union_i
 from eureka.integrations.dingtalk.dws_contacts import DwsContactMcpSource, resolve_contact_search
 from eureka.integrations.dingtalk.dws_group_details import resolve_group_member_staff_mcp
 from eureka.integrations.dingtalk.dws_mcp import (
-    COVERAGE_PERSONAL_ORG_DELEGATED, DwsMcpClient, DwsTodoMcpSource,
+    COVERAGE_PERSONAL_ORG_DELEGATED, DwsTodoMcpSource,
 )
 from eureka.integrations.dingtalk.dws_todo_write import (
     DwsTodoWriteSource, check_todo_mutable,

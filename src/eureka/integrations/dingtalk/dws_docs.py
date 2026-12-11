@@ -20,7 +20,6 @@ from eureka.integrations.dingtalk.dws_mcp import (
 )
 from eureka.integrations.dingtalk.ooxml import (
     EncryptedOOXMLError,
-    MAX_OOXML_UNCOMPRESSED_BYTES,
     OOXMLSecurityError,
     extract_docx_text,
     extract_pptx_text,
@@ -43,12 +42,10 @@ NODES_PAGE_SIZE = 20
 VERSIONS_PAGE_SIZE = 20
 PERMISSIONS_PAGE_SIZE = 30
 MAX_DOC_KEYWORD = 64
-MAX_DOC_QUERY_URL = 512
 MAX_DOC_TITLE_CHARS = 120
 MAX_DOC_CONTENT_CHARS = 8000
 MAX_SEARCHABLE_TEXT_CHARS = 150_000
 MAX_DOWNLOAD_FILE_BYTES = 8 * 1024 * 1024
-MAX_DOCX_XML_BYTES = MAX_OOXML_UNCOMPRESSED_BYTES
 MAX_PDF_PAGES = 80
 MAX_KEYWORD_MATCHES = 8
 VALID_DOC_SCOPES = frozenset({"full", "outline", "section", "range"})
