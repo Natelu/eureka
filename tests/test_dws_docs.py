@@ -536,11 +536,18 @@ def test_doc_recent_nodes_versions_and_permissions_internal_channels(monkeypatch
     assert post_perm.call_args_list[1].kwargs["json"]["params"]["arguments"]["filterRoleIds"] == ["EDITOR"]
 
 
-def _make_minimal_docx(paragraphs: list[str]) -> bytes:
+def _make_minimal_docx(paragraphs: list[str], *, table_rows: list[list[str]] | None = None) -> bytes:
     import io
     import zipfile
 
-    body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs)
+    parts = [f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs]
+    if table_rows:
+        rows_xml = "".join(
+            "<w:tr>" + "".join(f"<w:tc><w:p><w:r><w:t>{cell}</w:t></w:r></w:p></w:tc>" for cell in row) + "</w:tr>"
+            for row in table_rows
+        )
+        parts.insert(1, f"<w:tbl>{rows_xml}</w:tbl>")
+    body = "".join(parts)
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
@@ -649,8 +656,11 @@ def test_c10_downloadable_pdf_docx_txt_limits_empty_text_and_linkless_reply(monk
     )
     assert big_res.status == "file_too_large" and get_mock.call_count == 1  # only admission GET, zero download GET
 
-    # 4. Word (.docx) in-memory extraction via stdlib zipfile + XML
-    docx_bytes = _make_minimal_docx(["第一章 特征工程", "采用时序窗口统计特征抗概念漂移。"])
+    # 4. Word (.docx) in-memory extraction via stdlib zipfile + XML (paragraphs + Markdown table)
+    docx_bytes = _make_minimal_docx(
+        ["第一章 特征工程", "采用时序窗口统计特征抗概念漂移。"],
+        table_rows=[["指标", "目标"], ["准确率", "96%"]],
+    )
     monkeypatch.setattr("requests.get", Mock(side_effect=[_admission_ok(), _bin_resp(docx_bytes)]))
     monkeypatch.setattr("requests.post", Mock(side_effect=[
         _profile_resp("T", "A"),
@@ -662,6 +672,7 @@ def test_c10_downloadable_pdf_docx_txt_limits_empty_text_and_linkless_reply(monk
         node_id="n-docx", grant_is_current=lambda: True,
     )
     assert docx_res.status == "ok" and "采用时序窗口统计特征抗概念漂移" in docx_res.content
+    assert "| 指标 | 目标 |\n| 准确率 | 96% |" in docx_res.content
 
     # 5. Plain UTF-8 Markdown / TXT extraction
     md_bytes = "# 会议纪要\n\n确认周四上线。".encode("utf-8")

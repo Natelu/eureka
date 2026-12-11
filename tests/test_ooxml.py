@@ -284,3 +284,73 @@ def test_ooxml_security_budgets_encryption_traversal_and_early_truncation():
     # 7. Unsupported extension rejected cleanly
     with pytest.raises(ValueError, match="unsupported_type"):
         extract_office_text(b"abc", extension="xls")
+
+
+def test_docx_preserves_body_order_and_formats_tables_as_markdown_rows():
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        "<w:p><w:r><w:t>一、季度报价台账</w:t></w:r>"
+        "<w:ins><w:r><w:t>（定稿）</w:t></w:r></w:ins>"
+        "<w:del><w:r><w:delText>（草稿）</w:delText></w:r></w:del></w:p>"
+        "<w:tbl>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>事项</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>负责人</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>报价</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>网关扩容</w:t></w:r></w:p><w:p><w:r><w:t>含备机</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>A | B</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p><w:r><w:t>12万</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "<w:tr>"
+        "<w:tc><w:p><w:r><w:t>待定项</w:t></w:r></w:p></w:tc>"
+        "<w:tc><w:p/></w:tc>"
+        "<w:tc><w:p><w:r><w:t>3万</w:t></w:r></w:p></w:tc>"
+        "</w:tr>"
+        "<w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>"
+        "</w:tbl>"
+        "<w:sdt><w:sdtContent>"
+        "<w:p><w:r><w:t>二、补充说明</w:t></w:r></w:p>"
+        "<w:tbl><w:tr>"
+        "<w:tc><w:p><w:r><w:t>外层列</w:t></w:r></w:p>"
+        "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>内嵌明细</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc>"
+        "<w:tc><w:p><w:r><w:t>状态OK</w:t></w:r></w:p></w:tc>"
+        "</w:tr></w:tbl>"
+        "</w:sdtContent></w:sdt>"
+        "<w:p><w:r><w:t>结语段落</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    docx_bytes = _zip_bytes({"word/document.xml": xml})
+    text, truncated = extract_docx_text(docx_bytes)
+    assert truncated is False
+    expected = (
+        "一、季度报价台账（定稿）\n\n"
+        "| 事项 | 负责人 | 报价 |\n"
+        "| 网关扩容 含备机 | A \\| B | 12万 |\n"
+        "| 待定项 |  | 3万 |\n\n"
+        "二、补充说明\n\n"
+        "| 外层列 内嵌明细 | 状态OK |\n\n"
+        "结语段落"
+    )
+    assert text == expected
+    assert "草稿" not in text
+
+    # Mid-table early truncation still flushes rows collected so far
+    many_rows = "".join(
+        f"<w:tr><w:tc><w:p><w:r><w:t>任务-{i}</w:t></w:r></w:p></w:tc>"
+        f"<w:tc><w:p><w:r><w:t>{'明细' * 20}</w:t></w:r></w:p></w:tc></w:tr>"
+        for i in range(1, 100)
+    )
+    big_tbl_docx = _zip_bytes({
+        "word/document.xml": (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:tbl>{many_rows}</w:tbl></w:body></w:document>"
+        ),
+    })
+    short_text, is_cut = extract_docx_text(big_tbl_docx, max_chars=200)
+    assert is_cut is True and "| 任务-1 |" in short_text and "| 任务-99 |" not in short_text
+

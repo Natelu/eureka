@@ -174,6 +174,54 @@ def _natural_sort_key(path: str) -> list[int | str]:
 # DOCX
 # =====================================================================
 
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _extract_docx_paragraph(p_elem: ET.Element) -> str:
+    """Extract text from a WordprocessingML <w:p> without descending into nested <w:p>."""
+    parts: list[str] = []
+
+    def walk(node: ET.Element) -> None:
+        for child in node:
+            tag = _local_tag(child.tag)
+            if tag == "p":
+                continue
+            if tag == "t" and child.text:
+                parts.append(child.text)
+            elif tag == "tab":
+                parts.append("\t")
+            elif tag in ("br", "cr"):
+                parts.append("\n")
+            else:
+                walk(child)
+
+    walk(p_elem)
+    return "".join(parts).strip()
+
+
+def _iter_docx_row_cells(node: ET.Element):
+    """Yield direct <w:tc> cells of a <w:tr> (including <w:sdt> wrappers, excluding nested tables)."""
+    for child in node:
+        local = _local_tag(child.tag)
+        if local == "tc":
+            yield child
+        elif local in ("sdt", "sdtContent"):
+            yield from _iter_docx_row_cells(child)
+
+
+def _extract_docx_cell_text(tc_elem: ET.Element) -> str:
+    """Collapse all paragraphs inside a table cell onto one Markdown-safe line."""
+    parts: list[str] = []
+    for elem in tc_elem.iter():
+        if _local_tag(elem.tag) == "p":
+            para = _extract_docx_paragraph(elem)
+            if para:
+                parts.append(para)
+    joined = " ".join(parts).replace("\r\n", " ").replace("\n", " ").replace("\t", " ")
+    return " ".join(joined.split()).replace("|", "\\|")
+
+
 def extract_docx_text(
     source: bytes | bytearray | memoryview | str | Path,
     *,
@@ -181,10 +229,14 @@ def extract_docx_text(
     max_entries: int = MAX_OOXML_ENTRIES_READ,
     max_chars: int | None = None,
 ) -> tuple[str, bool]:
-    """Stream-extract paragraph text from a .docx archive under the shared byte budget."""
+    """Stream-extract <w:body> paragraphs and <w:tbl> Markdown rows in document order."""
     budget = _ZipBudget(max_bytes=max_bytes, max_entries=max_entries)
     char_limit = (max_chars + _TRUNCATE_MARGIN_CHARS) if max_chars is not None else None
-    paragraphs: list[str] = []
+    blocks: list[str] = []
+    current_tbl_rows: list[str] = []
+    body_elem: ET.Element | None = None
+    top_tbl: ET.Element | None = None
+    tbl_depth = 0
     total_chars = 0
     truncated = False
 
@@ -192,27 +244,80 @@ def extract_docx_text(
         with zf.open("word/document.xml", "r") as raw:
             budget.track_entry()
             stream = _BudgetedStream(raw, budget)
-            for _, elem in ET.iterparse(stream, events=("end",)):
-                if elem.tag.endswith("}p") or elem.tag == "p":
-                    parts: list[str] = []
-                    for child in elem.iter():
-                        tag = child.tag.rsplit("}", 1)[-1]
-                        if tag == "t" and child.text:
-                            parts.append(child.text)
-                        elif tag == "tab":
-                            parts.append("\t")
-                        elif tag in ("br", "cr"):
-                            parts.append("\n")
-                    line = "".join(parts).strip()
+            for event, elem in ET.iterparse(stream, events=("start", "end")):
+                local = _local_tag(elem.tag)
+                if event == "start":
+                    if local == "body" and body_elem is None:
+                        body_elem = elem
+                    elif body_elem is not None and local == "tbl":
+                        tbl_depth += 1
+                        if tbl_depth == 1:
+                            top_tbl = elem
+                            current_tbl_rows = []
+                    continue
+
+                if body_elem is None:
+                    continue
+
+                if local == "body" and elem is body_elem:
+                    body_elem = None
                     elem.clear()
+                elif local == "p" and tbl_depth == 0:
+                    line = _extract_docx_paragraph(elem)
+                    elem.clear()
+                    try:
+                        body_elem.remove(elem)
+                    except ValueError:
+                        pass
                     if line:
-                        paragraphs.append(line)
+                        blocks.append(line)
                         total_chars += len(line) + 2
                         if char_limit is not None and total_chars > char_limit:
                             truncated = True
                             break
+                elif local == "tr" and tbl_depth == 1:
+                    cells: list[str] = []
+                    for col_idx, tc in enumerate(_iter_docx_row_cells(elem)):
+                        if col_idx >= MAX_XLSX_COLS_PER_ROW:
+                            break
+                        cells.append(_extract_docx_cell_text(tc))
+                    elem.clear()
+                    if top_tbl is not None:
+                        try:
+                            top_tbl.remove(elem)
+                        except ValueError:
+                            pass
+                    if any(cells):
+                        row_line = "| " + " | ".join(cells) + " |"
+                        current_tbl_rows.append(row_line)
+                        total_chars += len(row_line) + 1
+                        if char_limit is not None and total_chars > char_limit:
+                            truncated = True
+                            break
+                elif local == "tbl" and tbl_depth > 0:
+                    if tbl_depth == 1:
+                        if current_tbl_rows:
+                            blocks.append("\n".join(current_tbl_rows))
+                            total_chars += 2
+                            current_tbl_rows = []
+                        top_tbl = None
+                        elem.clear()
+                        try:
+                            body_elem.remove(elem)
+                        except ValueError:
+                            pass
+                    tbl_depth -= 1
+                elif local == "sdt" and tbl_depth == 0:
+                    elem.clear()
+                    try:
+                        body_elem.remove(elem)
+                    except ValueError:
+                        pass
 
-    return "\n\n".join(paragraphs), truncated
+    if current_tbl_rows:
+        blocks.append("\n".join(current_tbl_rows))
+
+    return "\n\n".join(blocks), truncated
 
 
 # =====================================================================
