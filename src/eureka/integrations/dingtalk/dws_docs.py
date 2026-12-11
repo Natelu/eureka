@@ -36,6 +36,7 @@ MCP_TOOL_LIST_NODES = "list_nodes"
 MCP_TOOL_LIST_VERSIONS = "list_doc_versions"
 MCP_TOOL_LIST_PERMISSIONS = "list_permission"
 DOC_PAGE_SIZE = 10
+MAX_DOC_PAGE_SIZE = 30
 DOC_PAGE_BUDGET = 3
 RECENT_PAGE_SIZE = 15
 RECENT_PAGE_BUDGET = 2
@@ -620,7 +621,7 @@ def _extract_downloaded_file_text(
     )
 
 
-def _verify_principal(
+def verify_doc_principal(
     client: DwsMcpClient,
     principal: Principal,
     access_token: str,
@@ -640,6 +641,9 @@ def _verify_principal(
     if grant_is_current() is not True:
         return "denied"
     return "ok"
+
+
+_verify_principal = verify_doc_principal
 
 
 def _parse_doc_search_page(payloads) -> tuple[str, list[DwsDocItem], bool, str | None]:
@@ -695,8 +699,11 @@ def search_docs_dws_mcp(
     grant_is_current: Callable[[], bool],
     keyword: str | None = None,
     extensions: tuple[str, ...] | None = None,
+    page_size: int = DOC_PAGE_SIZE,
     page_budget: int = DOC_PAGE_BUDGET,
     stop_when: Callable[[tuple[DwsDocItem, ...]], bool] | None = None,
+    client: DwsMcpClient | None = None,
+    principal_verified: bool = False,
 ) -> DwsDocSearchResult:
     """C09 document search over employee-scoped DWS Doc MCP (`search_documents`)."""
     cleaned_kw = keyword.strip() if isinstance(keyword, str) and keyword.strip() else None
@@ -704,15 +711,18 @@ def search_docs_dws_mcp(
         len(cleaned_kw) > MAX_DOC_KEYWORD or not all(ch.isprintable() for ch in cleaned_kw)
     ):
         return DwsDocSearchResult("unavailable")
+    if type(page_size) is not int or not 1 <= page_size <= MAX_DOC_PAGE_SIZE:
+        return DwsDocSearchResult("unavailable")
     if page_budget < 1:
         return DwsDocSearchResult("unavailable")
     if not settings.allows_doc_search(principal) or not isinstance(access_token, str) or not access_token.strip():
         return DwsDocSearchResult("denied")
 
-    client = DwsMcpClient(settings)
-    verified = _verify_principal(client, principal, access_token, grant_is_current)
-    if verified != "ok":
-        return DwsDocSearchResult(verified)
+    mcp_client = client if client is not None else DwsMcpClient(settings)
+    if not principal_verified:
+        verified = _verify_principal(mcp_client, principal, access_token, grant_is_current)
+        if verified != "ok":
+            return DwsDocSearchResult(verified)
 
     seen_ids: set[str] = set()
     seen_tokens: set[str] = set()
@@ -723,7 +733,7 @@ def search_docs_dws_mcp(
     for page_num in range(page_budget):
         if grant_is_current() is not True:
             return DwsDocSearchResult("denied")
-        arguments: dict[str, object] = {"pageSize": DOC_PAGE_SIZE}
+        arguments: dict[str, object] = {"pageSize": page_size}
         if cleaned_kw is not None:
             arguments["keyword"] = cleaned_kw
         if extensions:
@@ -731,7 +741,7 @@ def search_docs_dws_mcp(
         if page_token is not None:
             arguments["pageToken"] = page_token
 
-        call_status, payloads = client.call_tool(
+        call_status, payloads = mcp_client.call_tool(
             SERVER_DOC,
             MCP_TOOL_SEARCH_DOCS,
             arguments,
@@ -787,6 +797,9 @@ def read_doc_content_dws_mcp(
     start_block_id: str | None = None,
     end_block_id: str | None = None,
     history_version: int | None = None,
+    client: DwsMcpClient | None = None,
+    principal_verified: bool = False,
+    known_doc: DwsDocItem | None = None,
 ) -> DwsDocContentResult:
     """C10 document content reader over employee-scoped DWS Doc MCP (full Markdown or scoped JSONML)."""
     clean_target = _valid_doc_target(node_id)
@@ -807,41 +820,57 @@ def read_doc_content_dws_mcp(
     if not settings.allows_doc_search(principal) or not isinstance(access_token, str) or not access_token.strip():
         return DwsDocContentResult("denied")
 
-    client = DwsMcpClient(settings)
-    verified = _verify_principal(client, principal, access_token, grant_is_current)
-    if verified != "ok":
-        return DwsDocContentResult(verified)
+    mcp_client = client if client is not None else DwsMcpClient(settings)
+    if not principal_verified:
+        verified = _verify_principal(mcp_client, principal, access_token, grant_is_current)
+        if verified != "ok":
+            return DwsDocContentResult(verified)
 
-    # 1. Resolve canonical nodeId and metadata first (supports both dentryUuid and alidocs URL).
+    # 1. Resolve canonical nodeId and metadata first (or reuse metadata returned milliseconds ago by search).
     target_is_url = is_dingtalk_doc_url(clean_target)
-    info_status, info_payloads = client.call_tool(
-        SERVER_DOC,
-        MCP_TOOL_DOC_INFO,
-        {"nodeId": clean_target},
-        access_token,
-        request_id=2,
+    reuse_known = (
+        known_doc is not None
+        and not target_is_url
+        and known_doc.node_id == clean_target
+        and bool((known_doc.extension or "").strip())
     )
-    if grant_is_current() is not True:
-        return DwsDocContentResult("denied")
-    if info_status != "ok":
-        return DwsDocContentResult("denied" if info_status == "denied" else "unavailable", node_id="" if target_is_url else clean_target)
+    if reuse_known:
+        if grant_is_current() is not True:
+            return DwsDocContentResult("denied")
+        resolved_id = known_doc.node_id
+        info_title = _clean_single_line(known_doc.name, max_len=MAX_DOC_TITLE_CHARS) if known_doc.name else ""
+        info_url = _safe_dingtalk_doc_url(known_doc.doc_url)
+        info_ext = known_doc.extension.strip().lower()
+        info_ntype = (known_doc.node_type or "file").strip().lower()
+    else:
+        info_status, info_payloads = mcp_client.call_tool(
+            SERVER_DOC,
+            MCP_TOOL_DOC_INFO,
+            {"nodeId": clean_target},
+            access_token,
+            request_id=2,
+        )
+        if grant_is_current() is not True:
+            return DwsDocContentResult("denied")
+        if info_status != "ok":
+            return DwsDocContentResult("denied" if info_status == "denied" else "unavailable", node_id="" if target_is_url else clean_target)
 
-    info_obj = next(
-        (part for part in (info_payloads or ()) if isinstance(part.get("nodeId"), str)),
-        None,
-    )
-    resolved_id = _valid_node_id(info_obj.get("nodeId")) if isinstance(info_obj, dict) else None
-    if resolved_id is None or (not target_is_url and resolved_id != clean_target):
-        return DwsDocContentResult("not_found", node_id="" if target_is_url else clean_target)
+        info_obj = next(
+            (part for part in (info_payloads or ()) if isinstance(part.get("nodeId"), str)),
+            None,
+        )
+        resolved_id = _valid_node_id(info_obj.get("nodeId")) if isinstance(info_obj, dict) else None
+        if resolved_id is None or (not target_is_url and resolved_id != clean_target):
+            return DwsDocContentResult("not_found", node_id="" if target_is_url else clean_target)
 
-    info_title = (
-        _clean_single_line(info_obj["name"], max_len=MAX_DOC_TITLE_CHARS)
-        if isinstance(info_obj.get("name"), str) and info_obj["name"].strip()
-        else ""
-    )
-    info_url = _safe_dingtalk_doc_url(info_obj.get("docUrl")) or (clean_target if target_is_url else "")
-    info_ext = info_obj.get("extension").strip().lower() if isinstance(info_obj.get("extension"), str) else ""
-    info_ntype = info_obj.get("nodeType").strip().lower() if isinstance(info_obj.get("nodeType"), str) else "file"
+        info_title = (
+            _clean_single_line(info_obj["name"], max_len=MAX_DOC_TITLE_CHARS)
+            if isinstance(info_obj.get("name"), str) and info_obj["name"].strip()
+            else ""
+        )
+        info_url = _safe_dingtalk_doc_url(info_obj.get("docUrl")) or (clean_target if target_is_url else "")
+        info_ext = info_obj.get("extension").strip().lower() if isinstance(info_obj.get("extension"), str) else ""
+        info_ntype = info_obj.get("nodeType").strip().lower() if isinstance(info_obj.get("nodeType"), str) else "file"
 
     if info_ntype == "folder" or (info_ext and info_ext not in READABLE_DOC_EXTENSIONS):
         return DwsDocContentResult(
@@ -864,7 +893,7 @@ def read_doc_content_dws_mcp(
                 extension=info_ext,
                 scope=scope,
             )
-        dl_status, dl_payloads = client.call_tool(
+        dl_status, dl_payloads = mcp_client.call_tool(
             SERVER_DOC,
             MCP_TOOL_DOWNLOAD_FILE,
             {"nodeId": resolved_id},
@@ -938,7 +967,7 @@ def read_doc_content_dws_mcp(
     if history_version is not None:
         content_args["historyVersion"] = history_version
 
-    content_status, content_payloads = client.call_tool(
+    content_status, content_payloads = mcp_client.call_tool(
         SERVER_DOC,
         MCP_TOOL_DOC_CONTENT,
         content_args,
@@ -1045,6 +1074,8 @@ def list_recent_docs_dws_mcp(
     operate_mode: str = "visited",
     max_results: int = RECENT_PAGE_SIZE,
     page_budget: int = RECENT_PAGE_BUDGET,
+    client: DwsMcpClient | None = None,
+    principal_verified: bool = False,
 ) -> DwsDocSearchResult:
     """List the requester's recently visited or edited DingTalk documents via `get_recent_list`."""
     if operate_mode not in VALID_RECENT_MODES:
@@ -1056,10 +1087,11 @@ def list_recent_docs_dws_mcp(
     if not settings.allows_doc_search(principal) or not isinstance(access_token, str) or not access_token.strip():
         return DwsDocSearchResult("denied")
 
-    client = DwsMcpClient(settings)
-    verified = _verify_principal(client, principal, access_token, grant_is_current)
-    if verified != "ok":
-        return DwsDocSearchResult(verified)
+    mcp_client = client if client is not None else DwsMcpClient(settings)
+    if not principal_verified:
+        verified = _verify_principal(mcp_client, principal, access_token, grant_is_current)
+        if verified != "ok":
+            return DwsDocSearchResult(verified)
 
     op_code = 1 if operate_mode == "edited" else 0
     seen_ids: set[str] = set()
@@ -1074,7 +1106,7 @@ def list_recent_docs_dws_mcp(
         args: dict[str, object] = {"maxResults": max_results, "operateTypes": [op_code]}
         if next_token is not None:
             args["nextToken"] = next_token
-        call_status, payloads = client.call_tool(
+        call_status, payloads = mcp_client.call_tool(
             SERVER_DOC,
             MCP_TOOL_RECENT_DOCS,
             args,

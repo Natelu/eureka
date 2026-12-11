@@ -74,8 +74,14 @@ def run_calendar_pilot(conn, oauth, pilot):
     return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
 
 
-def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mcp=None, sender=None):
-    """Run one confirmed batch selection job (calendar, meeting attendees, or personal todos)."""
+MAX_DOC_CARD_SELECTIONS = 3
+
+
+def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mcp=None,
+                             doc_cipher=None, sender=None):
+    """Run one confirmed batch selection job (calendar, meeting attendees, todos, or doc_read)."""
+    from eureka.tasks.doc_read_reply import format_doc_read_reply
+    from eureka.tools.gateway_documents import parse_doc_selection_payload, read_my_doc_by_query
     from eureka.tools.gateway_meeting import build_confirmed_meeting_request
     from eureka.tools.gateway_todo import make_todo_dws_resolver, make_todo_open_resolver
 
@@ -99,6 +105,48 @@ def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mc
 
     resolve_todo_open = make_todo_open_resolver(conn, oauth, todo_pilot.actor) if todo_pilot is not None else None
     resolve_todo_dws = make_todo_dws_resolver(conn, oauth, dws_mcp, todo_pilot.actor) if todo_pilot is not None else None
+
+    resolve_doc_read = None
+    doc_actors = dws_mcp.actors if (dws_mcp is not None and dws_mcp.doc_search_enabled) else None
+    if doc_cipher is not None and dws_mcp is not None and dws_mcp.doc_search_enabled:
+        def resolve_doc_read(db_conn, lease, principal, credential_ref, selected_items, *, on_step=None):
+            if not dws_mcp.allows_doc_search(principal):
+                msg = "读取文档正文需要有效的个人授权，请检查权限或发送 /authorize。"
+                return msg, msg, "FAILED"
+            chosen = selected_items[:MAX_DOC_CARD_SELECTIONS]
+            sections: list[str] = []
+            titles: list[str] = []
+            any_ok = False
+            for idx, item in enumerate(chosen, start=1):
+                try:
+                    spec_data = parse_doc_selection_payload(item.request_json)
+                except ValueError:
+                    sections.append(f"无法读取「{item.label}」：文档参数无效。")
+                    continue
+                if on_step is not None and len(chosen) > 1:
+                    on_step(f"读取第 {idx}/{len(chosen)} 篇文档：{spec_data['name']}")
+                outcome = read_my_doc_by_query(
+                    db_conn, oauth, lease, spec_data["query"],
+                    node_id=spec_data["node_id"],
+                    content_keyword=spec_data["content_keyword"] or None,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                authorized = outcome.status not in ("denied", "unavailable")
+                if authorized:
+                    any_ok = True
+                sections.append(format_doc_read_reply(outcome, authorized=authorized))
+                titles.append(outcome.doc.name if outcome.doc is not None else spec_data["name"])
+            if len(selected_items) > MAX_DOC_CARD_SELECTIONS:
+                sections.append(f"（单次最多同时读取 {MAX_DOC_CARD_SELECTIONS} 篇文档，已按勾选顺序读取前 {MAX_DOC_CARD_SELECTIONS} 篇。）")
+            body = "\n\n────────────\n\n".join(sections) if sections else "未能读取所选文档，请稍后重试。"
+            if len(titles) == 1:
+                card_summary = f"已选定「{titles[0]}」，正文已发送至下方。" if any_ok else f"未能读取「{titles[0]}」，详情见下方提示。"
+            else:
+                card_summary = (
+                    f"已选定 {len(chosen)} 篇文档，结果已发送至下方。"
+                    if any_ok else "所选文档未能读取，详情见下方提示。"
+                )
+            return card_summary, body, ("SUCCEEDED" if any_ok else "FAILED")
 
     on_batch_progress = None
     if sender is not None and callable(getattr(sender, "update_form_card", None)):
@@ -126,6 +174,9 @@ def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mc
         todo_pilot_actor=todo_pilot.actor if todo_pilot is not None else None,
         resolve_todo_open_source=resolve_todo_open,
         resolve_todo_dws_source=resolve_todo_dws,
+        doc_cipher=doc_cipher if doc_actors else None,
+        doc_actors=doc_actors,
+        resolve_doc_read=resolve_doc_read,
     )
 
 

@@ -138,8 +138,11 @@ def main():
                         form_card_enabled=form_card_enabled,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
-                    calendar_batch_task = (calendar_pilot or todo_pilot) and run_calendar_batch_pilot(
+                    calendar_batch_task = (
+                        calendar_pilot or todo_pilot or (doc_search_actors and question_cipher)
+                    ) and run_calendar_batch_pilot(
                         conn, oauth, calendar_pilot, todo_pilot=todo_pilot, dws_mcp=dws_mcp,
+                        doc_cipher=question_cipher if doc_search_actors else None,
                         sender=sender if form_card_enabled else None,
                     )
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot, dws_mcp=dws_mcp)
@@ -156,6 +159,7 @@ def main():
                                        group_search_actors=group_search_actors,
                                        group_messages_actors=group_messages_actors,
                                        doc_search_actors=doc_search_actors,
+                                       doc_batch_cipher=question_cipher if doc_search_actors else None,
                                        document_pilot=document_pilot, oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,

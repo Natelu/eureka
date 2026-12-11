@@ -14,10 +14,12 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
                 dws_mcp_actors=None, document_pilot=None, oauth=None, calendar_read_actor=None,
                 card_callback=None, form_card_enabled=False, group_search_actors=(),
-                group_messages_actors=(), doc_search_actors=(), group_cipher=None, public_groups=()):
+                group_messages_actors=(), doc_search_actors=(), doc_batch_cipher=None,
+                group_cipher=None, public_groups=()):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
+    doc_batch_actor_list = sorted(doc_search_actors) if doc_search_actors else []
     with conn.transaction():
         conn.execute("""
             UPDATE reply_outbox SET delivery_status='UNKNOWN'
@@ -31,7 +33,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
               AND (o.template <> %s OR (%s AND (%s::text IS NULL OR o.destination_ref=%s)))
               AND (o.template NOT IN (%s, %s)
                    OR (%s AND (%s::text IS NULL OR o.destination_ref=%s))
-                   OR (%s AND o.destination_ref=%s))
+                   OR (%s AND o.destination_ref=%s)
+                   OR (%s AND o.destination_ref = ANY(%s)))
               AND (o.template<>%s OR (%s AND o.destination_ref=%s))
               AND (o.template<>%s OR o.destination_ref=%s)
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
@@ -40,6 +43,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
               BATCH_SELECTION, BATCH_RESULT,
               calendar_confirmation_cipher is not None, calendar_pilot_actor, calendar_pilot_actor,
               todo_confirmation_cipher is not None, todo_pilot_actor,
+              doc_batch_cipher is not None and bool(doc_batch_actor_list), doc_batch_actor_list,
               TODO_CONFIRMATION, todo_confirmation_cipher is not None, todo_pilot_actor,
               DOCUMENT_REPLY, document_pilot.actor if document_pilot else None)).fetchone()
         if row is None:
@@ -73,6 +77,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 document_pilot=document_pilot, oauth=oauth, calendar_read_actor=calendar_read_actor,
                 card_callback=card_callback, form_card_enabled=form_card_enabled, group_search_actors=group_search_actors,
                 group_messages_actors=group_messages_actors, doc_search_actors=doc_search_actors,
+                doc_batch_cipher=doc_batch_cipher,
                 group_cipher=group_cipher, public_groups=public_groups,
             ))
         if not isinstance(result, PendingCard):

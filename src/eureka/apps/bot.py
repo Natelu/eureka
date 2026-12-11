@@ -64,12 +64,14 @@ class InboxHandler(CallbackHandler):
 
 
 class FormCardCallbackHandler(CallbackHandler):
-    def __init__(self, binding, database_url, *, calendar_pilot=None, todo_pilot=None, sender, private_members=None):
+    def __init__(self, binding, database_url, *, calendar_pilot=None, todo_pilot=None,
+                 doc_cipher=None, sender, private_members=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
         self.calendar_pilot = calendar_pilot
         self.todo_pilot = todo_pilot
+        self.doc_cipher = doc_cipher
         self.sender = sender
         self.private_members = private_members
 
@@ -79,17 +81,19 @@ class FormCardCallbackHandler(CallbackHandler):
             return "ignored", "SKIPPED"
         if self.private_members is not None and parsed.user_id not in self.private_members:
             raise PermissionError("actor not in private members allowlist")
-        allowed_actors = {
-            pilot.actor for pilot in (self.calendar_pilot, self.todo_pilot)
-            if pilot is not None and pilot.actor is not None
-        }
-        if allowed_actors and parsed.user_id not in allowed_actors:
-            raise PermissionError("actor does not match admitted form card pilot")
+        if self.doc_cipher is None:
+            allowed_actors = {
+                pilot.actor for pilot in (self.calendar_pilot, self.todo_pilot)
+                if pilot is not None and pilot.actor is not None
+            }
+            if allowed_actors and parsed.user_id not in allowed_actors:
+                raise PermissionError("actor does not match admitted form card pilot")
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
             outcome = handle_batch_form_callback(
                 connection, self.binding, parsed,
                 self.calendar_pilot.cipher if self.calendar_pilot is not None else None,
                 todo_cipher=self.todo_pilot.cipher if self.todo_pilot is not None else None,
+                doc_cipher=self.doc_cipher,
                 calendar_actor=self.calendar_pilot.actor if self.calendar_pilot is not None else None,
                 todo_actor=self.todo_pilot.actor if self.todo_pilot is not None else None,
             )
@@ -170,14 +174,16 @@ def main():
                            private_members=private_members,
                            group_interaction_enabled=os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1")
     client.register_callback_handler(BOT_TOPIC, handler)
-    if os.getenv("EUREKA_FORM_CARD_ENABLED") == "1" and (calendar_pilot is not None or todo_pilot is not None):
+    if os.getenv("EUREKA_FORM_CARD_ENABLED") == "1" and (
+        calendar_pilot is not None or todo_pilot is not None or model_cipher is not None
+    ):
         sender = RobotReplies(
             os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
             os.environ["DINGTALK_ROBOT_CODE"],
         )
         form_handler = FormCardCallbackHandler(
             binding, database_url, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
-            sender=sender, private_members=private_members,
+            doc_cipher=model_cipher, sender=sender, private_members=private_members,
         )
         client.register_callback_handler(CallbackHandler.TOPIC_CARD_CALLBACK, form_handler)
     client.start_forever()

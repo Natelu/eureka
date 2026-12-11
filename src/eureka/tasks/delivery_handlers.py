@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+import json
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -17,7 +18,8 @@ from eureka.integrations.dingtalk.reply import (
 )
 from eureka.tasks.batch_selection import (
     FORM_CARD_TEMPLATE_ID, TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION,
-    build_form_card_params, build_form_card_update, take_batch_result, take_batch_selection_card,
+    build_form_card_params, build_form_card_update, is_doc_batch_kind, take_batch_result_entry,
+    take_batch_selection_card,
 )
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
@@ -81,6 +83,7 @@ class DeliveryContext:
     group_search_actors: Collection[str]
     group_messages_actors: Collection[str]
     doc_search_actors: Collection[str]
+    doc_batch_cipher: CredentialCipher | None
     group_cipher: CredentialCipher | None
     public_groups: Collection[str]
 
@@ -224,11 +227,16 @@ def _deliver_confirmation(ctx: DeliveryContext):
 
 
 def _take_batch_payload(ctx: DeliveryContext, take):
-    if ctx.calendar_confirmation_cipher is None and ctx.todo_confirmation_cipher is None:
+    if (ctx.calendar_confirmation_cipher is None and ctx.todo_confirmation_cipher is None
+            and ctx.doc_batch_cipher is None):
         return None
     try:
-        return _read_payload(take, ctx.conn, ctx.principal, ctx.task_id,
-                             ctx.calendar_confirmation_cipher, todo_cipher=ctx.todo_confirmation_cipher)
+        return _read_payload(
+            take, ctx.conn, ctx.principal, ctx.task_id,
+            ctx.calendar_confirmation_cipher,
+            todo_cipher=ctx.todo_confirmation_cipher,
+            doc_cipher=ctx.doc_batch_cipher,
+        )
     except ValueError:
         return None
 
@@ -238,6 +246,8 @@ def _deliver_batch_selection(ctx: DeliveryContext):
     if entry is None:
         return FAILED
     batch_id, spec = entry
+    if is_doc_batch_kind(spec.kind) and (ctx.oauth is None or ctx.destination not in ctx.doc_search_actors):
+        return FAILED
     if ctx.form_card_enabled:
         result = ctx.sender.send_form_card(
             ctx.destination, out_track_id=str(batch_id), template_id=FORM_CARD_TEMPLATE_ID,
@@ -249,10 +259,34 @@ def _deliver_batch_selection(ctx: DeliveryContext):
 
 
 def _deliver_batch_result(ctx: DeliveryContext):
-    entry = _take_batch_payload(ctx, take_batch_result)
+    entry = _take_batch_payload(ctx, take_batch_result_entry)
     if entry is None:
         return FAILED
-    batch_id, summary = entry
+    batch_id, kind, summary = entry
+    if is_doc_batch_kind(kind):
+        if ctx.oauth is None or ctx.destination not in ctx.doc_search_actors:
+            return FAILED
+        card_summary = "已完成所选文档读取，结果已发送至下方。"
+        body = summary
+        try:
+            parsed = json.loads(summary)
+            if isinstance(parsed, dict) and isinstance(parsed.get("body"), str):
+                body = parsed["body"]
+                if isinstance(parsed.get("card_summary"), str) and parsed["card_summary"].strip():
+                    card_summary = parsed["card_summary"].strip()
+        except ValueError:
+            pass
+        if ctx.form_card_enabled and callable(getattr(ctx.sender, "update_form_card", None)):
+            try:
+                ctx.sender.update_form_card(
+                    out_track_id=str(batch_id),
+                    card_param_map=build_form_card_update(
+                        card_status="submitted", description=card_summary, button_text="已完成",
+                    ),
+                )
+            except Exception:
+                pass
+        return ctx.sender.send_group_read_result(ctx.destination, body)
     if ctx.form_card_enabled:
         first_line = summary.splitlines()[0].rstrip("：:")
         status = ctx.sender.update_form_card(

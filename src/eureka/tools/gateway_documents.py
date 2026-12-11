@@ -1,9 +1,13 @@
 """Delegated document search (C09) and content reading (C10) with pre-send visibility rechecks."""
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from difflib import SequenceMatcher
+import json
+import re
 from typing import Literal
 import unicodedata
+from zoneinfo import ZoneInfo
 
 from psycopg.pq import TransactionStatus
 
@@ -14,6 +18,7 @@ from eureka.integrations.dingtalk.dws_docs import (
     DOC_TYPE_LABELS,
     MAX_DOC_CONTENT_CHARS,
     MAX_DOC_KEYWORD,
+    MAX_DOC_PAGE_SIZE,
     MAX_SEARCHABLE_TEXT_CHARS,
     READABLE_DOC_EXTENSIONS,
     VALID_DOC_SCOPES,
@@ -23,6 +28,7 @@ from eureka.integrations.dingtalk.dws_docs import (
     DwsDocItem,
     DwsDocPermissionsResult,
     DwsDocVersionsResult,
+    _valid_node_id,
     extract_doc_keyword_matches,
     is_dingtalk_doc_url,
     list_doc_nodes_dws_mcp,
@@ -31,9 +37,12 @@ from eureka.integrations.dingtalk.dws_docs import (
     list_recent_docs_dws_mcp,
     read_doc_content_dws_mcp,
     search_docs_dws_mcp,
+    verify_doc_principal,
 )
+from eureka.integrations.dingtalk.dws_mcp import DwsMcpClient
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable, resolve_employee_union_id
-from eureka.tasks.leases import profile_subject
+from eureka.tasks.batch_selection import MAX_BATCH_ITEMS, BatchOption, BatchSelectionSpec
+from eureka.tasks.leases import _require_owner, profile_subject
 from eureka.tools.gateway_delegated import gateway_dep, resolve_active_delegated_token
 from eureka.workplace.retrieval import SearchRequest, SearchResult, SearchScope, retrieve
 
@@ -43,9 +52,17 @@ DOC_LIST_NODES_TOOL = "workplace.docs.list_nodes"
 DOC_VERSIONS_TOOL = "workplace.docs.list_versions"
 DOC_PERMISSIONS_TOOL = "workplace.docs.list_permissions"
 
+DOC_TITLE_PAGE_SIZE = MAX_DOC_PAGE_SIZE
 DOC_TITLE_PAGE_BUDGET = 2
 DOC_TITLE_EXTENSIONS = (DOC_TYPE_LABELS.keys() | READABLE_DOC_EXTENSIONS) - {"folder"}
 DOC_TITLE_WRAPPERS = ("《》", "【】", "「」", "『』", "“”", "‘’", '""', "''")
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+_DOC_TITLE_SEP_RE = re.compile(r"[\s_\-—–·/\\]+")
+_NOISE_PREFIX_RE = re.compile(r"^(?:那份|那个|一份|最新(?:版)?|202\d年?)[\s_\-—–·]*", re.IGNORECASE)
+_NOISE_SUFFIX_RE = re.compile(
+    r"[\s_\-—–·]*(?:最终版|终版|最新版|最新|定稿|终稿|草稿|副本|备份|文档|文件|表格|v\d+(?:\.\d+)*|202\d年?)$",
+    re.IGNORECASE,
+)
 
 DocSearchStatus = Literal["ok", "no_match", "partial", "denied", "unavailable"]
 DocReadStatus = Literal[
@@ -104,6 +121,31 @@ def _doc_title_key(title: str) -> str:
     return "".join(title.casefold().split())
 
 
+def _doc_title_loose_key(title: str) -> str:
+    # Fold common word separators (-, _, —, ·, /, whitespace) while preserving '.' in versions.
+    return _DOC_TITLE_SEP_RE.sub("", title.casefold())
+
+
+def _fallback_title_query(title_query: str) -> str | None:
+    """Derive one denoised fallback search keyword when the exact user phrase returns 0 hits."""
+    trimmed = title_query.strip()
+    candidate = trimmed
+    for _ in range(3):
+        updated = _NOISE_PREFIX_RE.sub("", candidate).strip()
+        updated = _NOISE_SUFFIX_RE.sub("", updated).strip()
+        if updated == candidate:
+            break
+        candidate = updated
+    if candidate and candidate.casefold() != trimmed.casefold() and len(candidate) >= 2:
+        return candidate
+    tokens = [tok for tok in _DOC_TITLE_SEP_RE.split(trimmed) if len(tok) >= 2]
+    if len(tokens) > 1:
+        best = max(tokens, key=len)
+        if best.casefold() != trimmed.casefold():
+            return best
+    return None
+
+
 def _title_candidates(
     items: tuple[DwsDocItem, ...], extension: str,
 ) -> list[tuple[DwsDocItem, str]]:
@@ -128,12 +170,16 @@ def _rank_titles(scored: list[tuple[float, DwsDocItem]]) -> tuple[DwsDocItem, ..
 
 def _weak_title_candidates(query: str, candidates: list[tuple[DwsDocItem, str]]):
     query_key = _doc_title_key(query)
-    terms = query.casefold().split()
-    contained = [
-        (len(query_key) / len(title), item)
-        for item, title in candidates
-        if query_key in title or (len(terms) > 1 and all(term in title for term in terms))
-    ]
+    loose_query = _doc_title_loose_key(query)
+    terms = [term for term in _DOC_TITLE_SEP_RE.split(query.casefold()) if term]
+    contained: list[tuple[float, DwsDocItem]] = []
+    for item, title in candidates:
+        loose_title = _doc_title_loose_key(title)
+        if (query_key in title
+                or (loose_query and loose_query in loose_title)
+                or (len(terms) > 1 and all(term in title or term in loose_title for term in terms))):
+            score = min(1.0, len(loose_query or query_key) / max(len(loose_title or title), 1))
+            contained.append((score, item))
     if contained:
         return "title_contains", _rank_titles(contained)
 
@@ -149,6 +195,95 @@ def _weak_title_candidates(query: str, candidates: list[tuple[DwsDocItem, str]])
     if fuzzy:
         return "title_fuzzy", _rank_titles(fuzzy)
     return "body_only_fallback", _rank_titles([(0.0, item) for item, _ in candidates])
+
+
+def _format_doc_option_label(item: DwsDocItem) -> str:
+    clean_name = " ".join("".join(ch if ch.isprintable() else " " for ch in item.name).split())
+    if len(clean_name) > 48:
+        clean_name = clean_name[:47].rstrip() + "…"
+    meta: list[str] = []
+    if item.type_label:
+        meta.append(item.type_label)
+    if isinstance(item.updated_at, datetime):
+        meta.append(item.updated_at.astimezone(SHANGHAI).strftime("%Y-%m-%d"))
+    suffix = f"（{' · '.join(meta)}）" if meta else ""
+    return f"{clean_name}{suffix}"
+
+
+def build_doc_selection_spec(outcome: DocReadOutcome) -> BatchSelectionSpec:
+    """Build a native interactive form card spec so the user can pick a candidate doc by node_id."""
+    if outcome.status != "clarify" or not outcome.candidates:
+        raise ValueError("doc selection spec requires clarify candidates")
+    query = (outcome.query or "").strip()
+    content_kw = (outcome.content_keyword or "").strip()
+    if content_kw:
+        short_kw = content_kw if len(content_kw) <= 16 else content_kw[:15] + "…"
+        title = f"选择要检索「{short_kw}」的文档"
+    else:
+        title = "选择要读取的文档"
+
+    if outcome.clarify_reason == "multiple_titles":
+        desc = f"找到多篇标题与「{query}」相同的可见文档，请勾选目标文档并提交。"
+    elif outcome.clarify_reason == "body_only_fallback":
+        desc = f"找到与「{query}」相关的候选文档，请勾选要读取的文档并提交。"
+    else:
+        desc = f"找到与「{query}」标题相近的可见文档，请勾选要读取的文档并提交。"
+    if outcome.search_incomplete:
+        desc += "（目前仅查看了部分搜索结果。）"
+    shown = outcome.candidates[:MAX_BATCH_ITEMS]
+    if len(outcome.candidates) > MAX_BATCH_ITEMS:
+        desc += f"（仅展示前 {MAX_BATCH_ITEMS} 篇。）"
+
+    raw_labels = [_format_doc_option_label(item) for item in shown]
+    label_counts = Counter(raw_labels)
+    seen_labels: Counter[str] = Counter()
+    options: list[BatchOption] = []
+    for idx, (item, base_label) in enumerate(zip(shown, raw_labels), start=1):
+        label = base_label
+        if label_counts[base_label] > 1:
+            seen_labels[base_label] += 1
+            label = f"{base_label} #{seen_labels[base_label]}"
+        payload = json.dumps({
+            "node_id": item.node_id,
+            "query": query or item.name,
+            "name": item.name,
+            "content_keyword": content_kw,
+        }, ensure_ascii=False, separators=(",", ":"))
+        options.append(BatchOption(index=f"opt_{idx}", label=label, request_json=payload))
+
+    return BatchSelectionSpec(
+        kind="doc_read",
+        title=title,
+        description=desc,
+        field_label="请选择目标文档（建议勾选 1 篇）",
+        items=tuple(options),
+        default_all=False,
+    )
+
+
+def parse_doc_selection_payload(raw: str) -> dict[str, str]:
+    """Validate an encrypted doc_read option payload before reading via Tool Gateway."""
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("invalid doc selection payload")
+    node_id = _valid_node_id(data.get("node_id"))
+    if node_id is None:
+        raise ValueError("invalid doc selection node_id")
+    query = data.get("query")
+    name = data.get("name")
+    content_keyword = data.get("content_keyword") or ""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("invalid doc selection query")
+    if name is not None and not isinstance(name, str):
+        raise ValueError("invalid doc selection name")
+    if not isinstance(content_keyword, str):
+        raise ValueError("invalid doc selection content_keyword")
+    return {
+        "node_id": node_id,
+        "query": query.strip(),
+        "name": (name or query).strip(),
+        "content_keyword": content_keyword.strip(),
+    }
 
 
 def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace):
@@ -317,28 +452,56 @@ def read_my_doc(
     return res
 
 
+def _doc_read_subject(conn, lease, *, allow_doc_batch: bool) -> str:
+    try:
+        return profile_subject(conn, lease)
+    except PermissionError:
+        if not allow_doc_batch:
+            raise
+        actor, _, kind, command = _require_owner(conn, lease)
+        if kind != "private" or command != "calendar_batch":
+            raise PermissionError("doc read requires an admitted private task") from None
+        bound = conn.execute("""
+            SELECT 1 FROM batch_selections
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+              AND actor_ref=%s AND kind='doc_read' AND status='RUNNING'
+        """, (*lease.key, actor)).fetchone()
+        if bound is None:
+            raise PermissionError("doc read batch lease mismatch") from None
+        return actor
+
+
 def read_my_doc_by_query(
     conn,
     oauth,
     lease,
     query: str,
     *,
+    node_id: str | None = None,
     content_keyword: str | None = None,
     dws_mcp,
     credential_ref,
     max_chars: int = MAX_DOC_CONTENT_CHARS,
 ) -> DocReadOutcome:
-    """Locate one doc by title/keyword (or direct DingTalk URL) and read its Markdown or keyword excerpts."""
+    """Locate one doc by title/keyword, direct DingTalk URL, or explicit node_id and read its content."""
     cleaned = _unwrap_doc_title(query.strip()) if isinstance(query, str) else ""
-    direct_url = is_dingtalk_doc_url(cleaned)
-    if not cleaned or not all(ch.isprintable() for ch in cleaned) or (not direct_url and len(cleaned) > MAX_DOC_KEYWORD):
+    direct_node_id = _valid_node_id(node_id) if node_id is not None else None
+    if node_id is not None and direct_node_id is None:
+        raise ValueError("invalid document node_id")
+    direct_url = False if direct_node_id is not None else is_dingtalk_doc_url(cleaned)
+    if not cleaned or not all(ch.isprintable() for ch in cleaned) or (
+        direct_node_id is None and not direct_url and len(cleaned) > MAX_DOC_KEYWORD
+    ):
         raise ValueError("invalid document read query")
     cleaned_ckw = content_keyword.strip() if isinstance(content_keyword, str) and content_keyword.strip() else ""
     if cleaned_ckw and (len(cleaned_ckw) > MAX_DOC_KEYWORD or not all(ch.isprintable() for ch in cleaned_ckw)):
         raise ValueError("invalid document content_keyword")
 
     with conn.transaction():
-        principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+        principal = Principal(
+            lease.tenant, lease.installation,
+            _doc_read_subject(conn, lease, allow_doc_batch=(direct_node_id is not None)),
+        )
     if oauth is None or dws_mcp is None or not dws_mcp.allows_doc_search(principal):
         return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)
     try:
@@ -354,9 +517,17 @@ def read_my_doc_by_query(
         with conn.transaction():
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
+    mcp_client = DwsMcpClient(dws_mcp)
+    verified = verify_doc_principal(mcp_client, principal, token, current)
+    if verified != "ok":
+        return DocReadOutcome(verified, cleaned, content_keyword=cleaned_ckw)
+
     target: DwsDocItem | None = None
     target_ref: str
-    if direct_url:
+    known_doc: DwsDocItem | None = None
+    if direct_node_id is not None:
+        target_ref = direct_node_id
+    elif direct_url:
         target_ref = cleaned
     else:
         title_query, extension = _doc_title_parts(cleaned)
@@ -369,10 +540,13 @@ def read_my_doc_by_query(
             access_token=token,
             grant_is_current=current,
             keyword=title_query if len(title_query) <= MAX_DOC_KEYWORD else cleaned,
+            page_size=DOC_TITLE_PAGE_SIZE,
             page_budget=DOC_TITLE_PAGE_BUDGET,
-            stop_when=lambda items: any(
-                title == title_key for _, title in _title_candidates(items, extension)
-            ),
+            stop_when=lambda items: sum(
+                1 for _, title in _title_candidates(items, extension) if title == title_key
+            ) >= 2,
+            client=mcp_client,
+            principal_verified=True,
         )
         if not current() or search_res.status == "denied":
             return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)
@@ -380,25 +554,85 @@ def read_my_doc_by_query(
             return DocReadOutcome("unavailable", cleaned, content_keyword=cleaned_ckw)
         candidates = _title_candidates(search_res.items, extension)
         incomplete = search_res.status == "partial"
+
         if not candidates:
-            status = "partial" if incomplete else "no_match"
-            return DocReadOutcome(status, cleaned, content_keyword=cleaned_ckw)
+            if incomplete:
+                return DocReadOutcome("partial", cleaned, content_keyword=cleaned_ckw)
+            # 0-hit fallback 1: retry once with a denoised shorter keyword (always clarify, never auto-open).
+            fallback_kw = _fallback_title_query(title_query)
+            if fallback_kw:
+                fb_res = search_docs_dws_mcp(
+                    principal=principal,
+                    settings=dws_mcp,
+                    access_token=token,
+                    grant_is_current=current,
+                    keyword=fallback_kw,
+                    page_size=DOC_TITLE_PAGE_SIZE,
+                    page_budget=1,
+                    client=mcp_client,
+                    principal_verified=True,
+                )
+                if not current() or fb_res.status == "denied":
+                    return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)
+                if fb_res.status in ("ok", "partial"):
+                    fb_candidates = _title_candidates(fb_res.items, extension)
+                    if fb_candidates:
+                        fb_reason, fb_matches = _weak_title_candidates(title_query, fb_candidates)
+                        if fb_reason == "body_only_fallback":
+                            fb_reason, fb_matches = _weak_title_candidates(fallback_kw, fb_candidates)
+                        return DocReadOutcome(
+                            "clarify", cleaned, candidates=fb_matches, content_keyword=cleaned_ckw,
+                            clarify_reason=fb_reason, search_incomplete=(fb_res.status == "partial"),
+                        )
+            # 0-hit fallback 2: inspect recently visited docs for close title matches only.
+            recent_res = list_recent_docs_dws_mcp(
+                principal=principal,
+                settings=dws_mcp,
+                access_token=token,
+                grant_is_current=current,
+                operate_mode="visited",
+                max_results=20,
+                page_budget=1,
+                client=mcp_client,
+                principal_verified=True,
+            )
+            if not current() or recent_res.status == "denied":
+                return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)
+            if recent_res.status in ("ok", "partial"):
+                recent_candidates = _title_candidates(recent_res.items, extension)
+                if recent_candidates:
+                    rec_reason, rec_matches = _weak_title_candidates(title_query, recent_candidates)
+                    if rec_reason == "body_only_fallback" and fallback_kw:
+                        rec_reason, rec_matches = _weak_title_candidates(fallback_kw, recent_candidates)
+                    if rec_reason in ("title_contains", "title_fuzzy"):
+                        return DocReadOutcome(
+                            "clarify", cleaned, candidates=rec_matches, content_keyword=cleaned_ckw,
+                            clarify_reason=rec_reason, search_incomplete=False,
+                        )
+            return DocReadOutcome("no_match", cleaned, content_keyword=cleaned_ckw)
 
         exact = [item for item, title in candidates if title == title_key]
-        if len(exact) != 1:
-            if exact:
-                reason, matches = "multiple_titles", _rank_titles([(1.0, item) for item in exact])
-            else:
-                reason, matches = _weak_title_candidates(title_query, candidates)
+        if len(exact) == 1:
+            target = exact[0]
+        elif len(exact) > 1:
             return DocReadOutcome(
-                "clarify", cleaned, candidates=matches, content_keyword=cleaned_ckw,
-                clarify_reason=reason, search_incomplete=incomplete,
+                "clarify", cleaned, candidates=_rank_titles([(1.0, item) for item in exact]),
+                content_keyword=cleaned_ckw, clarify_reason="multiple_titles", search_incomplete=incomplete,
             )
+        else:
+            reason, matches = _weak_title_candidates(title_query, candidates)
+            if reason == "title_contains" and len(matches) == 1 and not incomplete:
+                target = matches[0]
+            else:
+                return DocReadOutcome(
+                    "clarify", cleaned, candidates=matches, content_keyword=cleaned_ckw,
+                    clarify_reason=reason, search_incomplete=incomplete,
+                )
 
-        target = exact[0]
         if not target.is_readable_markdown:
             return DocReadOutcome("unsupported_type", cleaned, doc=target, content_keyword=cleaned_ckw)
         target_ref = target.node_id
+        known_doc = target
 
     fetch_budget = max(max_chars, MAX_SEARCHABLE_TEXT_CHARS) if cleaned_ckw else max_chars
     body = read_doc_content_dws_mcp(
@@ -408,6 +642,9 @@ def read_my_doc_by_query(
         node_id=target_ref,
         grant_is_current=current,
         max_chars=fetch_budget,
+        client=mcp_client,
+        principal_verified=True,
+        known_doc=known_doc,
     )
     if not current() or body.status == "denied":
         return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)

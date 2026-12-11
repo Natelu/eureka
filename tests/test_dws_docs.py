@@ -97,10 +97,10 @@ def read_title(monkeypatch):
     post = Mock()
     monkeypatch.setattr("requests.post", post)
 
-    def read(query, responses, *, content_keyword=None):
+    def read(query, responses, *, node_id=None, content_keyword=None):
         post.side_effect = [_profile_resp(), *responses]
         return gateway_documents.read_my_doc_by_query(
-            conn, oauth, lease, query, content_keyword=content_keyword,
+            conn, oauth, lease, query, node_id=node_id, content_keyword=content_keyword,
             dws_mcp=_settings(), credential_ref="grant-A",
         )
 
@@ -122,17 +122,14 @@ def test_c10_title_read_follows_cursor_past_weak_matches(read_title):
     exact = _title_row("node-3", "北辰 方案")
     outcome = read("【北辰方案】", [
         _title_page(2, _title_row("node-1", "北辰方案附录"), _title_row("node-2", "每周例会"), cursor="next"),
-        _title_page(3, exact, cursor="not-needed"),
-        _profile_resp(),
-        _mcp_resp(2, {"success": True, **exact}),
+        _title_page(3, exact),
         _mcp_resp(3, {"success": True, "nodeId": "node-3", "markdown": "目标正文"}),
     ])
     args = [call.kwargs["json"]["params"] for call in post.call_args_list]
     assert [call["name"] for call in args] == [
-        "get_current_user_profile", "search_documents", "search_documents",
-        "get_current_user_profile", "get_document_info", "get_document_content",
+        "get_current_user_profile", "search_documents", "search_documents", "get_document_content",
     ]
-    assert args[1]["arguments"] == {"pageSize": 10, "keyword": "北辰方案"}
+    assert args[1]["arguments"] == {"pageSize": 30, "keyword": "北辰方案"}
     assert args[2]["arguments"]["pageToken"] == "next"
     assert outcome.status == "ok" and outcome.doc.node_id == "node-3"
     assert outcome.content == "目标正文"
@@ -163,15 +160,122 @@ def test_c10_title_read_disambiguates_only_the_best_matching_layer(read_title, q
     assert "每周例会" not in reply or reason == "body_only_fallback"
 
 
-def test_c10_title_read_preserves_explicit_suffix_and_stops_after_exact_match(read_title):
+def test_c10_title_read_preserves_explicit_suffix_and_detects_cross_page_duplicates(read_title):
     read, post, _ = read_title
     exact = _title_row("node-2", "Project V1.2", "ppt")
+    # Complete single-page search resolves directly to unsupported_type with zero second page
     outcome = read("《Ｐｒｏｊｅｃｔ Ｖ１．２．ＰＰＴ》", [
-        _title_page(2, _title_row("node-1", "Project V1.2", "adoc"), exact, cursor="not-needed"),
+        _title_page(2, _title_row("node-1", "Project V1.2", "adoc"), exact),
     ])
     assert post.call_args.kwargs["json"]["params"]["arguments"]["keyword"] == "Project V1.2"
     assert outcome.status == "unsupported_type" and outcome.doc.node_id == "node-2"
     assert post.call_count == 2
+
+    # Cross-page duplicate exact title is NOT missed when page 1 has only 1 exact match and hasMore=True
+    post.reset_mock()
+    dup = read("北辰方案", [
+        _title_page(2, _title_row("node-1", "北辰方案"), cursor="p2"),
+        _title_page(3, _title_row("node-2", "北辰 方案")),
+    ])
+    assert dup.status == "clarify" and dup.clarify_reason == "multiple_titles"
+    assert tuple(c.node_id for c in dup.candidates) == ("node-1", "node-2")
+    assert post.call_count == 3
+
+    # When page 1 ALREADY has >=2 exact matches, stop_when halts immediately without page 2
+    post.reset_mock()
+    early = read("北辰方案", [
+        _title_page(2, _title_row("node-1", "北辰方案"), _title_row("node-2", "北辰 方案"), cursor="not-needed"),
+    ])
+    assert early.status == "clarify" and early.clarify_reason == "multiple_titles"
+    assert post.call_count == 2
+
+
+def test_c10_unique_title_contains_direct_read_and_incomplete_guard(read_title):
+    read, post, _ = read_title
+
+    # Unique title_contains on complete search (including separators like '-' or '_v2') reads directly
+    for name in ("北辰方案_v2", "北辰-方案"):
+        post.reset_mock()
+        outcome = read("北辰方案", [
+            _title_page(2, _title_row("node-1", name), _title_row("node-2", "每周例会")),
+            _mcp_resp(3, {"success": True, "nodeId": "node-1", "markdown": f"{name}正文"}),
+        ])
+        assert outcome.status == "ok" and outcome.doc.node_id == "node-1" and f"{name}正文" in outcome.content
+        assert post.call_count == 3  # profile + search + content (0 duplicate profile/info)
+
+    # Same single title_contains when search is incomplete -> stays clarify (never blindly guesses)
+    post.reset_mock()
+    incomplete = read("北辰方案", [
+        _title_page(2, _title_row("node-1", "北辰方案_v2"), cursor="p2"),
+        _title_page(3, cursor="p3"),
+    ])
+    assert incomplete.status == "clarify" and incomplete.clarify_reason == "title_contains"
+    assert incomplete.search_incomplete is True and post.call_count == 3
+
+
+def test_c10_zero_hit_fallback_denoised_keyword_and_recent_docs(read_title):
+    read, post, _ = read_title
+
+    # 1. Noisy query ("2026北辰方案终版") gets 0 hits -> retries with denoised "北辰方案" -> clarify (never auto-opens)
+    fb = read("2026北辰方案终版", [
+        _title_page(2),
+        _title_page(2, _title_row("node-1", "北辰方案")),
+    ])
+    assert fb.status == "clarify" and fb.clarify_reason == "title_contains"
+    assert tuple(c.node_id for c in fb.candidates) == ("node-1",)
+    assert post.call_args_list[2].kwargs["json"]["params"]["arguments"]["keyword"] == "北辰方案"
+    assert post.call_count == 3
+
+    # 2. Typo query gets 0 hits -> checks recent visited docs -> surfaces fuzzy title match as clarify
+    post.reset_mock()
+    rec = read("北辰芳案", [
+        _title_page(2),
+        _mcp_resp(2, {"success": True, "hasMore": False, "recentItems": [
+            {"nodeId": "n-recent", "name": "北辰方案", "extension": "adoc", "nodeType": "file"},
+            {"nodeId": "n-other", "name": "每周例会", "extension": "adoc", "nodeType": "file"},
+        ]}),
+    ])
+    assert rec.status == "clarify" and rec.clarify_reason == "title_fuzzy"
+    assert tuple(c.node_id for c in rec.candidates) == ("n-recent",)
+    assert post.call_args_list[2].kwargs["json"]["params"]["name"] == "get_recent_list"
+
+    # 3. Unrelated recent docs are NEVER surfaced as body_only_fallback -> honest no_match
+    post.reset_mock()
+    miss = read("火星殖民计划", [
+        _title_page(2),
+        _mcp_resp(2, {"success": True, "hasMore": False, "recentItems": [
+            {"nodeId": "n-other", "name": "每周例会", "extension": "adoc", "nodeType": "file"},
+        ]}),
+    ])
+    assert miss.status == "no_match"
+
+
+def test_c10_direct_node_id_bypass_and_doc_selection_card_spec(read_title):
+    read, post, _ = read_title
+
+    # Direct node_id skips search_documents completely and re-verifies via get_document_info
+    outcome = read("北辰方案", [
+        _mcp_resp(2, {"success": True, "nodeId": "node-dup-2", "name": "北辰方案", "extension": "adoc", "nodeType": "file"}),
+        _mcp_resp(3, {"success": True, "nodeId": "node-dup-2", "markdown": "第二份同名文档正文"}),
+    ], node_id="node-dup-2")
+    args = [call.kwargs["json"]["params"]["name"] for call in post.call_args_list]
+    assert args == ["get_current_user_profile", "get_document_info", "get_document_content"]
+    assert outcome.status == "ok" and outcome.doc.node_id == "node-dup-2"
+    assert "第二份同名文档正文" in outcome.content
+
+    # build_doc_selection_spec deduplicates identical labels and round-trips node_id + content_keyword
+    dup1 = DwsDocItem(node_id="n-1", name="北辰方案", extension="adoc", node_type="file")
+    dup2 = DwsDocItem(node_id="n-2", name="北辰方案", extension="adoc", node_type="file")
+    clarify = DocReadOutcome(
+        "clarify", "北辰方案", candidates=(dup1, dup2),
+        content_keyword="回滚", clarify_reason="multiple_titles",
+    )
+    spec = gateway_documents.build_doc_selection_spec(clarify)
+    assert spec.kind == "doc_read" and "回滚" in spec.title
+    assert [opt.index for opt in spec.items] == ["opt_1", "opt_2"]
+    assert [opt.label for opt in spec.items] == ["北辰方案（在线文档） #1", "北辰方案（在线文档） #2"]
+    parsed = gateway_documents.parse_doc_selection_payload(spec.items[1].request_json)
+    assert parsed == {"node_id": "n-2", "query": "北辰方案", "name": "北辰方案", "content_keyword": "回滚"}
 
 
 @pytest.mark.parametrize("with_candidate", [False, True])

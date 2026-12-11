@@ -201,6 +201,8 @@ def test_c09_c10_docs_ai_card_clarify_unsupported_isolation_outbox_and_revocatio
                     "docUrl": "https://alidocs.dingtalk.com/i/nodes/n-beichen",
                     "extension": "adoc", "nodeType": "file", "updateTime": 1796697600000,
                 }], "hasMore": False})
+            if mcp_name == "get_recent_list":
+                return _mcp_resp(json["id"], {"success": True, "recentItems": [], "hasMore": False})
             if mcp_name == "get_document_info":
                 nid = args["nodeId"]
                 assert nid == "n-beichen"
@@ -650,4 +652,184 @@ def test_c10_pptx_and_xlsx_end_to_end_ai_card_and_outbox(conn, database, monkeyp
     actor, text = sender.send_group_read_result.call_args.args
     assert actor == "A" and "2026-12-10" in text and "解析补齐" in text and "SHANGXIAN" not in text
     assert "【第 1 处 · 工作表「迭代排期」】" in text
+
+
+def test_c10_doc_clarify_interactive_form_card_end_to_end_and_revocation(conn, database, monkeypatch):
+    import requests
+    from eureka.tasks.batch_selection import (
+        FORM_CARD_TEMPLATE_ID, FORM_FIELD_NAME, ParsedFormCallback, handle_batch_form_callback,
+    )
+    from eureka.tools.gateway_calendar import run_calendar_batch_pilot
+
+    cipher = _cipher(b"b")
+    question_cipher = _cipher(b"c")
+    oauth = _oauth(database, cipher)
+    binding = StreamBinding("T", "I", "bot")
+    dws = DwsMcpSettings(binding, frozenset({"A"}), doc_search_enabled=True)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+
+    search_calls = 0
+    info_calls: list[str] = []
+    content_calls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        assert url == DEFAULT_ADMISSION_URL
+        return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+
+    def fake_post(url, *, headers, json, **kwargs):
+        nonlocal search_calls
+        if url == "https://model.invalid/v1/chat/completions":
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function",
+                "function": {"name": DOC_READ.name, "arguments": '{"query":"北辰方案","keyword":"回滚"}'},
+            }]}}]})
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        mcp_name = json["params"]["name"]
+        args = json["params"]["arguments"]
+        if mcp_name == "search_documents":
+            search_calls += 1
+            return _mcp_resp(json["id"], {"success": True, "hasMore": False, "documents": [
+                {"nodeId": "n-dup-1", "name": "北辰方案", "extension": "adoc", "nodeType": "file"},
+                {"nodeId": "n-dup-2", "name": "北辰方案", "extension": "adoc", "nodeType": "file"},
+            ]})
+        if mcp_name == "get_document_info":
+            nid = args["nodeId"]
+            info_calls.append(nid)
+            return _mcp_resp(json["id"], {
+                "success": True, "nodeId": nid, "name": "北辰方案",
+                "docUrl": f"https://alidocs.dingtalk.com/i/nodes/{nid}",
+                "extension": "adoc", "nodeType": "file",
+            })
+        if mcp_name == "get_document_content":
+            nid = args["nodeId"]
+            content_calls.append(nid)
+            return _mcp_resp(json["id"], {
+                "success": True, "nodeId": nid, "title": "北辰方案",
+                "docUrl": f"https://alidocs.dingtalk.com/i/nodes/{nid}",
+                "markdown": f"# 北辰方案 ({nid})\n\n第二份目录文档中的回滚演练步骤：执行 helm rollback。",
+            })
+        raise AssertionError(f"unexpected MCP tool {mcp_name}")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    ai_cards = _FakeAICardSender()
+
+    # 1. Ambiguous duplicate-title read with form_card_enabled=True -> finishes AI card & stages doc_read form card
+    t1 = receive(conn, InboundEvent("T", "I", "doc-card-1", "A", "dm-A", "private", "model_query"),
+                 question="在北辰方案里找回滚", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, form_card_enabled=True, ai_card_sender=ai_cards,
+    ) == t1
+    assert "需要选择目标文档" in ai_cards.updates[-1][1]
+    assert search_calls == 1 and info_calls == [] and content_calls == []
+
+    # 2. Deliver the native form card via Outbox (no calendar/todo pilots needed)
+    sent_cards: list[tuple[str, str, str, dict]] = []
+    updated_cards: list[tuple[str, dict]] = []
+    sent_docs: list[tuple[str, str]] = []
+    sender = SimpleNamespace(
+        send_form_card=lambda emp, *, out_track_id, template_id, card_param_map: (
+            sent_cards.append((emp, out_track_id, template_id, card_param_map)) or ("ACCEPTED", "card-rcpt")
+        ),
+        update_form_card=lambda *, out_track_id, card_param_map: (
+            updated_cards.append((out_track_id, card_param_map)) or "ACCEPTED"
+        ),
+        send_group_read_result=lambda emp, msg: (sent_docs.append((emp, msg)) or ("ACCEPTED", "doc-rcpt")),
+        send_revocation=lambda emp: ("ACCEPTED", "rev-rcpt"),
+    )
+    assert deliver_one(
+        conn, "T", "I", sender, oauth=oauth, form_card_enabled=True,
+        doc_search_actors=dws.actors, doc_batch_cipher=question_cipher,
+    ) is True
+    assert len(sent_cards) == 1
+    emp, track_id, tpl_id, card_params = sent_cards[0]
+    assert emp == "A" and tpl_id == FORM_CARD_TEMPLATE_ID and "回滚" in card_params["question_title"]
+    form_fields = json.loads(card_params["form"])["fields"]
+    assert form_fields[0]["name"] == FORM_FIELD_NAME
+    assert [opt["value"] for opt in form_fields[0]["options"]] == ["opt_1", "opt_2"]
+    assert [opt["text"] for opt in form_fields[0]["options"]] == ["北辰方案（在线文档） #1", "北辰方案（在线文档） #2"]
+
+    from uuid import UUID
+    batch_uuid = UUID(track_id)
+
+    # 3. Cross-actor click by Actor B is rejected
+    with pytest.raises(PermissionError):
+        handle_batch_form_callback(
+            conn, binding,
+            ParsedFormCallback(corp_id="T", batch_id=batch_uuid, user_id="B", cancelled=False, selected_indices=("opt_2",)),
+            None, todo_cipher=None, doc_cipher=question_cipher,
+        )
+
+    # 4. Actor A selects opt_2 -> confirmed; duplicate click is idempotent
+    cb = handle_batch_form_callback(
+        conn, binding,
+        ParsedFormCallback(corp_id="T", batch_id=batch_uuid, user_id="A", cancelled=False, selected_indices=("opt_2",)),
+        None, todo_cipher=None, doc_cipher=question_cipher,
+    )
+    assert cb.status == "confirmed" and "正在读取文档内容" in cb.card_params["question_desc"]
+    dup_cb = handle_batch_form_callback(
+        conn, binding,
+        ParsedFormCallback(corp_id="T", batch_id=batch_uuid, user_id="A", cancelled=False, selected_indices=("opt_2",)),
+        None, todo_cipher=None, doc_cipher=question_cipher,
+    )
+    assert dup_cb.status == "already_confirmed" and "文档读取请求" in dup_cb.card_params["question_desc"]
+
+    # 5. Worker runs doc_read batch job -> reads n-dup-2 directly by node_id with ZERO search_documents loop
+    assert run_calendar_batch_pilot(
+        conn, oauth, None, todo_pilot=None, dws_mcp=dws, doc_cipher=question_cipher, sender=sender,
+    ) is not None
+    assert search_calls == 1 and info_calls == ["n-dup-2"] and content_calls == ["n-dup-2"]
+
+    # 6. Outbox updates selection card to 已完成 AND sends full keyword-matched document excerpt
+    assert deliver_one(
+        conn, "T", "I", sender, oauth=oauth, form_card_enabled=True,
+        doc_search_actors=dws.actors, doc_batch_cipher=question_cipher,
+    ) is True
+    assert updated_cards[-1][0] == track_id and updated_cards[-1][1]["form_btn_text"] == "已完成"
+    assert len(sent_docs) == 1 and sent_docs[0][0] == "A"
+    assert "helm rollback" in sent_docs[0][1] and "n-dup-2" in sent_docs[0][1]
+
+    # 7. Cancel click -> CANCELLED with doc-specific copy and zero extra reads
+    t2 = receive(conn, InboundEvent("T", "I", "doc-card-2", "A", "dm-A", "private", "model_query"),
+                 question="在北辰方案里找回滚", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, form_card_enabled=True,
+    ) == t2
+    assert deliver_one(
+        conn, "T", "I", sender, oauth=oauth, form_card_enabled=True,
+        doc_search_actors=dws.actors, doc_batch_cipher=question_cipher,
+    ) is True
+    cancel_uuid = UUID(sent_cards[-1][1])
+    cancel_cb = handle_batch_form_callback(
+        conn, binding,
+        ParsedFormCallback(corp_id="T", batch_id=cancel_uuid, user_id="A", cancelled=True, selected_indices=()),
+        None, todo_cipher=None, doc_cipher=question_cipher,
+    )
+    assert cancel_cb.status == "cancelled" and "文档选择" in cancel_cb.card_params["question_desc"]
+
+    # 8. /revoke purges pending selection card payload and rejects callback
+    t3 = receive(conn, InboundEvent("T", "I", "doc-card-3", "A", "dm-A", "private", "model_query"),
+                 question="在北辰方案里找回滚", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, form_card_enabled=True,
+    ) == t3
+    assert deliver_one(
+        conn, "T", "I", sender, oauth=oauth, form_card_enabled=True,
+        doc_search_actors=dws.actors, doc_batch_cipher=question_cipher,
+    ) is True
+    rev_uuid = UUID(sent_cards[-1][1])
+    receive(conn, InboundEvent("T", "I", "revoke-A-doc-card", "A", "dm-A", "private", "revoke"))
+    assert process_revocation(conn, "T", "I") is not None
+    rev_cb = handle_batch_form_callback(
+        conn, binding,
+        ParsedFormCallback(corp_id="T", batch_id=rev_uuid, user_id="A", cancelled=False, selected_indices=("opt_1",)),
+        None, todo_cipher=None, doc_cipher=question_cipher,
+    )
+    assert rev_cb.status in ("expired", "grant_revoked")
+    assert len(content_calls) == 1
 

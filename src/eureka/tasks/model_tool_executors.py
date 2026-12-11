@@ -35,6 +35,7 @@ from eureka.tools.gateway import (
     TODO_LIST_TOOL,
     UNREAD_CHATS_TOOL,
     build_calendar_batch_create_spec,
+    build_doc_selection_spec,
     build_todo_batch_create_spec,
     list_unread_chats,
     read_calendar_range,
@@ -145,6 +146,7 @@ class ToolContext:
     todo_mcp: TodoMcpSettings | None
     dws_mcp: DwsMcpSettings | None
     source_group: str | None = None
+    question_cipher: CredentialCipher | None = None
 
 
 type WriteDomain = Literal["calendar", "todo"]
@@ -162,7 +164,16 @@ class WriteHandoff:
 class BatchHandoff:
     spec: BatchSelectionSpec = field(repr=False)
     credential_ref: UUID = field(repr=False)
-    pilot: WritePilot = field(repr=False)
+    pilot: WritePilot | None = field(default=None, repr=False)
+    cipher: CredentialCipher | None = field(default=None, repr=False)
+
+    @property
+    def active_cipher(self) -> CredentialCipher:
+        if self.cipher is not None:
+            return self.cipher
+        if self.pilot is None:
+            raise ValueError("batch handoff missing cipher")
+        return self.pilot.cipher
 
 
 type ToolExecution = tuple[ReadOutcome | WriteHandoff | BatchHandoff, AICardStreamReporter | None]
@@ -419,6 +430,16 @@ def _exec_doc_read(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
         content_keyword=proposal.doc_content_keyword,
         dws_mcp=ctx.dws_mcp, credential_ref=ctx.credential_ref,
     )
+    if (outcome.status == "clarify" and outcome.candidates
+            and ctx.caps.form_card_enabled and ctx.question_cipher is not None):
+        if ctx.stream.started:
+            ctx.stream.finish_with_result(
+                "需要选择目标文档",
+                "已找到候选文档，请在下方选择卡片中勾选需要读取的文档。",
+                failed=False,
+            )
+        spec = build_doc_selection_spec(outcome)
+        return BatchHandoff(spec, ctx.credential_ref, cipher=ctx.question_cipher), None
     return doc_read_outcome(outcome, ctx.credential_ref), ctx.stream
 
 

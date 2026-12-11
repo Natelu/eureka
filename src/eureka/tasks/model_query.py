@@ -62,7 +62,7 @@ def _stage_result(conn, lease, principal, cipher, result):
             return
     elif isinstance(result, BatchHandoff):
         if stage_batch_selection(conn, lease, principal, result.credential_ref,
-                                 result.spec, result.pilot.cipher):
+                                 result.spec, result.active_cipher):
             return
     else:
         _finish_read(conn, lease, principal, cipher, result,
@@ -205,6 +205,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             stream=stream, caps=caps, calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
             todo_pilot=todo_pilot, todo_mcp=todo_mcp, dws_mcp=dws_mcp,
             source_group=quoted_write.source_group if quoted_write is not None else None,
+            question_cipher=question_cipher,
         )
         return execute_tool(ctx, proposal)
     except PlanningFailed:
