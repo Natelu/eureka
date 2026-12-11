@@ -1,6 +1,8 @@
 """Unit tests for C09 document search and C10 document Markdown reading over DWS Doc MCP."""
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -28,6 +30,8 @@ from eureka.tasks.doc_read_reply import (
     format_doc_read_reply,
     format_doc_search_reply,
 )
+from eureka.tasks.model_read_outcomes import doc_read_outcome
+from eureka.tools import gateway_documents
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH
 from eureka.tools.gateway_documents import (
     DOC_READ_TOOL,
@@ -75,6 +79,122 @@ def _profile_resp(corp="T", actor="A"):
 
 def _admission_ok():
     return _resp({"success": True, "result": {"cliAuthEnabled": True}})
+
+
+@pytest.fixture
+def read_title(monkeypatch):
+    conn = SimpleNamespace(transaction=nullcontext)
+    current = Mock(return_value=True)
+    oauth = SimpleNamespace(cipher=SimpleNamespace(credential_is_current=current))
+    lease = SimpleNamespace(tenant="T", installation="I")
+    monkeypatch.setattr(gateway_documents, "profile_subject", lambda *_: "A")
+    monkeypatch.setattr(gateway_documents, "resolve_active_delegated_token", lambda *_: ("grant-A", "token-A"))
+    monkeypatch.setattr("requests.get", Mock(return_value=_admission_ok()))
+    post = Mock()
+    monkeypatch.setattr("requests.post", post)
+
+    def read(query, responses):
+        post.side_effect = [_profile_resp(), *responses]
+        return gateway_documents.read_my_doc_by_query(
+            conn, oauth, lease, query, dws_mcp=_settings(), credential_ref="grant-A",
+        )
+
+    return read, post, current
+
+
+def _title_row(node_id, name, extension="adoc"):
+    return {"nodeId": node_id, "name": name, "extension": extension}
+
+
+def _title_page(request_id, *rows, cursor=None):
+    return _mcp_resp(request_id, {
+        "success": True, "documents": rows, "hasMore": cursor is not None, "nextPageToken": cursor,
+    })
+
+
+def test_c10_title_read_follows_cursor_past_weak_matches(read_title):
+    read, post, _ = read_title
+    exact = _title_row("node-3", "北辰 方案")
+    outcome = read("【北辰方案】", [
+        _title_page(2, _title_row("node-1", "北辰方案附录"), _title_row("node-2", "每周例会"), cursor="next"),
+        _title_page(3, exact, cursor="not-needed"),
+        _profile_resp(),
+        _mcp_resp(2, {"success": True, **exact}),
+        _mcp_resp(3, {"success": True, "nodeId": "node-3", "markdown": "目标正文"}),
+    ])
+    args = [call.kwargs["json"]["params"] for call in post.call_args_list]
+    assert [call["name"] for call in args] == [
+        "get_current_user_profile", "search_documents", "search_documents",
+        "get_current_user_profile", "get_document_info", "get_document_content",
+    ]
+    assert args[1]["arguments"] == {"pageSize": 10, "keyword": "北辰方案"}
+    assert args[2]["arguments"]["pageToken"] == "next"
+    assert outcome.status == "ok" and outcome.doc.node_id == "node-3"
+    assert outcome.content == "目标正文"
+
+
+@pytest.mark.parametrize(("query", "rows", "reason", "expected"), [
+    ("北辰方案", [
+        ("node-1", "北辰方案", "adoc"), ("node-2", "每周例会", "adoc"), ("node-3", "北辰 方案", "adoc"),
+    ], "multiple_titles", ("node-1", "node-3")),
+    ("北辰方案", [
+        ("node-1", "北辰方案补充材料", "adoc"), ("node-2", "北辰方案附录", "adoc"),
+        ("node-3", "每周例会", "adoc"),
+    ], "title_contains", ("node-2", "node-1")),
+    ("北辰方案 v1.2", [
+        ("node-1", "北辰方案 v12", "adoc"), ("node-2", "每周例会", "adoc"),
+    ], "title_fuzzy", ("node-1",)),
+    ("北辰方案", [("node-1", "每周例会", "adoc")], "body_only_fallback", ("node-1",)),
+])
+def test_c10_title_read_disambiguates_only_the_best_matching_layer(read_title, query, rows, reason, expected):
+    read, post, _ = read_title
+    page = _title_page(2, *(_title_row(*row) for row in rows))
+    outcome = read(query, [page])
+    assert outcome.status == "clarify" and outcome.clarify_reason == reason
+    assert tuple(item.node_id for item in outcome.candidates) == expected
+    assert post.call_count == 2  # Identity check and one search. Zero metadata/content calls.
+    reply = format_doc_read_reply(outcome, authorized=True)
+    assert "目标文档的链接" in reply
+    assert "每周例会" not in reply or reason == "body_only_fallback"
+
+
+def test_c10_title_read_preserves_explicit_suffix_and_stops_after_exact_match(read_title):
+    read, post, _ = read_title
+    exact = _title_row("node-2", "Project V1.2", "ppt")
+    outcome = read("《Ｐｒｏｊｅｃｔ Ｖ１．２．ＰＰＴ》", [
+        _title_page(2, _title_row("node-1", "Project V1.2", "adoc"), exact, cursor="not-needed"),
+    ])
+    assert post.call_args.kwargs["json"]["params"]["arguments"]["keyword"] == "Project V1.2"
+    assert outcome.status == "unsupported_type" and outcome.doc.node_id == "node-2"
+    assert post.call_count == 2
+
+
+@pytest.mark.parametrize("with_candidate", [False, True])
+def test_c10_title_read_reports_incomplete_search_at_its_page_budget(read_title, with_candidate):
+    read, post, current = read_title
+    rows = [_title_row("node-1", "每周例会")] if with_candidate else []
+    outcome = read("北辰方案", [
+        _title_page(2, *rows, cursor="next"),
+        _title_page(3, cursor="not-needed"),
+    ])
+    assert post.call_count == 3  # The second page is reached even if the first page is empty.
+    assert outcome.status == ("clarify" if with_candidate else "partial")
+    result = doc_read_outcome(outcome, "grant-A")
+    assert result.is_authorized(None, ACTOR_A, SimpleNamespace(credential_is_current=current))
+    expected = "部分搜索结果" if with_candidate else "搜索范围未查完"
+    assert expected in result.render(True)[1]
+    assert "每周例会" not in result.render(False)[1]
+
+
+def test_c10_title_read_discards_candidates_when_revoked_during_second_page(read_title):
+    read, post, current = read_title
+    current.side_effect = lambda *_: post.call_count < 3
+    outcome = read("北辰方案", [
+        _title_page(2, _title_row("node-1", "北辰方案附录"), cursor="next"),
+        _title_page(3, _title_row("node-2", "北辰方案")),
+    ])
+    assert outcome.status == "denied" and outcome.candidates == () and outcome.doc is None
+    assert post.call_count == 3
 
 
 def test_c09_search_docs_paginates_dedups_validates_urls_and_handles_revocation(monkeypatch):

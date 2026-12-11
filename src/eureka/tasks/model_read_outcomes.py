@@ -19,7 +19,7 @@ _QUERY_OK = frozenset({"ok", "no_match", "partial"})
 _LOOKUP_OK = frozenset({"resolved", "clarify", "no_match", "partial"})
 _GROUP_DETAIL_OK = frozenset({"ok", "partial", "clarify_group", "group_partial", "group_not_found"})
 _GROUP_MESSAGE_OK = _GROUP_DETAIL_OK | {"no_match"}
-_DOC_READ_OK = frozenset({"ok", "clarify", "no_match", "unsupported_type", "file_too_large", "empty_text", "not_found"})
+_DOC_READ_OK = _QUERY_OK | {"clarify", "unsupported_type", "file_too_large", "empty_text", "not_found"}
 
 
 @dataclass(frozen=True)
@@ -103,6 +103,10 @@ def doc_read_outcome(result, credential_ref):
         summary = "已在文档中完成检索" if result.content_keyword else "已读取文档内容"
     elif result.status == "no_match":
         summary = "未找到匹配文档"
+    elif result.status == "partial":
+        summary = "文档搜索未完成"
+    elif result.status == "clarify":
+        summary = "请确认目标文档"
     else:
         summary = "已定位文档"
     return _formatted(result.status, credential_ref, GROUP_REPLY, _DOC_READ_OK,

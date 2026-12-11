@@ -1,6 +1,9 @@
 """Delegated document search (C09) and content reading (C10) with pre-send visibility rechecks."""
+from collections import Counter
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Literal
+import unicodedata
 
 from psycopg.pq import TransactionStatus
 
@@ -8,9 +11,11 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.dws_docs import (
     DOC_PAGE_BUDGET,
+    DOC_TYPE_LABELS,
     MAX_DOC_CONTENT_CHARS,
     MAX_DOC_KEYWORD,
     MAX_SEARCHABLE_TEXT_CHARS,
+    READABLE_DOC_EXTENSIONS,
     VALID_DOC_SCOPES,
     VALID_RECENT_MODES,
     DocKeywordMatch,
@@ -38,10 +43,15 @@ DOC_LIST_NODES_TOOL = "workplace.docs.list_nodes"
 DOC_VERSIONS_TOOL = "workplace.docs.list_versions"
 DOC_PERMISSIONS_TOOL = "workplace.docs.list_permissions"
 
+DOC_TITLE_PAGE_BUDGET = 2
+DOC_TITLE_EXTENSIONS = (DOC_TYPE_LABELS.keys() | READABLE_DOC_EXTENSIONS) - {"folder"}
+DOC_TITLE_WRAPPERS = ("《》", "【】", "「」", "『』", "“”", "‘’", '""', "''")
+
 DocSearchStatus = Literal["ok", "no_match", "partial", "denied", "unavailable"]
 DocReadStatus = Literal[
     "ok",
     "clarify",
+    "partial",
     "no_match",
     "unsupported_type",
     "file_too_large",
@@ -70,6 +80,74 @@ class DocReadOutcome:
     candidates: tuple[DwsDocItem, ...] = field(default=(), repr=False)
     content_keyword: str = field(default="", repr=False)
     keyword_matches: tuple[DocKeywordMatch, ...] = field(default=(), repr=False)
+    clarify_reason: Literal["multiple_titles", "title_contains", "title_fuzzy", "body_only_fallback"] | None = None
+    search_incomplete: bool = False
+
+
+def _unwrap_doc_title(title: str) -> str:
+    if len(title) > 2 and title[0] + title[-1] in DOC_TITLE_WRAPPERS:
+        return title[1:-1].strip()
+    return title
+
+
+def _doc_title_parts(title: str) -> tuple[str, str]:
+    normalized = _unwrap_doc_title(unicodedata.normalize("NFKC", title).strip())
+    base, _, suffix = normalized.rpartition(".")
+    if base.strip() and suffix.casefold() in DOC_TITLE_EXTENSIONS:
+        return base.strip(), suffix.casefold()
+    return normalized, ""
+
+
+def _doc_title_key(title: str) -> str:
+    # Keep punctuation in the title, including the decimal point in version numbers.
+    return "".join(title.casefold().split())
+
+
+def _title_candidates(
+    items: tuple[DwsDocItem, ...], extension: str,
+) -> list[tuple[DwsDocItem, str]]:
+    candidates = []
+    for item in items:
+        if item.node_type == "folder":
+            continue
+        title, name_extension = _doc_title_parts(item.name)
+        if extension and (item.extension or name_extension).casefold() != extension:
+            continue
+        candidates.append((item, _doc_title_key(title)))
+    return candidates
+
+
+def _rank_titles(scored: list[tuple[float, DwsDocItem]]) -> tuple[DwsDocItem, ...]:
+    return tuple(item for _, item in sorted(scored, key=lambda match: (
+        match[0],
+        match[1].is_readable_markdown,
+        match[1].updated_at.timestamp() if match[1].updated_at else float("-inf"),
+    ), reverse=True))
+
+
+def _weak_title_candidates(query: str, candidates: list[tuple[DwsDocItem, str]]):
+    query_key = _doc_title_key(query)
+    terms = query.casefold().split()
+    contained = [
+        (len(query_key) / len(title), item)
+        for item, title in candidates
+        if query_key in title or (len(terms) > 1 and all(term in title for term in terms))
+    ]
+    if contained:
+        return "title_contains", _rank_titles(contained)
+
+    fuzzy = []
+    if len(query_key) >= 3:
+        query_counts = Counter(query_key)
+        for item, title in candidates:
+            overlap = sum((query_counts & Counter(title)).values()) / len(query_key)
+            similarity = SequenceMatcher(None, query_key, title, autojunk=False).ratio()
+            score = 0.55 * overlap + 0.45 * similarity
+            if score >= 0.55:
+                fuzzy.append((score, item))
+    if fuzzy:
+        return "title_fuzzy", _rank_titles(fuzzy)
+    return "body_only_fallback", _rank_titles([(0.0, item) for item, _ in candidates])
 
 
 def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace):
@@ -250,7 +328,7 @@ def read_my_doc_by_query(
     max_chars: int = MAX_DOC_CONTENT_CHARS,
 ) -> DocReadOutcome:
     """Locate one doc by title/keyword (or direct DingTalk URL) and read its Markdown or keyword excerpts."""
-    cleaned = query.strip() if isinstance(query, str) else ""
+    cleaned = _unwrap_doc_title(query.strip()) if isinstance(query, str) else ""
     direct_url = is_dingtalk_doc_url(cleaned)
     if not cleaned or not all(ch.isprintable() for ch in cleaned) or (not direct_url and len(cleaned) > MAX_DOC_KEYWORD):
         raise ValueError("invalid document read query")
@@ -280,29 +358,43 @@ def read_my_doc_by_query(
     if direct_url:
         target_ref = cleaned
     else:
+        title_query, extension = _doc_title_parts(cleaned)
+        title_key = _doc_title_key(title_query)
+        if not title_key:
+            raise ValueError("invalid document title")
         search_res = search_docs_dws_mcp(
             principal=principal,
             settings=dws_mcp,
             access_token=token,
             grant_is_current=current,
-            keyword=cleaned,
-            page_budget=1,
+            keyword=title_query if len(title_query) <= MAX_DOC_KEYWORD else cleaned,
+            page_budget=DOC_TITLE_PAGE_BUDGET,
+            stop_when=lambda items: any(
+                title == title_key for _, title in _title_candidates(items, extension)
+            ),
         )
         if not current() or search_res.status == "denied":
             return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)
         if search_res.status == "unavailable":
             return DocReadOutcome("unavailable", cleaned, content_keyword=cleaned_ckw)
-        files = [item for item in search_res.items if item.node_type != "folder"]
-        if not files:
-            return DocReadOutcome("no_match", cleaned, content_keyword=cleaned_ckw)
+        candidates = _title_candidates(search_res.items, extension)
+        incomplete = search_res.status == "partial"
+        if not candidates:
+            status = "partial" if incomplete else "no_match"
+            return DocReadOutcome(status, cleaned, content_keyword=cleaned_ckw)
 
-        q_cf = cleaned.casefold()
-        exact = [item for item in files if item.name.strip().casefold() == q_cf]
-        matches = exact if len(exact) == 1 else files
-        if len(matches) > 1:
-            return DocReadOutcome("clarify", cleaned, candidates=tuple(matches), content_keyword=cleaned_ckw)
+        exact = [item for item, title in candidates if title == title_key]
+        if len(exact) != 1:
+            if exact:
+                reason, matches = "multiple_titles", _rank_titles([(1.0, item) for item in exact])
+            else:
+                reason, matches = _weak_title_candidates(title_query, candidates)
+            return DocReadOutcome(
+                "clarify", cleaned, candidates=matches, content_keyword=cleaned_ckw,
+                clarify_reason=reason, search_incomplete=incomplete,
+            )
 
-        target = matches[0]
+        target = exact[0]
         if not target.is_readable_markdown:
             return DocReadOutcome("unsupported_type", cleaned, doc=target, content_keyword=cleaned_ckw)
         target_ref = target.node_id

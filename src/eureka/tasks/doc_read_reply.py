@@ -80,13 +80,25 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
     query = (outcome.query or "").strip()
     if outcome.status == "no_match":
         return f"在你可见的钉钉文档中没有找到与「{query}」匹配的文档，请核对文档标题后重试。"
+    if outcome.status == "partial":
+        return f"「{query}」的搜索范围未查完。请发来文档链接或补充更完整的标题。"
 
     if outcome.status == "clarify":
-        lines = [f"找到多篇与「{query}」匹配的可见文档，请提供更完整的文档标题后重试："]
+        if outcome.clarify_reason == "multiple_titles":
+            heading = f"找到多篇标题与「{query}」相同的可见文档。"
+        elif outcome.clarify_reason == "body_only_fallback":
+            heading = f"钉钉返回了与「{query}」相关的候选。请确认要读的文档。"
+        else:
+            count = "多篇" if len(outcome.candidates) > 1 else "一篇"
+            heading = f"找到{count}与「{query}」标题相近的可见文档。"
+        lines = [heading]
+        if outcome.search_incomplete:
+            lines.append("目前仅查看了部分搜索结果。")
         for item in outcome.candidates[:MAX_DISPLAYED_DOCS]:
             lines.append(_format_doc_line(item))
         if len(outcome.candidates) > MAX_DISPLAYED_DOCS:
-            lines.append(f"仅展示前 {MAX_DISPLAYED_DOCS} 篇候选文档，请补充更精确的标题。")
+            lines.append(f"仅展示前 {MAX_DISPLAYED_DOCS} 篇候选文档。")
+        lines.append("请把目标文档的链接发给我，或补充更完整的标题。")
         return "\n".join(lines)
 
     if outcome.status == "unsupported_type":

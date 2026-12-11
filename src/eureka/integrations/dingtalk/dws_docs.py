@@ -620,6 +620,7 @@ def search_docs_dws_mcp(
     keyword: str | None = None,
     extensions: tuple[str, ...] | None = None,
     page_budget: int = DOC_PAGE_BUDGET,
+    stop_when: Callable[[tuple[DwsDocItem, ...]], bool] | None = None,
 ) -> DwsDocSearchResult:
     """C09 document search over employee-scoped DWS Doc MCP (`search_documents`)."""
     cleaned_kw = keyword.strip() if isinstance(keyword, str) and keyword.strip() else None
@@ -675,18 +676,17 @@ def search_docs_dws_mcp(
         if parse_status != "ok":
             return DwsDocSearchResult("unavailable")
 
-        added = 0
         for item in page_items:
             if item.node_id not in seen_ids:
                 seen_ids.add(item.node_id)
                 collected.append(item)
-                added += 1
 
         if not has_more:
             complete = True
             break
-        if not next_token or next_token in seen_tokens or added == 0:
-            complete = False
+        if not next_token or next_token in seen_tokens:
+            break
+        if stop_when is not None and stop_when(tuple(collected)):
             break
         seen_tokens.add(next_token)
         page_token = next_token

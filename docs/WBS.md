@@ -968,3 +968,10 @@ $testFiles = @(
   - 全量单元测试：`.venv\Scripts\python.exe -m pytest --basetemp=<scratch> -q --tb=short --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` → `339 passed, 15 skipped`（含 DOCX 表格 Markdown 行保序、多段单元格折叠、嵌套表、修订删除过滤及表中途截断单测）；
   - 临时 PostgreSQL 16 集成测试：`$env:PYTHONUTF8='0'; .venv\Scripts\python.exe -m pytest --basetemp=<scratch> tests/test_dws_docs_postgres.py -q --tb=short` → `4 passed`（含 PPTX 单卡原位回复与 XLSX 关键词检索 Outbox 回退）。
 - 零新增依赖、零新增数据库迁移。本轮未构建镜像、未部署远端测试集群、未执行真机钉盘真实 PPTX/XLSX 联调，C10 保持 `UNVERIFIED`；代码回滚恢复本次提交前的应用版本。提交记录见 `git log -1 -- src/eureka/integrations/dingtalk/ooxml.py`。
+
+### 2026-12-11 E-008/C10 按标题读取的匹配与按需翻页
+
+- **IN_PROGRESS**。Gateway 按显式扩展名与规范化标题、标题包含、模糊候选、搜索兜底顺序定位文档。仅自动读取唯一精确标题。同名仅列出同层候选，弱匹配提示发原文链接或补充完整标题。选中的结果继续使用原委托和读取前元数据核验。
+- `gateway_documents.py` 实现匹配，`dws_docs.py` 复用现有游标和撤权检查。第一页无精确标题且游标有效时，最多再读一页，每页 10 条。`doc_read_reply.py` 与 `model_read_outcomes.py` 显示消歧原因和未查完状态。
+- 设置 `PYTHONUTF8=0` 并使用独立临时目录。`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=<scratch> --ignore-glob='*_postgres.py' --ignore=tests/test_health.py --tb=short` 为 364 项通过、15 项跳过。`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=<scratch> tests/test_dws_docs_postgres.py --tb=short` 为 4 项通过。另运行 `python -m pytest -q -p no:cacheprovider tests/test_dws_docs.py` 为 18 项通过。[脱敏证据](evidence/E-008/c09-c10-dws-docs.md#7-2026-12-11-按标题读取的匹配与分页回归)
+- 零新增依赖、权限或迁移。首屏已有精确标题时按当前已见候选处理，预算以外仍可能存在同名项。远端发布和真机单聊待验，C10 保持 `UNVERIFIED`。回滚可恢复上一应用版本。提交见 `git log -1 -- src/eureka/tools/gateway_documents.py`。
