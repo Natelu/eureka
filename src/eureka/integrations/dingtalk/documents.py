@@ -24,6 +24,7 @@ class WorkspaceDocumentSource:
     access_token: str = field(repr=False)
     grant_is_current: Callable[[], bool | None] = field(repr=False)
     can_read_document: Callable[[Evidence], bool | None] | None = field(default=None, repr=False)
+    allowed_nodes: frozenset[str] | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if (self.scope.kind != "document"
@@ -42,6 +43,8 @@ class WorkspaceDocumentSource:
         allowed = self.authorized(actor, item.scope)
         if allowed is not True:
             return allowed
+        if self.allowed_nodes is not None and item.resource_ref not in self.allowed_nodes:
+            return False
         if self.can_read_document is not None:
             return self.can_read_document(item)
         return self._read_node_permission(item)
@@ -102,7 +105,10 @@ class WorkspaceDocumentSource:
             if response.status_code in (401, 403):
                 return Page(status="denied")
             if response.status_code == 200:
-                return _document_page(response.json(), request.scope)
+                page = _document_page(response.json(), request.scope)
+                if self.allowed_nodes is None or page.status != "ok":
+                    return page
+                return replace(page, items=tuple(item for item in page.items if item.resource_ref in self.allowed_nodes))
         except (requests.RequestException, ValueError):
             pass
         return Page(status="unavailable")

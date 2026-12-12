@@ -89,6 +89,8 @@ def r3_readiness(conn, scope):
                                          and os.getenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE", "loop") == "loop"),
         "document_body_channel_configured": bool(dws and dws.document_url),
         "document_pilot_configured": pilot is not None,
+        "approved_group_configured": bool(getattr(dws, "composed_group_ref", None)),
+        "approved_document_nodes": len(getattr(pilot, "allowed_nodes", None) or ()),
         "active_delegations_with_both_rosters": overlap,
         **rollback_workload(conn, scope),
     }
@@ -113,6 +115,27 @@ def rollback_workload(conn, scope):
           AND o.delivery_status IN ('PENDING', 'SENDING') AND p.reply AND p.expires_at>clock_timestamp()
     """, scope).fetchone()
     return {"resumable_checkpoint_tasks": checkpoints, "pending_document_payloads": replies}
+
+
+def authorization_progress(conn, scope):
+    """Report where recent private authorization attempts reached."""
+    row = conn.execute("""
+        SELECT count(*),
+               count(*) FILTER (WHERE t.status='QUEUED'),
+               count(*) FILTER (WHERE s.expires_at>clock_timestamp()),
+               count(*) FILTER (WHERE o.delivery_status IN ('ACCEPTED', 'DELIVERED')),
+               count(*) FILTER (WHERE t.status='SUCCEEDED'),
+               count(*) FILTER (WHERE t.status='EXPIRED')
+        FROM event_inbox e JOIN tasks t USING (tenant_id, installation_id, event_key)
+        LEFT JOIN oauth_states s USING (tenant_id, installation_id, task_id)
+        LEFT JOIN reply_outbox o ON (o.tenant_id,o.installation_id,o.task_id)=
+                                    (t.tenant_id,t.installation_id,t.task_id) AND o.template='authorize_v1'
+        WHERE (e.tenant_id,e.installation_id)=(%s,%s)
+          AND e.command='authorize' AND e.conversation_kind='private'
+          AND e.received_at >= clock_timestamp() - interval '2 hours'
+    """, scope).fetchone()
+    keys = ("requests", "queued", "active_challenges", "platform_accepted_invites", "completed_callbacks", "expired")
+    return dict(zip(keys, row, strict=True))
 
 
 def accepted_read_cards(conn, scope):
@@ -149,6 +172,8 @@ def main():
     parser.add_argument("--read-card-evidence", action="store_true",
                         help="include accepted and unknown read-card counts for the last two hours")
     parser.add_argument("--r3", action="store_true", help="include R3 configuration and rollback counts")
+    parser.add_argument("--authorization-progress", action="store_true",
+                        help="include recent private OAuth request and callback counts")
     args = parser.parse_args()
     try:
         scope = (os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"])
@@ -159,6 +184,8 @@ def main():
                 result["read_card_evidence_2h"] = accepted_read_cards(conn, scope)
             if args.r3:
                 result["r3"] = r3_readiness(conn, scope)
+            if args.authorization_progress:
+                result["authorization_2h"] = authorization_progress(conn, scope)
     except (ImportError, KeyError, ValueError, psycopg.Error) as exc:
         print(json.dumps({"error_type": type(exc).__name__}))
         return 1

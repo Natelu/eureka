@@ -98,8 +98,20 @@ def observe_scoped_message_search(conn, oauth, lease, execution, proposal, quest
     )
 
 
+def restrict_group_search_outcome(outcome, allowed_group):
+    if allowed_group is None:
+        return outcome
+    if outcome.group_candidates or (outcome.status in {"ok", "no_match", "partial"}
+                                    and outcome.group_ref != allowed_group):
+        return MessageSearchOutcome("unavailable")
+    return outcome
+
+
 def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, cipher, question_cipher,
                            planner, policy, stream):
+    approved_group = dws_mcp.composed_group_ref if dws_mcp is not None and dws_mcp.composed_read_enabled else None
+    if approved_group is not None and not proposal.group_query:
+        return MessageSearchOutcome("unavailable")
     checkpoint_ready = execution.checkpoint is not None
     mode = policy.for_message_search(
         checkpoint_ready=checkpoint_ready, group_scoped=bool(proposal.group_query),
@@ -114,7 +126,7 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
             conn, lease, execution.principal, question_cipher, execution.credential_ref,
             planner=planner, question=execution.question, proposal=proposal, oauth=oauth, dws_mcp=dws_mcp,
             reference_day=reference_day, model_followup=mode is ExecutionMode.BOUNDED_LOOP,
-            step_budget=1 if mode is ExecutionMode.SINGLE_STEP else MAX_AGENT_STEPS,
+            expected_group_ref=approved_group, step_budget=1 if mode is ExecutionMode.SINGLE_STEP else MAX_AGENT_STEPS,
             on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
         )
     else:
@@ -124,9 +136,10 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
                 group_name=proposal.group_query, sender_name=proposal.message_sender,
                 start_date=proposal.start_date, end_date=proposal.end_date,
                 dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
+                expected_group_ref=approved_group,
             )
 
-        result = search()
+        result = restrict_group_search_outcome(search(), approved_group)
         if _review_reference(execution.question, result) is not None:
             result = replace(result, status="partial", review_unverified=True)
     if result.group_ref:
@@ -176,7 +189,8 @@ def _select_scoped_search(planner, state, first, checkpoint, has_reference):
 
 
 def search_with_followup(conn, lease, principal, cipher, credential_ref, *, planner, question, proposal,
-                         oauth, dws_mcp, on_followup, reference_day=None, model_followup=True, step_budget=MAX_AGENT_STEPS):
+                         oauth, dws_mcp, on_followup, reference_day=None, model_followup=True,
+                         step_budget=MAX_AGENT_STEPS, expected_group_ref=None):
     def handle_search(decision, state):
         action = decision.action
         step = len(state.observations) + 1
@@ -189,6 +203,7 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
                 credential_ref=credential_ref, expected_group_ref=action.group_ref, reference_day=reference_day,
             ),
         )
+        result = restrict_group_search_outcome(result, expected_group_ref)
         return Observation(result.status, result.status in {"ok", "no_match"}, result)
 
     def decide(state):
@@ -226,7 +241,7 @@ def search_with_followup(conn, lease, principal, cipher, credential_ref, *, plan
         AgentState(question, step_budget),
         AgentDecision(
             "direct", MESSAGE_SEARCH.tool_id,
-            MessageSearchAction(proposal.message_keyword, proposal.start_date, proposal.end_date),
+            MessageSearchAction(proposal.message_keyword, proposal.start_date, proposal.end_date, expected_group_ref),
         ),
         {MESSAGE_SEARCH.tool_id: handle_search}, decide,
     )

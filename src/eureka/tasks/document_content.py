@@ -99,6 +99,8 @@ def format_document_preview(markdown, *, summarize, incomplete):
 
 def execute_document_preview(conn, lease, execution, item, *, oauth, pilot, dws_mcp, question_cipher, summarize,
                              step_no=1, checkpoint=None, step_limit=MAX_AGENT_STEPS, decision_checked=False):
+    if not pilot.allows_node(item.resource_ref):
+        return DocumentPreview("denied")
     if not decision_checked:
         checkpoint_fixed_tool(checkpoint or execution.checkpoint, DOCUMENT_CONTENT, {"node_id": item.resource_ref})
 
@@ -139,6 +141,7 @@ def search_document_for_agent(conn, lease, execution, keyword, *, oauth, pilot, 
         result = search_document_pilot(
             conn, oauth, principal, keyword, admitted=True,
             pilot_actor=pilot.actor, workspace=pilot.workspace, expected_ref=execution.credential_ref,
+            **({"allowed_nodes": pilot.allowed_nodes} if pilot.allowed_nodes is not None else {}),
         )
         if any(item.scope != scope for item in result.items):
             return SearchResult("unavailable")
@@ -160,6 +163,8 @@ def search_document_for_agent(conn, lease, execution, keyword, *, oauth, pilot, 
             DOCUMENT_SEARCH.tool_id, pilot.workspace, keyword,
         ):
             return SearchResult("unavailable")
+        if any(not pilot.allows_node(ref) for ref, _ in saved["items"]):
+            return SearchResult("denied")
         return SearchResult(saved["status"], tuple(Evidence(scope, ref, title=title) for ref, title in saved["items"]))
 
     if execution.checkpoint is None:

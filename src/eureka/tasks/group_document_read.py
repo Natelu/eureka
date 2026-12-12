@@ -3,7 +3,9 @@ from dataclasses import replace
 
 from eureka.agent.budget import MAX_COMPOSED_READ_STEPS
 from eureka.agent.runtime import Observation
-from eureka.tasks.agent_message_search import merge_scoped_message_evidence, observe_scoped_message_search
+from eureka.tasks.agent_message_search import (
+    merge_scoped_message_evidence, observe_scoped_message_search, restrict_group_search_outcome,
+)
 from eureka.tasks.composed_read import ReadHandler, execute_composed_read
 from eureka.tasks.document_content import DocumentReadOutcome
 from eureka.tasks.document_read_handlers import document_read_handlers
@@ -32,7 +34,7 @@ def execute_group_document_read(conn, lease, execution, initial, *, oauth, dws_m
         action = decision.action
         previous = next((item.payload[1] for item in state.observations
                          if item.payload[0] == MESSAGE_SEARCH.tool_id), None)
-        group_ref = None
+        group_ref = dws_mcp.composed_group_ref
         if previous is not None:
             if (not previous.group_ref or not previous.date_range
                     or action.group_query or action.message_sender or action.start_date or action.end_date
@@ -47,9 +49,9 @@ def execute_group_document_read(conn, lease, execution, initial, *, oauth, dws_m
             conn, oauth, lease, execution, action, cipher, dws_mcp, group_ref=group_ref,
             step_no=len(state.observations) + 1, step_limit=MAX_COMPOSED_READ_STEPS,
         )
+        outcome = restrict_group_search_outcome(outcome, group_ref)
         if (outcome.status in {"ok", "no_match", "partial"} and
-                (not outcome.group_ref or previous is not None and
-                 (outcome.group_ref != group_ref or outcome.date_range != previous.date_range))):
+                (not outcome.group_ref or (previous is not None and outcome.date_range != previous.date_range))):
             outcome = MessageSearchOutcome("unavailable")
         return _observation(MESSAGE_SEARCH, outcome)
 

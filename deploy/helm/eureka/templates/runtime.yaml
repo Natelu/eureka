@@ -164,7 +164,7 @@ spec:
             {{- $secret := required (printf "%sPilot.secretName is required" $kind) $pilot.secretName }}
             {{- $suffixes := list "ACTOR" "KEY" "ACTORS" }}
             {{- if eq $kind "document" }}
-            {{- $suffixes = append $suffixes "WORKSPACE" }}
+            {{- $suffixes = concat $suffixes (list "WORKSPACE" "ALLOWED_NODES") }}
             {{- end }}
             {{- range $suffix := $suffixes }}
             {{- $key := printf "%s_%s" $prefix $suffix }}
@@ -173,7 +173,7 @@ spec:
                 secretKeyRef:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
-                  {{- if or (eq $suffix "ACTOR") (eq $suffix "ACTORS") }}
+                  {{- if or (eq $suffix "ACTOR") (eq $suffix "ACTORS") (eq $suffix "ALLOWED_NODES") }}
                   optional: true
                   {{- end }}
             {{- end }}

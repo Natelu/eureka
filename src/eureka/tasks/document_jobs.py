@@ -99,7 +99,9 @@ def process_document_search(conn, oauth, pilot):
             keyword = pilot.cipher.open_document_query(principal, lease.task_id, draft[0], workspace=pilot.workspace)
             result = search_document_pilot(conn, oauth, principal, keyword, admitted=True,
                                            pilot_actor=pilot.actor, workspace=pilot.workspace,
-                                           expected_ref=grant[0])
+                                           expected_ref=grant[0],
+                                           **({"allowed_nodes": pilot.allowed_nodes}
+                                              if pilot.allowed_nodes is not None else {}))
         except (PermissionError, ValueError):
             result = SearchResult("unavailable")
 
@@ -176,6 +178,8 @@ def take_document_reply(conn, principal, task_id, pilot, oauth, *, group_allowed
     if not nodes:
         rendered = _format_result(SearchResult(status))
         return f"{group_evidence}\n\n{rendered}" if group_evidence else rendered
+    if any(not pilot.allows_node(ref) for ref, _ in nodes):
+        return None
     scope = SearchScope(*principal.scope[:2], "document", pilot.workspace)
     items = tuple(Evidence(scope, ref, title=title) for ref, title in nodes)
     checked = recheck_document_reply(conn, oauth, principal, scope, row[0], items)
@@ -233,6 +237,8 @@ def read_document_reference(conn, lease, execution, pilot, *, position):
     if position > len(items):
         return None
     ref, title = items[position - 1]
+    if not pilot.allows_node(ref):
+        return None
     scope = SearchScope(*principal.scope[:2], "document", pilot.workspace)
     return SearchResult("ok", (Evidence(scope, ref, title=title),))
 

@@ -172,3 +172,16 @@ def test_revocation_during_node_permission_check_discards_verified_title(monkeyp
     result = retrieve(source(can_read_document=None, grant_is_current=lambda: active), ACTOR, QUERY)
     assert result.status == "denied" and result.items == ()
     assert http.call_count == 2
+
+
+def test_approved_nodes_are_filtered_before_permission_lookup(monkeypatch):
+    http = Mock(return_value=response({
+        "docs": [document("unapproved"), document("doc-a")], "hasMore": False,
+    }))
+    monkeypatch.setattr(requests, "get", http)
+    visibility = Mock(return_value=True)
+    bound = source(can_read_document=visibility, allowed_nodes=frozenset({"doc-a"}))
+    result = retrieve(bound, ACTOR, QUERY)
+    assert result.status == "ok"
+    assert tuple(item.resource_ref for item in result.items) == ("doc-a",)
+    visibility.assert_called_once_with(result.items[0])

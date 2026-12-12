@@ -22,6 +22,7 @@ def read_document_content(conn, oauth, principal, item, *, pilot, dws_mcp, expec
     scope = SearchScope(*principal.scope[:2], "document", pilot.workspace)
     if (item.scope != scope or expected_ref is None or not actor_admitted(principal.actor, pilot.actor)
             or principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or (getattr(pilot, "allowed_nodes", None) is not None and item.resource_ref not in pilot.allowed_nodes)
             or dws_mcp is None or not dws_mcp.allows(principal) or not dws_mcp.document_url):
         return DocumentContent("denied")
     if monotonic() >= deadline:
@@ -74,7 +75,7 @@ def read_document_content(conn, oauth, principal, item, *, pilot, dws_mcp, expec
 
 
 def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_actor, workspace,
-                          expected_ref):
+                          expected_ref, allowed_nodes=None):
     """Search a workspace selected by trusted pilot configuration using only the employee's grant."""
     if (admitted is not True or expected_ref is None
             or principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
@@ -102,7 +103,7 @@ def search_document_pilot(conn, oauth, principal, keyword, *, admitted, pilot_ac
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
     scope = SearchScope(*principal.scope[:2], "document", workspace)
-    source = WorkspaceDocumentSource(principal, scope, operator, token, current)
+    source = WorkspaceDocumentSource(principal, scope, operator, token, current, allowed_nodes=allowed_nodes)
     return retrieve(source, principal, SearchRequest(scope, keyword=keyword.strip()), page_budget=1, visibility_budget=4)
 
 

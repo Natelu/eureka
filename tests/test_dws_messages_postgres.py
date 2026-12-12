@@ -1523,7 +1523,7 @@ def test_group_read_respects_remaining_task_budget(conn, database, monkeypatch, 
     "resume_after_search", "resume_after_body", "interrupt_before_observation", "revoke_after_search",
     "resume_with_flag_off", "resume_with_another_workspace", "same_group_followup", "scope_change_rejected",
     "input_budget_missing", "input_budget_exhausted", "input_budget_exceeded", "resume_input_budget_exhausted",
-    "partial_group_document_denied", "partial_group_body_denied",
+    "partial_group_document_denied", "partial_group_body_denied", "unapproved_group",
 ])
 def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, case):
     import logging
@@ -1549,6 +1549,7 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
     pilot = DocumentPilot("A", "fixture-workspace", cipher)
     settings = DwsMcpSettings(
         oauth.binding, frozenset({"A"}), group_messages_enabled=True, composed_read_enabled=True,
+        composed_group_ref="group",
         document_url="https://mcp-gw.dingtalk.com/server/fixture-doc",
     )
     if case == "document":
@@ -1563,6 +1564,8 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
             "dynamic_message_read_enabled": True,
             "document_body_channel_configured": True,
             "document_pilot_configured": True,
+            "approved_group_configured": True,
+            "approved_document_nodes": 0,
             "active_delegations_with_both_rosters": 1,
             "resumable_checkpoint_tasks": 0,
             "pending_document_payloads": 0,
@@ -1574,6 +1577,8 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
     group_result = MessageSearchOutcome(
         "partial" if partial_group else "ok", keyword="执行", hits=(hit,), group_ref="group", group_name="试点群", date_range=(day, day),
     )
+    if case == "unapproved_group":
+        group_result = replace(group_result, group_ref="other-group")
     group_search = Mock(return_value=group_result)
     if case == "same_group_followup":
         group_search.side_effect = [
@@ -1701,6 +1706,9 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
         search.assert_not_called()
         assert calls == ([MESSAGE_SEARCH.name, DOCUMENT_SEARCH.name] if case == "input_budget_exceeded"
                          else [MESSAGE_SEARCH.name])
+    elif case == "unapproved_group":
+        search.assert_not_called()
+        assert calls == [MESSAGE_SEARCH.name]
     elif case not in {"direct", "same_group_followup", "scope_change_rejected"}:
         search.assert_called_once()
     if case == "same_group_followup":
@@ -1711,6 +1719,7 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
     else:
         group_search.assert_called_once()
     assert group_search.call_args.kwargs["credential_ref"] == ref
+    assert group_search.call_args_list[0].kwargs["expected_group_ref"] == "group"
     if case in {"interrupt_before_observation", "resume_after_search", "resume_after_body"}:
         checkpoints = [
             record.agent_event for record in caplog.records
@@ -1736,6 +1745,10 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
     }
     assert deliver_one(conn, "T", "I", sender, document_pilot=pilot, oauth=oauth, group_messages_actors=group_actors)
     assert rollback_workload(conn, scope_key)["pending_document_payloads"] == 0
+    if case == "unapproved_group":
+        sender.send_document_reply.assert_not_called()
+        assert snippet not in sender.send_group_read_result.call_args.args[1]
+        return
     if case == "delivery_group_disabled":
         sender.send_document_reply.assert_not_called()
         acl.assert_not_called()
@@ -1805,7 +1818,7 @@ def test_r3_paired_comparison(conn, database, monkeypatch, caplog, case):
     pilot = DocumentPilot("A", "fixture-workspace", cipher)
     settings = DwsMcpSettings(
         oauth.binding, frozenset({"A"}), group_messages_enabled=True, composed_read_enabled=True,
-        document_url="https://mcp-gw.dingtalk.com/server/fixture-doc",
+        composed_group_ref="fixture-group", document_url="https://mcp-gw.dingtalk.com/server/fixture-doc",
     )
     day = datetime.now(SHANGHAI).date()
     scope = SearchScope("T", "I", "document", pilot.workspace)
@@ -1900,6 +1913,7 @@ def test_r3_paired_comparison(conn, database, monkeypatch, caplog, case):
             reply = sender.send_document_reply.call_args or sender.send_group_read_result.call_args
             assert reply.args[0] == "A"
             assert group_search.call_args.kwargs["credential_ref"] == ref
+            assert group_search.call_args.kwargs["expected_group_ref"] == "fixture-group"
             observed = reply.args[1]
             if doc_read.called:
                 assert doc_read.call_args.kwargs["expected_ref"] == ref

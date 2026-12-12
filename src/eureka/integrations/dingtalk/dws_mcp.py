@@ -109,6 +109,7 @@ class DwsMcpSettings:
     group_summary_model_enabled: bool = False
     composed_read_enabled: bool = False
     evidence_comparison_enabled: bool = False
+    composed_group_ref: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls):
@@ -120,6 +121,10 @@ class DwsMcpSettings:
             os.getenv("EUREKA_DWS_MCP_ACTORS"),
             os.getenv("EUREKA_DWS_MCP_ACTOR"),
         )
+        composed = os.getenv("EUREKA_COMPOSED_READ_ENABLED") == "1"
+        group_ref = os.getenv("EUREKA_COMPOSED_GROUP_REF")
+        if composed and (not group_ref or not group_ref.isprintable() or any(c.isspace() for c in group_ref)):
+            raise ValueError("composed reads require an approved group reference")
         return cls(
             binding=StreamBinding(
                 os.environ["DINGTALK_TENANT_ID"],
@@ -135,7 +140,8 @@ class DwsMcpSettings:
             group_messages_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED") == "1",
             document_url=os.getenv("EUREKA_DWS_MCP_DOCUMENT_URL") or None,
             group_summary_model_enabled=os.getenv("EUREKA_GROUP_SUMMARY_MODEL_ENABLED") == "1",
-            composed_read_enabled=os.getenv("EUREKA_COMPOSED_READ_ENABLED") == "1",
+            composed_read_enabled=composed,
+            composed_group_ref=group_ref,
             evidence_comparison_enabled=os.getenv("EUREKA_EVIDENCE_COMPARISON_ENABLED") == "1",
         )
 

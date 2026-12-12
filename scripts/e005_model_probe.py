@@ -16,6 +16,8 @@ from eureka.agent.planner import ChatPlanner, PlanningFailed
 from eureka.agent.runtime import DecisionContext
 from eureka.tasks.agent_message_search import _select_scoped_search
 from eureka.tools.todo_tools import TODO_LIST
+from eureka.tools.document_tools import DOCUMENT_SEARCH, REPORT_EXCERPT_CONFLICT
+from eureka.tools.profile_tools import CONTACT_VERIFY_FROM_EVIDENCE
 from eureka.tools.gateway import CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, MESSAGE_SEARCH_TOOL, TODO_LIST_TOOL
 
 # Sent to the already deployed Worker interpreter. Only the configured model is contacted.
@@ -117,6 +119,11 @@ def _plans(day):
     def decision(dispatch, parse):
         return parse(dispatch())
 
+    def read_decision(question, facts, tools, guidance=""):
+        return lambda: planner.select_read_tool(
+            DecisionContext(question, facts), tools, checkpoint=decision, guidance=guidance,
+        )
+
     return {
         "calendar": plan(calendar),
         "todo": plan(todo),
@@ -131,6 +138,28 @@ def _plans(day):
         ),
         "review_empty": lambda: _select_scoped_search(
             planner, SimpleNamespace(goal=review), SimpleNamespace(keyword="评审结论"), decision, False,
+        ),
+        "source_stop": read_decision(
+            "试点群对压测定了什么？没有正式材料就直接回答。",
+            {"1.coverage": "ok", "1.message_1": "评审结论：明确通过分批压测。"},
+            (DOCUMENT_SEARCH,),
+        ),
+        "source_document": read_decision(
+            "试点群对压测定了什么？有正式材料就核实。",
+            {"1.coverage": "ok", "1.message_1": "安排见《演练验收纪要》。"},
+            (DOCUMENT_SEARCH,),
+        ),
+        "source_conflict": read_decision(
+            "评审最后是两批还是三批？",
+            {"left": "试点当天评审结论是两批。", "right": "同一版试点当天评审结论是三批。"},
+            (REPORT_EXCERPT_CONFLICT,),
+            "Only report an explicit contradiction about the same claim, subject, and period. "
+            "Use exact short quotes from the supplied sides. Otherwise stop, including when uncertain.",
+        ),
+        "source_directory": read_decision(
+            "按交接纪要说法，交接负责人的部门是什么？",
+            {"2.document_excerpt": "交接负责人：合成同事（工号：FIXTURE-20）"},
+            (CONTACT_VERIFY_FROM_EVIDENCE,),
         ),
     }
 
@@ -171,6 +200,9 @@ def main():
         "condition_single": {CALENDAR_TODAY_TOOL, CALENDAR_RANGE_TOOL},
         "condition_scoped": {CALENDAR_TODAY_TOOL, CALENDAR_RANGE_TOOL},
         "condition_followup": {TODO_LIST_TOOL},
+        "source_stop": set(), "source_document": {DOCUMENT_SEARCH.tool_id},
+        "source_conflict": {REPORT_EXCERPT_CONFLICT.tool_id},
+        "source_directory": {CONTACT_VERIFY_FROM_EVIDENCE.tool_id},
         "review": {MESSAGE_SEARCH_TOOL}, "review_reference": {MESSAGE_SEARCH_TOOL}, "review_empty": {MESSAGE_SEARCH_TOOL},
     }
     for name, proposal in proposals.items():
@@ -182,6 +214,17 @@ def main():
         )
         if name == "review":
             selected = selected and proposal.message_keyword == "评审结论"
+        if name == "source_stop":
+            selected = proposal is None and any(
+                choice.get("finish_reason") == "stop" for choice in raw[name].get("body", {}).get("choices", [])
+            )
+        if name == "source_document":
+            selected = selected and "演练验收纪要" in proposal.document_keyword
+        if name == "source_conflict" and selected:
+            left, right = proposal.conflicting_excerpts
+            selected = left in "试点当天评审结论是两批。" and right in "同一版试点当天评审结论是三批。"
+        if name == "source_directory" and selected:
+            selected = proposal.contact_query == "合成同事" and proposal.contact_job_number == "FIXTURE-20"
         metric = {k: v for k, v in raw[name].items() if k != "body"}
         choices = raw[name].get("body", {}).get("choices", [])
         if len(choices) == 1:
