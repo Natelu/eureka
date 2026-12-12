@@ -203,7 +203,9 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             if actor_admitted(destination, document_pilot.actor):
                 try:
                     message = take_document_reply(conn, Principal(tenant, installation, destination),
-                                                  row[0], document_pilot, oauth)
+                                                  row[0], document_pilot, oauth,
+                                                  group_allowed=destination in group_messages_actors,
+                                                  directory_allowed=destination in (dws_mcp_actors or ()))
                 except PermissionError:
                     message = None
                 if message is not None:

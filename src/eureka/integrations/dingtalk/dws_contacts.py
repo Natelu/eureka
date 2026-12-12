@@ -89,6 +89,7 @@ class DwsContactMcpSource:
     access_token: str = field(repr=False)
     grant_is_current: Callable[[], bool] = field(repr=False)
     credential_ref: UUID | None = field(default=None, repr=False)
+    expected_job_number: str | None = field(default=None, repr=False)
     _visible_refs: set[str] = field(default_factory=set, init=False, repr=False)
     _revoked: bool = field(default=False, init=False, repr=False)
 
@@ -100,6 +101,12 @@ class DwsContactMcpSource:
 
     def search(self, actor: Principal, query: QuerySpec, cursor: str | None) -> Page:
         if cursor is not None or query.kind != "person" or query.dates is not None or not name_key(query.name):
+            return Page(status="unavailable")
+        expected = self.expected_job_number
+        if expected is not None and (
+            not isinstance(expected, str) or not 1 <= len(expected) <= 64
+            or not expected.isprintable() or any(ch.isspace() for ch in expected)
+        ):
             return Page(status="unavailable")
         if actor != self.principal or not self.settings.allows(actor) or not self._current():
             return Page(status="denied")
@@ -169,8 +176,20 @@ class DwsContactMcpSource:
             if not isinstance(uid, str) or uid not in batch_set or not display_name or not name_key(display_name):
                 continue
             if uid in seen_uids:
+                if expected is not None:
+                    return Page(status="unavailable")
                 continue
             seen_uids.add(uid)
+            if expected is not None:
+                if name_key(display_name) != name_key(query.name):
+                    continue
+                observed = model.get("jobNumber")
+                if (row_corp != actor.tenant or not isinstance(observed, str) or not observed
+                        or not observed.isprintable() or any(ch.isspace() for ch in observed)):
+                    complete = False
+                    continue
+                if observed != expected:
+                    continue
             self._visible_refs.add(uid)
             candidates.append(
                 Candidate(
@@ -182,6 +201,8 @@ class DwsContactMcpSource:
                     hint=_format_hint(model),
                 )
             )
+        if expected is not None and seen_uids != batch_set:
+            complete = False
         return Page(candidates=tuple(candidates), cursor=None, complete=complete, status="ok")
 
     def visible(self, actor: Principal, candidate: Candidate) -> bool | None:

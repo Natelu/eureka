@@ -7,11 +7,15 @@ from pathlib import Path
 import subprocess
 import sys
 from time import perf_counter
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from eureka.agent.planner import ChatPlanner, PlanningFailed
+from eureka.agent.runtime import DecisionContext
+from eureka.tasks.agent_message_search import _select_scoped_search
+from eureka.tools.todo_tools import TODO_LIST
 from eureka.tools.gateway import CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, MESSAGE_SEARCH_TOOL, TODO_LIST_TOOL
 
 # Sent to the already deployed Worker interpreter. Only the configured model is contacted.
@@ -67,8 +71,13 @@ class ProbeResponse:
     def __init__(self, body):
         self.body = body
 
-    def json(self):
-        return self.body
+    headers = {}
+
+    def iter_content(self, chunk_size):
+        yield json.dumps(self.body).encode()
+
+    def close(self):
+        pass
 
 
 def _capture(call):
@@ -87,7 +96,7 @@ def _parse(call, result):
     body = result.get("body")
     if body is None:
         return None
-    with patch("requests.post", return_value=ProbeResponse(body)):
+    with patch("requests.post", return_value=ProbeResponse({**body, "usage": result.get("usage")})):
         try:
             return call()
         except PlanningFailed:
@@ -113,13 +122,15 @@ def _plans(day):
         "todo": plan(todo),
         "condition_single": plan(condition),
         "condition_scoped": plan(condition, conditional_calendar=True),
-        "condition_followup": lambda: planner.plan_conditional_todo(condition, checkpoint=decision),
-        "review": plan(review),
-        "review_reference": lambda: planner.plan_message_search_followup(
-            review, previous_keyword="评审结论", checkpoint=decision, has_reference=True,
+        "condition_followup": lambda: planner.select_read_tool(
+            DecisionContext(condition, {"afternoon_calendar": "free"}), (TODO_LIST,), checkpoint=decision,
         ),
-        "review_empty": lambda: planner.plan_message_search_followup(
-            review, previous_keyword="评审结论", checkpoint=decision,
+        "review": plan(review),
+        "review_reference": lambda: _select_scoped_search(
+            planner, SimpleNamespace(goal=review), SimpleNamespace(keyword="评审结论"), decision, True,
+        ),
+        "review_empty": lambda: _select_scoped_search(
+            planner, SimpleNamespace(goal=review), SimpleNamespace(keyword="评审结论"), decision, False,
         ),
     }
 

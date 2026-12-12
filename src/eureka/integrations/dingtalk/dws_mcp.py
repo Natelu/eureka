@@ -107,6 +107,8 @@ class DwsMcpSettings:
     group_messages_enabled: bool = False
     document_url: str | None = field(default=None, repr=False)
     group_summary_model_enabled: bool = False
+    composed_read_enabled: bool = False
+    evidence_comparison_enabled: bool = False
 
     @classmethod
     def from_env(cls):
@@ -133,6 +135,8 @@ class DwsMcpSettings:
             group_messages_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED") == "1",
             document_url=os.getenv("EUREKA_DWS_MCP_DOCUMENT_URL") or None,
             group_summary_model_enabled=os.getenv("EUREKA_GROUP_SUMMARY_MODEL_ENABLED") == "1",
+            composed_read_enabled=os.getenv("EUREKA_COMPOSED_READ_ENABLED") == "1",
+            evidence_comparison_enabled=os.getenv("EUREKA_EVIDENCE_COMPARISON_ENABLED") == "1",
         )
 
     def __post_init__(self):

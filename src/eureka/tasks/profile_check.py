@@ -16,7 +16,7 @@ from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.agent_calendar import CALENDAR_READ_TOOL_IDS, CALENDAR_TOOL_IDS, CalendarReadOutcome, execute_calendar_tool
 from eureka.tasks.agent_directory import DIRECTORY_TOOL_IDS, ContactReadOutcome, GroupReadOutcome, execute_directory_tool
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff
-from eureka.tasks.agent_message_search import execute_message_search, search_message_for_todo
+from eureka.tasks.agent_message_search import execute_message_search, observe_scoped_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, checkpoint_fixed_tool, open_agent_context, require_tool_dispatch
@@ -49,9 +49,11 @@ from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_
 from eureka.tasks.document_content import (
     DocumentReadOutcome, candidate_notice, draft_document_todo, execute_document_request, search_document_for_agent,
 )
+from eureka.tasks.document_directory_read import execute_document_directory_read
 from eureka.tasks.document_jobs import parse_document_todo_reference, stage_document_reply
 from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
 from eureka.tools.group_tools import MESSAGE_SEARCH
+from eureka.tasks.group_document_read import execute_group_document_read
 from eureka.tasks.group_history_summary import (
     GroupHistoryOutcome, classify_group_history, execute_group_history, group_history_request, read_group_history,
 )
@@ -421,7 +423,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 return lease.task_id
             if isinstance(result, DocumentReadOutcome):
                 stage_document_reply(conn, lease, principal, document_pilot, oauth, result.result, result.credential_ref,
-                                     notice=result.notice, preview=result.preview)
+                                     notice=result.notice, preview=result.preview, group_evidence=result.group_evidence,
+                                     directory_evidence=result.directory_evidence)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -628,7 +631,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                      message_id=context["message_id"])
                     else:
                         proposal = checkpoint_fixed_tool(checkpoint, MESSAGE_SEARCH, message_todo)
-                        outcome = search_message_for_todo(
+                        outcome = observe_scoped_message_search(
                             conn, oauth, lease, execution, proposal, question_cipher, dws_mcp,
                             group_ref=context["group_ref"] if context else None,
                         )
@@ -749,6 +752,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if proposal.tool_id == DOCUMENT_SEARCH_TOOL:
                 if not document_enabled or not proposal.document_keyword:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
+                if (dws_mcp_enabled and dws_mcp.composed_read_enabled and dws_mcp.document_url
+                        and dws_mcp.evidence_comparison_enabled
+                        and checkpoint is not None and message_search_followup == "loop"):
+                    return execute_document_directory_read(
+                        conn, lease, execution, proposal, oauth=oauth, pilot=document_pilot,
+                        dws_mcp=dws_mcp, cipher=question_cipher, planner=planner,
+                    ), None
                 result = search_document_for_agent(
                     conn, lease, execution, proposal.document_keyword, oauth=oauth, pilot=document_pilot,
                     question_cipher=question_cipher,
@@ -786,6 +796,17 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if proposal.tool_id == MESSAGE_SEARCH_TOOL:
                 if not group_messages_enabled or not proposal.message_keyword:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
+                if (dws_mcp.composed_read_enabled and document_enabled and dws_mcp.document_url
+                        and proposal.group_query and execution.checkpoint is not None
+                        and policy.for_message_search(checkpoint_ready=True, group_scoped=True)
+                        is ExecutionMode.BOUNDED_LOOP):
+                    outcome = execute_group_document_read(
+                        conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
+                        pilot=document_pilot, cipher=question_cipher, planner=planner,
+                    )
+                    if isinstance(outcome, DocumentReadOutcome):
+                        return outcome, None
+                    return _MessageSearchOutcome(outcome, credential_ref), stream
                 outcome = execute_message_search(
                     conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
                     cipher=cipher, question_cipher=question_cipher, planner=planner, policy=policy, stream=stream,

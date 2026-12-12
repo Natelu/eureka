@@ -4,6 +4,7 @@ import logging
 from time import monotonic
 from uuid import UUID
 
+from eureka.agent.budget import MAX_AGENT_STEPS
 from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.integrations.dingtalk.profile import ProfileCheck
@@ -32,7 +33,7 @@ class GroupReadOutcome:
 
 
 def execute_directory_tool(conn, lease, execution, proposal, *, oauth, dws_mcp, contact_enabled, group_enabled,
-                           stream, question_cipher):
+                           stream, question_cipher, step_no=1, step_limit=MAX_AGENT_STEPS):
     tool = proposal.tool_id
     contact = tool == CONTACT_SEARCH_TOOL
     query = (proposal.contact_query if contact else proposal.group_query) or ""
@@ -42,16 +43,19 @@ def execute_directory_tool(conn, lease, execution, proposal, *, oauth, dws_mcp, 
     if not contact and (not group_enabled or not query):
         return ReadResult(ProfileCheck("PermissionDenied")), None
 
-    stream.start_step(f"查询本组织通讯录：{query}" if contact else "查询本组织内部群")
+    if stream is not None:
+        stream.start_step(f"查询本组织通讯录：{query}" if contact else "查询本组织内部群")
 
     def observe():
         started = monotonic()
         if contact:
-            result = search_org_contacts(conn, oauth, lease, query, dws_mcp=dws_mcp, expected_ref=ref).resolution
+            job_filter = ({"expected_job_number": proposal.contact_job_number} if proposal.contact_job_number else {})
+            result = search_org_contacts(conn, oauth, lease, query, dws_mcp=dws_mcp, expected_ref=ref,
+                                         **job_filter).resolution
         else:
             result = search_visible_groups(conn, oauth, lease, query, dws_mcp=dws_mcp, credential_ref=ref)
         logger.info("directory_tool_finished", extra=log_fields(
-            "agent_tool_result", tool_id=tool, step_id=1, tool_call_id=f"{lease.task_id}:1",
+            "agent_tool_result", tool_id=tool, step_id=step_no, tool_call_id=f"{lease.task_id}:{step_no}",
             outcome=result.status, elapsed_ms=int((monotonic() - started) * 1000),
         ))
         return result
@@ -69,8 +73,8 @@ def execute_directory_tool(conn, lease, execution, proposal, *, oauth, dws_mcp, 
         result = observe()
     else:
         result = checkpoint_observation(
-            conn, lease, execution.principal, question_cipher, ref, 1,
-            observe, encode=encode, decode=decode, failed=Resolution,
+            conn, lease, execution.principal, question_cipher, ref, step_no,
+            observe, encode=encode, decode=decode, failed=Resolution, step_limit=step_limit,
         )
     outcome = ContactReadOutcome(ContactSearchResult(result), ref, query) if contact else GroupReadOutcome(result, ref)
     return outcome, stream

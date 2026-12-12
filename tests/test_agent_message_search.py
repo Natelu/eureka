@@ -19,9 +19,9 @@ def test_unresolved_decision_reference_is_partial(monkeypatch, reason):
     monkeypatch.setattr(agent_message_search, "_checkpoint_search", observe)
     monkeypatch.setattr(agent_message_search, "take_followup", Mock(return_value=None if reason == "no_checkpoint" else Mock()))
     planner = Mock()
-    planner.plan_message_search_followup.return_value = None
+    planner.select_read_tool.return_value = None
     if reason == "planner_fails":
-        planner.plan_message_search_followup.side_effect = PlanningFailed
+        planner.select_read_tool.side_effect = PlanningFailed
     on_followup = Mock()
     result = agent_message_search.search_with_followup(
         None, None, None, None, None, planner=planner, question="找评审结论和异议",

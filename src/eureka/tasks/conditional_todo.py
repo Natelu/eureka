@@ -3,12 +3,13 @@ from datetime import datetime, time, timedelta
 from functools import partial
 import re
 
-from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed, parse_tool_proposal
+from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed
+from eureka.agent.runtime import DecisionContext
 from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
+from eureka.tasks.agent_runtime import checkpoint_fixed_tool
 from eureka.tasks.todo_read_reply import format_todo_reply
 from eureka.tools.gateway import CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, read_calendar_range, read_todo_list
 from eureka.tools.todo_tools import TODO_LIST
-from eureka.tools.registry import admitted_tools
 
 _REQUEST = re.compile(r"(?:请|帮我)?(?:查(?:一下|看)?(?:我|本人)?(?:今天)?下午(?:的日程)?[，, ]*)?"
                       r"(?:如果|若)?(?:今天)?下午(?:没(?:有)?(?:安排|会|会议|日程)|有空|空闲)(?:的话)?[，, ]*"
@@ -36,7 +37,12 @@ def execute_conditional_todo(conn, lease, execution, proposal, *, oauth, calenda
         return read_todo_list(conn, oauth, lease, is_done=False, pilot_actor=todo_actor, dws_mcp=dws_mcp,
                               expected_ref=execution.credential_ref)
 
-    decide = partial(planner.plan_conditional_todo, execution.question) if model_followup else None
+    decide = partial(
+        planner.select_read_tool, DecisionContext(execution.question, {"afternoon_calendar": "free"}), (TODO_LIST,),
+        guidance="The afternoon calendar query is complete. If the request calls for unfinished todos under "
+                 "this condition, call list_my_todos with status undone. Otherwise stop.",
+        phase="todo_followup",
+    ) if model_followup else None
     afternoon = "今天下午" if day == datetime.now(CALENDAR_ZONE).date() else f"{day.isoformat()} 下午"
     stream.start_step(f"核对{afternoon}的本人日历")
     return run_conditional_todo(
@@ -60,15 +66,6 @@ def afternoon_status(result, day):
     return "partial" if result.status == "partial" else "free"
 
 
-def _fixed_todo_step(checkpoint):
-    def dispatch():
-        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-            "type": "function", "function": {"name": TODO_LIST.name, "arguments": '{"status":"undone"}'},
-        }]}}]}
-
-    return checkpoint(dispatch, lambda body: parse_tool_proposal(body, admitted_tools(TODO_LIST)))
-
-
 def run_conditional_todo(conn, lease, principal, cipher, credential_ref, *, day, afternoon, read_calendar, read_todos,
                          decide, on_todo):
     def observe(step, call):
@@ -86,7 +83,10 @@ def run_conditional_todo(conn, lease, principal, cipher, credential_ref, *, day,
         return f"无法确认{afternoon}是否空闲，本次未查询待办。", False
     checkpoint = take_followup(conn, lease, principal, cipher, credential_ref, model_dispatch=decide is not None)
     try:
-        proposal = (decide(checkpoint=checkpoint) if decide else _fixed_todo_step(checkpoint)) if checkpoint else None
+        proposal = None
+        if checkpoint:
+            proposal = (decide(checkpoint=checkpoint) if decide
+                        else checkpoint_fixed_tool(checkpoint, TODO_LIST, {"status": "undone"}))
     except PlanningFailed:
         proposal = None
     if proposal is None or proposal.tool_id != TODO_LIST.tool_id or proposal.todo_is_done is not False:

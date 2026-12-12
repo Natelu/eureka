@@ -64,6 +64,57 @@ def readiness(conn, scope):
     }
 
 
+def r3_readiness(conn, scope):
+    """Return only configuration presence and counts for the installed test scope."""
+    from eureka.apps.document_pilot import DocumentPilot
+    from eureka.identity.admission import actor_admitted
+    from eureka.identity.authorization import Principal
+    from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
+
+    dws = DwsMcpSettings.from_env()
+    pilot = DocumentPilot.from_env()
+    actors = (row[0] for row in conn.execute("""
+        SELECT g.actor_ref FROM personal_grants g
+        JOIN eureka_secrets.delegated_tokens s USING (credential_ref)
+        WHERE (g.tenant_id,g.installation_id)=(%s,%s) AND g.expires_at>clock_timestamp()
+    """, scope))
+    overlap = 0
+    if dws and pilot:
+        overlap = sum(actor_admitted(actor, pilot.actor) and dws.allows_group_messages(Principal(*scope, actor))
+                      for actor in actors)
+    return {
+        "composed_read_enabled": bool(getattr(dws, "composed_read_enabled", False)),
+        "evidence_comparison_enabled": bool(getattr(dws, "evidence_comparison_enabled", False)),
+        "dynamic_message_read_enabled": (enabled("EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED")
+                                         and os.getenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE", "loop") == "loop"),
+        "document_body_channel_configured": bool(dws and dws.document_url),
+        "document_pilot_configured": pilot is not None,
+        "active_delegations_with_both_rosters": overlap,
+        **rollback_workload(conn, scope),
+    }
+
+
+def rollback_workload(conn, scope):
+    """Count live records that may carry a checkpoint or reply from the newer Worker."""
+    checkpoints, = conn.execute("""
+        SELECT count(*) FROM tasks t
+        JOIN eureka_secrets.model_questions q USING (tenant_id, installation_id, task_id)
+        WHERE (t.tenant_id,t.installation_id)=(%s,%s)
+          AND t.status IN ('QUEUED', 'RUNNING', 'PAUSED') AND q.expires_at>clock_timestamp()
+          AND EXISTS (
+            SELECT 1 FROM eureka_secrets.agent_model_steps s
+            WHERE (s.tenant_id,s.installation_id,s.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          )
+    """, scope).fetchone()
+    replies, = conn.execute("""
+        SELECT count(*) FROM reply_outbox o
+        JOIN eureka_secrets.document_payloads p USING (tenant_id, installation_id, task_id)
+        WHERE (o.tenant_id,o.installation_id)=(%s,%s) AND o.template='document_reply_v1'
+          AND o.delivery_status IN ('PENDING', 'SENDING') AND p.reply AND p.expires_at>clock_timestamp()
+    """, scope).fetchone()
+    return {"resumable_checkpoint_tasks": checkpoints, "pending_document_payloads": replies}
+
+
 def accepted_read_cards(conn, scope):
     """Summarize accepted results and final dispatches needing client verification."""
     rows = conn.execute("""
@@ -97,6 +148,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--read-card-evidence", action="store_true",
                         help="include accepted and unknown read-card counts for the last two hours")
+    parser.add_argument("--r3", action="store_true", help="include R3 configuration and rollback counts")
     args = parser.parse_args()
     try:
         scope = (os.environ["DINGTALK_TENANT_ID"], os.environ["DINGTALK_INSTALLATION_ID"])
@@ -105,6 +157,8 @@ def main():
             result = readiness(conn, scope)
             if args.read_card_evidence:
                 result["read_card_evidence_2h"] = accepted_read_cards(conn, scope)
+            if args.r3:
+                result["r3"] = r3_readiness(conn, scope)
     except (ImportError, KeyError, ValueError, psycopg.Error) as exc:
         print(json.dumps({"error_type": type(exc).__name__}))
         return 1

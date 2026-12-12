@@ -154,3 +154,64 @@ def test_followup_grant_expiry_reports_revocation_without_reserving_step(monkeyp
     with pytest.raises(DelegationChanged):
         take_followup(conn, lease, principal, cipher, "expired")
     conn.execute.assert_not_called()
+
+
+def test_fixed_checkpoint_replays_new_and_legacy_actions(monkeypatch):
+    from functools import partial
+
+    from eureka.agent.planner import PlanningFailed
+    from eureka.tasks.agent_runtime import checkpoint_fixed_tool
+    from eureka.tools.todo_tools import TODO_LIST
+
+    principal = Principal("tenant", "installation", "employee")
+    monkeypatch.setattr("eureka.tasks.agent_model_steps.profile_subject", lambda *_: principal.actor)
+    conn = MagicMock()
+    conn.execute.return_value.fetchone.return_value = (60,)
+    monkeypatch.setattr("eureka.tasks.agent_model_steps.park_at_checkpoint", lambda *_: False)
+    cipher = Mock()
+    checkpoint = partial(checkpoint_model_selection, conn, Mock(key=("tenant", "installation", "task")),
+                         principal, cipher, "grant", 2, model_dispatch=False)
+    arguments = {"status": "undone"}
+    expected = TODO_LIST.parse_arguments(arguments)
+    assert checkpoint_fixed_tool(partial(checkpoint, None), TODO_LIST, arguments) == expected
+    saved = cipher.seal_model_step.call_args.args[-1]
+    assert json.loads(saved)["fixed_action"] == {"tool_id": TODO_LIST.tool_id, "arguments": arguments}
+    assert "response" not in json.loads(saved)
+
+    legacy = {"credential_ref": "grant", "model_dispatch": False, "response": {
+        "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": TODO_LIST.name, "arguments": json.dumps(arguments)},
+        }]}}],
+    }}
+    for encoded in (saved, json.dumps(legacy)):
+        cipher.open_model_step.return_value = encoded
+        replay = partial(checkpoint, b"saved")
+        assert checkpoint_fixed_tool(replay, TODO_LIST, arguments) == expected
+        with pytest.raises(PlanningFailed, match="fixed workflow tool or scope changed"):
+            checkpoint_fixed_tool(replay, TODO_LIST, {"status": "done"})
+    cipher.seal_model_step.assert_called_once()
+
+
+def test_third_model_step_requires_explicit_budget_and_prior_result(monkeypatch):
+    from eureka.agent.budget import MAX_COMPOSED_READ_STEPS
+    from eureka.agent.planner import PlanningFailed
+    from eureka.tasks.agent_model_steps import take_followup
+
+    principal = Principal("tenant", "installation", "employee")
+    monkeypatch.setattr("eureka.tasks.agent_model_steps.profile_subject", lambda *_: principal.actor)
+    lease = Mock(key=("tenant", "installation", "task"))
+    conn = MagicMock()
+    with pytest.raises(PlanningFailed, match="step budget exceeded"):
+        take_followup(conn, lease, principal, Mock(), "grant", step_no=3)
+    conn.transaction.assert_not_called()
+
+    conn.execute.return_value.fetchone.side_effect = [None, None]
+    assert take_followup(conn, lease, principal, Mock(), "grant", step_no=3,
+                         step_limit=MAX_COMPOSED_READ_STEPS) is None
+    assert conn.execute.call_args.args[1] == (3, *lease.key, *lease.key, 2)
+
+    conn.execute.return_value.fetchone.side_effect = [None, (3,)]
+    checkpoint = take_followup(conn, lease, principal, Mock(), "grant", step_no=3,
+                               step_limit=MAX_COMPOSED_READ_STEPS)
+    assert checkpoint.args[-2:] == (3, None)
+    assert checkpoint.keywords["step_limit"] == MAX_COMPOSED_READ_STEPS

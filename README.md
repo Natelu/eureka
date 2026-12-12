@@ -2,6 +2,8 @@
 
 Eureka 是钉钉办公助手，基于 Python、Docker 和 Kubernetes 构建。
 
+当前研发重点是混合型 Agent Runtime：用现有工具验证基于证据的决策、跨工具组合和可靠执行。下一阶段从效果基线开始。见 [当前任务与验收](docs/WBS.md) 和 [Runtime 设计](docs/architecture.md#6-agent-runtime-详细设计)。
+
 Kubernetes 使用同一镜像运行三个进程：
 
 | 进程 | 职责 |

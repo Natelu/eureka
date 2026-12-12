@@ -10,6 +10,7 @@ from uuid import NAMESPACE_OID, uuid5
 
 
 _TASK = ContextVar("agent_task_log", default=None)
+_STEP = ContextVar("agent_step_log", default=None)
 
 
 @contextmanager
@@ -24,11 +25,23 @@ def task_log_context(lease):
         _TASK.reset(token)
 
 
+@contextmanager
+def agent_step_log_context(step_id):
+    token = _STEP.set(step_id)
+    try:
+        yield
+    finally:
+        _STEP.reset(token)
+
+
 def log_fields(event, *, task_id=None, trace_id=None, **fields):
     context = _TASK.get() or {}
     if task_id is not None:
         task_id = str(task_id)
         context = {"trace_id": str(trace_id or task_id), "task_id": task_id}
+    step_id = _STEP.get()
+    if step_id is not None and "step_id" not in fields:
+        fields["step_id"] = step_id
     return {"agent_event": {"event": event, **context, **fields}}
 
 

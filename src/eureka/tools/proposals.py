@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 
@@ -18,11 +18,13 @@ class ToolProposal:
     todo_subject: str | None = None
     todo_is_done: bool | None = None
     contact_query: str | None = None
+    contact_job_number: str | None = field(default=None, repr=False)
     group_query: str | None = None
     message_keyword: str | None = None
     message_sender: str | None = None
     document_keyword: str | None = None
     document_node: str | None = None
+    conflicting_excerpts: tuple[str, str] | None = None
     message_labels: tuple[tuple[int, str], ...] = ()
 
 

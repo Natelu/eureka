@@ -5,6 +5,7 @@ import re
 from time import monotonic
 from uuid import UUID
 
+from eureka.agent.budget import MAX_AGENT_STEPS
 from eureka.agent.planner import PlanningFailed
 from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.todo import serialize_todo_request
@@ -44,6 +45,8 @@ class DocumentReadOutcome:
     credential_ref: UUID = field(repr=False)
     notice: str | None = None
     preview: str | None = field(default=None, repr=False)
+    group_evidence: str | None = field(default=None, repr=False)
+    directory_evidence: str | None = field(default=None, repr=False)
 
 
 def format_document_preview(markdown, *, summarize, incomplete):
@@ -95,8 +98,9 @@ def format_document_preview(markdown, *, summarize, incomplete):
 
 
 def execute_document_preview(conn, lease, execution, item, *, oauth, pilot, dws_mcp, question_cipher, summarize,
-                             step_no=1, checkpoint=None):
-    checkpoint_fixed_tool(checkpoint or execution.checkpoint, DOCUMENT_CONTENT, {"node_id": item.resource_ref})
+                             step_no=1, checkpoint=None, step_limit=MAX_AGENT_STEPS, decision_checked=False):
+    if not decision_checked:
+        checkpoint_fixed_tool(checkpoint or execution.checkpoint, DOCUMENT_CONTENT, {"node_id": item.resource_ref})
 
     def observe():
         started = monotonic()
@@ -120,10 +124,12 @@ def execute_document_preview(conn, lease, execution, item, *, oauth, pilot, dws_
     return checkpoint_observation(
         conn, lease, execution.principal, question_cipher, execution.credential_ref,
         step_no, observe, encode=asdict, decode=lambda data: DocumentPreview(**data), failed=DocumentPreview,
+        step_limit=step_limit,
     )
 
 
-def search_document_for_agent(conn, lease, execution, keyword, *, oauth, pilot, question_cipher):
+def search_document_for_agent(conn, lease, execution, keyword, *, oauth, pilot, question_cipher,
+                              step_no=1, step_limit=MAX_AGENT_STEPS):
     """Share one retrieval checkpoint across ordinary search and named-document workflows."""
     principal = execution.principal
     scope = SearchScope(*principal.scope[:2], "document", pilot.workspace)
@@ -137,8 +143,8 @@ def search_document_for_agent(conn, lease, execution, keyword, *, oauth, pilot, 
         if any(item.scope != scope for item in result.items):
             return SearchResult("unavailable")
         logger.info("document_search", extra=log_fields(
-            "agent_tool_result", tool_id=DOCUMENT_SEARCH.tool_id, step_id=1,
-            tool_call_id=f"{lease.task_id}:1", outcome=result.status,
+            "agent_tool_result", tool_id=DOCUMENT_SEARCH.tool_id, step_id=step_no,
+            tool_call_id=f"{lease.task_id}:{step_no}", outcome=result.status,
             elapsed_ms=int((monotonic() - started) * 1000),
         ))
         return result
@@ -159,8 +165,8 @@ def search_document_for_agent(conn, lease, execution, keyword, *, oauth, pilot, 
     if execution.checkpoint is None:
         return observe()
     return checkpoint_observation(
-        conn, lease, principal, question_cipher, execution.credential_ref, 1,
-        observe, encode=encode, decode=decode, failed=SearchResult,
+        conn, lease, principal, question_cipher, execution.credential_ref, step_no,
+        observe, encode=encode, decode=decode, failed=SearchResult, step_limit=step_limit,
     )
 
 

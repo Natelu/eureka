@@ -10,7 +10,11 @@ def test_cross_day_condition_preserves_todo_title(monkeypatch):
     monkeypatch.setattr(conditional_todo, "checkpoint_observation", lambda *args, **kwargs: args[-1]())
     def local_followup(*args, model_dispatch):
         assert model_dispatch is False
-        return lambda dispatch, parse: parse(dispatch())
+        def checkpoint(dispatch, _parse_legacy, *, fixed_action):
+            assert fixed_action["arguments"] == {"status": "undone"}
+            return dispatch()
+
+        return checkpoint
 
     monkeypatch.setattr(conditional_todo, "take_followup", local_followup)
     message, ok = conditional_todo.run_conditional_todo(

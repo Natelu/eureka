@@ -45,3 +45,26 @@ CONTACT_SEARCH = ModelTool(
     },
     parse_arguments=_parse_contact_search_args,
 )
+
+
+
+def _parse_verified_contact_args(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or arguments.keys() != {"name", "job_number"}:
+        raise ValueError("expected a name and job number")
+    job_number = arguments["job_number"]
+    if (not isinstance(job_number, str) or not 1 <= len(job_number) <= 64
+            or not job_number.isprintable() or any(char.isspace() for char in job_number)):
+        raise ValueError("invalid job number")
+    name = _parse_contact_search_args({"name": arguments["name"]}).contact_query
+    return ToolProposal(CONTACT_SEARCH_TOOL, contact_query=name, contact_job_number=job_number)
+
+
+CONTACT_VERIFY_FROM_EVIDENCE = ModelTool(
+    CONTACT_SEARCH.name, CONTACT_SEARCH.tool_id,
+    "Verify the department of a colleague named with a job number in the same line of approved evidence. "
+    "Use the exact name and job number from that evidence.",
+    {"type": "object", "properties": {
+        "name": {"type": "string"}, "job_number": {"type": "string"},
+    }, "required": ["name", "job_number"], "additionalProperties": False},
+    parse_arguments=_parse_verified_contact_args,
+)

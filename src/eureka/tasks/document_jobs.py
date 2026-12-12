@@ -22,6 +22,8 @@ MESSAGES = {
     "content_unavailable": "暂时无法读取该文档正文。请在钉钉中打开原文，或稍后再试。",
     "select_document": "请按编号选择文档，例如回复「总结第一份」或「读取第一份正文」。",
     "select_document_partial": "以下是已核验的部分结果。可按编号回复「总结第一份」。",
+    "directory_evidence_unverified": "已找到来源文档，暂时无法用其中的身份线索核验部门。",
+    "composition_document_denied": "文档部分因权限限制无法查证。上述群消息仅作线索。",
 }
 _DOCUMENT_ORDINAL = r"第\s*(?P<number>[1-9][0-9]?|[一二三四五六七八九十])\s*份"
 _DOCUMENT_REFERENCE = re.compile(
@@ -113,7 +115,8 @@ def process_document_search(conn, oauth, pilot):
     return lease.task_id
 
 
-def stage_document_reply(conn, lease, principal, pilot, oauth, result, credential_ref, *, notice=None, preview=None):
+def stage_document_reply(conn, lease, principal, pilot, oauth, result, credential_ref, *, notice=None, preview=None,
+                         group_evidence=None, directory_evidence=None):
     if result.status in ("ok", "no_match", "partial"):
         if credential_ref is None or not oauth.cipher.credential_is_current(conn, principal, credential_ref):
             result = SearchResult("denied")
@@ -124,6 +127,10 @@ def stage_document_reply(conn, lease, principal, pilot, oauth, result, credentia
     payload = [notice or result.status, [[item.resource_ref, item.title] for item in result.items]]
     if preview is not None and credential_ref is not None:
         payload.append(preview)
+    if group_evidence is not None and credential_ref is not None:
+        payload.append({"group_evidence": group_evidence})
+    if directory_evidence is not None and credential_ref is not None:
+        payload.append({"directory_evidence": directory_evidence})
     sealed = pilot.cipher.seal_document_payload(principal, lease.task_id, json.dumps(payload), workspace=pilot.workspace)
     conn.execute("""
         INSERT INTO eureka_secrets.document_payloads
@@ -133,7 +140,7 @@ def stage_document_reply(conn, lease, principal, pilot, oauth, result, credentia
     finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if credential_ref else "FAILED")
 
 
-def take_document_reply(conn, principal, task_id, pilot, oauth):
+def take_document_reply(conn, principal, task_id, pilot, oauth, *, group_allowed=False, directory_allowed=False):
     row = conn.execute("""
         DELETE FROM eureka_secrets.document_payloads p USING tasks t, event_inbox e
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
@@ -151,15 +158,31 @@ def take_document_reply(conn, principal, task_id, pilot, oauth):
         status, nodes, *extra = json.loads(payload)
     except (TypeError, ValueError):
         return None  # Legacy queued text has no structured evidence to recheck.
+    group_evidence = directory_evidence = None
+    if extra and isinstance(extra[-1], dict):
+        marker = extra.pop()
+        if group_allowed and set(marker) == {"group_evidence"}:
+            group_evidence = marker["group_evidence"]
+            if not isinstance(group_evidence, str):
+                return None
+        elif directory_allowed and set(marker) == {"directory_evidence"} and len(nodes) == 1:
+            directory_evidence = marker["directory_evidence"]
+            if not isinstance(directory_evidence, str):
+                return None
+        else:
+            return None
     if extra and (len(extra) != 1 or len(nodes) != 1 or not isinstance(extra[0], str)):
         return None
     if not nodes:
-        return _format_result(SearchResult(status))
+        rendered = _format_result(SearchResult(status))
+        return f"{group_evidence}\n\n{rendered}" if group_evidence else rendered
     scope = SearchScope(*principal.scope[:2], "document", pilot.workspace)
     items = tuple(Evidence(scope, ref, title=title) for ref, title in nodes)
     checked = recheck_document_reply(conn, oauth, principal, scope, row[0], items)
     if not checked:
         return _format_result(SearchResult("unavailable"))
+    if directory_evidence is not None and not pilot.cipher.credential_is_current(conn, principal, row[0]):
+        return None
     context = json.dumps([[item.resource_ref, item.title] for item in checked])
     sealed = pilot.cipher.seal_document_context(principal, task_id, context, workspace=pilot.workspace)
     conn.execute("""
@@ -170,7 +193,11 @@ def take_document_reply(conn, principal, task_id, pilot, oauth):
     if len(checked) != len(items):
         status = "select_document_partial" if status in {"select_document", "select_document_partial"} else "partial"
     rendered = _format_result(SearchResult(status, checked))
-    return rendered + "\n\n" + extra[0] if extra else rendered
+    if extra:
+        rendered += "\n\n" + extra[0]
+    if directory_evidence is not None:
+        rendered += "\n\n" + directory_evidence
+    return f"{group_evidence}\n\n{rendered}" if group_evidence else rendered
 
 
 def read_document_reference(conn, lease, execution, pilot, *, position):

@@ -63,6 +63,14 @@
 {{- if .Values.dwsMcp.groupMessagesEnabled }}
 - name: EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED
   value: "1"
+{{- if .Values.dwsMcp.composedReadEnabled }}
+- name: EUREKA_COMPOSED_READ_ENABLED
+  value: "1"
+{{- end }}
+{{- if .Values.dwsMcp.evidenceComparisonEnabled }}
+- name: EUREKA_EVIDENCE_COMPARISON_ENABLED
+  value: "1"
+{{- end }}
 {{- if .Values.dwsMcp.groupSummaryModelEnabled }}
 - name: EUREKA_GROUP_SUMMARY_MODEL_ENABLED
   value: "1"

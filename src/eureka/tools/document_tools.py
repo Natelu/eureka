@@ -41,3 +41,27 @@ DOCUMENT_CONTENT = ModelTool(
      "required": ["node_id"], "additionalProperties": False},
     parse_arguments=_parse_content,
 )
+
+
+def _parse_excerpt_conflict(arguments):
+    if not isinstance(arguments, dict) or arguments.keys() != {"left_quote", "right_quote"}:
+        raise ValueError("invalid source comparison")
+    quotes = arguments["left_quote"], arguments["right_quote"]
+    if any(not isinstance(quote, str) or not quote.strip() or len(quote) > 120 or not quote.isprintable()
+           for quote in quotes):
+        raise ValueError("invalid comparison excerpts")
+    if quotes[0] == quotes[1]:
+        raise ValueError("comparison requires distinct excerpts")
+    return ToolProposal(REPORT_EXCERPT_CONFLICT_TOOL, conflicting_excerpts=quotes)
+
+
+REPORT_EXCERPT_CONFLICT_TOOL = "agent.evidence.report_conflict"
+REPORT_EXCERPT_CONFLICT = ModelTool(
+    "report_evidence_conflict", REPORT_EXCERPT_CONFLICT_TOOL,
+    "Report two exact quotes that state incompatible answers about the same entity and scope. "
+    "This reports a finding and does not execute an external tool.",
+    {"type": "object", "properties": {
+        "left_quote": {"type": "string"}, "right_quote": {"type": "string"},
+    }, "required": ["left_quote", "right_quote"], "additionalProperties": False},
+    parse_arguments=_parse_excerpt_conflict,
+)

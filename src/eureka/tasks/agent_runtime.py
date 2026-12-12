@@ -2,11 +2,12 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-import json
+import logging
 from uuid import UUID
 
 from eureka.agent.budget import MIN_TOOL_DISPATCH_SECONDS
 from eureka.agent.planner import ChatPlanner, PlanningFailed, parse_tool_proposal
+from eureka.agent.telemetry import log_fields
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
@@ -14,6 +15,9 @@ from eureka.tasks.agent_model_steps import DelegationChanged, has_dispatch_time,
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway import resolve_active_delegated_token
 from eureka.tools.registry import admitted_tools
+
+
+logger = logging.getLogger(__name__)
 
 
 class AgentContextError(Exception):
@@ -33,19 +37,16 @@ def checkpoint_fixed_tool(checkpoint, tool, arguments):
     """Use the same validated checkpoint for a deterministic workflow decision."""
     expected = tool.parse_arguments(arguments)
 
-    def select():
-        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-            "type": "function",
-            "function": {"name": tool.name, "arguments": json.dumps(arguments)},
-        }]}}]}
-
-    def parse(body):
+    def parse_legacy(body):
         selected = parse_tool_proposal(body, admitted_tools(tool))
         if selected != expected:
             raise PlanningFailed("fixed workflow tool or scope changed")
         return selected
 
-    return checkpoint(select, parse)
+    return checkpoint(
+        lambda: expected, parse_legacy,
+        fixed_action={"tool_id": tool.tool_id, "arguments": arguments},
+    )
 
 
 def require_tool_dispatch(conn, lease, execution: AgentContext, cipher):
@@ -94,4 +95,7 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, 
         raise AgentContextError("InvalidArgument") from None
     if question is None:
         raise AgentContextError("InvalidArgument") from None
+    logger.info("agent_input_opened", extra=log_fields(
+        "agent_input_opened", received_at=received_at.isoformat(),
+    ))
     return AgentContext(principal, credential_ref, question, checkpoint, received_at)
