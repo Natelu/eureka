@@ -260,7 +260,7 @@ class ChatPlanner:
         )
 
         def parse(body):
-            proposal = parse_tool_proposal(body, allowed)
+            proposal = parse_tool_proposal(body, allowed, require_exact_tool=True)
             if proposal is not None and validate is not None:
                 validate(proposal)
             return proposal
@@ -408,7 +408,7 @@ def _model_log_fields(phase, outcome, **fields):
     return event
 
 
-def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
+def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False) -> ToolProposal | None:
     if allowed_tools is None:
         allowed_tools = {FUNCTION: SELF_PROFILE.tool_id}
     try:
@@ -430,7 +430,10 @@ def parse_tool_proposal(body, allowed_tools=None) -> ToolProposal | None:
         arguments = _parse_model_json(serialized)
         tool = resolve_admitted_tool(name, allowed_tools[name])
         if tool.parse_arguments is not None:
-            return tool.parse_arguments(arguments)
+            proposal = tool.parse_arguments(arguments)
+            if require_exact_tool and proposal.tool_id != tool.tool_id:
+                raise ValueError
+            return proposal
         if arguments != {}:
             raise ValueError
         return ToolProposal(tool.tool_id)

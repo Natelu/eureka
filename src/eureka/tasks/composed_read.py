@@ -24,16 +24,22 @@ class ReadHandler:
     available: Callable[[AgentState], bool]
 
 
+def build_read_context(state: AgentState, handlers: dict[str, ReadHandler]) -> DecisionContext:
+    """Project observations through their owning Handler before model dispatch."""
+    facts = {}
+    for step, observation in enumerate(state.observations, 1):
+        tool_id, outcome = observation.payload
+        facts.update({f"{step}.{key}": value for key, value in handlers[tool_id].context(outcome).items()})
+    return DecisionContext(state.goal, facts)
+
+
 def execute_composed_read(conn, lease, execution, cipher, planner, initial, handlers, *, workspace):
     def decide(state):
         contracts = tuple(handler.tool for handler in handlers.values() if handler.available(state))
         if not contracts:
             return None
-        facts = {}
-        for step, observation in enumerate(state.observations, 1):
-            tool_id, outcome = observation.payload
-            facts.update({f"{step}.{key}": value for key, value in handlers[tool_id].context(outcome).items()})
-        evidence_key = sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+        context = build_read_context(state, handlers)
+        evidence_key = sha256(json.dumps(context.observations, sort_keys=True).encode()).hexdigest()
         checkpoint = take_followup(
             conn, lease, execution.principal, cipher, execution.credential_ref,
             document_workspace=workspace, observation_key=evidence_key,
@@ -42,7 +48,7 @@ def execute_composed_read(conn, lease, execution, cipher, planner, initial, hand
         if checkpoint is None:
             return None
         try:
-            proposal = planner.select_read_tool(DecisionContext(state.goal, facts), contracts, checkpoint=checkpoint)
+            proposal = planner.select_read_tool(context, contracts, checkpoint=checkpoint)
         except PlanningFailed:
             return None
         if proposal is None:

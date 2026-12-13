@@ -130,16 +130,27 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
             on_followup=lambda: stream.start_step("尝试用另一关键词在同一群继续搜索"),
         )
     else:
-        def search():
-            return _search_with_telemetry(
-                conn, oauth, lease, proposal.message_keyword, step_id=1,
+        def handle_direct_search(decision, _state):
+            action = decision.action
+            outcome = _search_with_telemetry(
+                conn, oauth, lease, action.keyword, step_id=1,
                 group_name=proposal.group_query, sender_name=proposal.message_sender,
-                start_date=proposal.start_date, end_date=proposal.end_date,
+                start_date=action.start_date, end_date=action.end_date,
                 dws_mcp=dws_mcp, credential_ref=execution.credential_ref, reference_day=reference_day,
-                expected_group_ref=approved_group,
+                expected_group_ref=action.group_ref,
             )
+            outcome = restrict_group_search_outcome(outcome, approved_group)
+            return Observation(outcome.status, outcome.status in {"ok", "no_match"}, outcome)
 
-        result = restrict_group_search_outcome(search(), approved_group)
+        state = run_read_loop(
+            AgentState(execution.question, 1),
+            AgentDecision(
+                "direct", MESSAGE_SEARCH.tool_id,
+                MessageSearchAction(proposal.message_keyword, proposal.start_date, proposal.end_date, approved_group),
+            ),
+            {MESSAGE_SEARCH.tool_id: handle_direct_search}, lambda _: None,
+        )
+        result = state.observations[0].payload
         if _review_reference(execution.question, result) is not None:
             result = replace(result, status="partial", review_unverified=True)
     if result.group_ref:

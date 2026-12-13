@@ -64,8 +64,17 @@ def test_model_decision_selects_only_from_admitted_read_contracts(monkeypatch):
     with pytest.raises(PlanningFailed, match="invalid model tool proposal"):
         planner.select_read_tool(context, (CONTACT_SEARCH,), checkpoint=checkpoint)
 
+    from dataclasses import replace
 
-def test_composed_runtime_combines_document_and_directory_without_a_route(monkeypatch):
+    misbound_document = replace(
+        DOCUMENT_SEARCH, parse_arguments=lambda _: CONTACT_SEARCH.parse_arguments({"name": "合成同事"}),
+    )
+    with pytest.raises(PlanningFailed, match="invalid model tool proposal"):
+        planner.select_read_tool(context, (misbound_document,), checkpoint=checkpoint)
+
+
+@pytest.mark.parametrize("select_admitted_tool", [True, False])
+def test_composed_runtime_combines_document_and_directory_without_a_route(monkeypatch, select_admitted_tool):
     import json
     from types import SimpleNamespace
 
@@ -94,7 +103,11 @@ def test_composed_runtime_combines_document_and_directory_without_a_route(monkey
         assert phase == "read_decision"
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function",
-            "function": {"name": CONTACT_SEARCH.name, "arguments": '{"name":"合成同事"}'},
+            "function": (
+                {"name": CONTACT_SEARCH.name, "arguments": '{"name":"合成同事"}'}
+                if select_admitted_tool else
+                {"name": DOCUMENT_CONTENT.name, "arguments": '{"node_id":"another-fixture-doc"}'}
+            ),
         }]}}]}
 
     monkeypatch.setattr(planner, "_request_selection", request)
@@ -110,9 +123,13 @@ def test_composed_runtime_combines_document_and_directory_without_a_route(monkey
     state = composed_read.execute_composed_read(
         None, None, execution, None, planner, document, handlers, workspace="fixture-workspace",
     )
-    assert state.observations == (doc_result, directory_result)
     assert state.stop_reason == "no_next_action"
     document_handler.assert_called_once()
-    assert directory_handler.call_args.args[0].action == directory
+    if select_admitted_tool:
+        assert state.observations == (doc_result, directory_result)
+        assert directory_handler.call_args.args[0].action == directory
+    else:
+        assert state.observations == (doc_result,)
+        directory_handler.assert_not_called()
     assert reserve.call_args.kwargs["step_no"] == 2
     assert reserve.call_args.kwargs["observation_key"]
