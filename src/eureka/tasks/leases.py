@@ -18,6 +18,7 @@ class LeasedJob:
     conversation: str
     kind: str
     trace_id: UUID | None = None
+    event_key: str | None = None
 
     @property
     def key(self):
@@ -58,7 +59,7 @@ def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
     skipped = []
     while True:
         row = conn.execute(f"""
-            SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, t.trace_id
+            SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, t.trace_id, e.event_key
             FROM jobs j
             JOIN tasks t USING (tenant_id, installation_id, task_id)
             JOIN event_inbox e USING (tenant_id, installation_id, event_key)
@@ -73,11 +74,11 @@ def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
         """, (tenant, installation, command, admitted, admitted, skipped, quota)).fetchone()
         if row is None:
             return None
-        task_id, actor, conversation, kind, trace_id = row
+        task_id, actor, conversation, kind, trace_id, event_key = row
         if not quota or _try_model_query_admission(conn, tenant, installation, actor):
             break
         skipped.append(actor)
-    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, kind, trace_id)
+    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, kind, trace_id, event_key)
     conn.execute("""
         UPDATE jobs SET lease_token=%s, lease_until=clock_timestamp()+%s*interval '1 second'
         WHERE tenant_id=%s AND installation_id=%s AND task_id=%s

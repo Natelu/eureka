@@ -15,6 +15,7 @@ from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.agent_calendar import CALENDAR_READ_TOOL_IDS, CALENDAR_TOOL_IDS, CalendarReadOutcome, execute_calendar_tool
 from eureka.tasks.agent_directory import DIRECTORY_TOOL_IDS, ContactReadOutcome, GroupReadOutcome, execute_directory_tool
+from eureka.agent.skills import requested_search_source
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff
 from eureka.tasks.agent_message_search import execute_message_search, observe_scoped_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged
@@ -555,6 +556,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             group_messages_enabled = dws_mcp_enabled and dws_mcp.allows_group_messages(principal)
             document_enabled = (oauth is not None and document_pilot is not None
                                 and actor_admitted(actor, document_pilot.actor))
+            source = requested_search_source(question)
+            if source == "news":
+                return OfficeNoticeOutcome("我目前无法检索实时公开新闻。", credential_ref), None
+            if source == "documents" and not document_enabled:
+                return OfficeNoticeOutcome("当前无法检索你的试点知识库。需要我查聊天里分享过的文档链接吗？",
+                                          credential_ref), None
             document_position = parse_document_todo_reference(question)
             if document_position is not None:
                 return draft_document_todo(

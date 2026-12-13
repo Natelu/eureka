@@ -268,6 +268,7 @@ def search_messages(
         grant_is_current=current,
         resolved_group_id=resolved_group_id,
         sender_name=cleaned_sender or None,
+        exclude_message=(lease.conversation, lease.event_key) if lease.event_key else None,
         page_budget=MESSAGE_PAGE_BUDGET,
         deadline=deadline,
     )

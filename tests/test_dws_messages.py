@@ -438,8 +438,9 @@ def test_format_group_messages_reply_all_branches():
     )
 
 
+@pytest.mark.parametrize("exclude_self", [False, True])
 @pytest.mark.parametrize("conflicting", [False, True])
-def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(monkeypatch, conflicting):
+def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(monkeypatch, conflicting, exclude_self):
     start_utc = datetime(2026, 12, 1, 0, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     end_utc = datetime(2026, 12, 9, 0, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     get_mock = Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}}))
@@ -514,10 +515,11 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
         end_utc=end_utc,
         grant_is_current=lambda: True,
         sender_name="张三",
+        exclude_message=("cid-proj", "msg-2") if exclude_self else None,
     )
-    assert res.status == ("partial" if conflicting else "ok")
-    assert [h.open_message_id for h in res.hits] == (["msg-1"] if conflicting else ["msg-2", "msg-1"])
-    assert tuple(message for _, message in res.conflicting_keys) == (("msg-2",) if conflicting else ())
+    assert res.status == ("partial" if conflicting and not exclude_self else "ok")
+    assert [h.open_message_id for h in res.hits] == (["msg-1"] if conflicting or exclude_self else ["msg-2", "msg-1"])
+    assert tuple(message for _, message in res.conflicting_keys) == (("msg-2",) if conflicting and not exclude_self else ())
     assert res.hits[0].conversation_title == "项目群"
     # Verify exact upstream MCP arguments
     p1_args = post_mock.call_args_list[1].kwargs["json"]["params"]["arguments"]
@@ -700,3 +702,21 @@ def test_message_search_rejects_inconsistent_source_metadata(row_conversation, s
         start_utc=datetime(2026, 12, 8, tzinfo=timezone.utc), end_utc=datetime(2026, 12, 9, tzinfo=timezone.utc),
     )
     assert status == "unavailable" and not hits
+
+
+@pytest.mark.parametrize(("question", "enabled", "expected"), [
+    ("今天有什么芯片新闻", True, None),
+    ("查一下 vGPU 相关文档", False, None),
+    ("查一下 vGPU 相关文档", True, "search_workspace_documents"),
+    ("昨天谁在项目群分享过 vGPU 文档", True, MESSAGE_SEARCH.name),
+])
+def test_requested_source_limits_model_tools(monkeypatch, question, enabled, expected):
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    dispatch = Mock(return_value=_resp({"choices": [{"finish_reason": "stop", "message": {"content": ""}}]}))
+    monkeypatch.setattr("requests.post", dispatch)
+    planner.plan_tool(question, group_messages_enabled=True, document_search_enabled=enabled)
+    if expected is None:
+        dispatch.assert_not_called()
+    else:
+        tools = dispatch.call_args.kwargs["json"]["tools"]
+        assert [tool["function"]["name"] for tool in tools] == [expected]

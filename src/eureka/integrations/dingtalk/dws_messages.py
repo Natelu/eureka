@@ -364,6 +364,7 @@ def search_messages_by_keyword_mcp(
     grant_is_current: Callable[[], bool],
     resolved_group_id: str | None = None,
     sender_name: str | None = None,
+    exclude_message: tuple[str, str] | None = None,
     page_budget: int = MESSAGE_PAGE_BUDGET,
     deadline: float | None = None,
 ) -> MessageSearchResult:
@@ -460,6 +461,8 @@ def search_messages_by_keyword_mcp(
     if grant_is_current() is not True:
         return MessageSearchResult("denied")
 
+    if exclude_message is not None:
+        seen_hits.pop(exclude_message, None)
     collected = [hit for hit in seen_hits.values() if hit is not None]
     conflicts = tuple(key for key, hit in seen_hits.items() if hit is None)
     complete = complete and not conflicts

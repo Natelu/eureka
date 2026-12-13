@@ -13,7 +13,7 @@ import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES, model_usage_count
 from eureka.agent.runtime import DecisionContext
-from eureka.agent.skills import group_review_guidance, group_summary_kind
+from eureka.agent.skills import group_review_guidance, group_summary_kind, requested_search_source
 from eureka.agent.telemetry import log_fields
 from eureka.tasks.calendar_request import parse_calendar_request
 
@@ -31,9 +31,11 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_FUNCTION as CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
+from eureka.tools.document_tools import DOCUMENT_SEARCH
 from eureka.tools.gateway import CALENDAR_TODAY_TOOL
 from eureka.tools.group_tools import (
     GROUP_MESSAGE_LABELS,
+    MESSAGE_SEARCH,
     GROUP_MESSAGES_FUNCTION as GROUP_MESSAGES_FUNCTION,
     MESSAGE_SEARCH_FUNCTION as MESSAGE_SEARCH_FUNCTION,
     direct_lookup_kind,
@@ -143,6 +145,12 @@ class ChatPlanner:
             group_search_enabled=group_search_enabled, group_messages_enabled=group_messages_enabled,
             form_card_enabled=form_card_enabled, document_search_enabled=document_search_enabled,
         )
+        source = requested_search_source(question) if not conditional_calendar and meeting_times is None else None
+        if source:
+            required = {"documents": DOCUMENT_SEARCH, "messages": MESSAGE_SEARCH}.get(source)
+            tools = [tool for tool in tools if tool == required]
+            if not tools:
+                return None
         meeting_instructions = ""
         if meeting_times is not None:
             if not calendar_write_enabled:
@@ -153,7 +161,7 @@ class ChatPlanner:
             if end is not None:
                 meeting_instructions += f"Use the supplied end {end.isoformat()}. "
         allowed_tools = admitted_tools(*tools)
-        if calendar_enabled and lookup_kind is None and not scoped_summary and meeting_times is None:
+        if not source and calendar_enabled and lookup_kind is None and not scoped_summary and meeting_times is None:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
         batch_create_hint = (
@@ -227,7 +235,8 @@ class ChatPlanner:
             f"{calendar_reference}{conditional_rule}{meeting_instructions}"
             f"{write_rule}"
             f"{other_person_rule}"
-            f"{group_rule}"
+            f"{group_rule if source != 'documents' else 'Use the document search tool for knowledge-base documents. '}"
+            "Never substitute chat search for public news or a knowledge-base document lookup. "
             "Do not answer with personal information."
         )
         def parse(body):
