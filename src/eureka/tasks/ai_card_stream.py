@@ -54,9 +54,7 @@ def escape_card_markdown(text: str) -> str:
 def render_result_markdown(*, summary_label: str, elapsed_s: float, body: str, failed: bool = False) -> str:
     icon = "✕" if failed else "✓"
     header = f"{icon} {summary_label.strip()} · {format_duration(elapsed_s)}"
-    parts = [header]
-    if body and body.strip():
-        parts.append(body.strip())
+    parts = [body.strip(), header] if body and body.strip() else [header]
     parts.append(AI_SIGNATURE)
     return "\n\n".join(parts)
 

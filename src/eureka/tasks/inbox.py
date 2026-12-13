@@ -24,7 +24,7 @@ class InboundEvent:
 
 
 def receive(connection: Connection, event: InboundEvent, *, question=None, calendar_request=None, todo_request=None,
-            document_query=None, document_workspace=None, cipher=None) -> UUID:
+            document_query=None, document_workspace=None, cipher=None, on_received=None) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
@@ -117,4 +117,6 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
                 INSERT INTO eureka_secrets.document_payloads (tenant_id, installation_id, task_id, reply, ciphertext)
                 VALUES (%s,%s,%s,false,%s)
             """, (*installation, task_id, sealed))
+    if on_received is not None:
+        on_received(event.conversation_ref, event.event_key)
     return task_id

@@ -699,7 +699,7 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     assert ai_events[1][0] == "finish"
     assert ai_events[1][1]["failed"] is False
     final_content = ai_events[1][1]["content"]
-    assert final_content.startswith("✓ 已查询通讯录 · ")
+    assert "✓ 已查询通讯录 · " in final_content
     assert "在本组织通讯录中找到唯一匹配同事：" in final_content
     assert "• 李明（研发一部）" in final_content
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors) is False

@@ -4790,3 +4790,23 @@ def test_write_progress_command_parsing():
     assert write_progress_commands("刚才的待办创建成功了吗") == ("todo_write",)
     assert write_progress_commands("刚才点了确认，执行了吗") == ("calendar_write", "calendar_batch", "todo_write")
     assert write_progress_commands("帮我查今天的日程") == ()
+
+
+def test_private_query_receipt_only_for_first_accepted_message(conn):
+    from base64 import b64encode
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+
+    receipts = []
+    binding = StreamBinding("T", "I", "bot")
+    options = dict(authorization_enabled=True, profile_enabled=True,
+                   model_cipher=CredentialCipher(b64encode(bytes(32)).decode()),
+                   private_members={"A"}, on_received=lambda *key: receipts.append(key))
+    message = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId="private-msg",
+                   senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="dm",
+                   conversationType="1", msgtype="text", text={"content": "我今天有什么日程？"})
+    task = accept_callback(conn, binding, BOT_TOPIC, message, **options)
+    assert task is not None
+    assert accept_callback(conn, binding, BOT_TOPIC, message, **options) == task
+    assert accept_callback(conn, binding, BOT_TOPIC, dict(message, senderStaffId="B"), **options) is None
+    assert receipts == [("dm", "private-msg")]
