@@ -976,3 +976,5 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - 详情读取改用独立的 `CALENDAR_DETAIL_ATTENDEE_LIMIT=500`；返回恰好 500 位参会人时按可能截断处理，不生成多人会议变更摘要。新增契约回归，并把两组 PostgreSQL 测试中的错误参数断言改为 500。无数据库迁移。
 - 本地回归：日程定向 `14 passed`，两组 PostgreSQL 集成 `240 passed`，全量 `650 passed in 36.30s`；Helm lint 通过。提交 `1204bc1` 构建 `20261211-1204`，发布至 `kubernetes-admin@kubernetes / eureka-dev` Helm revision 28，仓库 digest `sha256:7568f76168f95a137e19fe6e69e0114082ba2d03050d60770025ece2cae7cb33`，API 1/1、Bot 1/1、Worker 2/2，两个 Service smoke 通过。
 - 发布后以同一员工现有委托运行不写入探针：日程列表 `ok`，目标唯一命中，详情可用，并成功构造成北京时间 `15:30–16:00` 的更新草稿。该测试会当前只有本人 1 位参会人，尚未覆盖多人会议受邀人侧；真机确认卡、单次派发、重复点击及结果回复仍待客户端复测。
+
+- IM-01 IN_PROGRESS：Eureka 单聊办公请求首次入库后异步贴「收到」，重投跳过，进度与业务结果复用同一张卡片。验收用例「我今天有什么日程？」需核实原消息回执及最终结果。

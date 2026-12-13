@@ -63,6 +63,23 @@ class RobotReplies:
         except (requests.RequestException, ValueError, KeyError, TypeError):
             return None
 
+    def mark_received(self, conversation, message):
+        token = self._token()
+        if token is None:
+            return False
+        label = "收到"
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/robot/emotion/reply",
+                headers={"x-acs-dingtalk-access-token": token},
+                json={"robotCode": self.robot_code, "openMsgId": message, "openConversationId": conversation,
+                      "emotionType": 2, "emotionName": label, "textEmotion": {
+                          "emotionId": "2659900", "emotionName": label, "text": label, "backgroundId": "im_bg_1"}},
+                allow_redirects=False, timeout=(3, 5))
+            return response.status_code == 200
+        except requests.RequestException:
+            return False
+
     def send_help(self, kind, destination):
         if kind != "private":
             lines = ["Eureka 当前可用功能", "/help  查看帮助"]

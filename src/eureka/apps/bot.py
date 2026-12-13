@@ -24,8 +24,9 @@ logger = logging.getLogger(__name__)
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
                  model_cipher=None, calendar_pilot=None, todo_pilot=None, document_pilot=None,
-                 todo_mcp_actor=None, private_members=None):
+                 todo_mcp_actor=None, private_members=None, receipt_sender=None):
         super().__init__()
+        self.receipt_sender = receipt_sender
         self.binding = binding
         self.database_url = database_url
         self.authorization_enabled = authorization_enabled
@@ -37,7 +38,7 @@ class InboxHandler(CallbackHandler):
         self.todo_mcp_actor = todo_mcp_actor
         self.private_members = private_members
 
-    def persist(self, topic, data):
+    def persist(self, topic, data, on_received=None):
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
             return accept_callback(connection, self.binding, topic, data,
                                    authorization_enabled=self.authorization_enabled,
@@ -48,11 +49,16 @@ class InboxHandler(CallbackHandler):
                                    todo_pilot_actor=self.todo_pilot.actor if self.todo_pilot else None,
                                    document_pilot=self.document_pilot,
                                    todo_mcp_actor=self.todo_mcp_actor,
-                                   private_members=self.private_members)
+                                   private_members=self.private_members, on_received=on_received)
 
     async def process(self, callback):
         try:
-            task_id = await asyncio.to_thread(self.persist, callback.headers.topic, callback.data)
+            loop = asyncio.get_running_loop()
+            def schedule_receipt(conversation, message):
+                loop.call_soon_threadsafe(loop.run_in_executor, None, self.receipt_sender, conversation, message)
+
+            task_id = await asyncio.to_thread(self.persist, callback.headers.topic, callback.data,
+                                              schedule_receipt if self.receipt_sender else None)
         except (PermissionError, ValueError):
             logger.info("stream callback outcome=rejected", extra=log_fields("stream_ingress", outcome="rejected"))
             return AckMessage.STATUS_BAD_REQUEST, "rejected"
@@ -154,7 +160,8 @@ def main():
     todo_mcp_actor = os.getenv("EUREKA_TODO_MCP_ACTOR") if os.getenv("EUREKA_TODO_MCP_ENABLED") == "1" else None
     calendar_pilot = WritePilot.from_env("CALENDAR")
     private_members = parse_private_members(os.getenv("EUREKA_PRIVATE_MEMBERS"))
-    handler = InboxHandler(binding, database_url,
+    sender = RobotReplies(os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"], binding.robot_code)
+    handler = InboxHandler(binding, database_url, receipt_sender=sender.mark_received,
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
                            model_cipher=model_cipher, calendar_pilot=calendar_pilot,
@@ -163,10 +170,6 @@ def main():
                            private_members=private_members)
     client.register_callback_handler(BOT_TOPIC, handler)
     if os.getenv("EUREKA_FORM_CARD_ENABLED") == "1" and calendar_pilot is not None:
-        sender = RobotReplies(
-            os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
-            os.environ["DINGTALK_ROBOT_CODE"],
-        )
         form_handler = FormCardCallbackHandler(
             binding, database_url, calendar_pilot=calendar_pilot,
             sender=sender, private_members=private_members,
