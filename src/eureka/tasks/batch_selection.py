@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 import requests
 from psycopg.pq import TransactionStatus
 
+from eureka.identity.admission import actor_admitted, actor_list
 from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.calendar_write import (
     _provider_json, _provider_response,
@@ -20,7 +21,7 @@ from eureka.integrations.dingtalk.todo import (
     CREATE_PATH as TODO_CREATE_PATH, _identifier as _todo_identifier,
     parse_todo_request, personal_todo_plan,
 )
-from eureka.tasks.calendar_request import parse_calendar_request
+from eureka.tasks.calendar_request import bind_calendar_request, parse_calendar_request
 from eureka.tasks.leases import (
     LeasedJob, _lock_active_installation, _require_owner, discard_model_question, finish_with_reply,
 )
@@ -33,7 +34,7 @@ FORM_CARD_TEMPLATE_ID = "c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema"
 FORM_FIELD_NAME = "selected_items"
 MAX_BATCH_ITEMS = 10
 AI_SIGNATURE = "由 AI 代发"
-CALENDAR_BATCH_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees"})
+CALENDAR_BATCH_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees", "calendar_target"})
 TODO_BATCH_KINDS = frozenset({"todo_create", "todo_complete", "todo_update", "todo_delete"})
 DOC_BATCH_KINDS = frozenset({"doc_read"})
 VALID_KINDS = CALENDAR_BATCH_KINDS | TODO_BATCH_KINDS | DOC_BATCH_KINDS
@@ -281,9 +282,9 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
         child_task_id = uuid4()
         batch_id = uuid4()
         conn.execute("""
-            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
-            VALUES (%s,%s,%s,%s,'WAITING_CONFIRMATION')
-        """, (lease.tenant, lease.installation, event_key, child_task_id))
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
+            VALUES (%s,%s,%s,%s,'WAITING_CONFIRMATION',%s)
+        """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
         conn.execute("""
             INSERT INTO batch_selections
                 (tenant_id, installation_id, task_id, batch_id, actor_ref, conversation_ref,
@@ -339,12 +340,12 @@ def take_batch_result_entry(conn, principal: Principal, task_id: UUID, cipher, *
         FROM batch_selections b
         JOIN eureka_secrets.batch_selection_payloads p USING (batch_id)
         WHERE b.tenant_id=%s AND b.installation_id=%s AND b.actor_ref=%s AND b.task_id=%s
-          AND b.status='DONE' AND p.sealed_result IS NOT NULL
+          AND b.status='DONE' AND p.sealed_result IS NOT NULL AND p.expires_at>clock_timestamp()
     """, (*principal.scope, task_id)).fetchone()
     if row is None:
         return None
     batch_id, kind, credential_ref, sealed = row
-    if is_doc_batch_kind(kind) and not _grant_current(conn, principal, credential_ref):
+    if not _grant_current(conn, principal, credential_ref):
         conn.execute("UPDATE eureka_secrets.batch_selection_payloads SET sealed_result=NULL WHERE batch_id=%s",
                      (batch_id,))
         return None
@@ -399,10 +400,10 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
             if doc_actors is not None and actor_ref not in doc_actors:
                 raise PermissionError("batch callback actor not admitted for doc read")
         elif is_todo_batch_kind(kind):
-            if todo_actor is not None and actor_ref != todo_actor:
+            if todo_actor is not None and not actor_admitted(actor_ref, todo_actor):
                 raise PermissionError("batch callback actor not admitted for todo pilot")
         else:
-            if calendar_actor is not None and actor_ref != calendar_actor:
+            if calendar_actor is not None and not actor_admitted(actor_ref, calendar_actor):
                 raise PermissionError("batch callback actor not admitted for calendar pilot")
         active_cipher = _select_batch_cipher(kind, cipher, todo_cipher, doc_cipher)
         if active_cipher is None:
@@ -473,6 +474,14 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         for idx in callback.selected_indices:
             if idx in valid_indices and idx not in selected:
                 selected.append(idx)
+        if spec.kind == "calendar_target" and (len(callback.selected_indices) != 1 or len(selected) != 1):
+            return BatchCallbackOutcome(
+                "invalid_selection", callback.batch_id,
+                build_form_card_update(
+                    card_status="pending", description="请选择一场会议后重新提交。", button_text="选定会议",
+                ),
+            )
+
         if not selected:
             conn.execute("UPDATE batch_selections SET status='CANCELLED' WHERE batch_id=%s", (callback.batch_id,))
             conn.execute("UPDATE tasks SET status='CANCELLED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
@@ -493,12 +502,15 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         key = (binding.tenant_id, binding.installation_id, task_id)
         conn.execute("UPDATE tasks SET status='QUEUED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", key)
         conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
-        if spec.kind == "meeting_attendees":
-            processing_desc = f"已选定 {len(selected)} 位参会人，正在查询忙闲并生成最终确认卡片…"
-        elif spec.kind == "doc_read":
-            processing_desc = f"已选定 {len(selected)} 篇文档，正在读取文档内容…"
-        else:
-            processing_desc = f"已确认 {len(selected)} 项，正在逐条执行并回查结果…"
+        processing_desc = (
+            "已选定会议，正在生成变更确认卡片…"
+            if spec.kind == "calendar_target"
+            else f"已选定 {len(selected)} 位参会人，正在查询忙闲并生成最终确认卡片…"
+            if spec.kind == "meeting_attendees"
+            else f"已选定 {len(selected)} 篇文档，正在读取文档内容…"
+            if is_doc_batch_kind(spec.kind)
+            else f"已确认 {len(selected)} 项，正在逐条执行并回查结果…"
+        )
         return BatchCallbackOutcome(
             "confirmed", callback.batch_id,
             build_form_card_update(
@@ -522,6 +534,8 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         plan = calendar_delete_plan(source, event_id=req["event_id"], meeting_guard=req.get("meeting_guard"))
         if not meeting_mutation_is_current(source, plan):
             return "failed", "会议详情已变更或无法核验，请重新发起"
+        if source.grant_is_current() is not True:
+            return "revoked", "授权已失效"
         resp = _provider_response(requests.delete, source, plan.resource)
         if resp is None or resp.status_code not in (200, 204):
             return ("failed", "未提交") if (resp is not None and resp.status_code in (400, 401, 403, 404)) else ("unknown", "结果待核对")
@@ -546,11 +560,14 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         body = _request_body(source, plan)
         if not meeting_mutation_is_current(source, plan):
             return "failed", "会议详情已变更或无法核验，请重新发起"
+        if source.grant_is_current() is not True:
+            return "revoked", "授权已失效"
         result = _provider_json(requests.put, source, plan.resource, json=body)
         if not isinstance(result, dict) or result.get("id") != req["event_id"]:
             return "unknown", "结果待核对"
-        detail = (fetch_calendar_event_detail(source, req["event_id"]) if "meeting_guard" in plan.arguments
-                  else _provider_json(requests.get, source, plan.resource))
+        if source.grant_is_current() is not True:
+            return "unknown", "已提交但授权失效，回查未确认"
+        detail = fetch_calendar_event_detail(source, req["event_id"])
         if _verify_event_detail(source, plan, req["event_id"], detail):
             return "verified", "已修改并回查确认"
         return "unknown", "已提交但回查未确认"
@@ -558,6 +575,8 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
     # create
     plan = calendar_write_plan(source, **req)
     body = _request_body(source, plan)
+    if source.grant_is_current() is not True:
+        return "revoked", "授权已失效"
     result = _provider_json(requests.post, source, plan.resource, json=body)
     if not isinstance(result, dict):
         return "unknown", "结果待核对"
@@ -566,14 +585,16 @@ def _execute_single_calendar_item(source, item: BatchOption) -> tuple[str, str]:
         _segment(event_id)
     except (KeyError, ValueError):
         return "unknown", "结果待核对"
-    detail = _provider_json(requests.get, source, plan.resource + "/" + _segment(event_id))
+    if source.grant_is_current() is not True:
+        return "unknown", "已提交但授权失效，回查未确认"
+    detail = fetch_calendar_event_detail(source, event_id)
     if _verify_event_detail(source, plan, event_id, detail):
         return "verified", "已创建并回查确认"
     return "unknown", "已提交但回查未确认"
 
 
 def _verify_event_detail(source, plan, expected_id: str, body) -> bool:
-    return observed_calendar_plan(source, plan, expected_id, body) == plan
+    return source.grant_is_current() is True and observed_calendar_plan(source, plan, expected_id, body) == plan
 
 
 def _execute_single_todo_item(open_source, dws_source, item: BatchOption) -> tuple[str, str]:
@@ -666,6 +687,7 @@ def _batch_action_label(kind: str) -> str:
         "calendar_update": "批量修改日程",
         "calendar_delete": "批量取消日程",
         "meeting_attendees": "选择会议参会人",
+        "calendar_target": "选择要修改的会议",
         "todo_create": "批量创建待办",
         "todo_complete": "批量更新待办状态",
         "todo_update": "批量修改待办",
@@ -681,7 +703,7 @@ def _claim_batch_job(conn, tenant, installation, *, has_calendar: bool, calendar
         return None
     doc_actor_list = sorted(doc_actors) if doc_actors is not None else None
     row = conn.execute("""
-        SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind
+        SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, t.trace_id
         FROM jobs j
         JOIN tasks t USING (tenant_id, installation_id, task_id)
         JOIN event_inbox e USING (tenant_id, installation_id, event_key)
@@ -691,23 +713,23 @@ def _claim_batch_job(conn, tenant, installation, *, has_calendar: bool, calendar
           AND (t.status='QUEUED' AND j.lease_token IS NULL
                OR t.status='RUNNING' AND j.lease_until<=clock_timestamp())
           AND (
-              (b.kind IS NULL AND %s AND (%s::text IS NULL OR e.actor_ref=%s))
-              OR (b.kind = ANY(%s) AND %s AND (%s::text IS NULL OR e.actor_ref=%s))
-              OR (b.kind = ANY(%s) AND %s AND (%s::text IS NULL OR e.actor_ref=%s))
+              (b.kind IS NULL AND %s AND (%s::text[] IS NULL OR e.actor_ref=ANY(%s::text[])))
+              OR (b.kind = ANY(%s) AND %s AND (%s::text[] IS NULL OR e.actor_ref=ANY(%s::text[])))
+              OR (b.kind = ANY(%s) AND %s AND (%s::text[] IS NULL OR e.actor_ref=ANY(%s::text[])))
               OR (b.kind = ANY(%s) AND %s AND (%s::text[] IS NULL OR e.actor_ref = ANY(%s)))
           )
         ORDER BY j.available_at, j.task_id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
     """, (
         tenant, installation, COMMAND,
-        has_calendar, calendar_actor, calendar_actor,
-        sorted(CALENDAR_BATCH_KINDS), has_calendar, calendar_actor, calendar_actor,
-        sorted(TODO_BATCH_KINDS), has_todo, todo_actor, todo_actor,
+        has_calendar, actor_list(calendar_actor), actor_list(calendar_actor),
+        sorted(CALENDAR_BATCH_KINDS), has_calendar, actor_list(calendar_actor), actor_list(calendar_actor),
+        sorted(TODO_BATCH_KINDS), has_todo, actor_list(todo_actor), actor_list(todo_actor),
         sorted(DOC_BATCH_KINDS), has_doc, doc_actor_list, doc_actor_list,
     )).fetchone()
     if row is None:
         return None
-    task_id, actor, conversation, conv_kind = row
-    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, conv_kind)
+    task_id, actor, conversation, conv_kind, trace_id = row
+    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, conv_kind, trace_id=trace_id)
     conn.execute("""
         UPDATE jobs SET lease_token=%s, lease_until=clock_timestamp()+%s*interval '1 second'
         WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -718,8 +740,8 @@ def _claim_batch_job(conn, tenant, installation, *, has_calendar: bool, calendar
     return lease
 
 
-def _handoff_meeting_confirmation(conn, lease, principal: Principal, batch_id: UUID,
-                                  request_json: str, cipher) -> None:
+def _handoff_calendar_confirmation(conn, lease, principal: Principal, batch_id: UUID,
+                                  request_json: str, cipher, credential_ref: UUID) -> None:
     actor, conversation, kind, command = _require_owner(conn, lease)
     if kind != "private" or command != COMMAND or actor != principal.actor:
         raise PermissionError("meeting handoff requires the original private batch task")
@@ -733,13 +755,14 @@ def _handoff_meeting_confirmation(conn, lease, principal: Principal, batch_id: U
     if inserted is not None:
         child_task_id = uuid4()
         conn.execute("""
-            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
-            VALUES (%s,%s,%s,%s,'QUEUED')
-        """, (lease.tenant, lease.installation, event_key, child_task_id))
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
+            VALUES (%s,%s,%s,%s,'QUEUED',%s)
+        """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
         conn.execute("""
             INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
         """, (lease.tenant, lease.installation, child_task_id))
-        sealed = cipher.seal_calendar_request(principal, child_task_id, request_json)
+        request = bind_calendar_request(request_json, credential_ref)
+        sealed = cipher.seal_calendar_request(principal, child_task_id, request)
         conn.execute("""
             INSERT INTO eureka_secrets.calendar_requests (tenant_id, installation_id, task_id, ciphertext)
             VALUES (%s,%s,%s,%s)
@@ -811,6 +834,16 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
         selected_ids = json.loads(active_cipher.open_batch_payload(principal, batch_id, sealed_selected, part="selected"))
         by_index = {item.index: item for item in spec.items}
         selected_items = [by_index[idx] for idx in selected_ids if idx in by_index]
+        if kind == "calendar_target":
+            if len(selected_items) != 1:
+                _finish_batch(conn, lease, principal, batch_id,
+                              "无法确定选中的会议，请重新发起。", cipher, task_status="FAILED")
+            else:
+                _handoff_calendar_confirmation(conn, lease, principal, batch_id, selected_items[0].request_json, cipher,
+                                                credential_ref)
+                _finish_batch(conn, lease, principal, batch_id,
+                              "已选定会议，请在确认卡片核对变更。", cipher, task_status="SUCCEEDED")
+            return lease.task_id
         # Commit RUNNING before leaving the DB transaction so crashes never re-dispatch writes.
         conn.execute("UPDATE batch_selections SET status='RUNNING' WHERE batch_id=%s", (batch_id,))
 
@@ -880,7 +913,7 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
             outcome_kind, payload = resolve_meeting_handoff(conn, principal, base_request_json, combined)
         with conn.transaction():
             if outcome_kind == "proposal":
-                _handoff_meeting_confirmation(conn, lease, principal, batch_id, payload, active_cipher)
+                _handoff_calendar_confirmation(conn, lease, principal, batch_id, payload, active_cipher, credential_ref)
                 chosen = "、".join(item.label for item in selected_items)
                 _finish_batch(
                     conn, lease, principal, batch_id,

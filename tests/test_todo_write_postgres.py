@@ -9,6 +9,7 @@ from alembic import command
 from alembic.config import Config
 import psycopg
 import pytest
+from model_http import streamed
 
 from eureka.agent.planner import ChatPlanner, TODO_MANAGE_FUNCTION, TODO_PROPOSE_FUNCTION
 from eureka.apps.card_callback import CardCallbackSettings
@@ -140,7 +141,7 @@ def test_single_todo_complete_confirm_card_execute_readback_and_in_place_update(
 
     def fake_post(url, **kwargs):
         if url == "https://model.example.test/v1/chat/completions":
-            return Mock(status_code=200, json=lambda: {
+            return streamed(Mock(status_code=200, json=lambda: {
                 "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function",
                     "function": {
@@ -148,7 +149,7 @@ def test_single_todo_complete_confirm_card_execute_readback_and_in_place_update(
                         "arguments": json.dumps({"action": "complete", "target_keyword": "提交周报"}),
                     },
                 }]}}],
-            })
+            }))
         body = kwargs["json"]
         rid = body["id"]
         name = body["params"]["name"]
@@ -257,7 +258,7 @@ def test_todo_batch_create_and_crash_and_revocation_without_calendar_pilot(conn,
 
     def fake_post(url, **kwargs):
         if url == "https://model.example.test/v1/chat/completions":
-            return Mock(status_code=200, json=lambda: {
+            return streamed(Mock(status_code=200, json=lambda: {
                 "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function",
                     "function": {
@@ -265,7 +266,7 @@ def test_todo_batch_create_and_crash_and_revocation_without_calendar_pilot(conn,
                         "arguments": json.dumps({"items": [{"subject": "整理复盘"}, {"subject": "准备压测"}]}),
                     },
                 }]}}],
-            })
+            }))
         if url.endswith("/v1.0/todo/users/me/personalTasks"):
             subj = kwargs["json"]["subject"]
             created_titles.append(subj)

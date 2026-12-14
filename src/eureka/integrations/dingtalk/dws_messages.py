@@ -238,6 +238,7 @@ class DwsGroupMessagesMcpSource:
     access_token: str = field(repr=False)
     grant_is_current: Callable[[], bool] = field(repr=False)
     bot_user_ref: str | None = field(default=None, repr=False)
+    deadline: float | None = field(default=None, repr=False)
     _verified: bool = field(default=False, init=False, repr=False)
     _seen_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _request_seq: int = field(default=1, init=False, repr=False)
@@ -251,7 +252,7 @@ class DwsGroupMessagesMcpSource:
                 or not self.grant_is_current()):
             return False
         if not self._verified:
-            client = DwsMcpClient(self.settings)
+            client = DwsMcpClient(self.settings, deadline=self.deadline)
             admission = client.check_cli_admission(self.access_token)
             if admission != "allowed":
                 return False if admission == "denied" else None
@@ -283,7 +284,7 @@ class DwsGroupMessagesMcpSource:
             anchor_local = request.dates.end_utc.astimezone(SHANGHAI)
 
         self._request_seq += 1
-        client = DwsMcpClient(self.settings)
+        client = DwsMcpClient(self.settings, deadline=self.deadline)
         status, payloads = client.call_tool(
             SERVER_IM_MESSAGES,
             MCP_TOOL_LIST_MESSAGES,
@@ -410,6 +411,7 @@ class MessageSearchHit:
 class MessageSearchResult:
     status: str  # "ok", "no_match", "partial", "denied", "unavailable"
     hits: tuple[MessageSearchHit, ...] = ()
+    conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 def _parse_message_search_page(
@@ -444,8 +446,8 @@ def _parse_message_search_page(
                 return "unavailable", [], False, None
             if resolved_group_id is not None and conv_cid != resolved_group_id:
                 return "unavailable", [], False, None
-        single_chat = bool(conv.get("singleChat", False))
-        if resolved_group_id is not None and single_chat:
+        single_chat = conv.get("singleChat", False)
+        if type(single_chat) is not bool or (resolved_group_id is not None and single_chat):
             return "unavailable", [], False, None
         raw_title = conv.get("title")
         if isinstance(raw_title, str) and raw_title.strip():
@@ -468,14 +470,13 @@ def _parse_message_search_page(
             if (not isinstance(row_cid, str) or not row_cid.strip() or len(row_cid) > 256
                     or any(ch.isspace() or not ch.isprintable() for ch in row_cid)):
                 return "unavailable", [], False, None
-            if conv_cid is not None and row_cid != conv_cid:
-                return "unavailable", [], False, None
-            if resolved_group_id is not None and row_cid != resolved_group_id:
+            if ((conv_cid is not None and row_cid != conv_cid)
+                    or (resolved_group_id is not None and row_cid != resolved_group_id)):
                 return "unavailable", [], False, None
             occurred_at = _parse_create_time_utc(row.get("createTime"))
             if occurred_at is None:
                 return "unavailable", [], False, None
-            if occurred_at < start_utc or occurred_at > end_utc:
+            if occurred_at < start_utc or occurred_at >= end_utc:
                 continue
 
             raw_sender = row.get("sender")
@@ -524,6 +525,7 @@ def query_message_hits_mcp(
     page_budget: int = MESSAGE_PAGE_BUDGET,
     bot_user_ref: str | None = None,
     focus_pattern: re.Pattern[str] | None = None,
+    deadline: float | None = None,
 ) -> MessageSearchResult:
     """Search by keyword, or query only the verified employee's mentions when keyword is None."""
     if (start_utc.utcoffset() is None or end_utc.utcoffset() is None
@@ -538,7 +540,7 @@ def query_message_hits_mcp(
     if grant_is_current() is not True:
         return MessageSearchResult("denied")
 
-    client = DwsMcpClient(settings)
+    client = DwsMcpClient(settings, deadline=deadline)
     admission = client.check_cli_admission(access_token)
     if admission != "allowed":
         return MessageSearchResult("denied" if admission == "denied" else "unavailable")
@@ -551,6 +553,8 @@ def query_message_hits_mcp(
     if grant_is_current() is not True:
         return MessageSearchResult("denied")
 
+    start_ms = int(start_utc.timestamp() * 1000)
+    end_ms = int(end_utc.timestamp() * 1000)
     arguments: dict[str, object] = {
         "startTime": int(start_utc.timestamp() * 1000),
         "endTime": int(end_utc.timestamp() * 1000),
@@ -564,8 +568,7 @@ def query_message_hits_mcp(
     if resolved_group_id is not None:
         arguments["openConversationId"] = resolved_group_id
     seen_cursors = {cursor}
-    seen_keys: set[tuple[str, str]] = set()
-    collected: list[MessageSearchHit] = []
+    seen_hits: dict[tuple[str, str], MessageSearchHit | None] = {}
     complete = False
 
     for page_num in range(page_budget):
@@ -583,7 +586,7 @@ def query_message_hits_mcp(
         if call_status != "ok":
             if call_status == "denied":
                 return MessageSearchResult("denied")
-            if collected:
+            if seen_hits:
                 complete = False
                 break
             return MessageSearchResult("unavailable")
@@ -604,11 +607,11 @@ def query_message_hits_mcp(
         added = 0
         for hit in page_hits:
             key = (hit.open_conversation_id, hit.open_message_id)
-            if key not in seen_keys:
-                seen_keys.add(key)
+            if key not in seen_hits:
+                seen_hits[key] = hit
                 added += 1
-                if not hit.eureka_interaction:
-                    collected.append(hit)
+            elif seen_hits[key] != hit:
+                seen_hits[key] = None
 
         if not has_more:
             complete = True
@@ -622,14 +625,16 @@ def query_message_hits_mcp(
     if grant_is_current() is not True:
         return MessageSearchResult("denied")
 
+    collected = [hit for hit in seen_hits.values() if hit is not None and not hit.eureka_interaction]
+    conflicts = tuple(key for key, hit in seen_hits.items() if hit is None)
+    complete = complete and not conflicts
     if isinstance(sender_name, str) and sender_name.strip():
         sender_cf = sender_name.strip().casefold()
         collected = [hit for hit in collected if sender_cf in hit.sender.casefold()]
 
     collected.sort(key=lambda hit: hit.occurred_at, reverse=True)
-    if not collected:
-        return MessageSearchResult("no_match" if complete else "partial")
-    return MessageSearchResult("ok" if complete else "partial", tuple(collected))
+    status = "partial" if not complete else "ok" if collected else "no_match"
+    return MessageSearchResult(status, tuple(collected), conflicts)
 
 
 def list_group_history_hits_mcp(

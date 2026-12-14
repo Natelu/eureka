@@ -170,8 +170,11 @@ def test_card_update_distinguishes_rejection_from_unknown_result(response, statu
         assert sender.update_confirmation_card(card_biz_id="op-1", card_data={}) == status
 
 
-@pytest.mark.parametrize("refresh", [(1,), None])
-def test_card_callback_http_route(refresh):
+@pytest.mark.parametrize(("refresh", "click_status"), [
+    ((True,), "confirmed"), ((False,), "confirmed"), (None, "confirmed"),
+    ((True,), "already_confirmed"), ((True,), "already_cancelled"),
+])
+def test_card_callback_http_route(refresh, click_status):
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
     settings = CardCallbackSettings(
         binding=StreamBinding("T", "I", "bot"),
@@ -197,7 +200,7 @@ def test_card_callback_http_route(refresh):
     assert client.post("/alpha/callbacks/dingtalk/card?token=" + "A" * 43, content=b"not-json").status_code == 400
 
     outcome = CardClickOutcome(
-        status="confirmed", spec=_sample_spec(), task_id=uuid4(),
+        status=click_status, spec=_sample_spec(), task_id=uuid4(),
         operation_id=op_id, status_label=STATUS_CONFIRMED,
     )
     mock_conn = Mock()
@@ -209,12 +212,18 @@ def test_card_callback_http_route(refresh):
           patch("eureka.apps.card_callback.handle_card_click", return_value=outcome)):
         res = client.post("/alpha/callbacks/dingtalk/card/" + "A" * 43, json=valid_body)
     assert res.status_code == 200
-    assert res.json() == {"status": "confirmed"}
-    if refresh is None:
+    assert res.json() == {"status": click_status}
+    if click_status == "already_confirmed":
+        mock_conn.execute.assert_not_called()
+    if refresh is None or click_status == "already_confirmed":
         updater.update_confirmation_card.assert_not_called()
     else:
         updater.update_confirmation_card.assert_called_once()
-        assert updater.update_confirmation_card.call_args.kwargs["card_biz_id"] == str(op_id)
+        update = updater.update_confirmation_card.call_args.kwargs
+        assert update["card_biz_id"] == str(op_id)
+        body = update["card_data"]["contents"][0]["text"]
+        assert (outcome.spec.subject in body) is refresh[0]
+        assert ("个人授权已失效" in body) is not refresh[0]
 
     updater.reset_mock()
     with (patch("eureka.apps.card_callback.psycopg.connect", return_value=mock_conn),

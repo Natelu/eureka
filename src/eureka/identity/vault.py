@@ -35,11 +35,13 @@ class CredentialCipher:
     def open_todo_reply(self, principal, task_id, ciphertext):
         return self._open("todo-read-reply", principal, task_id, ciphertext)
 
-    def seal_contact_reply(self, principal, task_id, message):
-        return self._seal("contact-read-reply", principal, task_id, message)
+    def seal_contact_reply(self, principal, task_id, message, *, group_kind=None):
+        purpose = "contact-read-reply" if group_kind is None else f"group-read-reply-{group_kind}"
+        return self._seal(purpose, principal, task_id, message)
 
-    def open_contact_reply(self, principal, task_id, ciphertext):
-        return self._open("contact-read-reply", principal, task_id, ciphertext)
+    def open_contact_reply(self, principal, task_id, ciphertext, *, group_kind=None):
+        purpose = "contact-read-reply" if group_kind is None else f"group-read-reply-{group_kind}"
+        return self._open(purpose, principal, task_id, ciphertext)
 
     def seal_mcp_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("mcp-oauth-state", principal, task_id, state)
@@ -62,6 +64,24 @@ class CredentialCipher:
         if kind not in ("access", "refresh"):
             raise ValueError("invalid mcp token kind")
         return self._open(f"mcp-{kind}-token", principal, credential_ref, ciphertext)
+
+    def seal_document_query(self, principal, task_id, text, *, workspace):
+        return self._seal(f"document-query:{workspace}", principal, task_id, text)
+
+    def open_document_query(self, principal, task_id, ciphertext, *, workspace):
+        return self._open(f"document-query:{workspace}", principal, task_id, ciphertext)
+
+    def seal_document_context(self, principal, task_id, text, *, workspace):
+        return self._seal(f"document-context:{workspace}", principal, task_id, text)
+
+    def open_document_context(self, principal, task_id, ciphertext, *, workspace):
+        return self._open(f"document-context:{workspace}", principal, task_id, ciphertext)
+
+    def seal_meeting_clarification(self, principal, task_id, text):
+        return self._seal("meeting-clarification", principal, task_id, text)
+
+    def open_meeting_clarification(self, principal, task_id, ciphertext):
+        return self._open("meeting-clarification", principal, task_id, ciphertext)
 
     def seal_document_payload(self, principal, task_id, text, *, workspace=None):
         purpose = f"document-reply:{workspace}" if workspace is not None else "document-query"
@@ -136,6 +156,33 @@ class CredentialCipher:
     def open_calendar_request(self, principal: Principal, task_id, ciphertext: bytes) -> str:
         return self._open("calendar-request", principal, task_id, ciphertext)
 
+    def open_question(self, principal: Principal, task_id, ciphertext: bytes) -> str:
+        return self._open("model-question", principal, task_id, ciphertext)
+
+    def seal_model_step(self, principal: Principal, task_id, step_no: int, value: str) -> bytes:
+        return self._seal(f"agent-model-step:{step_no}", principal, task_id, value)
+
+    def open_model_step(self, principal: Principal, task_id, step_no: int, ciphertext: bytes) -> str:
+        return self._open(f"agent-model-step:{step_no}", principal, task_id, ciphertext)
+
+    def seal_calendar_context(self, principal, task_id, payload):
+        return self._seal("calendar-context", principal, task_id, payload)
+
+    def open_calendar_context(self, principal, task_id, ciphertext):
+        return self._open("calendar-context", principal, task_id, ciphertext)
+
+    def seal_message_context(self, principal, task_id, payload):
+        return self._seal("message-context", principal, task_id, payload)
+
+    def open_message_context(self, principal, task_id, ciphertext):
+        return self._open("message-context", principal, task_id, ciphertext)
+
+    def seal_agent_observation(self, principal, task_id, step_no, value):
+        return self._seal(f"agent-observation:{step_no}", principal, task_id, value)
+
+    def open_agent_observation(self, principal, task_id, step_no, ciphertext):
+        return self._open(f"agent-observation:{step_no}", principal, task_id, ciphertext)
+
     def take_question(self, conn, principal: Principal, task_id):
         """Reserve the only model dispatch before leaving database transaction scope."""
         row = conn.execute("""
@@ -145,7 +192,7 @@ class CredentialCipher:
         """, (*principal.scope[:2], task_id)).fetchone()
         if row is None:
             return None
-        return self._open("model-question", principal, task_id, row[0])
+        return self.open_question(principal, task_id, row[0])
 
     def _seal(self, purpose, principal, reference, value):
         nonce = secrets.token_bytes(12)

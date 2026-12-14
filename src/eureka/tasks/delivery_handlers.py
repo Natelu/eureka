@@ -9,6 +9,7 @@ from uuid import UUID
 
 from psycopg import Connection
 
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
 from eureka.identity.vault import CredentialCipher
@@ -21,12 +22,12 @@ from eureka.tasks.batch_selection import (
     build_form_card_params, build_form_card_update, is_doc_batch_kind, take_batch_result_entry,
     take_batch_selection_card,
 )
-from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
+from eureka.tasks.calendar_read_reply import MESSAGE_TODO_NOTICE, TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.confirmation_card import (
     VERIFIED_CARD_LABELS, ConfirmationMessage, build_resolved_card, lock_result_card, register_confirmation_card,
 )
-from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply
+from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply, take_group_reply
 from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
 from eureka.tasks.group_interaction import (
     HANDOFF as GROUP_HANDOFF, PRIVATE_NOTICE as GROUP_NOTICE, REPLY as GROUP_REPLY,
@@ -35,7 +36,7 @@ from eureka.tasks.group_interaction import (
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
-from eureka.tasks.todo_read_reply import TEMPLATE as TODO_READ_REPLY, take_todo_reply
+from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_READ_REPLY, TEMPLATE as TODO_READ_REPLY, take_todo_reply
 
 
 if TYPE_CHECKING:
@@ -160,46 +161,53 @@ def _deliver_invite(ctx: DeliveryContext):
     return _read_payload(invite, ctx.conn, ctx.principal, ctx.task_id) or FAILED
 
 
-def _deliver_read(ctx: DeliveryContext, take, send, *args, **kwargs):
+def _deliver_read(ctx: DeliveryContext, take, method: str, *args, **kwargs):
     message = _read_payload(take, ctx.conn, ctx.principal, ctx.task_id, *args, **kwargs)
-    return send(ctx.destination, message) if message is not None else FAILED
+    return getattr(ctx.sender, method)(ctx.destination, message) if message is not None else FAILED
 
 
 def _deliver_calendar_read(ctx: DeliveryContext):
-    if ctx.oauth is None or ctx.destination not in {ctx.calendar_read_actor, ctx.calendar_pilot_actor}:
+    if ctx.oauth is None or not (
+        ctx.template == MESSAGE_TODO_NOTICE or actor_admitted(ctx.destination, ctx.calendar_read_actor)
+        or actor_admitted(ctx.destination, ctx.calendar_pilot_actor)
+    ):
         return FAILED
-    return _deliver_read(ctx, take_calendar_reply, ctx.sender.send_calendar_read_result, ctx.oauth.cipher)
+    return _deliver_read(ctx, take_calendar_reply, "send_calendar_read_result", ctx.oauth.cipher)
 
 
 def _deliver_todo_read(ctx: DeliveryContext):
-    admitted = ctx.destination in {ctx.todo_pilot_actor, ctx.todo_mcp_actor} or (
-        ctx.dws_mcp_actors is not None and ctx.destination in ctx.dws_mcp_actors
-    )
+    mcp_bound = ctx.template == TODO_MCP_READ_REPLY
+    admitted = ctx.destination == ctx.todo_mcp_actor or (not mcp_bound and (
+        actor_admitted(ctx.destination, ctx.todo_pilot_actor)
+        or actor_admitted(ctx.destination, ctx.dws_mcp_actors)
+    ))
     if ctx.oauth is None or not admitted:
         return FAILED
-    return _deliver_read(ctx, take_todo_reply, ctx.sender.send_todo_read_result, ctx.oauth.cipher)
+    return _deliver_read(ctx, take_todo_reply, "send_todo_read_result", ctx.oauth.cipher,
+                         mcp_bound=mcp_bound)
 
 
 def _deliver_contact_read(ctx: DeliveryContext):
     if ctx.oauth is None or ctx.dws_mcp_actors is None or ctx.destination not in ctx.dws_mcp_actors:
         return FAILED
-    return _deliver_read(ctx, take_contact_reply, ctx.sender.send_contact_read_result, ctx.oauth.cipher)
+    return _deliver_read(ctx, take_contact_reply, "send_contact_read_result", ctx.oauth.cipher)
 
 
 def _deliver_group_read(ctx: DeliveryContext):
     if ctx.oauth is None:
         return FAILED
-    admitted = (ctx.destination in ctx.group_search_actors
-                or ctx.destination in ctx.group_messages_actors
-                or ctx.destination in ctx.doc_search_actors)
-    return _deliver_read(ctx, take_contact_reply, ctx.sender.send_group_read_result, ctx.oauth.cipher,
-                         include_authorized=admitted)
+    return _deliver_read(ctx, take_group_reply, "send_group_read_result", ctx.oauth.cipher,
+                         directory_allowed=ctx.destination in ctx.group_search_actors,
+                         messages_allowed=ctx.destination in ctx.group_messages_actors,
+                         documents_allowed=ctx.destination in ctx.doc_search_actors)
 
 
 def _deliver_document(ctx: DeliveryContext):
-    if ctx.document_pilot is None or ctx.destination != ctx.document_pilot.actor:
+    if ctx.document_pilot is None or not actor_admitted(ctx.destination, ctx.document_pilot.actor):
         return FAILED
-    return _deliver_read(ctx, take_document_reply, ctx.sender.send_document_reply, ctx.document_pilot, ctx.oauth)
+    return _deliver_read(ctx, take_document_reply, "send_document_reply", ctx.document_pilot, ctx.oauth,
+                         group_allowed=ctx.destination in ctx.group_messages_actors,
+                         directory_allowed=actor_admitted(ctx.destination, ctx.dws_mcp_actors))
 
 
 def _deliver_confirmation(ctx: DeliveryContext):
@@ -233,9 +241,10 @@ def _take_batch_payload(ctx: DeliveryContext, take):
     try:
         return _read_payload(
             take, ctx.conn, ctx.principal, ctx.task_id,
-            ctx.calendar_confirmation_cipher,
-            todo_cipher=ctx.todo_confirmation_cipher,
-            doc_cipher=ctx.doc_batch_cipher,
+            (ctx.calendar_confirmation_cipher if ctx.calendar_pilot_actor is None or
+             actor_admitted(ctx.destination, ctx.calendar_pilot_actor) else None),
+            todo_cipher=ctx.todo_confirmation_cipher if actor_admitted(ctx.destination, ctx.todo_pilot_actor) else None,
+            doc_cipher=ctx.doc_batch_cipher if ctx.destination in ctx.doc_search_actors else None,
         )
     except ValueError:
         return None
@@ -354,7 +363,7 @@ def _deliver_write_result(ctx: DeliveryContext, command, message, fallback, *arg
         if card is not None:
             operation_id, spec = card
             if message == CALENDAR_VERIFIED_REPLY and any(d.startswith("参会人：") for d in spec.details):
-                label = "会议日程已创建并发出邀请，已通过钉钉日历回查确认参会人名单。"
+                label = "会议日程已创建，已通过钉钉日历回查确认参会人名单。"
             elif message in (CALENDAR_VERIFIED_REPLY, TODO_VERIFIED_REPLY):
                 label = VERIFIED_CARD_LABELS.get(spec.tool, message)
             else:
@@ -383,6 +392,8 @@ TEMPLATE_HANDLERS: dict[str, DeliveryHandler] = {
     TEMPLATE_AUTHORIZE_TODO_MCP: _deliver_invite,
     CALENDAR_READ_REPLY: _deliver_calendar_read,
     TODO_READ_REPLY: _deliver_todo_read,
+    TODO_MCP_READ_REPLY: _deliver_todo_read,
+    MESSAGE_TODO_NOTICE: _deliver_calendar_read,
     CONTACT_READ_REPLY: _deliver_contact_read,
     GROUP_READ_REPLY: _deliver_group_read,
     DOCUMENT_REPLY: _deliver_document,

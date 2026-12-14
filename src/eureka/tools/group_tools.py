@@ -43,6 +43,12 @@ _MESSAGE_SCOPE_PROPERTIES = {
     "end_date": {"type": "string", "description": "Optional inclusive Beijing end date YYYY-MM-DD."},
 }
 
+GROUP_MESSAGE_LABELS = ModelTool(
+    "report_group_message_labels", "summary.group_message_labels",
+    "Report evidence indexes and labels supported by the provided excerpts.",
+    {"type": "object", "properties": {"labels": {"type": "array"}},
+     "required": ["labels"], "additionalProperties": False},
+)
 
 _LOOKUP = re.compile(r"(?:请\s*)?(?:帮我\s*)?(?:查找|搜索|找(?:一下|下)?|搜(?:一下|下)?)\s*(.+)")
 _PERSON_LABEL = re.compile(r"(?:同事|联系人|人名|员工|人员|人)[\s：:]+")

@@ -224,7 +224,7 @@ def build_pending_card(spec: ConfirmationCardSpec) -> dict:
     }
 
 
-def build_resolved_card(spec: ConfirmationCardSpec, *, status_label: str) -> dict:
+def build_resolved_card(spec: ConfirmationCardSpec, *, status_label: str, include_details: bool = True) -> dict:
     """Build a button-free StandardCard showing the final confirmation or cancellation status."""
     return {
         "config": {
@@ -234,13 +234,14 @@ def build_resolved_card(spec: ConfirmationCardSpec, *, status_label: str) -> dic
         "header": {
             "title": {
                 "type": "text",
-                "text": spec.title,
+                "text": spec.title if include_details else "Eureka 操作状态",
             },
         },
         "contents": [
             {
                 "type": "markdown",
-                "text": _body_markdown(spec, footer=status_label),
+                "text": (_body_markdown(spec, footer=status_label) if include_details
+                         else f"{status_label}\n\n{AI_SIGNATURE}"),
                 "id": "markdown_body",
             },
         ],
@@ -374,15 +375,15 @@ def _open_card_context(card_cipher, principal, operation_id, sealed_context, con
 def lock_result_card(conn, principal: Principal, task_id: UUID, command: str, card_cipher):
     """Find the original recipient's card and serialize its update with callback refreshes."""
     row = conn.execute("""
-        SELECT w.operation_id, c.sealed_context, w.conversation_ref, w.plan_hash
+        SELECT w.operation_id, w.credential_ref, c.sealed_context, w.conversation_ref, w.plan_hash
         FROM write_operations w JOIN eureka_secrets.confirmation_cards c USING (operation_id)
         WHERE w.tenant_id=%s AND w.installation_id=%s AND w.actor_ref=%s AND w.task_id=%s
           AND c.expires_at > clock_timestamp()
         FOR UPDATE OF c
     """, (*principal.scope, task_id)).fetchone()
-    if row is None:
+    if row is None or not _grant_current(conn, principal, row[1]):
         return None
-    operation_id, *context = row
+    operation_id, _, *context = row
     spec, _ = _open_card_context(card_cipher, principal, operation_id, *context)
     if spec.task_command != command:
         raise PermissionError("confirmation card command mismatch")

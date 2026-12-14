@@ -1,4 +1,6 @@
 """Exercise the fixed personal todo detail call with synthetic provider responses."""
+from model_http import streamed
+
 from unittest.mock import Mock
 
 import pytest
@@ -186,7 +188,7 @@ def test_planner_validates_todo_list_and_optional_create_fields_strictly(monkeyp
     from eureka.tools.gateway import TODO_LIST_TOOL
 
     def mock_reply(name, arguments):
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {"tool_calls": [{
@@ -194,7 +196,7 @@ def test_planner_validates_todo_list_and_optional_create_fields_strictly(monkeyp
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }]},
             }],
-        })
+        }))
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
 
@@ -234,3 +236,45 @@ def test_planner_validates_todo_list_and_optional_create_fields_strictly(monkeyp
         monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(TODO_PROPOSE_FUNCTION, bad_todo)))
         with pytest.raises(PlanningFailed):
             planner.plan_tool("bad todo", todo_write_enabled=True, today=date(2026, 12, 2))
+
+
+@pytest.mark.parametrize(("requested", "status", "expected"), [(False, "partial", ("open",)), (None, "ok", ("open", "closed"))])
+def test_todo_gateway_checks_provider_status_filter(monkeypatch, requested, status, expected):
+    from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
+    from eureka.tools import gateway_todo
+
+    monkeypatch.setattr(gateway_todo, "gateway_dep", lambda *_: lambda *_: "employee")
+    result = TodoListResult("ok", (TodoItem("open", "待完成", False), TodoItem("closed", "已完成", True)))
+    monkeypatch.setattr(gateway_todo, "read_todo_pilot", Mock(return_value=result))
+    from unittest.mock import MagicMock
+
+    checked = gateway_todo.read_todo_list(MagicMock(), None, Mock(), is_done=requested)
+    assert checked.status == status
+    assert tuple(item.ref for item in checked.items) == expected
+
+
+def test_todo_pagination_drops_conflicting_statuses(monkeypatch):
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "fixture/user", "fixture-access", lambda: True)
+    open_item = {"taskId": "conflict", "subject": "测试待办", "isDone": False}
+    stable = {"taskId": "stable", "subject": "另一条待办", "isDone": False}
+    pages = [
+        {"todoCards": [open_item, stable], "nextToken": "next"},
+        {"todoCards": [open_item | {"isDone": True}, open_item, stable]},
+    ]
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        Mock(status_code=200, json=Mock(return_value=page)) for page in pages
+    ]))
+    result = source.list_org_tasks(actor)
+    assert result.status == "partial"
+    assert [item.ref for item in result.items] == ["stable"]
+
+
+def test_partial_empty_todo_reply_reports_incomplete_coverage():
+    from eureka.integrations.dingtalk.todo import TodoListResult
+    from eureka.tasks.todo_read_reply import format_todo_reply
+
+    text = format_todo_reply(TodoListResult("partial", coverage="personal_org_delegated"), authorized=True)
+    assert "在本组织的未完成待办查询不完整" in text
+    assert "暂未查到可展示的条目" in text
+    assert "完整待办请查看钉钉待办" in text

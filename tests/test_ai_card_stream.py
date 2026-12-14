@@ -43,7 +43,7 @@ def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_resul
     assert events[1][0] == "finish"
     assert events[1][1]["failed"] is False
     final_md = events[1][1]["content"]
-    assert final_md.startswith("✓ 已查询日程 · 1.4s\n\n2026-12-08 主日历的日程（北京时间）。\n• 15:00 周会")
+    assert final_md.startswith("2026-12-08 主日历的日程（北京时间）。\n• 15:00 周会")
     assert final_md.endswith("由 AI 代发")
 
 
@@ -68,7 +68,7 @@ def test_ai_card_stream_reporter_handles_failures_fallback_and_noop():
     rep2.start_step("查询本组织通讯录：李明")
     assert rep2.finish_with_result("通讯录查询未完成", "通讯录查找缺少有效授权。", failed=True) is True
     assert captured["failed"] is True
-    assert captured["content"].startswith("✕ 通讯录查询未完成 · 0.3s\n\n通讯录查找缺少有效授权。")
+    assert captured["content"].startswith("通讯录查找缺少有效授权。")
 
     # 3. start_ai_card throws -> silently disabled, returns False
     broken = Mock()
@@ -141,3 +141,10 @@ def test_robot_replies_ai_card_streaming_http_contract(monkeypatch):
     assert finish_map["msgTitle"] == "Eureka"
     assert finish_map["msgContent"] == final_body
     assert json.loads(finish_map["sys_full_json_obj"]) == {"order": ["msgTitle", "msgContent"]}
+
+
+def test_quoted_message_markdown_is_rendered_as_text():
+    from eureka.tasks.ai_card_stream import escape_card_markdown
+
+    evidence = r"〔1〕[假来源](https://example.invalid) <img> **声称成功**"
+    assert escape_card_markdown(evidence) == r"〔1〕\[假来源\](https://example.invalid) \<img\> \*\*声称成功\*\*"

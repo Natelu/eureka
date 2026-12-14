@@ -63,12 +63,30 @@
 {{- if .Values.dwsMcp.groupMessagesEnabled }}
 - name: EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED
   value: "1"
+{{- if .Values.dwsMcp.composedReadEnabled }}
+- name: EUREKA_COMPOSED_READ_ENABLED
+  value: "1"
+{{- end }}
+{{- if .Values.dwsMcp.evidenceComparisonEnabled }}
+- name: EUREKA_EVIDENCE_COMPARISON_ENABLED
+  value: "1"
+{{- end }}
+{{- if .Values.dwsMcp.groupSummaryModelEnabled }}
+- name: EUREKA_GROUP_SUMMARY_MODEL_ENABLED
+  value: "1"
+{{- end }}
+{{- if .Values.dwsMcp.messageSearchFollowup }}
+- name: EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED
+  value: "1"
+- name: EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE
+  value: {{ .Values.dwsMcp.messageSearchFollowupMode | quote }}
+{{- end }}
 {{- end }}
 {{- if .Values.dwsMcp.docSearchEnabled }}
 - name: EUREKA_DWS_MCP_DOC_SEARCH_ENABLED
   value: "1"
 {{- end }}
-{{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" "EUREKA_DWS_MCP_DOC_URL" }}
+{{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" "EUREKA_DWS_MCP_DOC_URL" "EUREKA_DWS_MCP_DOCUMENT_URL" "EUREKA_COMPOSED_GROUP_REF" }}
 - name: {{ $key }}
   valueFrom:
     secretKeyRef:

@@ -10,7 +10,7 @@ import requests
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import _event
 from eureka.integrations.dingtalk.reply import ORIGIN
-from eureka.tasks.calendar_request import MAX_EVENT_ATTENDEES, parse_meeting_guard
+from eureka.tasks.calendar_request import parse_meeting_guard
 from eureka.tasks.leases import _require_owner, finish_with_reply
 from eureka.tasks.write_operations import (
     WritePlan, WriteReadback, record_write_readback, record_write_receipt, reserve_write, write_receipt_for_readback,
@@ -25,7 +25,9 @@ PROVIDER = "dingtalk-open-api"
 MAX_REMINDER_MINUTES = 40320
 MAX_ALL_DAY_SPAN = 14
 MAX_ATTENDEES = 10
-EVENT_DETAIL_ATTENDEE_LIMIT = 100
+# The event-detail GET documents maxAttendees as [0, 500]. This is separate from
+# MAX_EVENT_ATTENDEES, which validates the larger count stored in a meeting guard.
+CALENDAR_DETAIL_ATTENDEE_LIMIT = 500
 
 
 def _segment(value):
@@ -243,11 +245,11 @@ def fetch_calendar_event_detail(source, event_id):
     if source.grant_is_current() is not True:
         return None
     path = _event_resource(source, event_id)
-    body = _provider_json(requests.get, source, path, params={"maxAttendees": EVENT_DETAIL_ATTENDEE_LIMIT})
+    body = _provider_json(requests.get, source, path, params={"maxAttendees": CALENDAR_DETAIL_ATTENDEE_LIMIT})
     if not isinstance(body, dict) or body.get("id") != event_id:
         return None
     attendees = body.get("attendees")
-    if isinstance(attendees, list) and len(attendees) >= EVENT_DETAIL_ATTENDEE_LIMIT:
+    if isinstance(attendees, list) and len(attendees) >= CALENDAR_DETAIL_ATTENDEE_LIMIT:
         # A response at the requested limit may have omitted participants.
         return None
     if source.grant_is_current() is not True:
@@ -257,7 +259,9 @@ def fetch_calendar_event_detail(source, event_id):
 
 def _attendee_ids(source, detail):
     rows = detail.get("attendees")
-    if not isinstance(rows, list) or len(rows) >= MAX_EVENT_ATTENDEES:
+    # A response at the requested limit may be truncated, so it cannot prove the
+    # complete attendee snapshot required for a meeting mutation guard.
+    if not isinstance(rows, list) or len(rows) >= CALENDAR_DETAIL_ATTENDEE_LIMIT:
         return None
     identities = set()
     for row in rows:
@@ -280,7 +284,7 @@ def _is_organizer(source, detail):
 
 
 def _fingerprint(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 
 
 def calendar_meeting_guard(source, detail):
@@ -296,8 +300,10 @@ def calendar_meeting_guard(source, detail):
     except (ValueError, TypeError, KeyError, OverflowError):
         return None
     attendees = _fingerprint(ids)
-    snapshot = _fingerprint([event.ref, event.summary, event.start.isoformat(), event.end.isoformat(),
-                             detail.get("updateTime"), attendees])
+    snapshot = _fingerprint([
+        event.ref, event.summary, event.start.isoformat(), event.end.isoformat(), attendees,
+        {key: detail.get(key) for key in ("updateTime", "description", "location", "reminders", "onlineMeetingInfo")},
+    ])
     return {"snapshot": snapshot, "attendees": attendees, "count": len(ids)}
 
 
@@ -403,9 +409,7 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
             finish_with_reply(conn, lease, template="calendar_verified_v1")
             return True
 
-    detail_path = plan.resource if plan.tool == UPDATE_TOOL else plan.resource + "/" + _segment(receipt)
-    body = (fetch_calendar_event_detail(source, receipt) if "meeting_guard" in plan.arguments
-            else _provider_json(requests.get, source, detail_path))
+    body = fetch_calendar_event_detail(source, receipt)
     observed = observed_calendar_plan(source, plan, receipt, body)
     if observed is None:
         return False
@@ -438,7 +442,8 @@ def observed_calendar_plan(source, plan, receipt, body):
     elif expected_attendees:
         if _attendee_ids(source, body) != sorted(a["union_id"] for a in expected_attendees):
             return None
-    elif any(a.get("self") is not True for a in attendees):
+    elif any(a.get("self") is not True or a.get("id") not in (None, source.calendar_user_id)
+             for a in attendees):
         return None
     observed_optional = {}
     if meeting_guard:
@@ -459,7 +464,8 @@ def observed_calendar_plan(source, plan, receipt, body):
                 if not isinstance(item, dict) or item.get("method") != "dingtalk":
                     continue
                 raw_min = item.get("minutes")
-                if raw_min == expected_minutes or (isinstance(raw_min, str) and raw_min == str(expected_minutes)):
+                if ((type(raw_min) is int and raw_min == expected_minutes)
+                        or (isinstance(raw_min, str) and raw_min == str(expected_minutes))):
                     matched = expected_minutes
                     break
         observed_optional["reminder_minutes"] = matched

@@ -20,3 +20,8 @@ SDK 中存在方法不足以证明支持委托身份。当前合成实现由适�
   - 实测 `get_user_info_by_user_ids` 返回 `{"result": [{"isAdmin": bool, "orgEmployeeModel": {"orgUserId": ..., "orgUserName": ..., "depts": [{"deptName": ...}], "orgTitle": ...}}], "success": true}`（不含 `corpId`，因此调用前须继续通过 `get_current_user_profile` 核验当前组织与员工身份）；对不存在或无权访问的 ID 返回空字段占位 `orgEmployeeModel`（无 `orgUserId`/`orgUserName`），解析器将其按不可见过滤。
 - **未验证项**：真机双员工（A 可见而 B 不可见）跨账号通讯录可见性隔离、同名不同部门真机验收、以及远端构建部署与单聊端到端验收仍待执行；C05 保持 `UNVERIFIED`。
 
+
+
+## R3 工号精确匹配候选
+
+钉钉官方工作空间 CLI 指引给出按工号搜索人员再查通讯录详情的能力路径。Eureka 暂复用已准入的姓名检索和详情读取，只在详情确实给出同组织员工的字符串 `jobNumber` 时做本地精确比对。候选行为以合成响应验证，现有真实 E-007 记录尚未证明当前员工委托能获取该字段。需用获准同名样本核对字段存在性和过滤结果，记录状态、数量和布尔比较，省略姓名、工号与部门原文。[钉钉 Workspace 官方指引](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/skills/multi/dingtalk-shared/references/intent-guide.md)

@@ -3,7 +3,7 @@ from base64 import b64encode
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from alembic import command
@@ -99,7 +99,7 @@ def _json_resp(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_: iter([text.encode("utf-8")])),
         json=Mock(return_value=payload),
         close=Mock(),
     )
@@ -296,8 +296,11 @@ def test_c09_c10_docs_ai_card_clarify_unsupported_isolation_outbox_and_revocatio
     assert process_model_query(
         conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws,
     ) == t6
-    # Without doc_search_actors -> blocked
-    assert deliver_one(conn, "T", "I", sender, oauth=oauth) is True
+    # Group and message access cannot authorize delivery of a private document.
+    assert deliver_one(
+        conn, "T", "I", sender, oauth=oauth,
+        group_search_actors=dws.actors, group_messages_actors=dws.actors,
+    ) is True
     assert delivered == []
 
     # With doc_search_actors -> delivered
@@ -833,3 +836,19 @@ def test_c10_doc_clarify_interactive_form_card_end_to_end_and_revocation(conn, d
     assert rev_cb.status in ("expired", "grant_revoked")
     assert len(content_calls) == 1
 
+
+@pytest.mark.parametrize("missing", ["directory_allowed", "messages_allowed", "documents_allowed", None])
+def test_legacy_group_reply_cannot_bypass_document_or_group_permissions(missing):
+    from eureka.identity.authorization import Principal
+    from eureka.tasks.contact_read_reply import take_group_reply
+
+    principal = Principal("T", "I", "A")
+    task, grant = uuid4(), uuid4()
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    payload = cipher.seal_contact_reply(principal, task, "旧版文档摘要")
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = (grant, payload, None)
+    permissions = {name: name != missing for name in ("directory_allowed", "messages_allowed", "documents_allowed")}
+    with patch.object(CredentialCipher, "credential_is_current", return_value=True):
+        result = take_group_reply(conn, principal, task, cipher, **permissions)
+    assert result == ("旧版文档摘要" if missing is None else None)

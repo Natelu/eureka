@@ -16,7 +16,7 @@ from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.oauth import AuthorizationRejected, AuthorizationUnavailable
 from eureka.integrations.dingtalk.todo import (
     ALLOWED_PRIORITIES, MAX_DUE_TIME_MS, MAX_LIST_PAGES, MIN_DUE_TIME_MS,
-    TodoItem, TodoListResult, _identifier,
+    TodoItem, TodoListResult, TodoPageResults, _identifier,
 )
 
 DEFAULT_RESOURCE = "https://mcp-gw.dingtalk.com/oauth/server/todo"
@@ -289,8 +289,7 @@ class TodoMcpSource:
         if session_id:
             headers["Mcp-Session-Id"] = session_id
 
-        seen_ids: set[str] = set()
-        items: list[TodoItem] = []
+        items = TodoPageResults()
         for page in range(1, MAX_LIST_PAGES + 1):
             if self.grant_is_current() is not True:
                 return TodoListResult("denied", coverage="personal_org")
@@ -342,11 +341,8 @@ class TodoMcpSource:
                 item = _parse_mcp_todo_card(card)
                 if item is None:
                     return TodoListResult("unavailable", coverage="personal_org")
-                if item.ref not in seen_ids:
-                    seen_ids.add(item.ref)
-                    items.append(item)
+                items.add(item)
             has_more = inner.get("hasMore")
             if has_more is not True:
-                status = "ok" if items else "no_match"
-                return TodoListResult(status, tuple(items), coverage="personal_org")
-        return TodoListResult("partial", tuple(items), coverage="personal_org")
+                return items.result(complete=True, coverage="personal_org")
+        return items.result(complete=False, coverage="personal_org")

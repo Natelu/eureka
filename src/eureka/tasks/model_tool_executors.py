@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from eureka.identity.admission import actor_admitted
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
@@ -95,12 +96,12 @@ class ToolCapabilities:
                     dws_mcp: DwsMcpSettings | None, form_card_enabled: bool) -> ToolCapabilities:
         actor = principal.actor
         delegated = oauth is not None
-        calendar_write = delegated and calendar_pilot is not None and actor == calendar_pilot.actor
-        todo_write = delegated and todo_pilot is not None and actor == todo_pilot.actor
+        calendar_write = delegated and calendar_pilot is not None and actor_admitted(actor, calendar_pilot.actor)
+        todo_write = delegated and todo_pilot is not None and actor_admitted(actor, todo_pilot.actor)
         todo_access = delegated and todo_mcp is not None and actor == todo_mcp.actor
         dws_access = delegated and dws_mcp is not None and dws_mcp.allows(principal)
         return cls(
-            calendar_enabled=delegated and actor == calendar_actor,
+            calendar_enabled=delegated and actor_admitted(actor, calendar_actor),
             calendar_write_enabled=calendar_write,
             todo_read_enabled=todo_write or todo_access or dws_access,
             todo_write_enabled=todo_write,
@@ -149,32 +150,7 @@ class ToolContext:
     question_cipher: CredentialCipher | None = None
 
 
-type WriteDomain = Literal["calendar", "todo"]
-
-
-@dataclass(frozen=True)
-class WriteHandoff:
-    kind: WriteDomain
-    payload: str = field(repr=False)
-    credential_ref: UUID = field(repr=False)
-    pilot: WritePilot = field(repr=False)
-
-
-@dataclass(frozen=True)
-class BatchHandoff:
-    spec: BatchSelectionSpec = field(repr=False)
-    credential_ref: UUID = field(repr=False)
-    pilot: WritePilot | None = field(default=None, repr=False)
-    cipher: CredentialCipher | None = field(default=None, repr=False)
-
-    @property
-    def active_cipher(self) -> CredentialCipher:
-        if self.cipher is not None:
-            return self.cipher
-        if self.pilot is None:
-            raise ValueError("batch handoff missing cipher")
-        return self.pilot.cipher
-
+from eureka.tasks.agent_outcomes import BatchHandoff, WriteDomain, WriteHandoff
 
 type ToolExecution = tuple[ReadOutcome | WriteHandoff | BatchHandoff, AICardStreamReporter | None]
 type ToolExecutor = Callable[[ToolContext, ToolProposal], ToolExecution]
@@ -227,7 +203,7 @@ def _exec_calendar_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExec
                  else {"group_name": proposal.calendar_attendee_group_name})
         kind, content = resolve_group_meeting_proposal(
             ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_request,
-            extra_attendee_names=proposal.calendar_attendee_names,
+            extra_attendee_names=proposal.calendar_attendee_names, expected_ref=ctx.credential_ref,
             pilot_actor=ctx.calendar_pilot.actor, dws_mcp=ctx.dws_mcp,
             form_card_enabled=ctx.caps.form_card_enabled, **group,
         )
@@ -236,7 +212,7 @@ def _exec_calendar_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExec
         if not ctx.caps.meeting_invite_enabled:
             return profile_outcome("PermissionDenied"), None
         kind, content = resolve_meeting_proposal(
-            ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_request, proposal.calendar_attendee_names,
+            ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_request, proposal.calendar_attendee_names, expected_ref=ctx.credential_ref,
             pilot_actor=ctx.calendar_pilot.actor, dws_mcp=ctx.dws_mcp,
             form_card_enabled=ctx.caps.form_card_enabled,
         )
@@ -256,7 +232,7 @@ def _exec_calendar_modify(ctx: ToolContext, proposal: ToolProposal) -> ToolExecu
         return profile_outcome("PermissionDenied"), None
     kind, content = resolve_calendar_modification(
         ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_modify,
-        pilot_actor=ctx.calendar_pilot.actor, form_card_enabled=ctx.caps.form_card_enabled, dws_mcp=ctx.dws_mcp,
+        pilot_actor=ctx.calendar_pilot.actor, expected_ref=ctx.credential_ref, form_card_enabled=ctx.caps.form_card_enabled, dws_mcp=ctx.dws_mcp,
     )
     return _wrap_write_resolution(ctx, "calendar", ctx.calendar_pilot, kind, content)
 
@@ -294,6 +270,7 @@ def _exec_todo_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExecutio
             ctx.conn, ctx.oauth, ctx.lease, proposal.todo_subject,
             pilot_actor=ctx.todo_pilot.actor, dws_mcp=ctx.dws_mcp,
             executor_names=proposal.todo_executor_names, include_self=proposal.todo_include_self,
+            expected_ref=ctx.credential_ref,
             conversation_id=ctx.source_group if proposal.todo_assign_source_group else None,
         )
         return _wrap_write_resolution(ctx, "todo", ctx.todo_pilot, kind, content)
@@ -306,7 +283,7 @@ def _exec_todo_manage(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution
     kind, content = resolve_todo_modification(
         ctx.conn, ctx.oauth, ctx.lease, proposal.todo_manage,
         pilot_actor=ctx.todo_pilot.actor, dws_mcp=ctx.dws_mcp,
-        form_card_enabled=ctx.caps.form_card_enabled,
+        form_card_enabled=ctx.caps.form_card_enabled, expected_ref=ctx.credential_ref,
     )
     return _wrap_write_resolution(ctx, "todo", ctx.todo_pilot, kind, content)
 

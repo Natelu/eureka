@@ -1,3 +1,5 @@
+from model_http import streamed
+
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -54,6 +56,8 @@ def test_other_actor_does_not_call_provider(monkeypatch, actor):
 @pytest.mark.parametrize("page, status", [
     (response([]), "no_match"),
     (Mock(status_code=200, json=lambda: {"requestId": "req-empty"}), "no_match"),
+    (Mock(status_code=200, json=lambda: {"requestId": "req-error", "code": "fixture-error"}), "unavailable"),
+    (Mock(status_code=200, json=lambda: {"requestId": "req-unknown", "response": {}}), "unavailable"),
     (Mock(status_code=200, json=lambda: {}), "unavailable"),
     (response(None), "unavailable"),
     (response([], code=429), "unavailable"),
@@ -98,7 +102,8 @@ def test_calendar_read_gateway_admits_only_configured_employee(monkeypatch):
     http.assert_not_called()
 
     assert read_calendar_pilot(None, oauth, ACTOR, DATES, pilot_actor=ACTOR.actor).status == "no_match"
-    resolve.assert_called_once_with(None, ACTOR, oauth.cipher, "fixture-app", "fixture-secret", admitted=True)
+    resolve.assert_called_once_with(None, ACTOR, oauth.cipher, "fixture-app", "fixture-secret",
+                                    admitted=True, expected_ref=None)
     http.assert_called_once()
 
 
@@ -109,7 +114,7 @@ def test_planner_supports_bounded_calendar_date_range_and_rejects_injection(monk
     from eureka.tools.gateway import CALENDAR_RANGE_TOOL
 
     def mock_reply(arguments, *, name=CALENDAR_RANGE_FUNCTION):
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {"tool_calls": [{
@@ -117,7 +122,7 @@ def test_planner_supports_bounded_calendar_date_range_and_rejects_injection(monk
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }]},
             }],
-        })
+        }))
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
     post = Mock(return_value=mock_reply({"start_date": "2026-12-02", "end_date": "2026-12-08"}))
@@ -164,7 +169,7 @@ def test_read_calendar_range_converts_beijing_days_to_utc_and_rejects_invalid_bo
     monkeypatch.setattr("eureka.tools.gateway.profile_subject", Mock(return_value=ACTOR.actor))
     captured = {}
 
-    def fake_pilot(_conn, _oauth, principal, dates, *, pilot_actor):
+    def fake_pilot(_conn, _oauth, principal, dates, *, pilot_actor, expected_ref):
         captured["principal"] = principal
         captured["dates"] = dates
         captured["pilot_actor"] = pilot_actor
@@ -200,7 +205,7 @@ def test_planner_validates_calendar_and_todo_write_proposals_strictly(monkeypatc
     )
 
     def mock_reply(name, arguments):
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {"tool_calls": [{
@@ -208,7 +213,7 @@ def test_planner_validates_calendar_and_todo_write_proposals_strictly(monkeypatc
                     "function": {"name": name, "arguments": json.dumps(arguments)},
                 }]},
             }],
-        })
+        }))
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
 
@@ -266,7 +271,7 @@ def test_planner_and_request_support_tier2_calendar_options_without_guessing(mon
     from eureka.tasks.calendar_request import parse_calendar_request
 
     def mock_reply(arguments):
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {"tool_calls": [{
@@ -274,7 +279,7 @@ def test_planner_and_request_support_tier2_calendar_options_without_guessing(mon
                     "function": {"name": CALENDAR_PROPOSE_FUNCTION, "arguments": json.dumps(arguments)},
                 }]},
             }],
-        })
+        }))
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
 
@@ -375,3 +380,26 @@ def test_planner_and_request_support_tier2_calendar_options_without_guessing(mon
         monkeypatch.setattr("requests.post", Mock(return_value=mock_reply(bad)))
         with pytest.raises(PlanningFailed):
             planner.plan_tool("bad tier2", calendar_write_enabled=True, today=date(2026, 12, 1))
+
+
+def test_calendar_view_excludes_non_overlapping_events(monkeypatch):
+    rows = [
+        event("2026-11-28T07:00:00+08:00", "2026-11-28T09:00:00+08:00", ref="overlap"),
+        event("2026-11-30T08:00:00+08:00", "2026-11-30T09:00:00+08:00", ref="at-end"),
+        event("2026-11-27", "2026-11-28", all_day=True, ref="before"),
+    ]
+    monkeypatch.setattr("requests.get", Mock(return_value=response(rows)))
+    result = SOURCE.list_events(ACTOR, DATES)
+    assert result.status == "partial"
+    assert [item.ref for item in result.events] == ["overlap"]
+
+
+def test_partial_empty_calendar_reply_does_not_imply_free_time():
+    from eureka.integrations.dingtalk.calendar import CalendarResult
+    from eureka.tasks.calendar_read_reply import format_calendar_reply
+
+    day = date(2026, 11, 28)
+    text = format_calendar_reply(CalendarResult("partial"), authorized=True, date_range=(day, day), today=day)
+    assert "查询不完整" in text
+    assert "无法确认是否空闲" in text
+    assert "没有日程" not in text

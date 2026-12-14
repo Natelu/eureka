@@ -1,5 +1,6 @@
 """Persist only short-lived, encrypted group interaction payloads."""
 from alembic import op
+from migrations.branch_checks import sibling_values
 
 revision = "0035a_group_interaction"
 down_revision = "0035_group_read_reply"
@@ -18,11 +19,13 @@ NONTERMINAL = "'calendar_confirmation_v1','todo_confirmation_v1','batch_selectio
 
 
 def upgrade():
+    extra_command = sibling_values("event_inbox", "command", ['cancel_model_query', 'pause_model_query', 'resume_model_query'])
+    extra_template = sibling_values("reply_outbox", "template", ['message_todo_notice_v1', 'todo_read_mcp_v1', 'model_query_cancelled_v1', 'model_query_not_cancelled_v1', 'model_query_paused_v1', 'model_query_not_paused_v1', 'model_query_resumed_v1', 'model_query_not_resumed_v1'])
     op.execute(f"""
         ALTER TABLE public.event_inbox DROP CONSTRAINT event_inbox_command_check,
-        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({COMMANDS},'group_interaction'));
+        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({COMMANDS},'group_interaction'{extra_command}));
         ALTER TABLE public.reply_outbox DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({TEMPLATES},{GROUP_TEMPLATES})),
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({TEMPLATES},{GROUP_TEMPLATES}{extra_template})),
         ADD CONSTRAINT group_interaction_reply_route CHECK (
             (template <> 'group_private_notice_v1' OR conversation_kind='group')
             AND (template <> 'group_handoff_v1' OR conversation_kind='private')
@@ -50,6 +53,8 @@ def upgrade():
 
 
 def downgrade():
+    extra_command = sibling_values("event_inbox", "command", ['cancel_model_query', 'pause_model_query', 'resume_model_query'])
+    extra_template = sibling_values("reply_outbox", "template", ['message_todo_notice_v1', 'todo_read_mcp_v1', 'model_query_cancelled_v1', 'model_query_not_cancelled_v1', 'model_query_paused_v1', 'model_query_not_paused_v1', 'model_query_resumed_v1', 'model_query_not_resumed_v1'])
     op.execute(f"""
         DROP TABLE eureka_secrets.group_interaction_payloads;
         DELETE FROM public.reply_outbox WHERE template IN ({GROUP_TEMPLATES});
@@ -66,8 +71,8 @@ def downgrade():
           AND e.command='group_interaction' AND t.status IN ('QUEUED','RUNNING');
         UPDATE public.event_inbox SET command=NULL WHERE command='group_interaction';
         ALTER TABLE public.event_inbox DROP CONSTRAINT event_inbox_command_check,
-        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({COMMANDS}));
+        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({COMMANDS}{extra_command}));
         ALTER TABLE public.reply_outbox DROP CONSTRAINT group_interaction_reply_route,
         DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({TEMPLATES}));
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({TEMPLATES}{extra_template}));
     """)

@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 from eureka.tasks.leases import finish_with_reply
 
 TEMPLATE = "calendar_read_v1"
+MESSAGE_TODO_NOTICE = "message_todo_notice_v1"
 ZONE = ZoneInfo("Asia/Shanghai")
 
 
@@ -31,7 +32,9 @@ def format_calendar_reply(result, *, authorized: bool,
     label, multi_day = _range_label(date_range, today)
     subject = f"{label}" if label == "今天" else f"{label} "
     if authorized:
-        if result.status == "no_match":
+        if result.status == "partial" and not result.events:
+            lines = [f"{subject}主日历查询不完整，暂未查到可展示的日程，无法确认是否空闲。"]
+        elif result.status == "no_match":
             lines = [f"{subject}主日历没有日程（北京时间）。"]
         else:
             lines = [f"{subject}主日历的日程（北京时间）。"]
@@ -53,14 +56,35 @@ def format_calendar_reply(result, *, authorized: bool,
     return "\n".join(lines)
 
 
-def stage_calendar_message(conn, lease, principal, message, credential_ref, cipher):
+def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher, *,
+                         date_range: tuple[date, date] | None = None, today: date | None = None):
+    authorized = result.status in {"ok", "no_match", "partial"} and cipher.credential_is_current(
+        conn, principal, credential_ref,
+    )
+    message = format_calendar_reply(result, authorized=authorized, date_range=date_range, today=today)
     sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
         VALUES (%s,%s,%s,%s,%s)
-    """, (*lease.key, credential_ref, sealed))
-    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if credential_ref is not None else "FAILED")
+    """, (*lease.key, credential_ref if authorized else None, sealed))
+    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if authorized else "FAILED")
+
+
+def stage_calendar_notice(conn, lease, principal, message: str, credential_ref, cipher, *, ok=True,
+                          template=TEMPLATE):
+    """Stage an encrypted private calendar notice (e.g. disambiguation or no-match message)."""
+    current = credential_ref is not None and cipher.credential_is_current(conn, principal, credential_ref)
+    authorized = ok and current
+    if credential_ref is not None and not current:
+        message = "个人授权已失效，请重新授权后再试。"
+    sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
+    conn.execute("""
+        INSERT INTO eureka_secrets.calendar_read_replies
+            (tenant_id, installation_id, task_id, credential_ref, ciphertext)
+        VALUES (%s,%s,%s,%s,%s)
+    """, (*lease.key, credential_ref if current else None, sealed))
+    finish_with_reply(conn, lease, template=template, status="SUCCEEDED" if authorized else "FAILED")
 
 
 def take_calendar_reply(conn, principal, task_id, cipher):
@@ -71,9 +95,19 @@ def take_calendar_reply(conn, principal, task_id, cipher):
           AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s AND p.task_id=%s
           AND e.command='model_query' AND e.conversation_kind='private' AND p.expires_at>clock_timestamp()
           AND ((t.status='SUCCEEDED' AND p.credential_ref IS NOT NULL)
-            OR (t.status='FAILED' AND p.credential_ref IS NULL))
+            OR t.status='FAILED')
         RETURNING p.credential_ref, p.ciphertext
     """, (*principal.scope, task_id)).fetchone()
     if row is None or (row[0] is not None and not cipher.credential_is_current(conn, principal, row[0])):
         return None
     return cipher.open_calendar_reply(principal, task_id, row[1])
+
+
+def stage_calendar_message(conn, lease, principal, message, credential_ref, cipher):
+    sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
+    conn.execute("""
+        INSERT INTO eureka_secrets.calendar_read_replies
+            (tenant_id, installation_id, task_id, credential_ref, ciphertext)
+        VALUES (%s,%s,%s,%s,%s)
+    """, (*lease.key, credential_ref, sealed))
+    finish_with_reply(conn, lease, template=TEMPLATE, status="SUCCEEDED" if credential_ref is not None else "FAILED")

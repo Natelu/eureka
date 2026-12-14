@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
+from eureka.identity.admission import actor_admitted
 from eureka.agent.group_summary import MAX_EVIDENCE, SUMMARY_SECTIONS
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
@@ -311,7 +312,7 @@ def _can_resolve_group_meeting(principal, oauth, dws_mcp, calendar_pilot, planne
         and dws_mcp is not None
         and dws_mcp.allows_group_messages(principal)
         and calendar_pilot is not None
-        and principal.actor == calendar_pilot.actor
+        and actor_admitted(principal.actor, calendar_pilot.actor)
         and planner is not None
     )
 
@@ -377,7 +378,7 @@ def _handoff_group_calendar_proposal(conn, lease, principal, payload, credential
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
         if (kind != "private" or command != COMMAND
-                or actor != principal.actor or actor != calendar_pilot.actor):
+                or actor != principal.actor or not actor_admitted(actor, calendar_pilot.actor)):
             raise PermissionError("group calendar handoff requires the admitted private requester")
         if not oauth.cipher.credential_is_current(conn, principal, credential_ref):
             return False

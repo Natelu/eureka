@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from model_http import streamed
 
 from eureka.agent.planner import (
     ChatPlanner, PlanningFailed, TODO_MANAGE_FUNCTION, TODO_PROPOSE_FUNCTION, TODO_PROPOSE_TOOL,
@@ -23,14 +24,14 @@ from eureka.integrations.dingtalk.todo import (
     OwnTodoSource, TodoItem, TodoListResult, parse_todo_request, serialize_todo_request,
 )
 from eureka.tasks.batch_selection import BatchOption, _execute_single_todo_item
-from eureka.tools.gateway_todo import build_todo_batch_create_spec, resolve_todo_modification
+from eureka.tools.gateway_todo import build_todo_batch_create_spec, resolve_todo_assignment, resolve_todo_modification
 
 ACTOR = Principal("T", "I", "A")
 SETTINGS = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}))
 
 
 def _mock_model_call(name, arguments):
-    return Mock(status_code=200, json=lambda: {
+    return streamed(Mock(status_code=200, json=lambda: {
         "choices": [{
             "finish_reason": "tool_calls",
             "message": {"tool_calls": [{
@@ -38,7 +39,7 @@ def _mock_model_call(name, arguments):
                 "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
             }]},
         }],
-    })
+    }))
 
 
 def _mcp_json_resp(payload: dict, *, req_id: int = 1, status_code: int = 200, is_error: bool = False):
@@ -403,9 +404,9 @@ def test_full_surface_stays_at_12_tools_with_symmetric_write_paradigm(monkeypatc
             [t["function"]["name"] for t in kwargs["json"]["tools"]],
             kwargs["json"]["messages"][0]["content"],
         ))
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{"finish_reason": "stop", "message": {"content": ""}}],
-        })
+        }))
 
     monkeypatch.setattr("requests.post", fake_post)
     # 1. All capabilities enabled -> strictly 12 cohesive tools, self-profile hidden
@@ -437,3 +438,30 @@ def test_full_surface_stays_at_12_tools_with_symmetric_write_paradigm(monkeypatc
     planner.plan_tool("验证我的权限")
     assert seen[-1][0] == ["check_my_directory_permission"]
 
+
+@pytest.mark.parametrize("operation", ["assign", "modify"])
+def test_todo_lookup_stops_if_original_grant_changes(monkeypatch, operation):
+    from contextlib import nullcontext
+    from uuid import uuid4
+
+    from psycopg.pq import TransactionStatus
+
+    conn = SimpleNamespace(transaction=nullcontext, info=SimpleNamespace(transaction_status=TransactionStatus.IDLE))
+    oauth = SimpleNamespace(binding=StreamBinding("T", "I", "bot"))
+    lease = SimpleNamespace(tenant="T", installation="I")
+    original = uuid4()
+    monkeypatch.setattr("eureka.tools.gateway.profile_subject", lambda *_: "A")
+    resolve = Mock(side_effect=PermissionError("delegated credential was replaced"))
+    monkeypatch.setattr("eureka.tools.gateway_todo.resolve_active_delegated_token", resolve)
+    if operation == "assign":
+        status, _ = resolve_todo_assignment(
+            conn, oauth, lease, "draft", pilot_actor="A", dws_mcp=SETTINGS,
+            executor_names=("测试同事",), include_self=False, expected_ref=original,
+        )
+    else:
+        status, _ = resolve_todo_modification(
+            conn, oauth, lease, {"action": "complete"}, pilot_actor="A", dws_mcp=SETTINGS,
+            expected_ref=original,
+        )
+    assert status == "error"
+    resolve.assert_called_once_with(conn, oauth, ACTOR, expected_ref=original)

@@ -1,4 +1,6 @@
-"""Resume a confirmed personal todo create or mutation task with a trusted delegated resolver."""
+"""Resume a confirmed personal todo task with a trusted delegated resolver."""
+from uuid import UUID
+
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
@@ -11,6 +13,19 @@ from eureka.integrations.dingtalk.todo import (
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, requeue_after
 from eureka.tasks.todo_confirmation import prepare_todo_confirmation
 from eureka.tasks.write_operations import load_write_plan
+
+_AGENT_DRAFT_PREFIX = "eureka-agent-todo-v1\n"
+
+
+def bind_agent_todo_request(request: str, credential_ref: UUID) -> str:
+    return f"{_AGENT_DRAFT_PREFIX}{credential_ref}\n{request}"
+
+
+def _parse_queued_request(request):
+    if not request.startswith(_AGENT_DRAFT_PREFIX):
+        return parse_todo_request(request), None
+    credential, payload = request.removeprefix(_AGENT_DRAFT_PREFIX).split("\n", 1)
+    return parse_todo_request(payload), UUID(credential)
 
 
 def _operation_state(conn, lease):
@@ -36,7 +51,7 @@ def discard_expired_todo_requests(conn, tenant, installation):
         """, (tenant, installation))
 
 
-def _prepare(conn, lease, source, subject, cipher):
+def _prepare(conn, lease, source, subject, cipher, expected_ref):
     with conn.transaction():
         _require_owner(conn, lease)
         row = conn.execute("""
@@ -44,7 +59,8 @@ def _prepare(conn, lease, source, subject, cipher):
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
             RETURNING expires_at>clock_timestamp()
         """, lease.key).fetchone()
-        if row is None or not row[0] or source is None:
+        if (row is None or not row[0] or source is None
+                or (expected_ref is not None and source.credential_ref != expected_ref)):
             _finish_unverified(conn, lease, None)
             return
         try:
@@ -67,6 +83,7 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
         status, attempts = _operation_state(conn, lease)
         principal = Principal(tenant, installation, lease.actor)
         subject = None
+        expected_ref = None
         try:
             if status is None:
                 draft = conn.execute("""
@@ -76,7 +93,9 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
                       AND r.expires_at>clock_timestamp()
                 """, lease.key).fetchone()
                 if draft is not None:
-                    subject = parse_todo_request(cipher.open_todo_request(principal, lease.task_id, draft[0]))
+                    subject, expected_ref = _parse_queued_request(
+                        cipher.open_todo_request(principal, lease.task_id, draft[0]),
+                    )
                     if "executors" in subject and not draft[1].startswith("model-todo:"):
                         raise PermissionError("todo executors require a resolved model handoff")
                 recovered = None
@@ -88,11 +107,18 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
         if (recovered is None and subject is None) or attempts >= MAX_READBACK_ATTEMPTS:
             _finish_unverified(conn, lease, status)
             return lease.task_id
+        grant_current = expected_ref is None or cipher.credential_is_current(conn, principal, expected_ref)
 
     if subject is not None:
-        is_mutation = subject.get("action") in ("complete", "reopen", "update", "delete")
-        source = (resolve_dws_source(principal) if resolve_dws_source is not None else None) if is_mutation else resolve_source(principal)
-        _prepare(conn, lease, source, subject, cipher)
+        if subject.get("action") in ("complete", "reopen", "update", "delete"):
+            source = resolve_dws_source(principal) if grant_current and resolve_dws_source else None
+        elif not grant_current:
+            source = None
+        elif expected_ref is not None:
+            source = resolve_source(principal, expected_ref=expected_ref)
+        else:
+            source = resolve_source(principal)
+        _prepare(conn, lease, source, subject, cipher, expected_ref)
         return lease.task_id
 
     operation, plan = recovered

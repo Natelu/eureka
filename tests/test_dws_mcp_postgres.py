@@ -33,7 +33,9 @@ from eureka.tasks.model_query import process_model_query
 from eureka.tools.gateway import (
     TODO_LIST_TOOL,
     read_todo_dws_mcp_pilot,
+    read_todo_pilot,
     resolve_active_delegated_token,
+    search_org_contacts_dws_mcp_pilot,
 )
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
@@ -106,7 +108,7 @@ def _mock_http(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_: iter([text.encode("utf-8")])),
         json=lambda: payload,
         close=Mock(),
     )
@@ -151,10 +153,23 @@ def test_refresh_rotation_and_revocation_race(conn, database, monkeypatch):
             return _mock_http({"errcode": 0, "result": {"userid": "A", "contact_type": 0}})
         raise AssertionError(f"unexpected POST {url}")
 
-    monkeypatch.setattr("requests.post", fake_post)
-    monkeypatch.setattr("requests.get", Mock(return_value=_mock_http({"unionId": "u-A"})))
+    post = Mock(side_effect=fake_post)
+    get = Mock(return_value=_mock_http({"unionId": "u-A"}))
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("requests.get", get)
 
-    got_ref, got_token = resolve_active_delegated_token(conn, oauth, ACTOR_A)
+    with pytest.raises(PermissionError, match="replaced"):
+        resolve_active_delegated_token(conn, oauth, ACTOR_A, expected_ref=uuid4())
+    stale_ref = uuid4()
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}))
+    assert read_todo_dws_mcp_pilot(conn, oauth, dws, ACTOR_A, expected_ref=stale_ref).status == "denied"
+    assert read_todo_pilot(conn, oauth, ACTOR_A, pilot_actor="A", expected_ref=stale_ref).status == "denied"
+    contacts = search_org_contacts_dws_mcp_pilot(conn, oauth, dws, ACTOR_A, "合成同事", expected_ref=stale_ref)
+    assert contacts.resolution.status == "denied"
+    post.assert_not_called()
+    get.assert_not_called()
+
+    got_ref, got_token = resolve_active_delegated_token(conn, oauth, ACTOR_A, expected_ref=ref)
     assert got_ref == ref and got_token == "rotated-access-a"
 
     # Stored secrets rotated in place under the same credential_ref.

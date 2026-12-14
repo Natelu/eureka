@@ -260,11 +260,13 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
 
     if reason == "quote_todo":
         [(write_task, sealed)] = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchall()
-        payload = parse_todo_request(CIPHER.open_todo_request(principal, write_task, sealed))
+        from eureka.tasks.todo_jobs import _parse_queued_request
+        payload, bound_ref = _parse_queued_request(CIPHER.open_todo_request(principal, write_task, sealed))
+        assert bound_ref == ref
         assert payload["subject"] == arguments["subject"]
         assert payload["due_time"] == int(datetime.fromisoformat(arguments["due_time"]).timestamp() * 1000)
         source_binding = OwnTodoSource(principal, "union-A", "fixture-token", lambda: True, ref)
-        assert process_todo_write(conn, "T", "I", CIPHER, lambda _: source_binding,
+        assert process_todo_write(conn, "T", "I", CIPHER, lambda _, *, expected_ref=None: source_binding,
                                   admitted=True, pilot_actor="A") == write_task
     else:
         assert requested_names == arguments.get("attendee_names", [])
@@ -293,7 +295,9 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
         [(write_task, sealed)] = conn.execute("""
             SELECT task_id, ciphertext FROM eureka_secrets.calendar_requests
         """).fetchall()
-        payload = parse_calendar_request(CIPHER.open_calendar_request(principal, write_task, sealed))
+        from eureka.tasks.calendar_request import parse_queued_calendar_request
+        payload, bound_ref = parse_queued_calendar_request(CIPHER.open_calendar_request(principal, write_task, sealed))
+        assert bound_ref == ref
         assert payload["summary"] == arguments["summary"]
         assert payload["start"] == datetime.fromisoformat(arguments["start_at"])
         assert payload["end"] == datetime.fromisoformat(arguments["end_at"])
@@ -302,7 +306,7 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
         assert [(person["name"], person["union_id"]) for person in payload["attendees"]] == [
             ("同事乙", "union-B"), ("同事丙", "union-C"),
         ]
-        assert process_calendar_write(conn, "T", "I", CIPHER, lambda *_: source_binding, pilot_actor="A") == write_task
+        assert process_calendar_write(conn, "T", "I", CIPHER, lambda *_, expected_ref=None: source_binding, pilot_actor="A") == write_task
     assert conn.execute("""
         SELECT conversation_kind, destination_ref, template FROM reply_outbox
         WHERE template IN ('todo_confirmation_v1', 'calendar_confirmation_v1')
@@ -396,6 +400,12 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
     ))
     map_ids = Mock(side_effect=lambda _id, _secret, staff: {person: f"union-{person}" for person in staff})
     monkeypatch.setattr(planner, "_post_chat_completions", completion)
+    def initial(question, system_prompt, tools, **kwargs):
+        return completion([{"role": "system", "content": system_prompt}, {"role": "user", "content": question}],
+                          [tool.function_schema() for tool in tools], tool_choice="auto", profile=None, operation="plan_tool")
+
+    monkeypatch.setattr(planner, "_request_selection", initial)
+
     monkeypatch.setattr("eureka.tools.gateway_todo.resolve_contact_search", lookup)
     monkeypatch.setattr("eureka.tools.gateway_todo.resolve_group_member_staff_mcp", members)
     monkeypatch.setattr("eureka.tools.gateway.resolve_staff_union_ids", map_ids)
@@ -440,7 +450,7 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
     monkeypatch.setattr("requests.post", post)
     monkeypatch.setattr("requests.get", get)
     source = OwnTodoSource(principal, "union-A", "fixture-token", lambda: True, ref)
-    assert process_todo_write(conn, "T", "I", CIPHER, lambda _: source, admitted=True, pilot_actor="A") is not None
+    assert process_todo_write(conn, "T", "I", CIPHER, lambda _, *, expected_ref=None: source, admitted=True, pilot_actor="A") is not None
     post.assert_not_called()
     get.assert_not_called()
 
@@ -460,7 +470,7 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
     operation_id = UUID(card["card_biz_id"])
     callback = ParsedCardCallback("T", operation_id, "A", ACTION_CONFIRM)
     assert handle_card_click(conn, BINDING, callback_token, callback, CIPHER).status == "confirmed"
-    assert process_todo_write(conn, "T", "I", CIPHER, lambda _: source, admitted=True, pilot_actor="A") is not None
+    assert process_todo_write(conn, "T", "I", CIPHER, lambda _, *, expected_ref=None: source, admitted=True, pilot_actor="A") is not None
     post.assert_called_once()
     assert post.call_args.args[0].endswith(CREATE_PATH)
     assert post.call_args.kwargs["json"] == {"subject": "核对清单", "executorIds": expected_ids, "participantIds": []}

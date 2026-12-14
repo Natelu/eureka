@@ -1,12 +1,26 @@
-{{- if .Values.migration.enabled }}
+{{- $beforeRollout := and .Values.migration.beforeRollout (or .Values.runtime.worker .Values.runtime.bot .Values.oauth.enabled) }}
+{{- if or $beforeRollout .Values.migration.enabled }}
 {{- $secret := required "migration.secretName is required for migrations" .Values.migration.secretName }}
+{{- if $beforeRollout }}
+{{- if or .Values.migration.enabled .Values.migration.registerInstallation }}
+{{- fail "run standalone migration jobs separately from the release hook" }}
+{{- end }}
+{{- if not .Values.migration.runtimeRole }}
+{{- fail "migration.runtimeRole is required for database-backed releases" }}
+{{- end }}
+{{- end }}
 {{- if and .Values.migration.registerInstallation .Values.migration.runtimeRole }}
 {{- fail "installation registration and grants require separate jobs" }}
 {{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  {{- if .Values.migration.registerInstallation }}
+  {{- if $beforeRollout }}
+  name: {{ .Release.Name }}-db-upgrade
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  {{- else if .Values.migration.registerInstallation }}
   generateName: {{ .Release.Name }}-register-
   {{- else if .Values.migration.runtimeRole }}
   generateName: {{ .Release.Name }}-grant-
@@ -36,7 +50,13 @@ spec:
           {{- else }}
           imagePullPolicy: IfNotPresent
           {{- end }}
-          {{- if .Values.migration.registerInstallation }}
+          {{- if $beforeRollout }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              /app/.venv/bin/alembic upgrade head
+              exec /app/.venv/bin/python -m eureka.apps.grant_runtime
+          {{- else if .Values.migration.registerInstallation }}
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.register_installation"]
           {{- else if .Values.migration.runtimeRole }}
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.grant_runtime"]

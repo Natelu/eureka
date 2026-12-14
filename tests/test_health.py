@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -16,9 +17,12 @@ def api_url():
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         fd = listener.fileno()
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "eureka.apps.api:app", "--app-dir", "src",
-             "--fd", str(fd), "--no-access-log"], pass_fds=(fd,))
+        args = [sys.executable, "-m", "uvicorn", "eureka.apps.api:app", "--app-dir", "src", "--no-access-log"]
+        if os.name == "nt":
+            listener.close()
+            proc = subprocess.Popen([*args, "--host", "127.0.0.1", "--port", str(port)])
+        else:
+            proc = subprocess.Popen([*args, "--fd", str(fd)], pass_fds=(fd,))
         base = f"http://127.0.0.1:{port}"
         try:
             deadline = time.monotonic() + 10

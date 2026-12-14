@@ -1,4 +1,5 @@
 """Unit tests for C07 historical group message retrieval, planning, and formatting."""
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import re
@@ -71,7 +72,7 @@ def _resp(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_kwargs: iter([text.encode("utf-8")])),
         json=Mock(return_value=payload),
         close=Mock(),
     )
@@ -431,8 +432,9 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     }))
     monkeypatch.setattr("requests.post", post_disabled)
     with pytest.raises(PlanningFailed):
-        planner.plan_tool("找一下项目评审群关于评审的消息", group_messages_enabled=False)
+        planner.plan_tool("找项目评审群的评审结论和异议", group_messages_enabled=False)
     sent_names = {t["function"]["name"] for t in post_disabled.call_args.kwargs["json"]["tools"]}
+    assert "# Group message review" not in post_disabled.call_args.kwargs["json"]["messages"][0]["content"]
     assert MESSAGE_SEARCH.name not in sent_names
     assert GROUP_MESSAGES.name not in sent_names
 
@@ -449,6 +451,7 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     monkeypatch.setattr("requests.post", post_enabled)
     proposal = planner.plan_tool("找一下项目评审群张三发过的评审方案", group_messages_enabled=True)
     enabled_names = {t["function"]["name"] for t in post_enabled.call_args.kwargs["json"]["tools"]}
+    assert "# Group message review" not in post_enabled.call_args.kwargs["json"]["messages"][0]["content"]
     assert MESSAGE_SEARCH.name in enabled_names
     assert GROUP_MESSAGES.name not in enabled_names
     assert proposal is not None
@@ -458,6 +461,25 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     assert proposal.message_sender == "张三"
     assert proposal.start_date == date(2026, 12, 1)
     assert proposal.end_date == date(2026, 12, 8)
+
+
+def test_group_history_date_scope_uses_beijing_inbox_time_and_preserves_topic_routing():
+    from eureka.tasks.group_history_summary import GroupHistoryRequest, group_history_request
+
+    received_at = datetime(2026, 12, 6, 16, 15, tzinfo=timezone.utc)  # Monday, 00:15 Beijing.
+    assert group_history_request("总结一下「项目评审群」上周的聊天记录", received_at) == GroupHistoryRequest({
+        "group_name": "项目评审群", "start_date": "2026-11-30", "end_date": "2026-12-06",
+    }, summarize=True)
+    assert group_history_request("项目评审群今天聊了什么？", received_at) == GroupHistoryRequest({
+        "group_name": "项目评审群", "start_date": "2026-12-07", "end_date": "2026-12-07",
+    }, summarize=True)
+    assert group_history_request("帮我查看项目评审群最近3天的历史消息", received_at) == GroupHistoryRequest({
+        "group_name": "项目评审群", "start_date": "2026-12-05", "end_date": "2026-12-07",
+    }, summarize=False)
+    assert group_history_request("总结项目评审群里关于压测的讨论", received_at) is None
+    assert group_history_request("查看项目评审群关于压测的消息", received_at) is None
+    with pytest.raises(ValueError):
+        group_history_request("查看项目评审群最近15天的消息", received_at)
 
 
 def test_format_group_messages_reply_all_branches():
@@ -522,7 +544,8 @@ def test_format_group_messages_reply_all_branches():
     )
 
 
-def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(monkeypatch):
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(monkeypatch, conflicting):
     start_utc = datetime(2026, 12, 1, 0, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     end_utc = datetime(2026, 12, 9, 0, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     get_mock = Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}}))
@@ -571,7 +594,7 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
                             "openConversationId": "cid-proj",
                             "createTime": "2026-12-08 11:00:00",
                             "sender": "张三",
-                            "content": "算力方案 V2 已更新",
+                            "content": "冲突版本" if conflicting else "算力方案 V2 已更新",
                         },
                         {
                             "openMessageId": "msg-1",
@@ -598,8 +621,9 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
         grant_is_current=lambda: True,
         sender_name="张三",
     )
-    assert res.status == "ok"
-    assert [h.open_message_id for h in res.hits] == ["msg-2", "msg-1"]
+    assert res.status == ("partial" if conflicting else "ok")
+    assert [h.open_message_id for h in res.hits] == (["msg-1"] if conflicting else ["msg-2", "msg-1"])
+    assert tuple(message for _, message in res.conflicting_keys) == (("msg-2",) if conflicting else ())
     assert res.hits[0].conversation_title == "项目群"
     # Verify exact upstream MCP arguments
     p1_args = post_mock.call_args_list[1].kwargs["json"]["params"]["arguments"]
@@ -733,7 +757,19 @@ def test_c08_message_search_tool_parser_and_formatting():
     )
     assert "命中 14 条" in text and "[项目评审群]" in text and "[单聊·李四]" in text
     assert f"仅展示最新的 {MAX_DISPLAYED_HITS} 条" in text
-    assert "cid-1" not in text
+    assert "〔1〕2026-12-08 10:00:00 [项目评审群] 张三：部署说明0" in text
+    assert "cid-1" not in text and "m-0" not in text
+
+    dissent = replace(hits[-1], sender="赵五", snippet="异议：需要补充验证")
+    review = MessageSearchOutcome(
+        "partial", keyword="部署", group_name="项目评审群", date_range=(today, today),
+        hits=(*hits[:-1], dissent), summary_kind="review",
+    )
+    summary = format_message_search_reply(review, authorized=True, today=today)
+    assert "原文标注的异议\n• 〔1〕2026-12-08 10:13:00 赵五：异议：需要补充验证" in summary
+    assert "本次检索的消息中未找到原文标注的评审结论" in summary
+    assert "本次展示 5/14 条" in summary
+    assert "赵五" not in format_message_search_reply(review, authorized=False, today=today)
 
     # Revoked formatting never leaks snippets
     revoked_text = format_message_search_reply(
@@ -1234,3 +1270,26 @@ def test_internal_thread_replies_root_resolution_pagination_isolation_and_planne
     monkeypatch.setattr("requests.post", capture_tools)
     planner.plan_tool("看看最近的消息", group_messages_enabled=True, group_search_enabled=True)
     assert advertised and not any("mget" in name or "thread" in name for name in advertised[-1])
+@pytest.mark.parametrize(("row_conversation", "single_chat", "resolved_group"), [
+    ("different-conversation", False, None),
+    ("group", True, "group"),
+    ("group", "false", None),
+])
+def test_message_search_rejects_inconsistent_source_metadata(row_conversation, single_chat, resolved_group):
+    from eureka.integrations.dingtalk.dws_messages import _parse_message_search_page
+
+    payload = {
+        "hasMore": False,
+        "conversationMessagesList": [{
+            "openConversationId": "group", "title": "测试评审群", "singleChat": single_chat,
+            "messages": [{
+                "openMessageId": "message", "openConversationId": row_conversation,
+                "createTime": "2026-12-08 10:00:00", "content": "不应错误归属的原文",
+            }],
+        }],
+    }
+    status, hits, _, _ = _parse_message_search_page(
+        [payload], resolved_group_id=resolved_group, bot_user_ref=None, robot_code="fixture", focus_pattern=None,
+        start_utc=datetime(2026, 12, 8, tzinfo=timezone.utc), end_utc=datetime(2026, 12, 9, tzinfo=timezone.utc),
+    )
+    assert status == "unavailable" and not hits

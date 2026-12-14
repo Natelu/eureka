@@ -32,6 +32,16 @@ TIME_HM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 MAX_OFFSET_MINUTES = 7 * 24 * 60
 
 
+_CREATE_MEETING = re.compile(
+    r"^(?:请\s*)?(?:(?:麻烦|帮|给|替)我\s*)?(?:安排|预约|创建|组织|约)"
+    r"(?:[^。！!？?\n]{0,80})(?:会议|开会)"
+)
+
+
+def is_meeting_creation_request(question: str) -> bool:
+    return _CREATE_MEETING.match(question.strip()) is not None
+
+
 def _parse_calendar_dates(arguments) -> ToolProposal:
     if not isinstance(arguments, dict) or set(arguments.keys()) != {"start_date", "end_date"}:
         raise ValueError("unexpected calendar arguments")
@@ -231,6 +241,12 @@ _CALENDAR_MEETING_SCHEMA = {
     "additionalProperties": False,
 }
 
+def _parse_solo_calendar_proposal(arguments):
+    if isinstance(arguments, dict) and "attendee_names" in arguments:
+        raise ValueError("attendees require the meeting tool variant")
+    return _parse_calendar_proposal(arguments)
+
+
 CALENDAR_PROPOSE = ModelTool(
     CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL,
@@ -243,7 +259,7 @@ CALENDAR_PROPOSE = ModelTool(
     "never add a default reminder, and never enable online_meeting unless explicitly requested.",
     _CALENDAR_EVENT_ITEM_SCHEMA,
     strict=False,
-    parse_arguments=_parse_calendar_proposal,
+    parse_arguments=_parse_solo_calendar_proposal,
 )
 
 CALENDAR_MEETING_PROPOSE = ModelTool(
@@ -385,7 +401,7 @@ ALLOWED_CALENDAR_CANCEL_KEYS = frozenset({
 })
 ALLOWED_CALENDAR_UPDATE_KEYS = ALLOWED_CALENDAR_CANCEL_KEYS | frozenset({
     "new_summary", "new_is_all_day", "new_start_at", "new_end_at",
-    "new_start_date", "new_end_date", "offset_minutes", "new_location", "new_description",
+    "new_start_date", "new_end_date", "offset_minutes", "new_location", "new_description", "select_one",
 })
 
 
@@ -429,6 +445,10 @@ def _parse_calendar_update(arguments) -> ToolProposal:
         raise ValueError("unexpected calendar update arguments")
     selector = _parse_target_selector(arguments)
     changes: dict = {}
+    if "select_one" in arguments:
+        if type(arguments["select_one"]) is not bool:
+            raise ValueError("invalid select_one")
+        selector["select_one"] = arguments["select_one"]
     if arguments.get("new_summary") not in (None, ""):
         s = arguments["new_summary"]
         if not isinstance(s, str) or not s.strip() or len(s.strip()) > 120 or not all(ch.isprintable() for ch in s.strip()):
@@ -513,6 +533,7 @@ CALENDAR_UPDATE = ModelTool(
             "target_end_date": {"type": "string", "description": "Inclusive Beijing date YYYY-MM-DD (same as target_start_date for a single day)"},
             "target_summary": {"type": "string", "description": "OPTIONAL. Specific title or distinctive keyword of the existing event; OMIT if the user says generic '会议'/'日程'/'所有日程'"},
             "target_start_time": {"type": "string", "description": "OPTIONAL. Original Beijing start time HH:MM if mentioned by the user to disambiguate"},
+            "select_one": {"type": "boolean", "description": "Set true if the user asks to change one specific event. If ambiguous, selection will precede final confirmation."},
             "new_summary": {"type": "string", "description": "OPTIONAL. New title ONLY if the user explicitly asks to rename the event"},
             "new_is_all_day": {"type": "boolean", "description": "OPTIONAL. Set true ONLY if changing to an all-day event"},
             "new_start_at": {"type": "string", "description": "OPTIONAL. New absolute start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-04T15:00:00+08:00"},

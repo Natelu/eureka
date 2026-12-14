@@ -1,6 +1,7 @@
 """Tool Gateway for authorized message history, keyword search and personal mentions."""
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -28,7 +29,7 @@ from eureka.integrations.dingtalk.dws_messages import (
     query_message_hits_mcp,
 )
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
-from eureka.tasks.leases import profile_subject
+from eureka.tasks.leases import profile_subject, remaining_agent_seconds
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.workplace.entities import Candidate
 from eureka.workplace.query import DateRange, parse_query
@@ -40,6 +41,7 @@ MY_MENTIONS_TOOL = "workplace.messages.list_my_mentions"
 UNREAD_CHATS_TOOL = "workplace.messages.list_unread_chats"
 MESSAGE_MGET_TOOL = "workplace.messages.mget"
 THREAD_REPLIES_TOOL = "workplace.messages.thread_replies"
+MESSAGE_SEARCH_BUDGET_SECONDS = 35
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 GroupMessagesStatus = Literal[
@@ -56,11 +58,12 @@ GroupMessagesStatus = Literal[
 
 @dataclass(frozen=True)
 class GroupMessagesOutcome:
-    status: GroupMessagesStatus
+    status: GroupMessagesStatus | Literal["invalid_period"]
     group_name: str = field(default="", repr=False)
     group_candidates: tuple[Candidate, ...] = field(default=(), repr=False)
     messages: tuple[Evidence, ...] = field(default=(), repr=False)
     date_range: tuple[date, date] | None = None
+    summary_labels: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,13 @@ class MessageSearchOutcome:
     group_candidates: tuple[Candidate, ...] = field(default=(), repr=False)
     hits: tuple[MessageSearchHit, ...] = field(default=(), repr=False)
     date_range: tuple[date, date] | None = None
+    group_ref: str | None = field(default=None, repr=False)
+    followup_keyword: str = field(default="", repr=False)
+    followup_message_ids: tuple[str, ...] = field(default=(), repr=False)
+    review_unverified: bool = False
+    conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    summary_kind: str | None = None
+    summary_labels: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -107,6 +117,7 @@ def read_group_messages(
     *,
     dws_mcp,
     credential_ref,
+    expected_group_ref: str | None = None,
 ) -> GroupMessagesOutcome:
     """Resolve one visible internal group via C06 and retrieve bounded history via C07."""
     if (type(start_date) is not date or type(end_date) is not date
@@ -116,23 +127,24 @@ def read_group_messages(
     span = (start_date, end_date)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
-    if oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
+        deadline = monotonic() + min(MESSAGE_SEARCH_BUDGET_SECONDS, remaining_agent_seconds(conn, lease))
+    if credential_ref is None or oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
         return GroupMessagesOutcome("denied", query.name, date_range=span)
+    if monotonic() >= deadline:
+        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
     try:
-        ref, token = resolve_active_delegated_token(conn, oauth, principal)
+        ref, token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=credential_ref)
     except PermissionError:
         return GroupMessagesOutcome("denied", query.name, date_range=span)
     except AuthorizationUnavailable:
         return GroupMessagesOutcome("unavailable", query.name, date_range=span)
-    if ref != credential_ref:
-        return GroupMessagesOutcome("denied", query.name, date_range=span)
 
     def current():
         with conn.transaction():
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
     # 1. Resolve target group strictly within the requester's visible internal org groups.
-    group_source = DwsGroupMcpSource(principal, dws_mcp, token, current)
+    group_source = DwsGroupMcpSource(principal, dws_mcp, token, current, deadline=deadline)
     group_res = group_source.resolve(query)
     if not current() or group_res.status == "denied":
         return GroupMessagesOutcome("denied", query.name, date_range=span)
@@ -154,6 +166,8 @@ def read_group_messages(
         return GroupMessagesOutcome("unavailable", query.name, date_range=span)
 
     target = group_res.candidates[0]
+    if expected_group_ref is not None and target.ref != expected_group_ref:
+        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
     scope = SearchScope(principal.tenant, principal.installation, "message", target.ref)
     start_utc = datetime.combine(start_date, time.min, SHANGHAI).astimezone(timezone.utc)
     end_utc = datetime.combine(end_date + timedelta(days=1), time.min, SHANGHAI).astimezone(timezone.utc)
@@ -161,7 +175,7 @@ def read_group_messages(
 
     # 2. Retrieve historical messages strictly bound to the resolved group & time interval.
     msg_source = DwsGroupMessagesMcpSource(
-        principal, dws_mcp, target.ref, token, current, bot_user_ref=lease.bot_user_ref,
+        principal, dws_mcp, target.ref, token, current, deadline=deadline, bot_user_ref=lease.bot_user_ref,
     )
     search_res = retrieve(msg_source, principal, SearchRequest(scope, dates), page_budget=MESSAGE_PAGE_BUDGET)
     if not current() or search_res.status == "denied":
@@ -193,6 +207,9 @@ def search_messages(
     end_date: date | None = None,
     dws_mcp,
     credential_ref,
+    expected_group_ref: str | None = None,
+    reference_day: date | None = None,
+    received_at: datetime | None = None,
 ) -> MessageSearchOutcome:
     """Locate keyword matches or the requester's own mentions, optionally scoped to one visible group."""
     cleaned_kw = keyword
@@ -205,11 +222,12 @@ def search_messages(
     if cleaned_sender and (len(cleaned_sender) > MAX_SENDER_CHARS or not all(ch.isprintable() for ch in cleaned_sender)):
         raise ValueError("invalid message search sender_name")
 
-    today = datetime.now(SHANGHAI).date()
     if start_date is None and end_date is None:
-        end_day = today
+        if reference_day is not None and type(reference_day) is not date:
+            raise ValueError("invalid message search reference day")
+        end_day = reference_day if reference_day is not None else datetime.now(SHANGHAI).date()
         default_days = DEFAULT_MENTION_DAYS if cleaned_kw is None else DEFAULT_SEARCH_DAYS
-        start_day = today - timedelta(days=default_days - 1)
+        start_day = end_day - timedelta(days=default_days - 1)
     elif start_date is not None and end_date is not None:
         if type(start_date) is not date or type(end_date) is not date:
             raise ValueError("invalid message search date range")
@@ -233,16 +251,18 @@ def search_messages(
 
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
-    if oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
+        started = monotonic()
+        deadline = started + min(MESSAGE_SEARCH_BUDGET_SECONDS, remaining_agent_seconds(conn, lease))
+    if credential_ref is None or oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
         return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
+    if monotonic() >= deadline:
+        return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
     try:
-        ref, token = resolve_active_delegated_token(conn, oauth, principal)
+        ref, token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=credential_ref)
     except PermissionError:
         return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
     except AuthorizationUnavailable:
         return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
-    if ref != credential_ref:
-        return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
 
     def current():
         with conn.transaction():
@@ -251,7 +271,7 @@ def search_messages(
     resolved_group_id: str | None = None
     resolved_group_label = ""
     if group_query is not None:
-        group_source = DwsGroupMcpSource(principal, dws_mcp, token, current)
+        group_source = DwsGroupMcpSource(principal, dws_mcp, token, current, deadline=deadline)
         group_res = group_source.resolve(group_query)
         if not current() or group_res.status == "denied":
             return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
@@ -276,7 +296,12 @@ def search_messages(
         resolved_group_id = group_res.candidates[0].ref
         resolved_group_label = group_res.candidates[0].label
 
+    if expected_group_ref is not None and resolved_group_id != expected_group_ref:
+        return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
+
     now_utc = datetime.now(timezone.utc)
+    if received_at is not None and end_day == now_utc.astimezone(SHANGHAI).date():
+        now_utc = min(now_utc, received_at.astimezone(timezone.utc))
     start_utc = datetime.combine(start_day, time.min, SHANGHAI).astimezone(timezone.utc)
     raw_end_utc = datetime.combine(end_day + timedelta(days=1), time.min, SHANGHAI).astimezone(timezone.utc)
     # DingTalk's search_messages_by_keyword silently returns empty when endTime is in the future.
@@ -297,6 +322,7 @@ def search_messages(
         bot_user_ref=lease.bot_user_ref,
         sender_name=cleaned_sender or None,
         page_budget=MESSAGE_PAGE_BUDGET,
+        deadline=deadline,
     )
     if not current() or res.status == "denied":
         return MessageSearchOutcome(
@@ -308,7 +334,7 @@ def search_messages(
         )
     return MessageSearchOutcome(
         res.status, cleaned_kw, resolved_group_label or raw_group_label, cleaned_sender,
-        hits=res.hits, date_range=span,
+        hits=res.hits, date_range=span, group_ref=resolved_group_id, conflicting_keys=res.conflicting_keys,
     )
 
 

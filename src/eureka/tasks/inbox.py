@@ -10,6 +10,7 @@ from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, parse_tod
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, validate_document_keyword
 from eureka.tasks.quoted_write import encode_question
+from eureka.tasks.request_cancellation import COMMAND_WORDS, control_pending_request
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
 
 
 def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None, todo_draft=None,
-             document_query=None, group_payload=None, quoted_write=None, cipher=None, user_action=False):
+             document_query=None, group_payload=None, quoted_write=None, cipher=None, user_action=False, on_received=None, document_workspace=None):
     if (event.command == "group_interaction") != (group_payload is not None):
         raise ValueError("unexpected group interaction payload")
     if group_payload is not None and (
@@ -64,13 +65,16 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
     if (event.command == DOCUMENT_COMMAND) != (document_query is not None):
         raise ValueError("unexpected document task payload")
     if document_query is not None:
-        if event.conversation_kind != "private" or cipher is None:
+        if (event.conversation_kind != "private" or cipher is None
+                or not isinstance(document_workspace, str) or not document_workspace.strip()):
             raise ValueError("unexpected document query")
         validate_document_keyword(document_query)
     fields = (event.tenant_id, event.installation_id, event.event_key,
               event.actor_ref, event.conversation_ref)
     if not all(isinstance(value, str) and value.strip() for value in fields):
         raise ValueError("incomplete event identity")
+    if event.command in COMMAND_WORDS.values() and event.conversation_kind != "private":
+        raise ValueError("request controls require a private chat")
     installation = fields[:2]
     identity = fields[:3]
     content = (*fields, event.conversation_kind, event.command)
@@ -101,6 +105,9 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
             INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
             VALUES (%s, %s, %s, %s, 'QUEUED')
         """, (*identity, task_id))
+        if event.command in COMMAND_WORDS.values():
+            control_pending_request(connection, event, task_id)
+            return task_id
         connection.execute("""
             INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s, %s, %s)
         """, (*installation, task_id))
@@ -133,7 +140,7 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
             """, (*installation, task_id, sealed))
         if document_query is not None:
             principal = Principal(*installation, event.actor_ref)
-            sealed = cipher.seal_document_payload(principal, task_id, document_query)
+            sealed = cipher.seal_document_query(principal, task_id, document_query, workspace=document_workspace)
             connection.execute("""
                 INSERT INTO eureka_secrets.document_payloads (tenant_id, installation_id, task_id, reply, ciphertext)
                 VALUES (%s,%s,%s,false,%s)
@@ -143,4 +150,6 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
             or group_payload is not None and group_payload.action not in {"help", "private_command", "resume_unavailable"}
         ):
             record_personal_activity(connection, Principal(*installation, event.actor_ref))
+    if on_received is not None:
+        on_received(event.conversation_ref, event.event_key)
     return task_id

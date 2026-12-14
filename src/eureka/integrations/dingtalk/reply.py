@@ -4,6 +4,8 @@ from uuid import uuid4
 
 import requests
 
+from eureka.identity.admission import actor_admitted
+
 ORIGIN = "https://api.dingtalk.com"
 AI_SIGNATURE = "由 AI 代发"
 PROFILE_REPLIES = {
@@ -14,7 +16,7 @@ PROFILE_REPLIES = {
 CALENDAR_VERIFIED_REPLY = "日程已创建，并通过钉钉日历回查确认。"
 TODO_VERIFIED_REPLY = "个人待办已创建，并通过钉钉待办详情回查确认。"
 CALENDAR_OUTCOME_REPLIES = {
-    "calendar_failed_v1": "本次日程变更未提交执行。请检查个人授权和日程参数后重新发起。",
+    "calendar_failed_v1": "本次日程变更未提交执行。请先在钉钉日历核对最新日程，再通过 Eureka 重新发起。如提示授权失效，请重新授权。",
     "calendar_unknown_v1": "本次日程变更的执行结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
 }
 TODO_OUTCOME_REPLIES = {
@@ -64,6 +66,22 @@ class RobotReplies:
 
     def send_group_interaction(self, kind, destination, message):
         return self._send_text(kind, destination, message)
+    def mark_received(self, conversation, message):
+        token = self._token()
+        if token is None:
+            return False
+        label = "收到"
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/robot/emotion/reply",
+                headers={"x-acs-dingtalk-access-token": token},
+                json={"robotCode": self.robot_code, "openMsgId": message, "openConversationId": conversation,
+                      "emotionType": 2, "emotionName": label, "textEmotion": {
+                          "emotionId": "2659900", "emotionName": label, "text": label, "backgroundId": "im_bg_1"}},
+                allow_redirects=False, timeout=(3, 5))
+            return response.status_code == 200
+        except requests.RequestException:
+            return False
 
     def send_help(self, kind, destination):
         if kind != "private":
@@ -76,9 +94,9 @@ class RobotReplies:
         capabilities: list[str] = []
         has_write = False
         if nl_ready:
-            if destination == self.calendar_read_actor:
+            if actor_admitted(destination, self.calendar_read_actor):
                 capabilities.append("• 查日程：如「我今天有什么日程」「下周安排」")
-            if destination == self.calendar_write_actor:
+            if actor_admitted(destination, self.calendar_write_actor):
                 has_write = True
                 can_invite = destination in self.contact_search_actors
                 if self.form_card_enabled and can_invite:
@@ -93,9 +111,9 @@ class RobotReplies:
                     capabilities.append("• 管日程与约会：创建/修改/取消日程或约同事开会（如「明天下午3点约李明开评审会」）")
                 else:
                     capabilities.append("• 管日程：创建、修改或取消本人日程（如「明天下午3点建周会」）")
-            if destination in self.todo_read_actors or destination == self.todo_write_actor:
+            if destination in self.todo_read_actors or actor_admitted(destination, self.todo_write_actor):
                 capabilities.append("• 查待办：如「我有什么未完成待办」「查看已完成待办」")
-            if destination == self.todo_write_actor:
+            if actor_admitted(destination, self.todo_write_actor):
                 has_write = True
                 can_manage = destination in self.contact_search_actors
                 if can_manage and self.form_card_enabled:
@@ -117,7 +135,7 @@ class RobotReplies:
                 capabilities.append("• 查 @ 我的消息与未读会话：如「今天谁@了我」「我有哪些未读会话」")
             if destination in self.doc_search_actors:
                 capabilities.append("• 找/读文档：如「帮我找一下周报文档」「读一下《项目方案》的内容」")
-        if (self.authorization_enabled and destination == self.document_actor
+        if (self.authorization_enabled and actor_admitted(destination, self.document_actor)
                 and destination not in self.doc_search_actors):
             capabilities.append("• 找文档：发送「找文档 <关键词>」")
 
@@ -128,6 +146,11 @@ class RobotReplies:
                 commands.append("/whoami  验证本人钉钉身份")
             if self.model_enabled:
                 commands.append("/ask <问题>  使用办公问答")
+            if nl_ready:
+                commands.extend((
+                    "/pause-request /resume-request  暂停或继续上一条办公请求",
+                    "/cancel-request  撤回上一条尚未提交结果的请求",
+                ))
             commands.append("/help  查看帮助")
 
         if capabilities:
@@ -169,6 +192,9 @@ class RobotReplies:
         return self._send_text("private", employee, message)
 
     def send_todo_read_result(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_request_cancellation(self, employee, message):
         return self._send_text("private", employee, message)
 
     def send_contact_read_result(self, employee, message):
@@ -444,7 +470,9 @@ class RobotReplies:
             out_track_id=out_track_id,
             card_param_map=card_params,
         )
-        return "ACCEPTED" if "ACCEPTED" in (stream_status, update_status) else stream_status
+        if "ACCEPTED" in (stream_status, update_status):
+            return "ACCEPTED"
+        return "UNKNOWN" if "UNKNOWN" in (stream_status, update_status) else "FAILED"
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

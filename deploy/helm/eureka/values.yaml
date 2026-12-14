@@ -12,6 +12,7 @@ installationSecretName: ""
 runtime:
   bot: false
   worker: false
+  workerReplicas: 1
   # Optional separate Secret with the runtime login's DATABASE_URL.
   databaseSecretName: ""
 oauth:
@@ -19,10 +20,13 @@ oauth:
   # Enable only after approving Contact.User.Read on the dedicated installation.
   selfProfile: false
   calendarRead: false
+  conditionalTodo: false
   calendarReadSecretName: ""
   # This separate existing Secret holds the callback URI and encryption key.
   secretName: ""
 migration:
+  # make deploy/release waits for migration and runtime grants on database-backed installs.
+  beforeRollout: false
   enabled: false
   registerInstallation: false
   runtimeRole: ""
@@ -51,6 +55,12 @@ dwsMcp:
   groupSearchEnabled: false
   groupMessagesEnabled: false
   docSearchEnabled: false
+  # Enable after the configured model is approved to process bounded group-message excerpts.
+  groupSummaryModelEnabled: false
+  composedReadEnabled: false
+  evidenceComparisonEnabled: false
+  messageSearchFollowup: false
+  messageSearchFollowupMode: loop
   secretName: ""
 groupInteraction:
   enabled: false

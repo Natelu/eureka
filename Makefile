@@ -20,6 +20,7 @@ APPLY ?= 0
 IMAGE := $(IMAGE_REPOSITORY):$(IMAGE_TAG)
 STATE := $(shell git rev-parse --git-path eureka-release)/$(IMAGE_REPOSITORY)/$(ARCH)/$(IMAGE_TAG)
 export DEPLOY_VALUES IMAGE_PULL_SECRET_NAME PRELOADED_IMAGE_NODE
+export MIGRATION_SECRET_NAME RUNTIME_DATABASE_ROLE
 export GIT_COMMIT IMAGE_REPOSITORY IMAGE_TAG TARGET_PLATFORM KUBE_CONTEXT NAMESPACE RELEASE_NAME IMAGE STATE
 
 .PHONY: help check test lint build push deploy release status logs rollback clean verify-image verify-target verify-source smoke

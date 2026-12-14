@@ -356,7 +356,7 @@ def test_group_at_bot_whole_group_meeting_resolves_members_and_creates_private_c
     monkeypatch.setattr("requests.post", fake_post)
     monkeypatch.setattr(
         "eureka.tools.gateway.resolve_own_calendar",
-        lambda conn, principal, cipher, cid, csec, admitted=True: OwnCalendarSource(
+        lambda conn, principal, cipher, cid, csec, admitted=True, expected_ref=None: OwnCalendarSource(
             principal=principal, calendar_user_id="union-A", primary_calendar_id="primary",
             access_token="token-A", grant_is_current=lambda: True, credential_ref=grant_ref,
         ),
@@ -537,7 +537,7 @@ def test_private_dm_group_detail_and_group_meeting_with_revocation(conn, monkeyp
     # 2. Private DM: schedule whole-group meeting by group name (attendee_group_name)
     monkeypatch.setattr(
         "eureka.tools.gateway.resolve_own_calendar",
-        lambda conn, principal, cipher, cid, csec, admitted=True: OwnCalendarSource(
+        lambda conn, principal, cipher, cid, csec, admitted=True, expected_ref=None: OwnCalendarSource(
             principal=principal, calendar_user_id="union-A", primary_calendar_id="primary",
             access_token="token-A", grant_is_current=lambda: True, credential_ref=grant_ref,
         ),

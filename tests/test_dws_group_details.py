@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from model_http import streamed
 
 from eureka.agent.planner import CALENDAR_PROPOSE_TOOL, ChatPlanner
 from eureka.identity.authorization import Principal
@@ -361,7 +362,7 @@ def test_planner_and_loop_expose_group_detail_and_group_meeting_without_bloating
     planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
 
     # 1. search_visible_groups with include_details=True routes to GROUP_DETAIL_TOOL
-    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {
+    monkeypatch.setattr("requests.post", Mock(return_value=streamed(Mock(status_code=200, json=lambda: {
         "choices": [{
             "finish_reason": "tool_calls",
             "message": {"tool_calls": [{
@@ -369,12 +370,12 @@ def test_planner_and_loop_expose_group_detail_and_group_meeting_without_bloating
                 "function": {"name": "search_visible_groups", "arguments": '{"name":"测试评审群","include_details":true}'},
             }]},
         }],
-    })))
+    }))))
     p_detail = planner.plan_tool("测试评审群有哪些人", group_search_enabled=True, group_messages_enabled=True)
     assert p_detail.tool_id == GROUP_DETAIL_TOOL and p_detail.group_query == "测试评审群"
 
     # 2. propose_my_calendar_event accepts attendee_group_name
-    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {
+    monkeypatch.setattr("requests.post", Mock(return_value=streamed(Mock(status_code=200, json=lambda: {
         "choices": [{
             "finish_reason": "tool_calls",
             "message": {"tool_calls": [{
@@ -391,7 +392,7 @@ def test_planner_and_loop_expose_group_detail_and_group_meeting_without_bloating
                 },
             }]},
         }],
-    })))
+    }))))
     p_meet = planner.plan_tool(
         "明天下午3点给测试评审群的所有人拉个评审会",
         calendar_write_enabled=True, meeting_invite_enabled=True,
@@ -403,7 +404,7 @@ def test_planner_and_loop_expose_group_detail_and_group_meeting_without_bloating
     assert p_meet.calendar_request is not None
 
     # 3. extract_meeting_request parses group meeting question without needing attendee_names
-    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {
+    monkeypatch.setattr("requests.post", Mock(return_value=streamed(Mock(status_code=200, json=lambda: {
         "choices": [{
             "finish_reason": "tool_calls",
             "message": {"tool_calls": [{
@@ -419,7 +420,7 @@ def test_planner_and_loop_expose_group_detail_and_group_meeting_without_bloating
                 },
             }]},
         }],
-    })))
+    }))))
     extracted = planner.extract_meeting_request("明天给群里所有人拉个会，下午3点，交流会", today=date(2026, 12, 9))
     assert extracted is not None and "交流会" in extracted
 

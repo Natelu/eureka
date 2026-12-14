@@ -24,6 +24,7 @@ from eureka.integrations.dingtalk.dws_mcp import (
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.batch_selection import ParsedFormCallback, handle_batch_form_callback
+from eureka.integrations.dingtalk.calendar_write import CALENDAR_DETAIL_ATTENDEE_LIMIT
 from eureka.tasks.calendar_request import serialize_calendar_request
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
@@ -73,7 +74,7 @@ def _json_resp(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_: iter([text.encode("utf-8")])),
         json=Mock(return_value=payload),
         close=Mock(),
     )
@@ -102,6 +103,176 @@ def _grant_actor(conn, principal: Principal, cipher: CredentialCipher, *, access
     return ref
 
 
+@pytest.mark.parametrize("case", [
+    "accepted", "different_chat", "late", "changed_time", "ambiguous", "restart_after_expiry", "reply_after_expiry",
+    "cancel_before_handoff", "reauthorized_before_confirmation", "date_then_time", "time_then_date",
+    "duration_date_time",
+])
+def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeypatch, caplog, case):
+    import logging
+
+    from eureka.agent.planner import CALENDAR_ZONE, ChatPlanner
+    from eureka.tasks.calendar_request import parse_calendar_request
+    from eureka.tasks.model_query import discard_expired_questions
+
+    caplog.set_level(logging.INFO, logger="eureka.tasks.meeting_clarification")
+    cipher, question_cipher = _cipher(b"a"), _cipher(b"b")
+    binding = StreamBinding("T", "I", "bot")
+    oauth = OAuthSettings(binding, REDIRECT, "fixture-app", "fixture-secret", database, cipher)
+    _grant_actor(conn, ACTOR_A, cipher)
+    pilot = WritePilot("A", cipher)
+    dws = DwsMcpSettings(binding, frozenset({"A"}))
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+    multi_part = case in {"date_then_time", "time_then_date", "duration_date_time"}
+    first_question = "帮我约李明开会，讨论上线" if multi_part else "帮我约李明明天开会，讨论上线"
+    first = receive(conn, InboundEvent("T", "I", "need-time", "A", "dm-A", "private", "model_query"),
+                    question=first_question, cipher=question_cipher)
+    original_received, = conn.execute("SELECT received_at FROM event_inbox WHERE event_key='need-time'").fetchone()
+    start = (original_received.astimezone(CALENDAR_ZONE) + timedelta(days=1)).replace(
+        hour=14, minute=0, second=0, microsecond=0,
+    )
+    end = start + timedelta(minutes=90 if case == "time_then_date" else 45)
+
+    def model(_url, *, json, **_kwargs):
+        assert first_question == json["messages"][1]["content"]
+        assert start.isoformat() in json["messages"][0]["content"]
+        assert end.isoformat() in json["messages"][0]["content"]
+        assert [tool["function"]["name"] for tool in json["tools"]] == ["propose_my_calendar_event"]
+        draft_start = start + timedelta(hours=1) if case == "changed_time" else start
+        arguments = {
+            "summary": "讨论上线", "start_at": draft_start.isoformat(),
+            "end_at": (draft_start + (end - start)).isoformat(), "attendee_names": ["李明"],
+        }
+        from json import dumps
+
+        return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function",
+            "function": {"name": "propose_my_calendar_event", "arguments": dumps(arguments)},
+        }]}}]})
+
+    post = Mock(side_effect=model)
+    monkeypatch.setattr("requests.post", post)
+
+    def prepare_meeting(*args, **_kwargs):
+        if case == "cancel_before_handoff":
+            with psycopg.connect(database, autocommit=True) as inbox:
+                receive(inbox, InboundEvent("T", "I", "cancel-meeting", "A", "dm-A", "private", "cancel_model_query"))
+        return "proposal", args[3]
+
+    resolve = Mock(side_effect=prepare_meeting)
+    monkeypatch.setattr("eureka.tasks.agent_calendar.resolve_meeting_proposal", resolve)
+
+    def run(worker=conn):
+        return process_model_query(
+            worker, "T", "I", cipher, planner, question_cipher, oauth=oauth, calendar_pilot=pilot, dws_mcp=dws,
+        )
+
+    assert run() == first
+    post.assert_not_called()
+    sealed, expires_at = conn.execute("""
+        SELECT ciphertext, expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s
+    """, (first,)).fetchone()
+    assert first_question.encode() not in sealed and expires_at - original_received == timedelta(minutes=5)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    if case != "late":
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_pilot_actor=pilot.actor)
+        assert "这场会议几点开始" in sender.send_calendar_read_result.call_args.args[1]
+    intermediate = {
+        "date_then_time": [(start.date().isoformat(), "几点开始")],
+        "time_then_date": [("下午 2 点，时长一个半小时", "是哪一天")],
+        "duration_date_time": [("时长45分钟", "几点开始"), (start.date().isoformat(), "几点开始")],
+    }
+    for index, (text, prompt) in enumerate(intermediate.get(case, ())):
+        partial = receive(conn, InboundEvent("T", "I", f"partial-{index}", "A", "dm-A", "private", "model_query"),
+                          question=text, cipher=question_cipher)
+        with psycopg.connect(database, autocommit=True) as replacement:
+            assert run(replacement) == partial
+        row = conn.execute("SELECT expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                           (partial,)).fetchone()
+        assert row == (expires_at,)
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_pilot_actor=pilot.actor)
+        assert prompt in sender.send_calendar_read_result.call_args.args[1]
+        post.assert_not_called()
+        resolve.assert_not_called()
+    reply_text = {
+        "ambiguous": "2点", "date_then_time": "下午2点，45分钟", "time_then_date": start.date().isoformat(),
+        "duration_date_time": "下午2点",
+    }.get(case, "下午 2 点，45分钟")
+    reply = receive(conn, InboundEvent(
+        "T", "I", "supply-time", "A", "other" if case == "different_chat" else "dm-A", "private", "model_query",
+    ), question=reply_text, cipher=question_cipher)
+    if case == "late":
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_pilot_actor=pilot.actor)
+    if case in {"restart_after_expiry", "reply_after_expiry"}:
+        cutoff, = conn.execute("SELECT clock_timestamp() - interval '1 second'").fetchone()
+        first_received = cutoff - timedelta(minutes=5)
+        start = (first_received.astimezone(CALENDAR_ZONE) + timedelta(days=1)).replace(
+            hour=14, minute=0, second=0, microsecond=0,
+        )
+        end = start + timedelta(minutes=45)
+        conn.execute("UPDATE event_inbox SET received_at=%s WHERE event_key='need-time'", (first_received,))
+        conn.execute("UPDATE reply_outbox SET accepted_at=%s WHERE task_id=%s", (cutoff - timedelta(seconds=2), first))
+        conn.execute("UPDATE eureka_secrets.meeting_clarifications SET expires_at=%s WHERE task_id=%s", (cutoff, first))
+        if case == "restart_after_expiry":
+            conn.execute("UPDATE event_inbox SET received_at=%s WHERE event_key='supply-time'",
+                         (cutoff - timedelta(seconds=1),))
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(resolve, "side_effect", RuntimeError("synthetic worker restart"))
+                with pytest.raises(RuntimeError, match="synthetic worker restart"):
+                    run()
+            conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (reply,))
+        discard_expired_questions(conn, "T", "I")
+        exists = conn.execute("SELECT 1 FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                              (first,)).fetchone()
+        assert exists == ((1,) if case == "restart_after_expiry" else None)
+    with psycopg.connect(database, autocommit=True) as replacement:
+        assert run(replacement) == (None if case == "cancel_before_handoff" else reply)
+    if multi_part or case in {"accepted", "restart_after_expiry", "reauthorized_before_confirmation"}:
+        post.assert_called_once()
+        assert resolve.call_count == (2 if case == "restart_after_expiry" else 1)
+        assert resolve.call_args.args[4] == ("李明",)
+        draft = parse_calendar_request(resolve.call_args.args[3])
+        assert (draft["start"], draft["end"]) == (start, end)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (1,)
+        if case == "reauthorized_before_confirmation":
+            _grant_actor(conn, ACTOR_A, cipher, access="replacement-token")
+            outbound = Mock(side_effect=AssertionError("a replaced delegation must not make calendar requests"))
+            monkeypatch.setattr("requests.get", outbound)
+            child = run_calendar_pilot(conn, oauth, pilot)
+            assert child and conn.execute("SELECT status,trace_id FROM tasks WHERE task_id=%s", (child,)).fetchone() == (
+                "FAILED", reply,
+            )
+            assert conn.execute("SELECT 1 FROM eureka_secrets.calendar_requests WHERE task_id=%s", (child,)).fetchone() is None
+            outbound.assert_not_called()
+        if case == "restart_after_expiry":
+            discard_expired_questions(conn, "T", "I")
+            assert conn.execute("SELECT 1 FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                                (first,)).fetchone() is None
+            events = [record.agent_event for record in caplog.records
+                      if record.name == "eureka.tasks.meeting_clarification"]
+            assert len(events) == 2
+            assert {event["task_id"] for event in events} == {str(reply)}
+            assert {event["source_task_id"] for event in events} == {str(first)}
+            assert len({event["run_id"] for event in events}) == 2
+            for event in events:
+                assert set(event) == {"event", "trace_id", "task_id", "run_id", "source_task_id"}
+    elif case == "cancel_before_handoff":
+        resolve.assert_called_once()
+        post.assert_called_once()
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (reply,)).fetchone() == ("CANCELLED",)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+    else:
+        resolve.assert_not_called()
+        assert post.call_count == int(case == "changed_time")
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
+        renewed = conn.execute("SELECT expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                               (reply,)).fetchone()
+        assert renewed == ((expires_at,) if case in {"ambiguous", "changed_time"} else None)
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
 def _confirm_card_via_callback(database, binding, card_cb, sent_cards):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -123,7 +294,7 @@ def _confirm_card_via_callback(database, binding, card_cb, sent_cards):
         f"/callbacks/dingtalk/card/{token}",
         json={
             "corpId": binding.tenant_id,
-            "userId": "A",
+            "userId": card["emp"],
             "outTrackId": card["card_biz_id"],
             "content": json.dumps({"cardPrivateData": {"actionIds": ["eureka_confirm"]}}),
         },
@@ -132,7 +303,8 @@ def _confirm_card_via_callback(database, binding, card_cb, sent_cards):
     assert updated_cards
 
 
-def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback(conn, database, monkeypatch):
+@pytest.mark.parametrize("employee", ["A", "B"])
+def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback(conn, database, monkeypatch, employee):
     import requests
 
     binding = StreamBinding("T", "I", "bot")
@@ -140,17 +312,17 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     q_cipher = _cipher(b"2")
     cal_cipher = _cipher(b"3")
     oauth = OAuthSettings(binding, REDIRECT, "app-id", "app-sec", database, oauth_cipher)
-    pilot = WritePilot("A", cal_cipher)
-    dws = DwsMcpSettings(binding, frozenset({"A"}))
+    pilot = WritePilot(frozenset({"B", "A"}), cal_cipher)
+    dws = DwsMcpSettings(binding, pilot.actor)
     card_cb = CardCallbackSettings(
         binding, "https://test.invalid/callbacks/dingtalk/card", "/callbacks/dingtalk/card",
         "app-id", "app-sec", database, cal_cipher,
     )
-    ref = _grant_actor(conn, ACTOR_A, oauth_cipher)
+    ref = _grant_actor(conn, Principal("T", "I", employee), oauth_cipher)
 
     # Mock calendar binding resolver so tests stay self-contained
-    def fake_resolve_own_cal(db_conn, principal, cipher, cid, csec, *, admitted):
-        if not admitted:
+    def fake_resolve_own_cal(db_conn, principal, cipher, cid, csec, *, admitted, expected_ref=None):
+        if not admitted or expected_ref not in (None, ref):
             return None
         return OwnCalendarSource(
             principal, "union-self", "primary", "tok-a",
@@ -168,6 +340,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
         if url == DEFAULT_ADMISSION_URL:
             return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
         if url.endswith("/events/ev-meeting-1"):
+            assert kwargs["params"] == {"maxAttendees": CALENDAR_DETAIL_ATTENDEE_LIMIT}
             readback_calls["n"] += 1
             # 1st readback simulates missing王芳 (incomplete attendee list) -> must NOT verify!
             if readback_calls["n"] == 1:
@@ -197,7 +370,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
             tool = json["params"]["name"]
             args = json["params"]["arguments"]
             if tool == "get_current_user_profile":
-                return _mcp_resp(req_id, {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+                return _mcp_resp(req_id, {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": employee}}]})
             if tool == "search_user_by_key_word":
                 kw = args["keyWord"]
                 return _mcp_resp(req_id, {"userId": ["s-liming"] if kw == "李明" else ["s-wangfang"]})
@@ -217,11 +390,11 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
             return _json_resp({"errcode": 0, "result": {"unionid": "u-liming" if sid == "s-liming" else "u-wangfang"}})
         if url == DEFAULT_CALENDAR_MCP_URL:
             assert json["params"]["name"] == "query_busy_status"
-            assert json["params"]["arguments"]["userIds"] == ["A", "s-liming", "s-wangfang"]
+            assert json["params"]["arguments"]["userIds"] == [employee, "s-liming", "s-wangfang"]
             return _mcp_resp(json["id"], {
                 "success": True,
                 "result": [
-                    {"userId": "A", "roomId": None, "error": None, "scheduleItems": []},
+                    {"userId": employee, "roomId": None, "error": None, "scheduleItems": []},
                     {"userId": "s-liming", "roomId": None, "error": None, "scheduleItems": []},
                     {"userId": "s-wangfang", "roomId": None, "error": None, "scheduleItems": []},
                 ],
@@ -263,7 +436,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     )
 
     # 1. Receive natural language meeting request -> NO extra top AI card above confirmation card!
-    task_id = receive(conn, InboundEvent("T", "I", "m-1", "A", "dm-A", "private", "model_query"),
+    task_id = receive(conn, InboundEvent("T", "I", "m-1", employee, f"dm-{employee}", "private", "model_query"),
                       question="明天下午3点约李明和王芳开项目评审会", cipher=q_cipher)
     assert process_model_query(
         conn, "T", "I", oauth_cipher, planner, q_cipher,
@@ -276,12 +449,13 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     assert run_calendar_pilot(conn, oauth, pilot) is not None
     assert deliver_one(
         conn, "T", "I", sender,
-        calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+        calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor=pilot.actor,
         oauth=oauth, card_callback=card_cb,
     ) is True
-    assert len(sent_cards) == 1
+    assert [card["emp"] for card in sent_cards] == [employee]
     card_md = json.dumps(sent_cards[0]["card_data"], ensure_ascii=False)
     assert "请确认创建会议日程" in card_md
+    assert "并添加上述参会人" in card_md
     assert "李明（研发一部）" in card_md
     assert "王芳（产品部）" in card_md
     assert "已查忙闲：所有参会人在该时段均空闲" in card_md
@@ -306,11 +480,13 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     # Terminal delivery refreshes confirmation card in place with attendee-verified label
     assert deliver_one(
         conn, "T", "I", sender,
-        calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+        calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor=pilot.actor,
         oauth=oauth, card_callback=card_cb,
     ) is True
     assert len(updated_cards) == 1
-    assert "参会人名单" in json.dumps(updated_cards[0]["card_data"], ensure_ascii=False)
+    terminal = json.dumps(updated_cards[0]["card_data"], ensure_ascii=False)
+    assert "已通过钉钉日历回查确认参会人名单" in terminal
+    assert "发出邀请" not in terminal
 
 
 def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch):
@@ -321,7 +497,7 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     q_cipher = _cipher(b"5")
     cal_cipher = _cipher(b"6")
     oauth = OAuthSettings(binding, REDIRECT, "app-id", "app-sec", database, oauth_cipher)
-    pilot = WritePilot("A", cal_cipher)
+    pilot = WritePilot(frozenset({"B", "A"}), cal_cipher)
     dws = DwsMcpSettings(binding, frozenset({"A"}))
     card_cb = CardCallbackSettings(
         binding, "https://test.invalid/callbacks/dingtalk/card", "/callbacks/dingtalk/card",
@@ -329,7 +505,9 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     )
     ref = _grant_actor(conn, ACTOR_A, oauth_cipher)
 
-    def fake_resolve_own_cal(db_conn, principal, cipher, cid, csec, *, admitted):
+    def fake_resolve_own_cal(db_conn, principal, cipher, cid, csec, *, admitted, expected_ref=None):
+        if not admitted or expected_ref not in (None, ref):
+            return None
         return OwnCalendarSource(
             principal, "union-self", "primary", "tok-a",
             lambda: oauth_cipher.credential_is_current(db_conn, principal, ref), ref,
@@ -437,9 +615,13 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     assert "查询忙闲并生成最终确认卡片" in cb_outcome.card_params["question_desc"]
 
     # 3. Worker runs meeting_attendees batch -> streams FormCard % progress + checks DWS MCP freebusy -> hands off calendar_write
-    assert run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws, sender=sender) is not None
+    batch_task = run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws, sender=sender)
+    assert batch_task is not None
     # 4. Worker prepares final StandardCard confirmation showing selected attendee + busy conflict!
-    assert run_calendar_pilot(conn, oauth, pilot) is not None
+    confirmation_task = run_calendar_pilot(conn, oauth, pilot)
+    assert confirmation_task is not None
+    traces = conn.execute("SELECT trace_id FROM tasks WHERE task_id IN (%s,%s)", (batch_task, confirmation_task)).fetchall()
+    assert traces == [(task_id,), (task_id,)]
     while deliver_one(
         conn, "T", "I", sender,
         calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
@@ -517,7 +699,7 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     assert ai_events[1][0] == "finish"
     assert ai_events[1][1]["failed"] is False
     final_content = ai_events[1][1]["content"]
-    assert final_content.startswith("✓ 已查询通讯录 · ")
+    assert "✓ 已查询通讯录 · " in final_content
     assert "在本组织通讯录中找到唯一匹配同事：" in final_content
     assert "• 李明（研发一部）" in final_content
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors) is False
@@ -541,6 +723,64 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     assert len(text_replies) == 1
     assert "• 李明（研发一部）" in text_replies[0]
 
+    unknown_sender = SimpleNamespace(
+        stream_ai_card=lambda **kw: "ACCEPTED",
+        start_ai_card=lambda emp, **kw: "ACCEPTED",
+        finish_ai_card=lambda **kw: "UNKNOWN",
+    )
+    unknown_task = receive(
+        conn, InboundEvent("T", "I", "m-read-unknown", "A", "dm-A", "private", "model_query"),
+        question="帮我找李明", cipher=q_cipher,
+    )
+    assert process_model_query(
+        conn, "T", "I", oauth_cipher, planner, q_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=unknown_sender,
+    ) == unknown_task
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (unknown_task,)).fetchone() == ("UNKNOWN",)
+    assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    assert len(text_replies) == 1
+
+    error_sender = SimpleNamespace(
+        stream_ai_card=unknown_sender.stream_ai_card,
+        start_ai_card=unknown_sender.start_ai_card,
+        finish_ai_card=Mock(side_effect=RuntimeError("synthetic transport failure")),
+    )
+    error_task = receive(
+        conn, InboundEvent("T", "I", "m-read-error", "A", "dm-A", "private", "model_query"),
+        question="帮我找李明", cipher=q_cipher,
+    )
+    assert process_model_query(
+        conn, "T", "I", oauth_cipher, planner, q_cipher,
+        oauth=oauth, dws_mcp=dws, ai_card_sender=error_sender,
+    ) == error_task
+    assert conn.execute(
+        "SELECT status, read_card_dispatched FROM tasks WHERE task_id=%s", (error_task,),
+    ).fetchone() == ("UNKNOWN", True)
+    error_sender.finish_ai_card.assert_called_once()
+    assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
+
+    def stop_after_dispatch(**_kwargs):
+        raise SystemExit("synthetic worker crash after dispatch")
+
+    unknown_sender.finish_ai_card = Mock(side_effect=stop_after_dispatch)
+    interrupted = receive(
+        conn, InboundEvent("T", "I", "m-read-interrupted", "A", "dm-A", "private", "model_query"),
+        question="帮我找李明", cipher=q_cipher,
+    )
+    with pytest.raises(SystemExit, match="after dispatch"):
+        process_model_query(
+            conn, "T", "I", oauth_cipher, planner, q_cipher,
+            oauth=oauth, dws_mcp=dws, ai_card_sender=unknown_sender,
+        )
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (interrupted,))
+    with psycopg.connect(database, autocommit=True) as replacement:
+        assert process_model_query(
+            replacement, "T", "I", oauth_cipher, planner, q_cipher,
+            oauth=oauth, dws_mcp=dws, ai_card_sender=unknown_sender,
+        ) == interrupted
+    unknown_sender.finish_ai_card.assert_called_once()
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (interrupted,)).fetchone() == ("UNKNOWN",)
+    assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
     with monkeypatch.context() as during_fallback:
         def reject_after_revoke(**kwargs):
             during_fallback.setattr(oauth_cipher, "credential_is_current", lambda *_: False)

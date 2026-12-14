@@ -1,8 +1,11 @@
 """PostgreSQL job ownership and fencing for task workers."""
 from dataclasses import dataclass
+import json
 from uuid import UUID, uuid4
 
 from psycopg.pq import TransactionStatus
+
+from eureka.identity.admission import actor_list
 
 
 @dataclass(frozen=True)
@@ -15,6 +18,7 @@ class LeasedJob:
     conversation: str
     kind: str
     bot_user_ref: str | None = None
+    trace_id: UUID | None = None
 
     @property
     def key(self):
@@ -34,27 +38,47 @@ def _check_duration(seconds):
         raise ValueError("lease duration outside supported range")
 
 
+_ACTIVE_MODEL_QUERY = """
+    SELECT 1 FROM jobs active_job
+    JOIN tasks active_task USING (tenant_id, installation_id, task_id)
+    JOIN event_inbox active_event USING (tenant_id, installation_id, event_key)
+    WHERE active_job.tenant_id={tenant} AND active_job.installation_id={installation}
+      AND active_event.actor_ref={actor} AND active_event.command='model_query'
+      AND active_task.status='RUNNING' AND active_job.lease_until>clock_timestamp()
+"""
+
+
 def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
     """Lease one queued or expired job within the caller's transaction."""
     _check_duration(seconds)
     if not _lock_active_installation(conn, tenant, installation):
         return None
-    row = conn.execute("""
-        SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, e.bot_user_ref
-        FROM jobs j
-        JOIN tasks t USING (tenant_id, installation_id, task_id)
-        JOIN event_inbox e USING (tenant_id, installation_id, event_key)
-        WHERE j.tenant_id=%s AND j.installation_id=%s AND e.command=%s
-          AND (%s::text IS NULL OR e.actor_ref=%s)
-          AND e.conversation_kind IN ('private', 'group') AND j.available_at<=clock_timestamp()
-          AND (t.status='QUEUED' AND j.lease_token IS NULL
-               OR t.status='RUNNING' AND j.lease_until<=clock_timestamp())
-        ORDER BY j.available_at, j.task_id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
-    """, (tenant, installation, command, actor, actor)).fetchone()
-    if row is None:
-        return None
-    task_id, actor, conversation, kind, bot_user_ref = row
-    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, kind, bot_user_ref)
+    quota = command == "model_query"
+    busy = _ACTIVE_MODEL_QUERY.format(tenant="j.tenant_id", installation="j.installation_id", actor="e.actor_ref")
+    admitted = actor_list(actor)
+    skipped = []
+    while True:
+        row = conn.execute(f"""
+            SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, e.bot_user_ref, t.trace_id
+            FROM jobs j
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
+            JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+            WHERE j.tenant_id=%s AND j.installation_id=%s AND e.command=%s
+              AND (%s::text[] IS NULL OR e.actor_ref=ANY(%s::text[]))
+              AND e.actor_ref <> ALL(%s::text[])
+              AND e.conversation_kind IN ('private', 'group') AND j.available_at<=clock_timestamp()
+              AND (t.status='QUEUED' AND j.lease_token IS NULL
+                   OR t.status='RUNNING' AND j.lease_until<=clock_timestamp())
+              AND (NOT %s OR NOT EXISTS ({busy}))
+            ORDER BY j.available_at, j.task_id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
+        """, (tenant, installation, command, admitted, admitted, skipped, quota)).fetchone()
+        if row is None:
+            return None
+        task_id, actor, conversation, kind, bot_user_ref, trace_id = row
+        if not quota or _try_model_query_admission(conn, tenant, installation, actor):
+            break
+        skipped.append(actor)
+    lease = LeasedJob(tenant, installation, task_id, uuid4(), actor, conversation, kind, bot_user_ref, trace_id)
     conn.execute("""
         UPDATE jobs SET lease_token=%s, lease_until=clock_timestamp()+%s*interval '1 second'
         WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -63,6 +87,19 @@ def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
         UPDATE tasks SET status='RUNNING' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
     """, lease.key)
     return lease
+
+
+def _try_model_query_admission(conn, tenant, installation, actor):
+    # Serialize admission for this employee without holding the lock during external calls.
+    key = json.dumps(["eureka-model-query-quota", tenant, installation, actor])
+    locked, = conn.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", (key,),
+    ).fetchone()
+    if not locked:
+        return False
+    # A second statement sees a competing worker's commit under READ COMMITTED.
+    active = _ACTIVE_MODEL_QUERY.format(tenant="%s", installation="%s", actor="%s")
+    return conn.execute(active, (tenant, installation, actor)).fetchone() is None
 
 
 def renew(conn, lease, *, seconds=30):
@@ -85,6 +122,16 @@ def requeue_after(conn, lease, *, seconds):
             available_at=clock_timestamp()+%s*interval '1 second'
         WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
     """, (seconds, *lease.key))
+
+
+def remaining_agent_seconds(conn, lease):
+    """Return remaining time under both the current lease and the request retention."""
+    row = conn.execute("""
+        SELECT EXTRACT(EPOCH FROM LEAST(j.lease_until,q.expires_at) - clock_timestamp())
+        FROM jobs j JOIN eureka_secrets.model_questions q USING (tenant_id, installation_id, task_id)
+        WHERE (j.tenant_id,j.installation_id,j.task_id)=(%s,%s,%s) AND j.lease_token=%s
+    """, (*lease.key, lease.token)).fetchone()
+    return max(0.0, float(row[0])) if row is not None and row[0] is not None else 0.0
 
 
 def finish_with_reply(conn, lease, *, template, status="SUCCEEDED"):
