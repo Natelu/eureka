@@ -320,6 +320,7 @@ def search_messages(
         grant_is_current=current,
         resolved_group_id=resolved_group_id,
         bot_user_ref=lease.bot_user_ref,
+        bot_conversation_id=lease.conversation if lease.kind == "private" else None,
         sender_name=cleaned_sender or None,
         page_budget=MESSAGE_PAGE_BUDGET,
         deadline=deadline,

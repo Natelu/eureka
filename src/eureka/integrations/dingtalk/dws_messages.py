@@ -1,5 +1,5 @@
 """Employee-scoped message history, keyword search and personal mentions over DWS MCP."""
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -162,7 +162,7 @@ def _extract_sender(row: dict) -> str:
     return "成员"
 
 
-def _is_eureka_interaction(row: dict, *, bot_user_ref: str | None, robot_code: str) -> bool:
+def _is_eureka_sender(row: dict, *, bot_user_ref: str | None, robot_code: str) -> bool:
     sender_id = _valid_identifier(row.get("senderId"))
     open_sender_id = _valid_identifier(row.get("senderOpenDingTalkId"))
     sender_robot_code = _valid_identifier(row.get("robotCode"))
@@ -171,6 +171,15 @@ def _is_eureka_interaction(row: dict, *, bot_user_ref: str | None, robot_code: s
     if robot_code and sender_robot_code == robot_code:
         return True
 
+    # Some history responses carry only a robot's display name and send type.
+    if (bot_user_ref and sender_id) or (robot_code and sender_robot_code):
+        return False
+    return row.get("sendType") == "robot" and _extract_sender(row).casefold() in EUREKA_NAMES
+
+
+def _is_eureka_interaction(row: dict, *, bot_user_ref: str | None, robot_code: str) -> bool:
+    if _is_eureka_sender(row, bot_user_ref=bot_user_ref, robot_code=robot_code):
+        return True
     if bot_user_ref:
         mentions = row.get("atUsers")
         if isinstance(mentions, list) and any(
@@ -185,11 +194,7 @@ def _is_eureka_interaction(row: dict, *, bot_user_ref: str | None, robot_code: s
         mentions_eureka(content.get(key)) for key in ("text", "content", "title", "summary")
     ):
         return True
-
-    # Some history responses carry only a robot's display name and send type.
-    if (bot_user_ref and sender_id) or (robot_code and sender_robot_code):
-        return False
-    return row.get("sendType") == "robot" and _extract_sender(row).casefold() in EUREKA_NAMES
+    return False
 
 
 def _parse_create_time_utc(raw_time: object) -> datetime | None:
@@ -414,6 +419,19 @@ class MessageSearchResult:
     conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
 
 
+def visible_message_hits(
+    hits: Iterable[MessageSearchHit], *, bot_conversation_id: str | None,
+) -> tuple[MessageSearchHit, ...]:
+    """Exclude entire bot DMs across pages, but only individual interactions in groups."""
+    rows = tuple(hits)
+    excluded = {bot_conversation_id} if bot_conversation_id else set()
+    for hit in rows:
+        # Keyword search can return just the employee's question, without the bot's reply.
+        if hit.single_chat and (hit.eureka_interaction or hit.conversation_title.strip().casefold() in EUREKA_NAMES):
+            excluded.add(hit.open_conversation_id)
+    return tuple(hit for hit in rows if hit.open_conversation_id not in excluded and not hit.eureka_interaction)
+
+
 def _parse_message_search_page(
     payloads,
     *,
@@ -449,6 +467,8 @@ def _parse_message_search_page(
         single_chat = conv.get("singleChat", False)
         if type(single_chat) is not bool or (resolved_group_id is not None and single_chat):
             return "unavailable", [], False, None
+        # A mention in a colleague's DM does not identify them as the bot.
+        is_interaction = _is_eureka_sender if single_chat else _is_eureka_interaction
         raw_title = conv.get("title")
         if isinstance(raw_title, str) and raw_title.strip():
             conv_title = _clean_text(raw_title, max_len=MAX_CONV_TITLE_CHARS)
@@ -498,7 +518,7 @@ def _parse_message_search_page(
                 snippet=snippet,
                 thread_id=_extract_thread_id(row),
                 msg_types=_detect_msg_types(row, snippet),
-                eureka_interaction=_is_eureka_interaction(
+                eureka_interaction=is_interaction(
                     row, bot_user_ref=bot_user_ref, robot_code=robot_code,
                 ),
             ))
@@ -524,6 +544,7 @@ def query_message_hits_mcp(
     sender_name: str | None = None,
     page_budget: int = MESSAGE_PAGE_BUDGET,
     bot_user_ref: str | None = None,
+    bot_conversation_id: str | None = None,
     focus_pattern: re.Pattern[str] | None = None,
     deadline: float | None = None,
 ) -> MessageSearchResult:
@@ -625,16 +646,18 @@ def query_message_hits_mcp(
     if grant_is_current() is not True:
         return MessageSearchResult("denied")
 
-    collected = [hit for hit in seen_hits.values() if hit is not None and not hit.eureka_interaction]
+    collected = visible_message_hits(
+        (hit for hit in seen_hits.values() if hit is not None), bot_conversation_id=bot_conversation_id,
+    )
     conflicts = tuple(key for key, hit in seen_hits.items() if hit is None)
     complete = complete and not conflicts
     if isinstance(sender_name, str) and sender_name.strip():
         sender_cf = sender_name.strip().casefold()
-        collected = [hit for hit in collected if sender_cf in hit.sender.casefold()]
+        collected = tuple(hit for hit in collected if sender_cf in hit.sender.casefold())
 
-    collected.sort(key=lambda hit: hit.occurred_at, reverse=True)
-    status = "partial" if not complete else "ok" if collected else "no_match"
-    return MessageSearchResult(status, tuple(collected), conflicts)
+    ordered = sorted(collected, key=lambda hit: hit.occurred_at, reverse=True)
+    status = "partial" if not complete else "ok" if ordered else "no_match"
+    return MessageSearchResult(status, tuple(ordered), conflicts)
 
 
 def list_group_history_hits_mcp(

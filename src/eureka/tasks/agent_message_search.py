@@ -10,7 +10,7 @@ from eureka.agent.planner import CALENDAR_ZONE, PlanningFailed
 from eureka.agent.runtime import AgentDecision, AgentState, DecisionContext, Observation, run_read_loop
 from eureka.agent.skills import group_summary_kind, is_review_request
 from eureka.agent.telemetry import log_fields
-from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
+from eureka.integrations.dingtalk.dws_messages import MessageSearchHit, visible_message_hits
 from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.agent_policy import ExecutionMode
 from eureka.tasks.agent_runtime import checkpoint_fixed_tool, require_tool_dispatch
@@ -52,14 +52,18 @@ def _review_reference(question, first):
     return next(iter(refs)) if len(refs) == 1 else None
 
 
-def _decode_search(saved):
+def _decode_search(saved, *, bot_conversation_id=None):
     if saved["date_range"] is not None:
         saved["date_range"] = tuple(date.fromisoformat(value) for value in saved["date_range"])
     saved["group_candidates"] = tuple(Candidate(**item) for item in saved["group_candidates"])
-    saved["hits"] = tuple(
+    hits = tuple(
         MessageSearchHit(**{**item, "msg_types": frozenset(item.get("msg_types", ())), "occurred_at": datetime.fromisoformat(item["occurred_at"])})
         for item in saved["hits"]
     )
+    # Older checkpoints may contain questions from the bot DM.
+    saved["hits"] = visible_message_hits(hits, bot_conversation_id=bot_conversation_id)
+    if hits and not saved["hits"] and saved["status"] == "ok":
+        saved["status"] = "no_match"
     saved["conflicting_keys"] = tuple(tuple(key) for key in saved.get("conflicting_keys", ()))
     saved["followup_message_ids"] = tuple(saved.get("followup_message_ids", ()))
     saved["summary_labels"] = tuple(tuple(entry) for entry in saved.get("summary_labels", ()))
@@ -80,7 +84,10 @@ def _checkpoint_search(conn, lease, principal, cipher, credential_ref, step_no, 
 
     return checkpoint_observation(
         conn, lease, principal, cipher, credential_ref, step_no, call,
-        encode=encode, decode=_decode_search, failed=MessageSearchOutcome, step_limit=step_limit,
+        encode=encode, decode=lambda saved: _decode_search(
+            saved, bot_conversation_id=lease.conversation if lease.kind == "private" else None,
+        ),
+        failed=MessageSearchOutcome, step_limit=step_limit,
     )
 
 

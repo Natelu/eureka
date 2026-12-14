@@ -663,7 +663,11 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
             return _mcp_resp(json["id"], {"success": True, "result": {
                 "hasMore": False,
                 "nextCursor": "",
-                "conversationMessagesList": [{
+                "conversationMessagesList": ([] if "openConversationId" in args else [{
+                    "openConversationId": "dm-A", "title": "改名后的助手", "singleChat": True,
+                    "messages": [{"openMessageId": "m-old", "createTime": t_hit1,
+                                  "sender": "发起人", "content": "请搜索上次的算力方案"}],
+                }]) + [{
                     "openConversationId": args.get("openConversationId", "cid-review"),
                     "title": "项目评审群",
                     "singleChat": False,
@@ -702,6 +706,7 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
     card1 = ai_cards.updates[-1][1]
     assert "已定位相关消息" in card1 and r"\[项目评审群\]" in card1 and "算力方案最终版已发文档" in card1
     assert "cid-review" not in card1
+    assert "请搜索上次的算力方案" not in card1 and "改名后的助手" not in card1
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (t1,)).fetchone()[0] == 0
 
     received_day = datetime.now(SHANGHAI).date() - timedelta(days=1)

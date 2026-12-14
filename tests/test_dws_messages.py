@@ -1,5 +1,5 @@
 """Unit tests for C07 historical group message retrieval, planning, and formatting."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import date, datetime, time, timedelta, timezone
 import json
 import re
@@ -173,6 +173,74 @@ def test_eureka_interactions_are_removed_without_stopping_pagination(monkeypatch
     assert result.status == "ok"
     assert set(message_ids) == {item["openMessageId"] for item in evidence}
     assert post.call_count == 3
+
+
+@pytest.mark.parametrize("keyword", ["测试", None], ids=["keyword", "mentions"])
+def test_exclude_entire_eureka_dm_but_only_bot_interactions_in_groups(monkeypatch, keyword):
+    def row(ref, text, **metadata):
+        return {"openMessageId": ref, "createTime": "2026-12-08 09:00:00", "content": text, **metadata}
+
+    def chat(cid, title, *rows, private=True):
+        return {"openConversationId": cid, "singleChat": private, "title": title, "messages": list(rows)}
+
+    def page(chats, cursor=""):
+        return {"success": True, "result": {
+            "hasMore": bool(cursor), "nextCursor": cursor, "conversationMessagesList": chats,
+        }}
+
+    first = page([
+        chat("current", "改过名字", row("question", "检索关于测试的消息")),
+        chat("alias", "EurekaLocal", row("older", "总结测试群今天的讨论")),
+        chat("alias2", " eUrEkA ", row("oldest", "查看测试群")),
+        chat("other-bot-session", "旧助手", row("unpaired", "检索测试进展")),
+    ], "next")
+    second = page([
+        chat("other-bot-session", "旧助手", row("later", "测试结果", senderId="bot-user")),
+        chat("peer", "同事", row("peer-note", "请测试 @EurekaLocal 的提醒功能")),
+        chat("similar", "EurekaLocal 项目组", row("peer-work", "测试完成")),
+        chat("group", "EurekaLocal",
+             row("command", "@EurekaLocal 查测试进展"),
+             row("structured", "查测试进展", atUsers=[{"dingtalkId": "bot-user"}]),
+             row("reply", "找到测试结果", robotCode="bot"),
+             row("business", "测试已通过"),
+             row("alert", "测试完成", sendType="robot", senderId="ci-bot", sender="持续集成"),
+             private=False),
+    ])
+    post = Mock(side_effect=[_profile_resp(), _mcp_resp(first, req_id=2), _mcp_resp(second, req_id=3)])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", post)
+    dates = _request().dates
+
+    def search(pages):
+        return query_message_hits_mcp(
+            principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+            keyword=keyword, start_utc=dates.start_utc, end_utc=dates.end_utc,
+            bot_user_ref="bot-user", bot_conversation_id="current", page_budget=pages,
+        )
+
+    result = search(2)
+    assert result.status == "ok"
+    assert {hit.open_message_id for hit in result.hits} == {"peer-note", "peer-work", "business", "alert"}
+    assert post.call_count == 3
+    post.side_effect = [_profile_resp(), _mcp_resp(page(first["result"]["conversationMessagesList"][:3]), req_id=2)]
+    empty = search(1)
+    assert empty.status == "no_match" and not empty.hits
+
+
+@pytest.mark.parametrize("initial, expected", [("ok", "no_match"), ("partial", "partial")])
+def test_resume_drops_legacy_eureka_questions_before_counting_hits(initial, expected):
+    from eureka.tasks.agent_message_search import _decode_search
+
+    # Old checkpoints stored the employee's messages even when no bot reply matched.
+    saved = asdict(MessageSearchOutcome(initial, keyword="测试"))
+    saved["hits"] = [
+        {"open_message_id": f"question-{cid}", "open_conversation_id": cid,
+         "conversation_title": title, "single_chat": True, "sender": "员工",
+         "occurred_at": "2026-12-08T09:00:00+08:00", "snippet": "搜索测试消息"}
+        for cid, title in [("current", "新名称"), ("history", "EurekaLocal")]
+    ]
+    result = _decode_search(saved, bot_conversation_id="current")
+    assert result.status == expected and not result.hits
 
 
 def test_history_scan_stops_after_thirty_messages_and_reports_partial(monkeypatch):
