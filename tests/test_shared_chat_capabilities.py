@@ -262,3 +262,74 @@ def test_search_group_slots_core_filters_and_deduplicates():
     assert res.status == "ok"
     assert [e.message_id for e in res.evidence] == ["m-1"]
     assert query_fn.call_count == 2
+
+
+def test_dws_message_parser_preserves_same_group_quote_and_drops_cross_group_quote():
+    from eureka.integrations.dingtalk.dws_messages import _extract_message_snippet, _is_eureka_interaction
+
+    same_group = {
+        "openConversationId": "cid-1",
+        "content": "所有人都要参加",
+        "quotedMessage": {
+            "openConversationId": "cid-1",
+            "sender": "熊关越",
+            "content": "青柠项目的绩效和薪资核对表今晚发群里",
+        },
+    }
+    assert _extract_message_snippet(same_group, expected_conversation_id="cid-1") == (
+        "[回复 熊关越：青柠项目的绩效和薪资核对表今晚发群里] 所有人都要参加"
+    )
+
+    cross_group = {
+        "openConversationId": "cid-1",
+        "content": "所有人都要参加",
+        "quotedMessage": {
+            "openConversationId": "cid-FOREIGN",
+            "sender": "外群人",
+            "content": "绝密外群内容",
+        },
+    }
+    assert _extract_message_snippet(cross_group, expected_conversation_id="cid-1") == "所有人都要参加"
+
+    missing_cid_quote = {
+        "openConversationId": "cid-1",
+        "content": "同意",
+        "quotedMessage": {"sender": "某人", "content": "未知来源引用"},
+    }
+    assert _extract_message_snippet(missing_cid_quote, expected_conversation_id="cid-1") == "同意"
+
+    # atOpenDingTalkIds matching bot_user_ref filters out Eureka invocations
+    assert _is_eureka_interaction(
+        {"content": "总结下今天的消息", "atOpenDingTalkIds": ["bot-open-id"]},
+        bot_user_ref="bot-open-id",
+        robot_code="robot",
+    ) is True
+
+
+def test_group_summarizer_prompt_enforces_topic_context_and_actors(monkeypatch):
+    import json
+    from eureka.agent.group_summary import GroupSummarizer
+
+    captured = {}
+
+    def fake_post(url, **kw):
+        captured["json"] = kw["json"]
+        return Mock(
+            status_code=200,
+            json=lambda: {"choices": [{"message": {"content": json.dumps({
+                "points": [
+                    {"section": "结论", "text": "青柠项目的绩效和薪资核对表今晚发群里，所有人都要参加", "sources": [1]},
+                    {"section": "待办", "text": "由熊关越(熊关月)将鉴权流程整理成3条要点发给熊关越", "sources": [2]},
+                ],
+            }, ensure_ascii=False)}}]},
+        )
+
+    summarizer = GroupSummarizer("https://model.invalid/v1/chat/completions", "test-model", "key")
+    monkeypatch.setattr(summarizer._session, "post", fake_post)
+    points = summarizer.summarize([
+        GroupMessageEvidence("[回复 熊关越：青柠项目的绩效和薪资核对表今晚发群里] 所有人都要参加", None, "熊关越", "m-1"),
+        GroupMessageEvidence("@熊关越(熊关月) 把这个鉴权流程整理成 3 条要点发我", None, "熊关越", "m-2"),
+    ])
+    sys_prompt = captured["json"]["messages"][0]["content"]
+    assert "[回复" in sys_prompt and "由谁做什么" in sys_prompt and "发给谁" in sys_prompt
+    assert len(points) == 2 and "青柠项目" in points[0].text and "熊关越(熊关月)" in points[1].text

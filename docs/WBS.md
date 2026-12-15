@@ -1322,3 +1322,8 @@ $testFiles = @(
 
 - 真机验证发现两个问题：① 钉钉 `personalTasks` 创建多人待办时详情回查会返回镜像 `participantIds == executorIds`，原有回查仅允许 `[]` / `[self]` 导致误报 `todo_unknown_v1`；② 多人/指派待办确认卡标题仍写「请确认创建个人待办」，且回查通过后未在卡片中显式标出已成功为哪些人创建待办。
 - 修复 `src/eureka/integrations/dingtalk/todo.py`、`src/eureka/tasks/todo_confirmation.py`、`src/eureka/tasks/delivery_handlers.py`，补充多人回查与成功卡片定向回归测试；定向 pytest（`test_dingtalk_todo.py` + `test_group_interaction_postgres.py -k "todo or readback"`）实测 **`40 passed`**。无数据库迁移，待部署至 `alpha-eureka-v2` 真机复测。
+
+### 2026-12-15 · E-008 / E-009 · 群消息总结保留回复话题与主体对象 IN_PROGRESS
+
+- 探测真实 DWS `list_conversation_message_v2` 返回结构，确认回复消息携带 `quotedMessage`（同群 `openConversationId` + `sender` + `content`）及 `atOpenDingTalkIds`。
+- 修复 `src/eureka/integrations/dingtalk/dws_messages.py` 提取经同群校验的 `quotedMessage` 前缀（跨群或缺失会话 ID 一律丢弃，防止越权泄漏）与 `atOpenDingTalkIds` 机器人自滤，并强化 `src/eureka/agent/group_summary.py` 提示词要求摘要保留话题上下文及「由谁做什么、发给谁」明确主体；定向 pytest（`test_shared_chat_capabilities.py`、`test_group_interaction.py`、`test_dws_messages.py`）实测 **`82 passed`**。无数据库迁移，待与多人待办修复一并部署至 `alpha-eureka-v2` 复测。

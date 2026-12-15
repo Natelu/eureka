@@ -360,3 +360,8 @@ E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，�
 
 - 2026-12-15 真机群聊测试「`@Eureka 为所有人创建待办`」实测钉钉 `POST /v1.0/todo/users/me/personalTasks` 传入多个 `executorIds` 且 `participantIds=[]` 时，创建实际成功（`executors_len=2`），但钉钉详情回查 `GET /v1.0/todo/users/{unionId}/tasks/{taskId}` 会将确认的 `executorIds` 镜像写入 `participantIds`（`participants_len=2`）。原有回查校验仅放行 `[]` 或 `[self.union_id]`，导致所有多人待办回查误判 `mismatch` 并返回 `todo_unknown_v1`。
 - 修正 `OwnTodoSource.read_back`：仅允许 `participantIds` 为 `[]`、`[self.union_id]`、`expected_executor_ids` 或 `expected_executor_ids ∪ {self.union_id}`，继续拒绝任何未确认第三方；同时优化多人/指派待办确认卡标题（`请确认创建协作待办（共 N 人）` / `请确认指派待办`）、人数标注及回查成功卡文案（`已成功为 {执行人名单} 创建待办，并通过钉钉待办详情回查确认执行人名单。`）。无数据库迁移。
+
+### 2026-12-15 · E-008 / E-009 群消息摘要保留同群引用话题与 `@提及` 主体对象
+
+- 2026-12-15 脱敏探测真实 DWS `list_conversation_message_v2` 响应确认：钉钉在回复类消息中返回完整的 `quotedMessage` 字段（含 `openConversationId`/`sender`/`content`），并携带 `atOpenDingTalkIds`。原有解析器仅读取顶层 `content`，导致回复型短句（如「所有人都要参加」）在送入摘要模型前已丢失被回复的话题原文；同时 `GroupSummarizer` 提示词未强制保留被 `@` 主体与接收人（`发我` → `发给发言人`）。
+- 在 `dws_messages.py` 新增 `_extract_quoted_prefix` / `_extract_message_snippet`（严格要求 `quotedMessage.openConversationId == expected_conversation_id`，拒绝跨群/无归属引用泄漏）并补充 `atOpenDingTalkIds` 过滤；在 `group_summary.py` 强化系统提示词要求结论/待办/未决问题必须保留 `[回复 …]` 话题上下文以及「由谁做什么、发给谁/面向谁」主体关系。无数据库迁移。

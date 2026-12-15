@@ -32,6 +32,7 @@ MAX_SEARCH_KEYWORD = 64
 MAX_SENDER_CHARS = 40
 MAX_CONV_TITLE_CHARS = 60
 MAX_SNIPPET_CHARS = 200
+MAX_QUOTED_SNIPPET_CHARS = 120
 MAX_DETAIL_CONTENT_CHARS = 2000
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -120,6 +121,35 @@ def _extract_snippet(
     return _clean_text(stripped, max_len=max_len, focus_pattern=focus_pattern)
 
 
+def _extract_quoted_prefix(row: dict, *, expected_conversation_id: str | None) -> str:
+    """Attach same-conversation quoted reply context so summaries retain the topic being replied to."""
+    quoted = row.get("quotedMessage")
+    if not isinstance(quoted, dict):
+        return ""
+    quoted_cid = _extract_conversation_id(quoted)
+    if expected_conversation_id and quoted_cid != expected_conversation_id:
+        return ""
+    quoted_text = _extract_snippet(quoted.get("content"), max_len=MAX_QUOTED_SNIPPET_CHARS)
+    if not quoted_text or quoted_text == "[非文本消息]":
+        return ""
+    quoted_sender = _extract_sender(quoted)
+    if quoted_sender and quoted_sender not in ("成员", "机器人"):
+        return f"[回复 {quoted_sender}：{quoted_text}] "
+    return f"[回复：{quoted_text}] "
+
+
+def _extract_message_snippet(
+    row: dict,
+    *,
+    expected_conversation_id: str | None,
+    max_len: int = MAX_SNIPPET_CHARS,
+    focus_pattern: re.Pattern[str] | None = None,
+) -> str:
+    body = _extract_snippet(row.get("content"), max_len=max_len, focus_pattern=focus_pattern)
+    prefix = _extract_quoted_prefix(row, expected_conversation_id=expected_conversation_id)
+    return f"{prefix}{body}" if prefix else body
+
+
 def _valid_identifier(raw: object) -> str | None:
     if (not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 256
             or any(ch.isspace() or not ch.isprintable() for ch in raw.strip())):
@@ -185,6 +215,9 @@ def _is_eureka_interaction(row: dict, *, bot_user_ref: str | None, robot_code: s
         if isinstance(mentions, list) and any(
             isinstance(person, dict) and person.get("dingtalkId") == bot_user_ref for person in mentions
         ):
+            return True
+        at_open_ids = row.get("atOpenDingTalkIds")
+        if isinstance(at_open_ids, list) and bot_user_ref in at_open_ids:
             return True
 
     content = row.get("content")
@@ -366,7 +399,7 @@ def _parse_message_page(
         else:
             sender = "成员"
 
-        snippet = _extract_snippet(row.get("content"))
+        snippet = _extract_message_snippet(row, expected_conversation_id=scope.container_ref)
         items.append(Evidence(
             scope=scope,
             resource_ref=msg_id,
@@ -507,7 +540,7 @@ def _parse_message_search_page(
             else:
                 sender = "成员"
 
-            snippet = _extract_snippet(row.get("content"), focus_pattern=focus_pattern)
+            snippet = _extract_message_snippet(row, expected_conversation_id=row_cid, focus_pattern=focus_pattern)
             hits.append(MessageSearchHit(
                 open_message_id=msg_id,
                 open_conversation_id=row_cid,
@@ -771,7 +804,7 @@ def list_group_history_hits_mcp(
             seen_ids.add(msg_id)
             if _is_eureka_interaction(row, bot_user_ref=bot_user_ref, robot_code=settings.binding.robot_code):
                 continue
-            snippet = _extract_snippet(row.get("content"), focus_pattern=focus_pattern)
+            snippet = _extract_message_snippet(row, expected_conversation_id=cid, focus_pattern=focus_pattern)
             collected.append(MessageSearchHit(
                 open_message_id=msg_id,
                 open_conversation_id=cid,
