@@ -31,7 +31,7 @@ class RobotReplies:
                  calendar_read_actor=None, calendar_write_actor=None,
                  todo_read_actors=(), todo_write_actor=None,
                  contact_search_actors=(), group_search_actors=(), group_messages_actors=(),
-                 doc_search_actors=(), document_actor=None, form_card_enabled=False):
+                 doc_search_actors=(), form_card_enabled=False):
         self.client_id = client_id
         self.client_secret = client_secret
         self.robot_code = robot_code
@@ -46,7 +46,6 @@ class RobotReplies:
         self.group_search_actors = frozenset(group_search_actors)
         self.group_messages_actors = frozenset(group_messages_actors)
         self.doc_search_actors = frozenset(doc_search_actors)
-        self.document_actor = document_actor
         self.form_card_enabled = form_card_enabled
 
     def _token(self):
@@ -135,9 +134,6 @@ class RobotReplies:
                 capabilities.append("• 查 @ 我的消息与未读会话：如「今天谁@了我」「我有哪些未读会话」")
             if destination in self.doc_search_actors:
                 capabilities.append("• 找/读文档：如「帮我找一下周报文档」「读一下《项目方案》的内容」")
-        if (self.authorization_enabled and actor_admitted(destination, self.document_actor)
-                and destination not in self.doc_search_actors):
-            capabilities.append("• 找文档：发送「找文档 <关键词>」")
 
         commands = ["/help  查看帮助"]
         if self.authorization_enabled:
@@ -201,9 +197,6 @@ class RobotReplies:
         return self._send_text("private", employee, message)
 
     def send_group_read_result(self, employee, message):
-        return self._send_text("private", employee, message)
-
-    def send_document_reply(self, employee, message):
         return self._send_text("private", employee, message)
 
     def send_calendar_confirmation(self, employee, message):

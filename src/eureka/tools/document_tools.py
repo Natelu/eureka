@@ -1,4 +1,4 @@
-"""Model-facing delegated search of the configured DingTalk knowledge base."""
+"""Model-facing delegated document read contracts for bounded R3 composition."""
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 DOCUMENT_SEARCH_TOOL = "workplace.document.search"
@@ -16,7 +16,7 @@ def _parse(arguments):
 
 DOCUMENT_SEARCH = ModelTool(
     "search_workspace_documents", DOCUMENT_SEARCH_TOOL,
-    "Find documents by keyword in the requester's configured DingTalk knowledge base. "
+    "Find visible DingTalk documents by keyword using the requester's delegated permissions. "
     "Use a short title or topic, not a URL, workspace identifier, or employee identity.",
     {"type": "object", "properties": {"keyword": {"type": "string"}},
      "required": ["keyword"], "additionalProperties": False},

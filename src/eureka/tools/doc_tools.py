@@ -1,4 +1,5 @@
 """Model-facing tools for C09 document search and C10 document Markdown reading."""
+from dataclasses import replace
 import re
 
 from eureka.integrations.dingtalk.dws_docs import (
@@ -170,3 +171,27 @@ DOC_READ = ModelTool(
     strict=False,
     parse_arguments=_parse_doc_read_args,
 )
+
+
+def with_recent_documents(count: int) -> ModelTool:
+    """Extend the admitted read contract only for a delivered document list."""
+    def parse(arguments):
+        if not isinstance(arguments, dict) or "position" not in arguments:
+            return _parse_doc_read_args(arguments)
+        position = arguments["position"]
+        if (type(position) is not int or not 1 <= position <= count
+                or set(arguments) - {"position", "keyword"}):
+            raise ValueError("invalid document position")
+        proposal = _parse_doc_read_args({"query": f"第{position}份文档", "keyword": arguments.get("keyword")})
+        return replace(proposal, recent_doc_position=position)
+
+    parameters = DOC_READ.function_schema()["function"]["parameters"]
+    parameters["required"] = []
+    parameters["properties"]["query"]["description"] = "Explicit title or URL. Omit when using position."
+    parameters["properties"]["position"] = {
+        "type": "integer", "minimum": 1, "maximum": count,
+        "description": "1-based index in the last reply. Use only for explicit references to that reply.",
+    }
+    return replace(DOC_READ, parameters=parameters, parse_arguments=parse,
+                   description=DOC_READ.description + " Supply exactly one of query or position. "
+                   "For a reference like 第二份 use position=2. If ambiguous, call no tool.")

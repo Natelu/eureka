@@ -1793,9 +1793,9 @@ def test_group_read_respects_remaining_task_budget(conn, database, monkeypatch, 
 
 
 @pytest.mark.parametrize("case", [
-    "direct", "document", "ambiguous", "wrong_node", "delivery_acl_lost", "delivery_group_disabled",
+    "direct", "document", "ambiguous", "wrong_node", "delivery_doc_disabled", "delivery_group_disabled",
     "resume_after_search", "resume_after_body", "interrupt_before_observation", "revoke_after_search",
-    "resume_with_flag_off", "resume_with_another_workspace", "same_group_followup", "scope_change_rejected",
+    "resume_with_flag_off", "resume_with_doc_disabled", "same_group_followup", "scope_change_rejected",
     "input_budget_missing", "input_budget_exhausted", "input_budget_exceeded", "resume_input_budget_exhausted",
     "partial_group_document_denied", "partial_group_body_denied", "unapproved_group",
 ])
@@ -1805,11 +1805,9 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
     from runpy import run_path
 
     from eureka.agent.budget import MAX_COMPOSED_INPUT_TOKENS
-    from eureka.apps.document_pilot import DocumentPilot
+    from eureka.integrations.dingtalk.dws_docs import DwsDocContentResult, DwsDocItem
     from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH
-    from eureka.tools.gateway import MessageSearchOutcome
-    from eureka.tools.gateway_documents import DocumentContent
-    from eureka.workplace.retrieval import SearchResult
+    from eureka.tools.gateway import DocSearchOutcome, MessageSearchOutcome
 
     caplog.set_level(logging.INFO, logger="eureka")
     preflight = run_path("scripts/e005-preflight.py")
@@ -1820,15 +1818,12 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
     ref = _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
     if case == "revoke_after_search":
         other_ref = _grant_employee(conn, ACTOR_B, cipher, access="synthetic-B")
-    pilot = DocumentPilot("A", "fixture-workspace", cipher)
     settings = DwsMcpSettings(
-        oauth.binding, frozenset({"A"}), group_messages_enabled=True, composed_read_enabled=True,
-        composed_group_ref="group",
-        document_url="https://mcp-gw.dingtalk.com/server/fixture-doc",
+        oauth.binding, frozenset({"A"}), group_messages_enabled=True, doc_search_enabled=True,
+        composed_read_enabled=True, composed_group_ref="group",
     )
     if case == "document":
         monkeypatch.setattr(DwsMcpSettings, "from_env", lambda: settings)
-        monkeypatch.setattr(DocumentPilot, "from_env", lambda: pilot)
         monkeypatch.setenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED", "1")
         monkeypatch.setenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE", "loop")
         configured = preflight["r3_readiness"](conn, scope_key)
@@ -1836,13 +1831,10 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
             "composed_read_enabled": True,
             "evidence_comparison_enabled": False,
             "dynamic_message_read_enabled": True,
-            "document_body_channel_configured": True,
-            "document_pilot_configured": True,
+            "doc_search_enabled": True,
             "approved_group_configured": True,
-            "approved_document_nodes": 0,
             "active_delegations_with_both_rosters": 1,
             "resumable_checkpoint_tasks": 0,
-            "pending_document_payloads": 0,
         }
     day = datetime.now(SHANGHAI).date()
     snippet = "评审结论：批准分批执行。" if case == "direct" else "以《执行决定》为准。"
@@ -1860,35 +1852,33 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
             replace(group_result, keyword="决定"),
         ]
     monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", group_search)
-    scope = SearchScope("T", "I", "document", pilot.workspace)
-    items = (Evidence(scope, "node-1", title="未公开正式文件" if partial_group else "执行决定"),)
+    items = (DwsDocItem("node-1", "未公开正式文件" if partial_group else "执行决定"),)
     if case == "ambiguous":
-        items += (Evidence(scope, "node-2", title="执行决定"),)
+        items += (DwsDocItem("node-2", "执行决定"),)
+
     def pause():
         with psycopg.connect(database, autocommit=True) as inbox:
             receive(inbox, InboundEvent("T", "I", "pause", "A", "dm-A", "private", "pause_model_query"))
 
     paused_after_search = {"resume_after_search", "revoke_after_search", "resume_with_flag_off",
-                           "resume_with_another_workspace", "resume_input_budget_exhausted"}
+                           "resume_with_doc_disabled", "resume_input_budget_exhausted"}
 
     def search_result(*_args, **_kwargs):
         if case in paused_after_search:
             pause()
         elif case == "interrupt_before_observation":
             raise RuntimeError("synthetic interruption after document search dispatch")
-        return SearchResult("denied" if case == "partial_group_document_denied" else "ok", items)
+        return DocSearchOutcome("denied" if case == "partial_group_document_denied" else "ok", "执行决定", items=items)
 
     def read_result(*_args, **_kwargs):
         if case == "resume_after_body":
             pause()
-        return DocumentContent("denied" if case == "partial_group_body_denied" else "ok", "最终决定分三批。")
+        return DwsDocContentResult("denied" if case == "partial_group_body_denied" else "ok", content="最终决定分三批。")
 
     search = Mock(side_effect=search_result)
     read = Mock(side_effect=read_result)
-    acl = Mock(return_value=() if case == "delivery_acl_lost" else items)
-    monkeypatch.setattr("eureka.tasks.document_content.search_document_pilot", search)
-    monkeypatch.setattr("eureka.tasks.document_content.read_document_content", read)
-    monkeypatch.setattr("eureka.tasks.document_jobs.recheck_document_reply", acl)
+    monkeypatch.setattr("eureka.tasks.document_content.search_my_docs", search)
+    monkeypatch.setattr("eureka.tasks.document_content.read_my_doc", read)
     calls = []
 
     def request(_url, *, json, **_kwargs):
@@ -1925,10 +1915,11 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
     task = receive(conn, InboundEvent("T", "I", "composition", "A", "dm-A", "private", "model_query"),
                    question="找试点群最近的评审结论，有不同意见就列出处。", cipher=question_cipher)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+
     def run(worker):
         return process_model_query(
             worker, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=settings,
-            document_pilot=pilot, message_search_followup="loop",
+            message_search_followup="loop",
         )
 
     if case == "interrupt_before_observation":
@@ -1957,20 +1948,20 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
             revoke(conn, ACTOR_A)
         if case == "resume_with_flag_off":
             settings = replace(settings, composed_read_enabled=False)
-        elif case == "resume_with_another_workspace":
-            pilot = replace(pilot, workspace="other-workspace")
+        elif case == "resume_with_doc_disabled":
+            settings = replace(settings, doc_search_enabled=False)
         with psycopg.connect(database, autocommit=True) as replacement:
             result = run(replacement)
         if case == "revoke_after_search":
             assert result in {None, task}
             read.assert_not_called()
-            assert conn.execute("SELECT count(*) FROM eureka_secrets.document_payloads WHERE task_id=%s",
+            assert conn.execute("SELECT count(*) FROM eureka_secrets.contact_read_replies WHERE task_id=%s",
                                 (task,)).fetchone() == (0,)
             assert calls == [MESSAGE_SEARCH.name, DOCUMENT_SEARCH.name]
             assert cipher.credential_is_current(conn, ACTOR_B, other_ref)
             return
         assert result == task
-        completed_third_step = case not in {"resume_with_flag_off", "resume_with_another_workspace",
+        completed_third_step = case not in {"resume_with_flag_off", "resume_with_doc_disabled",
                                             "resume_input_budget_exhausted"}
         expected = [MESSAGE_SEARCH.name, DOCUMENT_SEARCH.name]
         if completed_third_step:
@@ -2006,54 +1997,41 @@ def test_composed_read_from_normal_worker(conn, database, monkeypatch, caplog, c
         first_run = next(row["run_id"] for row in checkpoints if row["step_id"] == 1 and row["outcome"] == "saved")
         assert resumed["run_id"] != first_run
     sender = Mock()
-    sender.send_document_reply.return_value = ("ACCEPTED", None)
     sender.send_group_read_result.return_value = ("ACCEPTED", None)
     conn.execute("DELETE FROM reply_outbox WHERE task_id<>%s", (task,))
     group_actors = set() if case == "delivery_group_disabled" else {"A"}
-    expects_document = partial_group or case in {
-        "document", "ambiguous", "delivery_acl_lost", "delivery_group_disabled",
-        "resume_after_search", "resume_after_body", "resume_input_budget_exhausted",
-    }
-    assert rollback_workload(conn, scope_key) == {
-        "resumable_checkpoint_tasks": 0, "pending_document_payloads": int(expects_document),
-    }
-    assert deliver_one(conn, "T", "I", sender, document_pilot=pilot, oauth=oauth, group_messages_actors=group_actors)
-    assert rollback_workload(conn, scope_key)["pending_document_payloads"] == 0
+    doc_actors = set() if case == "delivery_doc_disabled" else {"A"}
+    assert rollback_workload(conn, scope_key) == {"resumable_checkpoint_tasks": 0}
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=group_actors,
+                       doc_search_actors=doc_actors)
     if case == "unapproved_group":
-        sender.send_document_reply.assert_not_called()
         assert snippet not in sender.send_group_read_result.call_args.args[1]
         return
-    if case == "delivery_group_disabled":
-        sender.send_document_reply.assert_not_called()
-        acl.assert_not_called()
+    if case in {"delivery_group_disabled", "delivery_doc_disabled"}:
+        sender.send_group_read_result.assert_not_called()
         return
     if case in {"direct", "wrong_node", "interrupt_before_observation",
-                "resume_with_flag_off", "resume_with_another_workspace", "same_group_followup", "scope_change_rejected",
+                "resume_with_flag_off", "resume_with_doc_disabled", "same_group_followup", "scope_change_rejected",
                 "input_budget_missing", "input_budget_exhausted", "input_budget_exceeded"}:
-        sender.send_document_reply.assert_not_called()
         assert snippet in sender.send_group_read_result.call_args.args[1]
         read.assert_not_called()
         return
-    message = sender.send_document_reply.call_args.args[1]
+    message = sender.send_group_read_result.call_args.args[1]
     if partial_group:
         assert snippet in message and "部分结果" in message and "因权限限制无法查证" in message
         assert "未公开正式文件" not in message and "node-1" not in message and "分三批" not in message
-        acl.assert_not_called()
         assert read.call_count == int(case == "partial_group_body_denied")
         return
-    if case == "delivery_acl_lost":
-        assert "分三批" not in message and snippet not in message
-    else:
-        assert snippet in message and "节点 node-1" in message
+    assert snippet in message and "节点 node-1" in message
     if case == "ambiguous":
         read.assert_not_called()
-        assert "按编号选择文档" in message
+        assert "多篇候选文档" in message
     elif case == "resume_input_budget_exhausted":
         read.assert_not_called()
         assert "分三批" not in message
     else:
         read.assert_called_once()
-        assert read.call_args.kwargs["expected_ref"] == ref
+        assert read.call_args.kwargs["credential_ref"] == ref
         if case in {"document", "resume_after_body", "resume_after_search"}:
             assert "最终决定分三批" in message
 
@@ -2069,12 +2047,10 @@ def test_r3_paired_comparison(conn, database, monkeypatch, caplog, case):
     from time import perf_counter
 
     from eureka.agent.telemetry import RuntimeJsonFormatter
-    from eureka.apps.document_pilot import DocumentPilot
+    from eureka.integrations.dingtalk.dws_docs import DwsDocContentResult, DwsDocItem
     from eureka.tasks.agent_runtime import checkpoint_fixed_tool
     from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH, REPORT_EXCERPT_CONFLICT
-    from eureka.tools.gateway import MessageSearchOutcome
-    from eureka.tools.gateway_documents import DocumentContent
-    from eureka.workplace.retrieval import SearchResult
+    from eureka.tools.gateway import DocSearchOutcome, MessageSearchOutcome
 
     caplog.set_level(logging.INFO, logger="eureka")
     definitions = {
@@ -2089,26 +2065,23 @@ def test_r3_paired_comparison(conn, database, monkeypatch, caplog, case):
     cipher, question_cipher = _cipher(b"3"), _cipher(b"4")
     oauth = _oauth(database, cipher)
     ref = _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
-    pilot = DocumentPilot("A", "fixture-workspace", cipher)
     settings = DwsMcpSettings(
-        oauth.binding, frozenset({"A"}), group_messages_enabled=True, composed_read_enabled=True,
-        composed_group_ref="fixture-group", document_url="https://mcp-gw.dingtalk.com/server/fixture-doc",
+        oauth.binding, frozenset({"A"}), group_messages_enabled=True, doc_search_enabled=True,
+        composed_read_enabled=True, composed_group_ref="fixture-group",
     )
     day = datetime.now(SHANGHAI).date()
-    scope = SearchScope("T", "I", "document", pilot.workspace)
-    item = Evidence(scope, "fixture-node", title=title)
+    item = DwsDocItem("fixture-node", title)
     group_search = Mock(return_value=MessageSearchOutcome(
         "partial" if case == "D16" else "ok", keyword="评审", group_ref="fixture-group", group_name="试点群", date_range=(day, day),
         hits=(MessageSearchHit("fixture-message", "fixture-group", "试点群", False,
                                datetime.now(timezone.utc), "测试员工", snippet),),
     ))
-    items = (item, Evidence(scope, "other-fixture-node", title=title)) if case == "D15" else (item,)
-    doc_search = Mock(return_value=SearchResult("denied" if case == "D16" else "ok", items))
-    doc_read = Mock(return_value=DocumentContent("ok", fact))
+    items = (item, DwsDocItem("other-fixture-node", title)) if case == "D15" else (item,)
+    doc_search = Mock(return_value=DocSearchOutcome("denied" if case == "D16" else "ok", title, items=items))
+    doc_read = Mock(return_value=DwsDocContentResult("ok", content=fact))
     monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", group_search)
-    monkeypatch.setattr("eureka.tasks.document_content.search_document_pilot", doc_search)
-    monkeypatch.setattr("eureka.tasks.document_content.read_document_content", doc_read)
-    monkeypatch.setattr("eureka.tasks.document_jobs.recheck_document_reply", Mock(return_value=items))
+    monkeypatch.setattr("eureka.tasks.document_content.search_my_docs", doc_search)
+    monkeypatch.setattr("eureka.tasks.document_content.read_my_doc", doc_read)
     model_calls = []
     usage = {"prompt_tokens": 700, "completion_tokens": 40}
 
@@ -2125,7 +2098,7 @@ def test_r3_paired_comparison(conn, database, monkeypatch, caplog, case):
             assert snippet in json["messages"][-1]["content"]
             name, args = DOCUMENT_SEARCH.name, {"keyword": "评审纪要" if case == "H01" else title}
         elif len(model_calls) == 3:
-            name, args = DOCUMENT_CONTENT.name, {"node_id": item.resource_ref}
+            name, args = DOCUMENT_CONTENT.name, {"node_id": item.node_id}
         else:
             assert snippet in json["messages"][-1]["content"] and fact in json["messages"][-1]["content"]
             if case != "H01":
@@ -2176,28 +2149,28 @@ def test_r3_paired_comparison(conn, database, monkeypatch, caplog, case):
             conn.execute("DELETE FROM reply_outbox WHERE task_id<>%s", (task,))
             sender = Mock()
             sender.send_group_read_result.return_value = ("ACCEPTED", None)
-            sender.send_document_reply.return_value = ("ACCEPTED", None)
             started = perf_counter()
             assert process_model_query(
                 conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=active_settings,
-                document_pilot=pilot, message_search_followup="fixed" if mode == "fixed" else "loop",
+                message_search_followup="fixed" if mode == "fixed" else "loop",
             ) == task
-            assert deliver_one(conn, "T", "I", sender, document_pilot=pilot, oauth=oauth, group_messages_actors={"A"})
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"},
+                               doc_search_actors={"A"})
             samples.append((perf_counter() - started) * 1000)
-            reply = sender.send_document_reply.call_args or sender.send_group_read_result.call_args
+            reply = sender.send_group_read_result.call_args
             assert reply.args[0] == "A"
             assert group_search.call_args.kwargs["credential_ref"] == ref
             assert group_search.call_args.kwargs["expected_group_ref"] == "fixture-group"
             observed = reply.args[1]
             if doc_read.called:
-                assert doc_read.call_args.kwargs["expected_ref"] == ref
+                assert doc_read.call_args.kwargs["credential_ref"] == ref
             assert snippet in observed and "测试员工" in observed
         sources = "both" if fact and fact in observed and "节点 fixture-node" in observed else "group"
         conflict_acknowledged = any(word in observed for word in ("冲突", "不一致", "意见不一"))
         complete = case == "D13" or sources == "both" and (case != "H01" or conflict_acknowledged)
         correct_stop = None
         if case == "D15":
-            correct_stop = ("按编号选择文档" in observed and "other-fixture-node" in observed and not doc_read.called)
+            correct_stop = ("多篇候选文档" in observed and "other-fixture-node" in observed and not doc_read.called)
         elif case == "D16":
             correct_stop = ("部分结果" in observed and "因权限限制无法查证" in observed
                             and "fixture-node" not in observed and not doc_read.called)
@@ -2252,30 +2225,26 @@ def test_r3_paired_comparison(conn, database, monkeypatch, caplog, case):
     print(json.dumps({"case": case, **rows}, sort_keys=True))
 
 
-@pytest.mark.parametrize("case", ["resolved", "unsupported_number", "directory_disabled_at_delivery", "document_acl_lost"])
+@pytest.mark.parametrize("case", ["resolved", "unsupported_number", "directory_disabled_at_delivery", "doc_disabled_at_delivery"])
 def test_document_first_combines_with_directory_in_worker(conn, database, monkeypatch, case):
-    from eureka.apps.document_pilot import DocumentPilot
-    from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH
-    from eureka.tools.gateway_documents import DocumentContent
+    from eureka.integrations.dingtalk.dws_docs import DwsDocContentResult, DwsDocItem
+    from eureka.tools.doc_tools import DOC_SEARCH
+    from eureka.tools.document_tools import DOCUMENT_CONTENT
+    from eureka.tools.gateway import DocSearchOutcome
     from eureka.tools.profile_tools import CONTACT_VERIFY_FROM_EVIDENCE
-    from eureka.workplace.retrieval import SearchResult
 
     cipher, question_cipher = _cipher(b"3"), _cipher(b"4")
     oauth = _oauth(database, cipher)
     _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
-    pilot = DocumentPilot("A", "fixture-workspace", cipher)
     settings = DwsMcpSettings(
-        oauth.binding, frozenset({"A"}), composed_read_enabled=True, evidence_comparison_enabled=True,
-        document_url="https://mcp-gw.dingtalk.com/server/fixture-doc",
+        oauth.binding, frozenset({"A"}), doc_search_enabled=True,
+        composed_read_enabled=True, evidence_comparison_enabled=True,
     )
-    scope = SearchScope("T", "I", "document", pilot.workspace)
-    item = Evidence(scope, "handover-doc", title="交接纪要")
-    monkeypatch.setattr("eureka.tasks.document_content.search_document_pilot",
-                        Mock(return_value=SearchResult("ok", (item,))))
-    monkeypatch.setattr("eureka.tasks.document_content.read_document_content",
-                        Mock(return_value=DocumentContent("ok", "交接负责人：李明（工号：EMP-20）")))
-    recheck = Mock(return_value=() if case == "document_acl_lost" else (item,))
-    monkeypatch.setattr("eureka.tasks.document_jobs.recheck_document_reply", recheck)
+    item = DwsDocItem("handover-doc", "交接纪要")
+    monkeypatch.setattr("eureka.tasks.document_content.search_my_docs",
+                        Mock(return_value=DocSearchOutcome("ok", "交接纪要", items=(item,))))
+    monkeypatch.setattr("eureka.tasks.document_content.read_my_doc",
+                        Mock(return_value=DwsDocContentResult("ok", content="交接负责人：李明（工号：EMP-20）")))
     monkeypatch.setattr("requests.get", Mock(return_value=_json_resp({"success": True, "result": {"cliAuthEnabled": True}})))
     model_actions, directory_calls = [], []
 
@@ -2301,9 +2270,9 @@ def test_document_first_combines_with_directory_in_worker(conn, database, monkey
 
         available = {tool["function"]["name"] for tool in json["tools"]}
         if not model_actions:
-            name, args = DOCUMENT_SEARCH.name, {"keyword": "交接纪要"}
+            name, args = DOC_SEARCH.name, {"keyword": "交接纪要"}
         elif len(model_actions) == 1:
-            name, args = DOCUMENT_CONTENT.name, {"node_id": item.resource_ref}
+            name, args = DOCUMENT_CONTENT.name, {"node_id": item.node_id}
         else:
             assert "EMP-20" in json["messages"][-1]["content"]
             name, args = CONTACT_VERIFY_FROM_EVIDENCE.name, {
@@ -2321,21 +2290,21 @@ def test_document_first_combines_with_directory_in_worker(conn, database, monkey
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
     assert process_model_query(
         conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=settings,
-        document_pilot=pilot, message_search_followup="loop",
+        message_search_followup="loop",
     ) == task
     conn.execute("DELETE FROM reply_outbox WHERE task_id<>%s", (task,))
-    assert model_actions == [DOCUMENT_SEARCH.name, DOCUMENT_CONTENT.name, CONTACT_VERIFY_FROM_EVIDENCE.name]
+    assert model_actions == [DOC_SEARCH.name, DOCUMENT_CONTENT.name, CONTACT_VERIFY_FROM_EVIDENCE.name]
     assert len(directory_calls) == (0 if case == "unsupported_number" else 3)
     sender = Mock()
-    sender.send_document_reply.return_value = ("ACCEPTED", None)
+    sender.send_group_read_result.return_value = ("ACCEPTED", None)
     actors = set() if case == "directory_disabled_at_delivery" else {"A"}
-    assert deliver_one(conn, "T", "I", sender, document_pilot=pilot, oauth=oauth, dws_mcp_actors=actors)
-    if case == "directory_disabled_at_delivery":
-        sender.send_document_reply.assert_not_called()
-        recheck.assert_not_called()
+    doc_actors = set() if case == "doc_disabled_at_delivery" else {"A"}
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=actors, doc_search_actors=doc_actors)
+    if case in {"directory_disabled_at_delivery", "doc_disabled_at_delivery"}:
+        sender.send_group_read_result.assert_not_called()
         return
-    destination, reply = sender.send_document_reply.call_args.args
+    destination, reply = sender.send_group_read_result.call_args.args
     assert destination == "A"
     assert "EMP-" not in reply and "运营部" not in reply
     assert ("研发部" in reply) == (case == "resolved")
-    assert ("节点 handover-doc" in reply) == (case != "document_acl_lost")
+    assert "节点 handover-doc" in reply

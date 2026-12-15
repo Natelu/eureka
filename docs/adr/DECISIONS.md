@@ -330,3 +330,16 @@ E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，�
 - 统一模型任务入口、任务租约、执行策略、加密检查点和投递。单步、固定流程及限界循环按请求和已有配置选择。保留本地群引用及批量操作，日程追问只允许针对同一会话先前结果提出改期，实际目标由服务端限定。运行时选型状态不变。
 - 个人文档搜索和指定知识库搜索的可见范围不同，保留各自的准入、候选选择和回查。群目录、消息和个人文档的回复分别绑定加密用途。旧版未标明类别的群回复要求三项权限同时有效，以免通过群权限读出旧文档。
 - 保留两套已存在的 Alembic 修订号。交叉升级重建约束时仅保留另一支已准入的已知值，最终由 `0054_merge_agent_loop` 汇合。重编号可能使已有库无法定位版本，直接用任一分支的约束又可能拒绝另一支的在途记录。上线前必须验证目标库版本、备份和在途任务，按 [合并记录](../evidence/E-005/merge-agent-loop.md) 准备回滚。
+
+### 2026-12-15 · E-005 私聊短期记忆与顺序（本地候选）
+
+- 参考 [DSH 的会话投影与压缩](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/compaction.md)，将任务记录、短期加密结果和模型读取视图分离。仅将连续、有效、已受理的最近四次读取压成类型、日程日期、待办筛选和文档数量。按序列化后的字节预算从最早整轮开始移除。沿用输出预算，不额外调用摘要模型，不存整段会话。
+- 每轮以同租户、安装、员工、私聊和原个人委托为界。五分钟自快照落库起算，独立于授权续期。结果必须在追问入库前已被钉钉受理。遇到过期、失败、缺少受理证据、换授权或不可见的轮次即停止回溯。恢复决策核对视图指纹。文档序号只绑定紧邻的成功列表或刚读过的单份文档，服务端解密选择并经 Gateway 按原委托复读。既有日历变更、会议补充、消息转待办及写入确认继续各自校验。
+- 私聊 model_query 入库按会话短事务锁确定顺序，领取时检查同会话在先的排队、执行或暂停任务。保留每员工一个在租模型任务与跨员工 SKIP LOCKED。队首暂停会阻塞该会话直至恢复、撤回或过期。前一条文本仍待发或发送中时，后续普通模型回复走 Outbox 并按入库顺序发送。只约束服务端处理与派发，不推断客户端实际到达顺序。控制命令、群聊、独立写入确认与回查沿用原流程。
+- 这是私聊读取试点。无长期存储、跨群复用或外部原文进入模型。运行时选型状态不变。
+
+### 2026-12-15 · E-008 / E-005 移除 OpenAPI `documentPilot` 并将 R3 组合 Loop 统一切至 DWS Doc MCP
+
+- 彻底移除旧 OpenAPI `documentPilot` 通道（`document_pilot.py`、`documents.py`、`document_jobs.py`、`/find-doc`、`SERVER_DOCUMENT`/`EUREKA_DWS_MCP_DOCUMENT_URL` 与 Helm `documentPilot` 配置），保留历史 Alembic 迁移表定义以确保既有数据库升级兼容。
+- 将 R3 组合读取 Loop（`group_document_read.py` 群消息→文档及冲突核验、`document_directory_read.py` 文档→通讯录工号核验）统一切换至 DWS Doc MCP（`SERVER_DOC` / `search_my_docs` + `read_my_doc`），复用 `dwsMcp.docSearchEnabled` 准入、E-004 个人委托与每步撤权校验，不再依赖 OpenAPI 知识库权限、`workspaceId` 或额外 Secret。
+- 新增迁移 `0055_composed_reply_kinds` 扩展 `eureka_secrets.contact_read_replies.group_kind` 支持 `group_documents` 与 `document_directory`，投递前分别复核 `messages_allowed & documents_allowed` 及 `contacts_allowed & documents_allowed`。真机组合 Loop 验收前 C09/C10 保持 `UNVERIFIED`。

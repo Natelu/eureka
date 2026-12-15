@@ -1,0 +1,242 @@
+"""Private turn ordering and projection, with synthetic PostgreSQL and HTTP fixtures."""
+from datetime import timedelta
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import psycopg
+import pytest
+import requests
+
+from test_dws_docs_postgres import (
+    ACTOR_A, ACTOR_B, _FakeAICardSender, _cipher, _grant_employee, _json_resp, _oauth, conn, database,
+)
+from eureka.agent.planner import ChatPlanner
+from eureka.agent.session import ReadTurn, SessionView
+from eureka.integrations.dingtalk.dws_docs import DwsDocItem
+from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
+from eureka.integrations.dingtalk.inbound import StreamBinding
+from eureka.tasks import model_tool_executors
+from eureka.tasks.delivery import deliver_one
+from eureka.tasks.inbox import InboundEvent, receive
+from eureka.tasks.leases import claim, finish_with_reply, requeue_after
+from eureka.tasks.model_query import discard_expired_questions, process_model_query
+from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH, with_recent_documents
+from eureka.tools.gateway_documents import DocReadOutcome, DocSearchOutcome
+
+
+def enqueue(conn, actor="A", chat="dm", question="查找项目文档"):
+    return receive(conn, InboundEvent("T", "I", str(uuid4()), actor, chat, "private", "model_query"),
+                   question=question, cipher=_cipher(b"2"))
+
+
+def test_backoff_and_locked_head_never_allow_overtaking(conn, database):
+    head, following = enqueue(conn), enqueue(conn)
+    other = enqueue(conn, "B")
+    with psycopg.connect(database, autocommit=True) as worker:
+        with conn.transaction():
+            conn.execute("SELECT 1 FROM jobs WHERE task_id=%s FOR UPDATE", (head,))
+            with worker.transaction():
+                lease = claim(worker, "T", "I", command="model_query")
+                assert lease.task_id == other
+                finish_with_reply(worker, lease, template="help_v1")
+            with worker.transaction():
+                assert claim(worker, "T", "I", command="model_query") is None
+        with worker.transaction():
+            first = claim(worker, "T", "I", command="model_query")
+            assert first.task_id == head
+            requeue_after(worker, first, seconds=60)
+        with worker.transaction():
+            assert claim(worker, "T", "I", command="model_query") is None
+        independent = enqueue(conn, chat="elsewhere")
+        with worker.transaction():
+            own = claim(worker, "T", "I", command="model_query")
+            assert own.task_id == independent
+            finish_with_reply(worker, own, template="help_v1")
+        conn.execute("UPDATE jobs SET available_at=clock_timestamp() WHERE task_id=%s", (head,))
+        for expected in (head, following):
+            with worker.transaction():
+                lease = claim(worker, "T", "I", command="model_query")
+                assert lease.task_id == expected
+                finish_with_reply(worker, lease, template="help_v1")
+
+
+def test_projection_is_bounded_and_never_exposes_identifiers():
+    turns = [(uuid4(), ReadTurn("documents", nodes=("hidden", "secret"))),
+             (uuid4(), ReadTurn("todos", done=False)),
+             (uuid4(), ReadTurn("calendar", dates=("2026-12-15", "2026-12-16"))),
+             (uuid4(), ReadTurn("calendar")), (uuid4(), ReadTurn("messages"))]
+    view = SessionView(tuple(turns))
+    prompt = view.prompt()
+    assert prompt.index("2026-12-15") < prompt.index("todos") < prompt.index("documents")
+    assert "messages" not in prompt and "hidden" not in prompt and "secret" not in repr(view)
+    assert str(turns[0][0]) not in prompt
+    assert view.document_count == 2
+    assert view.prompt(10) == ""
+    only_latest = SessionView((turns[0],)).prompt()
+    assert view.prompt(len(json.dumps(only_latest)) - 2) == only_latest
+    assert with_recent_documents(2).parse_arguments({"position": 2}).recent_doc_position == 2
+    assert "position" not in DOC_READ.parameters["properties"]
+    for invalid in (True, 0, 3, "2", 1.5):
+        with pytest.raises(ValueError):
+            with_recent_documents(2).parse_arguments({"position": invalid})
+    with pytest.raises(ValueError):
+        with_recent_documents(2).parse_arguments({"position": 1, "query": "other"})
+
+
+@pytest.fixture
+def scenario(conn, database, monkeypatch):
+    cipher = _cipher(b"1")
+    oauth = _oauth(database, cipher)
+    for actor in (ACTOR_A, ACTOR_B):
+        _grant_employee(conn, actor, cipher, access=f"token-{actor.actor}")
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A", "B"}), doc_search_enabled=True)
+    docs = (DwsDocItem("node-first", "private-title-one"), DwsDocItem("node-second", "private-title-two"))
+    calls, reads = [], []
+
+    def model(url, *, json, **kwargs):
+        assert url == "https://model.invalid/v1/chat/completions"
+        calls.append(json)
+        function = reply.pop(0)
+        return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [{"type": "function", "function": function}]}}]})
+
+    def read(*args, **kwargs):
+        reads.append((kwargs["node_id"], kwargs["content_keyword"]))
+        return DocReadOutcome("ok", "selected", docs[1], "private-body")
+
+    monkeypatch.setattr(requests, "post", model)
+    monkeypatch.setattr(model_tool_executors, "search_my_docs",
+                        lambda *a, **kw: DocSearchOutcome("ok", "project", docs))
+    monkeypatch.setattr(model_tool_executors, "read_my_doc_by_query", read)
+    reply = []
+
+    def run(task, *, card=True, position=None, today=False, day=None):
+        reply.append({"name": DOC_SEARCH.name if position is None else DOC_READ.name,
+                      "arguments": json.dumps({"keyword": "project"} if position is None else
+                                              {"position": position, "keyword": "风险"})})
+        if today:
+            reply[-1] = {"name": "list_my_calendar_today", "arguments": "{}"}
+        if day:
+            reply[-1] = {"name": "list_my_calendar_events", "arguments": json.dumps({
+                "start_date": day.isoformat(), "end_date": day.isoformat(),
+            })}
+        # No in-process history survives the change of connection and planner.
+        with psycopg.connect(database, autocommit=True) as worker:
+            planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test", "key")
+            assert process_model_query(worker, "T", "I", cipher, planner, _cipher(b"2"),
+                                       oauth=oauth, dws_mcp=dws, calendar_actor="A",
+                                       ai_card_sender=_FakeAICardSender() if card else None) == task
+        return calls[-1]
+
+    def deliver():
+        sender = SimpleNamespace(send_group_read_result=lambda actor, msg: ("ACCEPTED", "receipt"))
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors)
+
+    return SimpleNamespace(run=run, deliver=deliver, reads=reads, cipher=cipher)
+
+
+def position_available(payload):
+    tool = next(t["function"] for t in payload["tools"] if t["function"]["name"] == DOC_READ.name)
+    return "position" in tool["parameters"]["properties"]
+
+
+@pytest.mark.parametrize("card", [True, False])
+def test_cross_worker_doc_reference_is_private_and_read_again(conn, scenario, card):
+    first = enqueue(conn)
+    assert not position_available(scenario.run(first, card=card))
+    if not card:
+        scenario.deliver()
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.session_turns WHERE task_id=%s", (first,)).fetchone()
+    assert b"node-second" not in sealed
+    for actor, chat in (("B", "dm"), ("A", "other")):
+        assert not position_available(scenario.run(enqueue(conn, actor, chat), position=2))
+    request = scenario.run(enqueue(conn, question="第二份里提到了什么风险？"), position=2)
+    assert position_available(request)
+    assert "document_count" in request["messages"][0]["content"]
+    assert all(item not in json.dumps(request) for item in ("private-title", "node-second", "private-body", "token-A"))
+    assert scenario.reads == [("node-second", "风险")]
+    assert position_available(scenario.run(enqueue(conn, question="那这份呢"), position=1))
+    assert scenario.reads[-1] == ("node-second", "风险")
+
+
+@pytest.mark.parametrize("failure", ["late", "pending", "expired", "regrant", "tamper", "unknown"])
+def test_unusable_newest_turn_blocks_older_documents(conn, scenario, failure):
+    scenario.run(enqueue(conn))
+    latest = enqueue(conn)
+    scenario.run(latest, card=failure not in ("late", "pending"))
+    if failure == "expired":
+        conn.execute("UPDATE eureka_secrets.session_turns SET expires_at=now() WHERE task_id=%s", (latest,))
+        discard_expired_questions(conn, "T", "I")
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.session_turns").fetchone() == (1,)
+    if failure == "regrant":
+        _grant_employee(conn, ACTOR_A, scenario.cipher, access="replacement")
+    if failure == "tamper":
+        conn.execute("UPDATE eureka_secrets.session_turns SET ciphertext='invalid' WHERE task_id=%s", (latest,))
+    if failure == "unknown":
+        conn.execute("UPDATE tasks SET status='UNKNOWN' WHERE task_id=%s", (latest,))
+    followup = enqueue(conn, question="第二份呢")
+    if failure == "late":
+        scenario.deliver()
+    assert not position_available(scenario.run(followup, position=2))
+    assert not scenario.reads
+
+
+def test_pending_text_precedes_later_cards_and_locked_outbox_is_skipped(conn, database, scenario):
+    first, second = enqueue(conn), enqueue(conn)
+    scenario.run(first, card=False)
+    assert not position_available(scenario.run(second))
+    assert conn.execute("SELECT count(*) FROM reply_outbox WHERE delivery_status='PENDING'").fetchone() == (2,)
+    with psycopg.connect(database, autocommit=True) as sending, sending.transaction():
+        sending.execute("SELECT 1 FROM reply_outbox WHERE task_id=%s FOR UPDATE", (first,))
+        assert not deliver_one(conn, "T", "I", SimpleNamespace(), doc_search_actors=("A",))
+    scenario.deliver()
+    assert conn.execute("SELECT task_id FROM reply_outbox WHERE delivery_status='PENDING'").fetchone() == (second,)
+    scenario.deliver()
+
+
+def test_expiry_during_model_selection_does_not_dispatch(conn, scenario, monkeypatch):
+    first = enqueue(conn)
+    scenario.run(first)
+    post = requests.post
+
+    def expire(*args, **kwargs):
+        conn.execute("UPDATE eureka_secrets.session_turns SET expires_at=now() WHERE task_id=%s", (first,))
+        return post(*args, **kwargs)
+
+    monkeypatch.setattr(requests, "post", expire)
+    assert position_available(scenario.run(enqueue(conn), position=1))
+    assert not scenario.reads
+
+
+def test_calendar_then_document_topic_changes_without_carrying_ids(conn, scenario, monkeypatch):
+    from eureka.integrations.dingtalk.calendar import CalendarResult
+
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_today_calendar",
+                        lambda *args, **kwargs: CalendarResult("no_match"))
+    today = enqueue(conn, question="今天有日程吗")
+    scenario.run(today, today=True)
+    received, = conn.execute("""
+        SELECT e.received_at
+        FROM event_inbox e JOIN tasks t USING (tenant_id,installation_id,event_key)
+        WHERE t.task_id=%s
+    """, (today,)).fetchone()
+    date = received.astimezone(ZoneInfo("Asia/Shanghai")).date()
+    tomorrow = date + timedelta(days=1)
+    seen = []
+
+    def read_range(conn, oauth, lease, start, end, **kwargs):
+        seen.append((start, end))
+        return CalendarResult("no_match")
+
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", read_range)
+    next_day = scenario.run(enqueue(conn, question="那明天呢"), day=tomorrow)
+    assert seen == [(tomorrow, tomorrow)]
+    assert '"topic":"calendar"' in next_day["messages"][0]["content"]
+    assert date.isoformat() in next_day["messages"][0]["content"]
+    scenario.run(enqueue(conn))
+    after_docs = scenario.run(enqueue(conn, question="再查今天日程"), today=True)
+    assert position_available(after_docs)
+    assert not position_available(scenario.run(enqueue(conn, question="第二份呢"), position=2))
+    assert not scenario.reads

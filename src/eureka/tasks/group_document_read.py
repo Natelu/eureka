@@ -1,4 +1,4 @@
-"""Bind the existing group and document capabilities to bounded read composition."""
+"""Bind group message search and DWS Doc MCP document reads to bounded read composition."""
 from dataclasses import replace
 
 from eureka.agent.budget import MAX_COMPOSED_READ_STEPS
@@ -7,6 +7,7 @@ from eureka.tasks.agent_message_search import (
     merge_scoped_message_evidence, observe_scoped_message_search, restrict_group_search_outcome,
 )
 from eureka.tasks.composed_read import ReadHandler, execute_composed_read
+from eureka.tasks.contact_read_reply import COMPOSED_GROUP_DOCUMENTS
 from eureka.tasks.document_content import DocumentReadOutcome
 from eureka.tasks.document_read_handlers import document_read_handlers
 from eureka.tasks.evidence_comparison import compare_evidence
@@ -14,7 +15,6 @@ from eureka.tasks.group_messages_reply import format_message_search_reply
 from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH
 from eureka.tools.gateway import MessageSearchOutcome
 from eureka.tools.group_tools import MESSAGE_SEARCH
-from eureka.workplace.retrieval import SearchResult
 
 
 def _observation(tool, outcome):
@@ -29,7 +29,7 @@ def _group_context(result):
     }
 
 
-def execute_group_document_read(conn, lease, execution, initial, *, oauth, dws_mcp, pilot, cipher, planner):
+def execute_group_document_read(conn, lease, execution, initial, *, oauth, dws_mcp, cipher, planner):
     def group_search(decision, state):
         action = decision.action
         previous = next((item.payload[1] for item in state.observations
@@ -65,9 +65,9 @@ def execute_group_document_read(conn, lease, execution, initial, *, oauth, dws_m
             scoped_search, group_search, _group_context,
             lambda state: len(state.observations) == 1 and bool(state.observations[0].payload[1].date_range),
         ),
-        **document_read_handlers(conn, lease, execution, oauth=oauth, dws_mcp=dws_mcp, pilot=pilot, cipher=cipher),
+        **document_read_handlers(conn, lease, execution, oauth=oauth, dws_mcp=dws_mcp, cipher=cipher),
     }
-    state = execute_composed_read(conn, lease, execution, cipher, planner, initial, handlers, workspace=pilot.workspace)
+    state = execute_composed_read(conn, lease, execution, cipher, planner, initial, handlers)
     _, group = state.observations[0].payload
     document_search_result = None
     for tool_id, result in (item.payload for item in state.observations[1:]):
@@ -81,21 +81,24 @@ def execute_group_document_read(conn, lease, execution, initial, *, oauth, dws_m
     last = state.observations[-1]
     if last.status == "denied":
         return DocumentReadOutcome(
-            SearchResult("partial"), execution.credential_ref, "composition_document_denied",
+            "partial", (), execution.credential_ref, "composition_document_denied",
             group_evidence=format_message_search_reply(group, authorized=True),
+            group_kind=COMPOSED_GROUP_DOCUMENTS,
         )
 
     preview_text = None
+    status = document_search_result.status
+    items = document_search_result.items
     if last.payload[0] == DOCUMENT_CONTENT.tool_id and last.status in {"ok", "partial"}:
         evidence = last.payload[1]
         preview = evidence.preview
-        document_search_result = SearchResult(preview.status, evidence.search.items)
+        status = preview.status
+        items = evidence.search.items
         preview_text = preview.text
         if dws_mcp.evidence_comparison_enabled and preview.status == "ok" and group.status == "ok":
             excerpts = tuple(value for key, value in _group_context(group).items() if key.startswith("message_"))
             conflict = compare_evidence(
                 conn, lease, execution, cipher, planner, left=excerpts, right=preview_text,
-                workspace=pilot.workspace,
             )
             if conflict is not None:
                 preview_text += (
@@ -105,9 +108,10 @@ def execute_group_document_read(conn, lease, execution, initial, *, oauth, dws_m
     elif last.status == "unavailable":
         return replace(group, status="partial", review_unverified=True)
     notice = None
-    if preview_text is None and len(document_search_result.items) > 1:
-        notice = "select_document_partial" if document_search_result.status == "partial" else "select_document"
+    if preview_text is None and len(items) > 1:
+        notice = "select_document_partial" if status == "partial" else "select_document"
     return DocumentReadOutcome(
-        document_search_result, execution.credential_ref, notice, preview=preview_text,
+        status, items, execution.credential_ref, notice, preview=preview_text,
         group_evidence=format_message_search_reply(group, authorized=True),
+        group_kind=COMPOSED_GROUP_DOCUMENTS,
     )

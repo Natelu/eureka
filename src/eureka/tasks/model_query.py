@@ -1,12 +1,15 @@
 """Run an admitted model query and hand off verified replies and write proposals."""
 from dataclasses import dataclass, field, replace
+from functools import partial
 import logging
 from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
     CALENDAR_UPDATE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
 )
+from eureka.agent.session import ReadTurn
 from eureka.agent.telemetry import log_fields, task_log_context
+from eureka.tasks.session_memory import load_session, resolve_document, store_turn
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
@@ -17,12 +20,12 @@ from eureka.tasks.agent_directory import DIRECTORY_TOOL_IDS, ContactReadOutcome,
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, stage_calendar_message
 from eureka.tasks.contact_read_reply import stage_lookup_reply
-from eureka.tasks.leases import discard_model_question
+from eureka.tasks.leases import discard_model_question, has_earlier_reply
 from eureka.tasks.model_read_outcomes import ReadOutcome, notice_outcome
 from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, execute_tool
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question
-from eureka.tasks.todo_read_reply import TEMPLATE as TODO_REPLY, stage_todo_message
+from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tools.gateway import DOC_READ_TOOL, DOC_SEARCH_TOOL, GROUP_DETAIL_TOOL, MY_MENTIONS_TOOL, UNREAD_CHATS_TOOL
 from eureka.tools.todo_tools import TODO_MANAGE_TOOL
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff
@@ -56,12 +59,8 @@ from eureka.tasks.calendar_read_reply import (
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, bind_calendar_request
 from eureka.tasks.conditional_todo import execute_conditional_todo
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
-from eureka.tasks.document_content import (
-    DocumentReadOutcome, candidate_notice, draft_document_todo, execute_document_request, search_document_for_agent,
-)
+from eureka.tasks.document_content import DocumentReadOutcome, format_composed_document_reply
 from eureka.tasks.document_directory_read import execute_document_directory_read
-from eureka.tasks.document_jobs import parse_document_todo_reference, stage_document_reply
-from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
 from eureka.tools.group_tools import MESSAGE_SEARCH
 from eureka.tasks.group_document_read import execute_group_document_read
 from eureka.tasks.group_history_summary import (
@@ -73,7 +72,7 @@ from eureka.tasks.group_messages_reply import (
     stage_group_messages_reply,
     stage_message_search_reply,
 )
-from eureka.tasks.group_read_reply import format_group_reply, stage_group_reply
+from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY, format_group_reply, stage_group_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_reply, todo_result_is_authorized
 from eureka.tasks.write_progress import read_write_progress, write_progress_commands
@@ -91,7 +90,6 @@ from eureka.tools.calendar_tools import is_meeting_creation_request
 from eureka.tools.group_tools import is_group_lookup_request
 from eureka.tools.todo_tools import is_todo_status_change_request
 from eureka.workplace.entities import Resolution
-from eureka.workplace.retrieval import SearchResult
 
 
 @dataclass(frozen=True)
@@ -99,6 +97,22 @@ class _MessageSearchOutcome:
     outcome: MessageSearchOutcome = field(repr=False)
     credential_ref: UUID = field(repr=False)
     todo_selection: bool = False
+
+
+def _remember_read(conn, lease, principal, cipher, result, *, card=False):
+    if isinstance(result, ReadOutcome) and result.turn and result.status == "ok":
+        template, turn = result.template, result.turn
+    elif isinstance(result, CalendarReadOutcome) and result.result.status in {"ok", "no_match"}:
+        template = CALENDAR_REPLY
+        turn = ReadTurn("calendar", dates=tuple(day.isoformat() for day in result.date_range or ()))
+    elif isinstance(result, TodoReadOutcome) and result.result.status in {"ok", "no_match"}:
+        template = TODO_MCP_REPLY if result.result.coverage == "personal_org" else TODO_REPLY
+        turn = ReadTurn("todos", done=result.is_done)
+    elif isinstance(result, (GroupHistoryOutcome, _MessageSearchOutcome)) and result.outcome.status == "ok":
+        template, turn = GROUP_READ_REPLY, ReadTurn("messages")
+    else:
+        return
+    store_turn(conn, lease, principal, cipher, result.credential_ref, turn, template, card=card)
 
 
 def _finish_read(conn, lease, principal, cipher, result: ReadOutcome, *, authorized):
@@ -123,14 +137,14 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
                         todo_mcp=None, dws_mcp=None, form_card_enabled=False,
                         ai_card_sender=None, ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None, document_pilot=None):
+                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     ai_card_sender=ai_card_sender, ai_card_template_id=ai_card_template_id,
                     ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
-                    conditional_todo_mode=conditional_todo_mode, document_pilot=document_pilot)
+                    conditional_todo_mode=conditional_todo_mode)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -237,6 +251,10 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
     if stream is None or not stream.started:
         return False
 
+    def remember_card(authorized):
+        if command == "model_query" and authorized and not stream.final_delivery_unknown:
+            _remember_read(conn, lease, principal, cipher, result, card=True)
+
     if isinstance(result, ReadOutcome):
         with conn.transaction():
             authorized = result.is_authorized(conn, principal, cipher)
@@ -244,6 +262,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=not authorized):
             return False
         with conn.transaction():
+            remember_card(authorized)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
@@ -270,6 +289,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
+            remember_card(authorized)
             _finish_task_without_outbox(
                 conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command,
                 accepted_read_card="todo" if authorized and result.result.status in {"ok", "no_match"} else None,
@@ -319,6 +339,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             if result.summarize and authorized and not stream.final_delivery_unknown:
                 store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
                                       card_accepted=True)
+            remember_card(authorized)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
@@ -339,6 +360,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             if authorized and not stream.final_delivery_unknown:
                 store_message_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
                                       card_accepted=True, todo_selection=result.todo_selection)
+            remember_card(authorized)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
@@ -363,6 +385,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             if command == "model_query" and date_range is not None and not stream.final_delivery_unknown:
                 store_calendar_context(conn, lease, principal, calendar, credential_ref, cipher, date_range)
+            remember_card(authorized)
             _finish_task_without_outbox(
                 conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command,
                 accepted_read_card="calendar" if authorized and calendar.status in {"ok", "no_match"} else None,
@@ -397,11 +420,14 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
              dws_mcp=None, form_card_enabled=False, ai_card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None, document_pilot=None):
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
         if lease is None:
             return None
+        if ai_card_sender and command == "model_query" and has_earlier_reply(conn, lease):
+            # Keep the final reply behind an earlier pending text instead of overtaking it via a card.
+            ai_card_sender = None
         dispatched, checkpoint_paused, previous_progress = conn.execute("""
             SELECT read_card_dispatched, checkpoint_paused, ai_progress_reserved
             FROM tasks WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
@@ -420,7 +446,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                 form_card_enabled=form_card_enabled, stream=progress, message_search_followup=message_search_followup,
-                conditional_todo_mode=conditional_todo_mode, document_pilot=document_pilot,
+                conditional_todo_mode=conditional_todo_mode,
             )
         if stream is not None and stream.started:
             with conn.transaction():
@@ -435,6 +461,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
+            if command == "model_query":
+                _remember_read(conn, lease, principal, cipher, result)
             if isinstance(result, ReadOutcome):
                 _finish_read(conn, lease, principal, cipher, result,
                              authorized=result.is_authorized(conn, principal, cipher))
@@ -460,9 +488,16 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 """, lease.key)
                 return lease.task_id
             if isinstance(result, DocumentReadOutcome):
-                stage_document_reply(conn, lease, principal, document_pilot, oauth, result.result, result.credential_ref,
-                                     notice=result.notice, preview=result.preview, group_evidence=result.group_evidence,
-                                     directory_evidence=result.directory_evidence)
+                authorized = (
+                    result.status in {"ok", "no_match", "partial"}
+                    and result.credential_ref is not None
+                    and cipher.credential_is_current(conn, principal, result.credential_ref)
+                )
+                body = format_composed_document_reply(result, authorized=authorized)
+                stage_lookup_reply(
+                    conn, lease, principal, body, result.credential_ref if authorized else None,
+                    cipher, template=GROUP_READ_REPLY, group_kind=result.group_kind,
+                )
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -562,12 +597,12 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
           calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
-          form_card_enabled=False, stream=None, message_search_followup=False, conditional_todo_mode=None, document_pilot=None):
+          form_card_enabled=False, stream=None, message_search_followup=False, conditional_todo_mode=None):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         try:
             execution = open_agent_context(
-                conn, lease, cipher, planner, question_cipher, oauth, document_pilot=document_pilot,
+                conn, lease, cipher, planner, question_cipher, oauth,
             )
         except AgentContextError as exc:
             return ReadResult(ProfileCheck(str(exc))), None
@@ -587,11 +622,18 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             except ValueError:
                 return ReadResult(ProfileCheck("InvalidArgument")), None
 
+            session = None
+
             def dispatch(proposal):
+                node = None
+                if proposal.recent_doc_position is not None:
+                    node = resolve_document(conn, lease, execution, cipher, caps, session, proposal.recent_doc_position)
+                    if not node:
+                        return OfficeNoticeOutcome("文档引用已失效，请重新搜索后选择。", credential_ref), None
                 require_tool_dispatch(conn, lease, execution, cipher)
                 ctx = ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                   calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
-                                  quote.source_group if quote else None, question_cipher)
+                                  quote.source_group if quote else None, question_cipher, recent_node_id=node)
                 return execute_tool(ctx, proposal)
 
             if quote is not None:
@@ -619,26 +661,6 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             contact_search_enabled = caps.contact_search_enabled
             group_search_enabled = caps.group_search_enabled
             group_messages_enabled = caps.group_messages_enabled
-            document_enabled = (oauth is not None and document_pilot is not None
-                                and actor_admitted(actor, document_pilot.actor))
-            document_position = parse_document_todo_reference(question)
-            if document_position is not None:
-                return draft_document_todo(
-                    conn, lease, execution, position=document_position, oauth=oauth, cipher=cipher,
-                    document_pilot=document_pilot if document_enabled else None,
-                    todo_pilot=todo_pilot if todo_write_enabled else None,
-                ), None
-            try:
-                document_result = execute_document_request(
-                    conn, lease, execution, oauth=oauth, pilot=document_pilot if document_enabled else None,
-                    dws_mcp=dws_mcp if dws_mcp_enabled else None, question_cipher=question_cipher,
-                )
-            except ValueError:
-                document_result = DocumentReadOutcome(SearchResult("unavailable"), credential_ref, "content_unavailable")
-            if document_result is not None:
-                if not document_enabled:
-                    return ReadResult(ProfileCheck("PermissionDenied")), None
-                return document_result, None
             history = None
             if checkpoint is not None:
                 try:
@@ -774,8 +796,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                             return OfficeNoticeOutcome(prompt, credential_ref, pending_meeting=resolved), None
                         meeting_times = resolved
                         question = pending_meeting.question
+            plan_checkpoint = checkpoint
+            if checkpoint and not (conditional or context or pending_meeting):
+                session = load_session(conn, lease, execution, cipher, caps)
+                if session.turns:
+                    # Bind a restored decision to the same accepted history.
+                    plan_checkpoint = partial(checkpoint, observation_key=session.evidence_key)
             proposal = planner.plan_tool(
                 question, now=execution.received_at, calendar_enabled=calendar_enabled,
+                **({"session": session} if session and session.turns else {}),
                 calendar_write_enabled=calendar_write_enabled,
                 todo_read_enabled=todo_read_enabled,
                 todo_write_enabled=todo_write_enabled,
@@ -786,8 +815,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 form_card_enabled=form_card_enabled,
                 **({"doc_search_enabled": True} if caps.doc_search_enabled else {}),
                 **({"todo_manage_enabled": True} if caps.todo_manage_enabled else {}),
-                **({"document_search_enabled": True} if document_enabled else {}),
-                **({"checkpoint": checkpoint} if checkpoint is not None else {}),
+                **({"checkpoint": plan_checkpoint} if plan_checkpoint is not None else {}),
                 **({"calendar_context_dates": context["dates"]} if context is not None else {}),
                 **({"conditional_calendar": True} if conditional else {}),
                 **({"meeting_times": meeting_times} if meeting_times is not None else {}),
@@ -796,12 +824,21 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 raise PlanningFailed("meeting draft was not produced")
             if proposal is None or (context is not None and proposal.tool_id != CALENDAR_UPDATE_TOOL):
                 return ReadResult(ProfileCheck("Unsupported")), None
+            if (proposal.tool_id == DOC_SEARCH_TOOL and proposal.doc_query
+                    and not proposal.doc_extensions and not proposal.doc_recent_mode
+                    and dws_mcp_enabled and caps.doc_search_enabled
+                    and dws_mcp.composed_read_enabled and dws_mcp.evidence_comparison_enabled
+                    and checkpoint is not None and message_search_followup == "loop"):
+                return execute_document_directory_read(
+                    conn, lease, execution, proposal, oauth=oauth,
+                    dws_mcp=dws_mcp, cipher=question_cipher, planner=planner,
+                ), None
             if (proposal.tool_id in {MY_MENTIONS_TOOL, UNREAD_CHATS_TOOL, GROUP_DETAIL_TOOL,
                                       DOC_SEARCH_TOOL, DOC_READ_TOOL, TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL}
                     or proposal.calendar_attendee_group_name or proposal.calendar_invite_source_group):
                 return dispatch(proposal)
             checkpointed_read = checkpoint is not None and proposal.tool_id in (
-                CALENDAR_READ_TOOL_IDS | DIRECTORY_TOOL_IDS | {TODO_LIST_TOOL, DOCUMENT_SEARCH_TOOL, GROUP_MESSAGES_TOOL}
+                CALENDAR_READ_TOOL_IDS | DIRECTORY_TOOL_IDS | {TODO_LIST_TOOL, GROUP_MESSAGES_TOOL}
             )
             if mode is ExecutionMode.SINGLE_STEP and proposal.tool_id != MESSAGE_SEARCH_TOOL and not checkpointed_read:
                 require_tool_dispatch(conn, lease, execution, cipher)
@@ -821,22 +858,6 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     form_card_enabled=form_card_enabled, dws_mcp=dws_mcp, context=context, stream=stream,
                     question_cipher=question_cipher,
                 )
-            if proposal.tool_id == DOCUMENT_SEARCH_TOOL:
-                if not document_enabled or not proposal.document_keyword:
-                    return ReadResult(ProfileCheck("PermissionDenied")), None
-                if (dws_mcp_enabled and dws_mcp.composed_read_enabled and dws_mcp.document_url
-                        and dws_mcp.evidence_comparison_enabled
-                        and checkpoint is not None and message_search_followup == "loop"):
-                    return execute_document_directory_read(
-                        conn, lease, execution, proposal, oauth=oauth, pilot=document_pilot,
-                        dws_mcp=dws_mcp, cipher=question_cipher, planner=planner,
-                    ), None
-                result = search_document_for_agent(
-                    conn, lease, execution, proposal.document_keyword, oauth=oauth, pilot=document_pilot,
-                    question_cipher=question_cipher,
-                )
-                notice = candidate_notice(result, dws_mcp if dws_mcp_enabled else None, checkpoint)
-                return DocumentReadOutcome(result, credential_ref, notice), None
             if proposal.tool_id == TODO_LIST_TOOL:
                 return execute_todo_read(
                     conn, lease, execution, proposal, oauth=oauth, pilot_actor=todo_pilot.actor if todo_pilot else None,
@@ -864,13 +885,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if proposal.tool_id == MESSAGE_SEARCH_TOOL:
                 if not group_messages_enabled or not proposal.message_keyword:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
-                if (dws_mcp.composed_read_enabled and document_enabled and dws_mcp.document_url
+                if (dws_mcp_enabled and dws_mcp.composed_read_enabled and caps.doc_search_enabled
                         and proposal.group_query and execution.checkpoint is not None
                         and policy.for_message_search(checkpoint_ready=True, group_scoped=True)
                         is ExecutionMode.BOUNDED_LOOP):
                     outcome = execute_group_document_read(
                         conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
-                        pilot=document_pilot, cipher=question_cipher, planner=planner,
+                        cipher=question_cipher, planner=planner,
                     )
                     if isinstance(outcome, DocumentReadOutcome):
                         return outcome, None
@@ -901,6 +922,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 def discard_expired_questions(conn, tenant, installation):
     with conn.transaction():
         expire_paused_requests(conn, tenant, installation)
+        conn.execute("""
+            DELETE FROM eureka_secrets.session_turns
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
         conn.execute("""
             DELETE FROM eureka_secrets.message_context
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()

@@ -59,6 +59,7 @@ from eureka.tools.calendar_tools import (
 from eureka.tools.doc_tools import (
     DOC_READ,
     DOC_READ_FUNCTION as DOC_READ_FUNCTION,
+    with_recent_documents,
     DOC_SEARCH,
     DOC_SEARCH_FUNCTION as DOC_SEARCH_FUNCTION,
 )
@@ -250,7 +251,7 @@ class ChatPlanner:
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
                   meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None, checkpoint=None, calendar_context_dates=None,
-                  conditional_calendar=False, doc_search_enabled=False, todo_manage_enabled=False, document_search_enabled=False, meeting_times=None) -> ToolProposal | None:
+                  session=None, conditional_calendar=False, doc_search_enabled=False, todo_manage_enabled=False, meeting_times=None) -> ToolProposal | None:
         lookup_kind = direct_lookup_kind(question)
         if (lookup_kind == "group" and not group_search_enabled
                 or lookup_kind == "person" and not contact_search_enabled):
@@ -272,7 +273,7 @@ class ChatPlanner:
             contact_search_enabled=contact_search_enabled, meeting_invite_enabled=meeting_invite_enabled,
             group_search_enabled=group_search_enabled, group_messages_enabled=group_messages_enabled,
             doc_search_enabled=doc_search_enabled, todo_manage_enabled=todo_manage_enabled,
-            form_card_enabled=form_card_enabled, document_search_enabled=document_search_enabled,
+            form_card_enabled=form_card_enabled,
         )
         meeting_instructions = ""
         if meeting_times is not None:
@@ -288,6 +289,8 @@ class ChatPlanner:
             if not calendar_write_enabled or meeting_times is not None:
                 return None
             tools = [CALENDAR_UPDATE]
+        if session and session.document_count and doc_search_enabled:
+            tools = [with_recent_documents(session.document_count) if tool == DOC_READ else tool for tool in tools]
         allowed_tools = admitted_tools(*tools)
         if (calendar_enabled and lookup_kind is None and not scoped_summary
                 and meeting_times is None and calendar_context_dates is None):
@@ -352,8 +355,6 @@ class ChatPlanner:
                             "depend on its result. " if conditional_calendar else "")
         if scoped_summary:
             rules.append(group_review_guidance())
-        if document_search_enabled:
-            rules.append("Use search_workspace_documents for the configured knowledge base.")
         system_prompt = " ".join(rules + [calendar_reference, conditional_rule, meeting_instructions])
         def parse(body):
             proposal = parse_tool_proposal(body, allowed_tools)
@@ -367,7 +368,7 @@ class ChatPlanner:
             return proposal
 
         def dispatch():
-            return self._request_selection(question, system_prompt, tools)
+            return self._request_selection(question, system_prompt, tools, **({"session": session} if session else {}))
 
         return checkpoint(dispatch, parse) if checkpoint is not None else parse(dispatch())
 
@@ -846,7 +847,7 @@ class ChatPlanner:
             raise PlanningFailed("group search slot extraction unavailable") from None
 
 
-    def _request_selection(self, question, system_prompt, tools, *, phase="initial"):
+    def _request_selection(self, question, system_prompt, tools, *, phase="initial", session=None):
         payload = {
             "model": self._model,
             "messages": [
@@ -857,6 +858,11 @@ class ChatPlanner:
             "tool_choice": "auto", "parallel_tool_calls": False,
             "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
         }
+        if session:
+            # Preserve the current request, schemas and output reservation. Remove
+            # whole old turns before sacrificing any part of the current question.
+            available = MAX_MODEL_REQUEST_BYTES - len(json.dumps(payload, ensure_ascii=True))
+            payload["messages"][0]["content"] += session.prompt(available)
         if len(json.dumps(payload, ensure_ascii=True)) > MAX_MODEL_REQUEST_BYTES:
             logger.info("agent_model phase=%s outcome=request_too_large", phase,
                         extra=_model_log_fields(phase, "request_too_large"))

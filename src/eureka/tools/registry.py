@@ -54,7 +54,7 @@ def resolve_admitted_tool(name: str, admitted: ModelTool | str) -> ModelTool:
 
 def initial_tools(*, lookup_kind, scoped_summary, conditional_calendar, calendar_enabled, calendar_write_enabled,
                   todo_read_enabled, todo_write_enabled, contact_search_enabled, meeting_invite_enabled,
-                  group_search_enabled, group_messages_enabled, form_card_enabled, document_search_enabled, doc_search_enabled=False, todo_manage_enabled=False):
+                  group_search_enabled, group_messages_enabled, form_card_enabled, doc_search_enabled=False, todo_manage_enabled=False):
     """Select the enabled schema variants for an admitted private request."""
     if conditional_calendar:
         return [CALENDAR_RANGE] if calendar_enabled else []
@@ -93,6 +93,4 @@ def initial_tools(*, lookup_kind, scoped_summary, conditional_calendar, calendar
             tools.append(TODO_PROPOSE_WITH_BATCH if form_card_enabled else TODO_PROPOSE)
         if todo_manage_enabled:
             tools.append(TODO_MANAGE)
-    if document_search_enabled:
-        tools.append(DOCUMENT_SEARCH)
     return tools or [SELF_PROFILE]

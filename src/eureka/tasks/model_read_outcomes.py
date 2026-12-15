@@ -4,10 +4,11 @@ from dataclasses import dataclass, field
 from functools import partial
 from uuid import UUID
 
+from eureka.agent.session import ReadTurn
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, format_calendar_reply
 from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_REPLY, format_contact_reply
-from eureka.tasks.doc_read_reply import format_doc_read_reply, format_doc_search_reply
+from eureka.tasks.doc_read_reply import MAX_DISPLAYED_DOCS, format_doc_read_reply, format_doc_search_reply
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply, format_message_search_reply, format_unread_chats_reply,
 )
@@ -31,6 +32,7 @@ class ReadOutcome:
     render: Callable[[bool], tuple[str, str]] = field(repr=False)
 
     group_kind: str | None = None
+    turn: ReadTurn | None = None
 
     def is_authorized(self, conn, principal, cipher) -> bool:
         return (self.status in self.ok_statuses
@@ -38,12 +40,12 @@ class ReadOutcome:
                 and cipher.credential_is_current(conn, principal, self.credential_ref))
 
 
-def _formatted(status, credential_ref, template, ok_statuses, body, summaries, *, group_kind=None):
+def _formatted(status, credential_ref, template, ok_statuses, body, summaries, *, group_kind=None, turn=None):
     def render(authorized):
         success, failure = summaries
         return (success if authorized else failure), body(authorized=authorized)
 
-    return ReadOutcome(status, ok_statuses, credential_ref, template, render, group_kind)
+    return ReadOutcome(status, ok_statuses, credential_ref, template, render, group_kind, turn)
 
 
 def calendar_outcome(result, credential_ref, date_range):
@@ -97,7 +99,8 @@ def unread_chats_outcome(result, credential_ref):
 
 def doc_search_outcome(result, credential_ref):
     return _formatted(result.status, credential_ref, GROUP_REPLY, _QUERY_OK,
-                      partial(format_doc_search_reply, result), ("已搜索文档", "文档搜索未完成"), group_kind="documents")
+                      partial(format_doc_search_reply, result), ("已搜索文档", "文档搜索未完成"), group_kind="documents",
+                      turn=ReadTurn("documents", nodes=tuple(item.node_id for item in result.items[:MAX_DISPLAYED_DOCS])))
 
 
 def doc_read_outcome(result, credential_ref):
@@ -112,7 +115,8 @@ def doc_read_outcome(result, credential_ref):
     else:
         summary = "已定位文档"
     return _formatted(result.status, credential_ref, GROUP_REPLY, _DOC_READ_OK,
-                      partial(format_doc_read_reply, result), (summary, "文档读取未完成"), group_kind="documents")
+                      partial(format_doc_read_reply, result), (summary, "文档读取未完成"), group_kind="documents",
+                      turn=ReadTurn("documents", nodes=(result.doc.node_id,) if result.doc else ()))
 
 
 def notice_outcome(status, message, credential_ref, *, template):

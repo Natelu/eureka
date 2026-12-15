@@ -35,7 +35,6 @@ SERVER_IM = "im"
 SERVER_IM_MESSAGES = "im_messages"
 SERVER_DOC = "doc"
 DEFAULT_DOC_MCP_URL = "https://mcp-gw.dingtalk.com/server/doc"
-SERVER_DOCUMENT = "workspace_document"
 IM_MCP_URL = (
     "https://mcp-gw.dingtalk.com/server/"
     "450eede6b54d83e030140e66ec77c98a2e89a0869ef4db481f8217a98a42f821"
@@ -109,7 +108,6 @@ class DwsMcpSettings:
     group_search_enabled: bool = False
     group_messages_enabled: bool = False
     doc_search_enabled: bool = False
-    document_url: str | None = field(default=None, repr=False)
     group_summary_model_enabled: bool = False
     composed_read_enabled: bool = False
     evidence_comparison_enabled: bool = False
@@ -144,7 +142,6 @@ class DwsMcpSettings:
             group_search_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_SEARCH_ENABLED") == "1",
             group_messages_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED") == "1",
             doc_search_enabled=os.getenv("EUREKA_DWS_MCP_DOC_SEARCH_ENABLED") == "1",
-            document_url=os.getenv("EUREKA_DWS_MCP_DOCUMENT_URL") or None,
             group_summary_model_enabled=os.getenv("EUREKA_GROUP_SUMMARY_MODEL_ENABLED") == "1",
             composed_read_enabled=composed,
             composed_group_ref=group_ref,
@@ -162,12 +159,7 @@ class DwsMcpSettings:
         _validate_dingtalk_https_url(self.todo_url, "DWS MCP todo_url")
         _validate_dingtalk_https_url(self.calendar_url, "DWS MCP calendar_url")
         _validate_dingtalk_https_url(self.doc_url, "DWS MCP doc_url")
-        if self.document_url is not None:
-            _validate_dingtalk_https_url(self.document_url, "DWS MCP document_url")
-            route = urlsplit(self.document_url)
-            if route.netloc != "mcp-gw.dingtalk.com" or not route.path.startswith("/server/"):
-                raise ValueError("document_url must be an approved DingTalk MCP gateway route")
-        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES, SERVER_DOCUMENT}
+        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES, SERVER_DOC}
         for name, url in self.extra_servers:
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ValueError("invalid DWS MCP extra server name")
@@ -192,8 +184,6 @@ class DwsMcpSettings:
             return IM_MCP_URL if (self.group_search_enabled or self.group_messages_enabled) else None
         if server_key == SERVER_IM_MESSAGES:
             return IM_MESSAGES_MCP_URL if self.group_messages_enabled else None
-        if server_key == SERVER_DOCUMENT:
-            return self.document_url
         if server_key == SERVER_DOC:
             return self.doc_url if self.doc_search_enabled else None
         for name, url in self.extra_servers:

@@ -14,14 +14,14 @@ from eureka.tools.document_tools import REPORT_EXCERPT_CONFLICT
 logger = logging.getLogger(__name__)
 
 
-def compare_evidence(conn, lease, execution, cipher, planner, *, left, right, workspace):
+def compare_evidence(conn, lease, execution, cipher, planner, *, left, right):
     if not left or not right:
         return None
     evidence_key = sha256(json.dumps([left, right], ensure_ascii=False).encode()).hexdigest()
     checkpoint = take_followup(
         conn, lease, execution.principal, cipher, execution.credential_ref,
         step_no=MAX_EVIDENCE_COMPARISON_STEP, step_limit=MAX_EVIDENCE_COMPARISON_STEP,
-        observation_key=evidence_key, document_workspace=workspace,
+        observation_key=evidence_key,
     )
     if checkpoint is None:
         return None

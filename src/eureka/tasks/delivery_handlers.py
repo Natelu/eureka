@@ -28,7 +28,6 @@ from eureka.tasks.confirmation_card import (
     VERIFIED_CARD_LABELS, ConfirmationMessage, build_resolved_card, lock_result_card, register_confirmation_card,
 )
 from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY, take_contact_reply, take_group_reply
-from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY, take_document_reply
 from eureka.tasks.group_interaction import (
     HANDOFF as GROUP_HANDOFF, PRIVATE_NOTICE as GROUP_NOTICE, REPLY as GROUP_REPLY,
     group_continue_card, take_group_delivery,
@@ -41,7 +40,6 @@ from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_READ_REPLY, TE
 
 if TYPE_CHECKING:
     from eureka.apps.card_callback import CardCallbackSettings
-    from eureka.apps.document_pilot import DocumentPilot
     from eureka.apps.oauth_callback import OAuthSettings
 
 
@@ -76,7 +74,6 @@ class DeliveryContext:
     todo_pilot_actor: str | None
     todo_mcp_actor: str | None
     dws_mcp_actors: Collection[str] | None
-    document_pilot: DocumentPilot | None
     oauth: OAuthSettings | None
     calendar_read_actor: str | None
     card_callback: CardCallbackSettings | None
@@ -199,15 +196,8 @@ def _deliver_group_read(ctx: DeliveryContext):
     return _deliver_read(ctx, take_group_reply, "send_group_read_result", ctx.oauth.cipher,
                          directory_allowed=ctx.destination in ctx.group_search_actors,
                          messages_allowed=ctx.destination in ctx.group_messages_actors,
-                         documents_allowed=ctx.destination in ctx.doc_search_actors)
-
-
-def _deliver_document(ctx: DeliveryContext):
-    if ctx.document_pilot is None or not actor_admitted(ctx.destination, ctx.document_pilot.actor):
-        return FAILED
-    return _deliver_read(ctx, take_document_reply, "send_document_reply", ctx.document_pilot, ctx.oauth,
-                         group_allowed=ctx.destination in ctx.group_messages_actors,
-                         directory_allowed=actor_admitted(ctx.destination, ctx.dws_mcp_actors))
+                         documents_allowed=ctx.destination in ctx.doc_search_actors,
+                         contacts_allowed=actor_admitted(ctx.destination, ctx.dws_mcp_actors))
 
 
 def _deliver_confirmation(ctx: DeliveryContext):
@@ -396,7 +386,6 @@ TEMPLATE_HANDLERS: dict[str, DeliveryHandler] = {
     MESSAGE_TODO_NOTICE: _deliver_calendar_read,
     CONTACT_READ_REPLY: _deliver_contact_read,
     GROUP_READ_REPLY: _deliver_group_read,
-    DOCUMENT_REPLY: _deliver_document,
     CALENDAR_CONFIRMATION: _deliver_confirmation,
     TODO_CONFIRMATION: _deliver_confirmation,
     BATCH_SELECTION: _deliver_batch_selection,

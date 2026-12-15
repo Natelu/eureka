@@ -69,7 +69,16 @@ def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
               AND e.conversation_kind IN ('private', 'group') AND j.available_at<=clock_timestamp()
               AND (t.status='QUEUED' AND j.lease_token IS NULL
                    OR t.status='RUNNING' AND j.lease_until<=clock_timestamp())
-              AND (NOT %s OR NOT EXISTS ({busy}))
+              AND (NOT %s OR (NOT EXISTS ({busy}) AND NOT EXISTS (
+                  SELECT 1 FROM event_inbox prior
+                  JOIN tasks pt USING (tenant_id, installation_id, event_key)
+                  JOIN jobs pj USING (tenant_id, installation_id, task_id)
+                  WHERE (prior.tenant_id,prior.installation_id,prior.actor_ref,prior.conversation_ref)
+                      = (e.tenant_id,e.installation_id,e.actor_ref,e.conversation_ref)
+                    AND prior.command='model_query' AND prior.conversation_kind='private'
+                    AND (prior.received_at,pt.task_id)<(e.received_at,t.task_id)
+                    AND pt.status IN ('QUEUED','RUNNING','PAUSED')
+              )))
             ORDER BY j.available_at, j.task_id LIMIT 1 FOR UPDATE OF j, t SKIP LOCKED
         """, (tenant, installation, command, admitted, admitted, skipped, quota)).fetchone()
         if row is None:
@@ -87,6 +96,30 @@ def claim(conn, tenant, installation, *, command, seconds=30, actor=None):
         UPDATE tasks SET status='RUNNING' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
     """, lease.key)
     return lease
+
+
+# Shared by the outbox claim and direct AI-card routing. Bind e and t to
+# the current event and task. Unknown delivery is terminal, never retried here.
+EARLIER_PRIVATE_REPLY = """
+    EXISTS (
+        SELECT 1 FROM event_inbox prior
+        JOIN tasks pt USING (tenant_id, installation_id, event_key)
+        JOIN reply_outbox pending USING (tenant_id, installation_id, task_id)
+        WHERE (prior.tenant_id,prior.installation_id,prior.actor_ref,prior.conversation_ref)
+            = (e.tenant_id,e.installation_id,e.actor_ref,e.conversation_ref)
+          AND prior.command='model_query' AND prior.conversation_kind='private'
+          AND (prior.received_at,pt.task_id)<(e.received_at,t.task_id)
+          AND pending.delivery_status IN ('PENDING','SENDING')
+    )
+"""
+
+
+def has_earlier_reply(conn, lease):
+    return conn.execute(f"""
+        SELECT {EARLIER_PRIVATE_REPLY}
+        FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
+        WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
+    """, lease.key).fetchone()[0]
 
 
 def _try_model_query_admission(conn, tenant, installation, actor):

@@ -69,8 +69,9 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
         header = f"你最近可见的钉钉文档（{count_hint}）："
 
     lines = [header]
-    for item in shown:
-        lines.append(_format_doc_line(item))
+    for number, item in enumerate(shown, 1):
+        line = _format_doc_line(item)
+        lines.append(f"{number}. {line.removeprefix('• ')}" if outcome.status == "ok" else line)
 
     if outcome.status == "partial":
         lines.append("当前仅显示部分搜索结果（超出单次分页上限），可补充更精确的关键词缩小范围。")
@@ -79,6 +80,8 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
 
     if any(item.is_readable_markdown for item in shown):
         lines.append("如需阅读某篇在线文档的正文，可以直接说「读一下《文档标题》的内容」。")
+        if outcome.status == "ok":
+            lines.append("也可以直接回复「读第一份」或指定其他编号。")
     return "\n".join(lines)
 
 

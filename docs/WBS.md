@@ -1295,3 +1295,13 @@ $testFiles = @(
 - 发布后以同一员工现有委托运行不写入探针：日程列表 `ok`，目标唯一命中，详情可用，并成功构造成北京时间 `15:30–16:00` 的更新草稿。该测试会当前只有本人 1 位参会人，尚未覆盖多人会议受邀人侧；真机确认卡、单次派发、重复点击及结果回复仍待客户端复测。
 
 - IM-01 DONE：Eureka 单聊办公请求首次入库后异步贴「收到」，重投跳过，进度与业务结果复用同一张卡片。2026-12-13 13:05 桌面端 Eureka 单聊实测「我今天有什么日程？」原气泡出现「收到 | Eureka」，卡片首行显示今天主日历无日程，耗时 3.2s。首次发送未见入库，重发成功。Worker 记录 no_match、卡片 ACCEPTED。未单独截获瞬时进度。代码 2ebef5e，make release APPLY=1 全量 698 项、lint、smoke 通过，另补回执去重及准入定向测试 1 项通过。eureka-dev revision 30，前一版本 29。
+
+### 2026-12-15 · E-005 / E-008 / E-009 · 私聊短期记忆 IN_PROGRESS
+
+- 本地实现同会话顺序领取、同员工配额、并发投递防插队、加密读取快照和按需文档引用。首批覆盖日程、待办、群消息读取主题与个人文档。详见 [短期记忆验证记录](evidence/E-005/session-turns.md) 与 ADR。
+- 迁移 0056 依赖 0055，发布前须升级并刷新运行角色授权。回滚先恢复上一版应用，保留短期表至过期清理。未进行远端部署与钉钉真人验收。
+
+### 2026-12-15 · E-008 / E-005 · 移除 OpenAPI documentPilot 并接入 DWS Doc MCP 到 R3 组合 Loop IN_PROGRESS
+
+- 移除 OpenAPI `documentPilot` 模块、`/find-doc` 命令、`SERVER_DOCUMENT` 通道及 Helm `documentPilot` 配置，并将 R3 组合读取（`group_document_read.py` 群消息→文档/冲突对比、`document_directory_read.py` 文档→通讯录核验）统一切换至 DWS Doc MCP（`search_my_docs` + `read_my_doc`），新增迁移 `0055_composed_reply_kinds` 在投递时按组合类别校验权限。
+- 本地验证：R3 PostgreSQL 定向 `31 passed`、`helm lint deploy/helm/eureka` 0 失败、全量 pytest `803 passed` + 并发编辑后的取消用例复测 `4 passed`（全部通过）；暂未提交 Git（工作区含同分支并行会话的 `session_turns` 改动）与未做远端部署/真机验收（本机 Docker Desktop 未启动）。

@@ -48,8 +48,6 @@ from eureka.tools.gateway_documents import (
     parse_doc_selection_payload,
     read_my_doc,
     read_my_doc_by_query,
-    recheck_document_reply,
-    search_document_pilot,
     search_my_docs,
 )
 from eureka.tools.gateway_groups import (
@@ -152,7 +150,6 @@ __all__ = [
     "read_todo_list",
     "read_todo_mcp_pilot",
     "read_todo_pilot",
-    "recheck_document_reply",
     "resolve_active_delegated_token",
     "resolve_calendar_modification",
     "resolve_employee_union_id",
@@ -164,7 +161,6 @@ __all__ = [
     "run_calendar_batch_pilot",
     "run_calendar_pilot",
     "run_todo_pilot",
-    "search_document_pilot",
     "search_messages",
     "search_my_docs",
     "search_org_contacts",

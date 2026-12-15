@@ -27,6 +27,7 @@ def readiness(conn, scope):
     schema_ready, = conn.execute("""
         SELECT to_regclass('eureka_secrets.agent_model_steps') IS NOT NULL
            AND to_regclass('eureka_secrets.calendar_context') IS NOT NULL
+           AND to_regclass('eureka_secrets.session_turns') IS NOT NULL
     """).fetchone()
     active, = conn.execute("""
         SELECT EXISTS (
@@ -66,38 +67,35 @@ def readiness(conn, scope):
 
 def r3_readiness(conn, scope):
     """Return only configuration presence and counts for the installed test scope."""
-    from eureka.apps.document_pilot import DocumentPilot
-    from eureka.identity.admission import actor_admitted
     from eureka.identity.authorization import Principal
     from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 
     dws = DwsMcpSettings.from_env()
-    pilot = DocumentPilot.from_env()
     actors = (row[0] for row in conn.execute("""
         SELECT g.actor_ref FROM personal_grants g
         JOIN eureka_secrets.delegated_tokens s USING (credential_ref)
         WHERE (g.tenant_id,g.installation_id)=(%s,%s) AND g.expires_at>clock_timestamp()
     """, scope))
     overlap = 0
-    if dws and pilot:
-        overlap = sum(actor_admitted(actor, pilot.actor) and dws.allows_group_messages(Principal(*scope, actor))
-                      for actor in actors)
+    if dws:
+        overlap = sum(
+            dws.allows_group_messages(Principal(*scope, actor)) and dws.allows_doc_search(Principal(*scope, actor))
+            for actor in actors
+        )
     return {
         "composed_read_enabled": bool(getattr(dws, "composed_read_enabled", False)),
         "evidence_comparison_enabled": bool(getattr(dws, "evidence_comparison_enabled", False)),
         "dynamic_message_read_enabled": (enabled("EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED")
                                          and os.getenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE", "loop") == "loop"),
-        "document_body_channel_configured": bool(dws and dws.document_url),
-        "document_pilot_configured": pilot is not None,
+        "doc_search_enabled": bool(getattr(dws, "doc_search_enabled", False)),
         "approved_group_configured": bool(getattr(dws, "composed_group_ref", None)),
-        "approved_document_nodes": len(getattr(pilot, "allowed_nodes", None) or ()),
         "active_delegations_with_both_rosters": overlap,
         **rollback_workload(conn, scope),
     }
 
 
 def rollback_workload(conn, scope):
-    """Count live records that may carry a checkpoint or reply from the newer Worker."""
+    """Count live records that may carry a checkpoint from the newer Worker."""
     checkpoints, = conn.execute("""
         SELECT count(*) FROM tasks t
         JOIN eureka_secrets.model_questions q USING (tenant_id, installation_id, task_id)
@@ -108,13 +106,7 @@ def rollback_workload(conn, scope):
             WHERE (s.tenant_id,s.installation_id,s.task_id)=(t.tenant_id,t.installation_id,t.task_id)
           )
     """, scope).fetchone()
-    replies, = conn.execute("""
-        SELECT count(*) FROM reply_outbox o
-        JOIN eureka_secrets.document_payloads p USING (tenant_id, installation_id, task_id)
-        WHERE (o.tenant_id,o.installation_id)=(%s,%s) AND o.template='document_reply_v1'
-          AND o.delivery_status IN ('PENDING', 'SENDING') AND p.reply AND p.expires_at>clock_timestamp()
-    """, scope).fetchone()
-    return {"resumable_checkpoint_tasks": checkpoints, "pending_document_payloads": replies}
+    return {"resumable_checkpoint_tasks": checkpoints}
 
 
 def authorization_progress(conn, scope):

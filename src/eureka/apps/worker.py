@@ -11,7 +11,6 @@ from eureka.agent.planner import ChatPlanner
 from eureka.agent.group_summary import GroupSummarizer
 from eureka.agent.telemetry import configure_runtime_logging, log_fields
 from eureka.apps.card_callback import CardCallbackSettings
-from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import (
@@ -33,7 +32,6 @@ from eureka.tasks.ai_card_stream import (
 from eureka.tasks.batch_selection import discard_expired_batch_selections
 from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
-from eureka.tasks.document_jobs import discard_expired_document_payloads, process_document_search
 from eureka.tasks.help_reply import process_help
 from eureka.tasks.group_interaction import discard_group_payloads, parse_public_groups, process_group_interaction
 from eureka.tasks.model_query import discard_expired_questions, process_model_query
@@ -64,7 +62,6 @@ def main():
     todo_pilot = WritePilot.from_env("TODO")
     todo_mcp = TodoMcpSettings.from_env()
     dws_mcp = DwsMcpSettings.from_env()
-    document_pilot = DocumentPilot.from_env()
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
@@ -94,7 +91,6 @@ def main():
         group_search_actors=group_search_actors,
         group_messages_actors=group_messages_actors,
         doc_search_actors=doc_search_actors,
-        document_actor=document_pilot.actor if document_pilot else None,
         form_card_enabled=form_card_enabled,
     )
     invite = partial(send_invitation, settings=oauth, sender=sender,
@@ -116,7 +112,6 @@ def main():
                         discard_expired_questions(conn, tenant, installation)
                         discard_expired_calendar_requests(conn, tenant, installation)
                         discard_expired_todo_requests(conn, tenant, installation)
-                        discard_expired_document_payloads(conn, tenant, installation)
                         discard_expired_write_plans(conn, tenant, installation)
                         discard_expired_batch_selections(conn, tenant, installation)
                         discard_expired_mcp_states(conn, tenant, installation)
@@ -142,7 +137,7 @@ def main():
                         ai_card_sender=sender if ai_card_enabled else None,
                         ai_card_template_id=ai_card_template_id,
                         ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
-                        conditional_todo_mode=conditional_todo_mode, document_pilot=document_pilot,
+                        conditional_todo_mode=conditional_todo_mode,
                     )
                     group_task = group_enabled and process_group_interaction(
                         conn, tenant, installation, question_cipher, group_summarizer,
@@ -159,7 +154,6 @@ def main():
                         sender=sender if form_card_enabled else None,
                     )
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot, dws_mcp=dws_mcp)
-                    document_task = document_pilot and process_document_search(conn, oauth, document_pilot)
                     sent = deliver_one(conn, tenant, installation, sender, invite=invite,
                                        todo_mcp_invite=todo_mcp_invite,
                                        profile_enabled=profile_enabled,
@@ -173,7 +167,7 @@ def main():
                                        group_messages_actors=group_messages_actors,
                                        doc_search_actors=doc_search_actors,
                                        doc_batch_cipher=question_cipher if doc_search_actors else None,
-                                       document_pilot=document_pilot, oauth=oauth,
+                                       oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,
                                        form_card_enabled=form_card_enabled,
@@ -182,7 +176,7 @@ def main():
                                        ai_card_content_key=ai_card_content_key)
                     checked = verify_one(conn, tenant, installation, sender)
                     if task is None and not any((revoked, issued, issued_mcp, checked_profile, model_task,
-                                                 calendar_task, calendar_batch_task, todo_task, document_task,
+                                                 calendar_task, calendar_batch_task, todo_task,
                                                  group_task, sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:

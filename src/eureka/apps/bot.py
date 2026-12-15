@@ -10,7 +10,6 @@ from dingtalk_stream.handlers import CallbackHandler
 
 from eureka.agent.telemetry import RuntimeJsonFormatter, configure_runtime_logging, log_fields
 from eureka.identity.admission import actor_admitted
-from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
@@ -23,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 class InboxHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, authorization_enabled=False, profile_enabled=False,
-                 model_cipher=None, calendar_pilot=None, todo_pilot=None, document_pilot=None,
+                 model_cipher=None, calendar_pilot=None, todo_pilot=None,
                  todo_mcp_actor=None, private_members=None, group_interaction_enabled=False, receipt_sender=None):
         super().__init__()
         self.receipt_sender = receipt_sender
@@ -34,7 +33,6 @@ class InboxHandler(CallbackHandler):
         self.model_cipher = model_cipher
         self.calendar_pilot = calendar_pilot
         self.todo_pilot = todo_pilot
-        self.document_pilot = document_pilot
         self.todo_mcp_actor = todo_mcp_actor
         self.private_members = private_members
         self.group_interaction_enabled = group_interaction_enabled
@@ -48,7 +46,6 @@ class InboxHandler(CallbackHandler):
                                    calendar_pilot_actor=self.calendar_pilot.actor if self.calendar_pilot else None,
                                    todo_confirmation_cipher=self.todo_pilot.cipher if self.todo_pilot else None,
                                    todo_pilot_actor=self.todo_pilot.actor if self.todo_pilot else None,
-                                   document_pilot=self.document_pilot,
                                    todo_mcp_actor=self.todo_mcp_actor,
                                    private_members=self.private_members, on_received=on_received,
                                    group_interaction_enabled=self.group_interaction_enabled)
@@ -181,7 +178,7 @@ def main():
                            authorization_enabled=os.getenv("EUREKA_OAUTH_ENABLED") == "1",
                            profile_enabled=os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1",
                            model_cipher=model_cipher, calendar_pilot=calendar_pilot,
-                           todo_pilot=todo_pilot, document_pilot=DocumentPilot.from_env(),
+                           todo_pilot=todo_pilot,
                            todo_mcp_actor=todo_mcp_actor,
                            private_members=private_members,
                            group_interaction_enabled=os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1")

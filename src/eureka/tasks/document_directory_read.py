@@ -1,4 +1,4 @@
-"""Compose approved documents and organization directory evidence."""
+"""Compose visible DWS Doc MCP documents and organization directory evidence."""
 from dataclasses import replace
 import re
 
@@ -6,12 +6,12 @@ from eureka.agent.budget import MAX_COMPOSED_READ_STEPS
 from eureka.agent.runtime import Observation
 from eureka.tasks.agent_directory import execute_directory_tool
 from eureka.tasks.composed_read import ReadHandler, execute_composed_read
-from eureka.tasks.contact_read_reply import format_contact_reply
-from eureka.tasks.document_content import DocumentReadOutcome, candidate_notice
+from eureka.tasks.contact_read_reply import COMPOSED_DOCUMENT_DIRECTORY, format_contact_reply
+from eureka.tasks.document_content import DocumentReadOutcome
 from eureka.tasks.document_read_handlers import DocumentEvidence, document_read_handlers
 from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH
 from eureka.tools.profile_tools import CONTACT_VERIFY_FROM_EVIDENCE
-from eureka.workplace.retrieval import SearchResult
+from eureka.tools.proposals import ToolProposal
 
 _JOB_LABEL = re.compile(r"(?:工号|员工编号)\s*[:：]?\s*([^\s,，。;；、）)]+)")
 
@@ -28,9 +28,9 @@ def _supports_contact(excerpt, name, job_number):
     return False
 
 
-def execute_document_directory_read(conn, lease, execution, initial, *, oauth, pilot, dws_mcp, cipher, planner):
+def execute_document_directory_read(conn, lease, execution, initial, *, oauth, dws_mcp, cipher, planner):
     contact = CONTACT_VERIFY_FROM_EVIDENCE
-    handlers = document_read_handlers(conn, lease, execution, oauth=oauth, dws_mcp=dws_mcp, pilot=pilot, cipher=cipher)
+    handlers = document_read_handlers(conn, lease, execution, oauth=oauth, dws_mcp=dws_mcp, cipher=cipher)
 
     def lookup(decision, state):
         evidence = state.observations[-1].payload[1]
@@ -51,16 +51,25 @@ def execute_document_directory_read(conn, lease, execution, initial, *, oauth, p
         and isinstance(state.observations[-1].payload[1], DocumentEvidence)
         and bool(_JOB_LABEL.search(state.observations[-1].payload[1].preview.text)),
     )
-    state = execute_composed_read(conn, lease, execution, cipher, planner, initial, handlers, workspace=pilot.workspace)
+    keyword = initial.document_keyword or initial.doc_query
+    initial_doc = ToolProposal(DOCUMENT_SEARCH.tool_id, document_keyword=keyword)
+    state = execute_composed_read(conn, lease, execution, cipher, planner, initial_doc, handlers)
     _, search = state.observations[0].payload
-    result = DocumentReadOutcome(search, execution.credential_ref, candidate_notice(search, dws_mcp, execution.checkpoint))
+    notice = None
+    if len(search.items) > 1:
+        notice = "select_document_partial" if search.status == "partial" else "select_document"
+    result = DocumentReadOutcome(
+        search.status, search.items, execution.credential_ref, notice,
+        group_kind=COMPOSED_DOCUMENT_DIRECTORY,
+    )
     for tool_id, outcome in (item.payload for item in state.observations[1:]):
         if tool_id == DOCUMENT_CONTENT.tool_id and outcome is not None:
             if outcome.preview.status == "denied":
-                return DocumentReadOutcome(SearchResult("denied"), execution.credential_ref)
+                return DocumentReadOutcome("denied", (), execution.credential_ref,
+                                           group_kind=COMPOSED_DOCUMENT_DIRECTORY)
             if outcome.preview.status in {"ok", "partial"}:
                 contains_identity_hint = bool(_JOB_LABEL.search(outcome.preview.text))
-                result = replace(result, result=SearchResult(outcome.preview.status, search.items),
+                result = replace(result, status=outcome.preview.status, items=search.items,
                                  notice="directory_evidence_unverified" if contains_identity_hint else None,
                                  preview=None if contains_identity_hint else outcome.preview.text)
         elif tool_id == contact.tool_id:

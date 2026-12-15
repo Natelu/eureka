@@ -6,12 +6,12 @@ from psycopg.pq import TransactionStatus
 
 from eureka.agent.telemetry import log_fields
 from eureka.identity.admission import actor_list
+from eureka.tasks.leases import EARLIER_PRIVATE_REPLY
 from eureka.tasks.ai_card_stream import DEFAULT_AI_CARD_CONTENT_KEY, close_cancelled_progress_card
 from eureka.tasks.batch_selection import TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.confirmation_card import build_pending_card, delete_confirmation_card
 from eureka.tasks.delivery_handlers import DeliveryContext, PendingCard, dispatch_delivery
-from eureka.tasks.document_jobs import TEMPLATE as DOCUMENT_REPLY
 from eureka.tasks.request_cancellation import REPLIES as REQUEST_CONTROL_REPLIES, REPLY_COMMANDS
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_invite=None, profile_enabled=False,
                 calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                 todo_confirmation_cipher=None, todo_pilot_actor=None, todo_mcp_actor=None,
-                dws_mcp_actors=None, document_pilot=None, oauth=None, calendar_read_actor=None,
+                dws_mcp_actors=None, oauth=None, calendar_read_actor=None,
                 card_callback=None, form_card_enabled=False, group_search_actors=(),
                 group_messages_actors=(), doc_search_actors=(), doc_batch_cipher=None,
                 group_cipher=None, public_groups=(), ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
@@ -44,18 +44,19 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                   (s.tenant_id,s.installation_id,s.task_id,s.template)
             RETURNING o.task_id, o.template, s.trace_id
         """, scope).fetchall()
-        row = conn.execute("""
+        row = conn.execute(f"""
             SELECT o.task_id, o.template, t.trace_id FROM reply_outbox o
             JOIN tasks t USING (tenant_id, installation_id, task_id)
             JOIN installations i USING (tenant_id, installation_id)
+            JOIN event_inbox e USING (tenant_id, installation_id, event_key)
             WHERE tenant_id=%s AND installation_id=%s AND i.active AND o.delivery_status='PENDING'
+              AND (e.command IS DISTINCT FROM 'model_query' OR NOT {EARLIER_PRIVATE_REPLY})
               AND (o.template <> %s OR (%s AND (%s::text[] IS NULL OR o.destination_ref=ANY(%s::text[]))))
               AND (o.template NOT IN (%s, %s)
                    OR (%s AND (%s::text[] IS NULL OR o.destination_ref=ANY(%s::text[])))
                    OR (%s AND o.destination_ref=ANY(%s::text[]))
                    OR (%s AND o.destination_ref = ANY(%s)))
               AND (o.template<>%s OR (%s AND o.destination_ref=ANY(%s::text[])))
-              AND (o.template<>%s OR o.destination_ref=ANY(%s::text[]))
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
         """, (*scope, CALENDAR_CONFIRMATION,
               calendar_confirmation_cipher is not None, actor_list(calendar_pilot_actor), actor_list(calendar_pilot_actor),
@@ -63,8 +64,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
               calendar_confirmation_cipher is not None, actor_list(calendar_pilot_actor), actor_list(calendar_pilot_actor),
               todo_confirmation_cipher is not None, actor_list(todo_pilot_actor),
               doc_batch_cipher is not None and bool(list(doc_search_actors)), list(doc_search_actors),
-              TODO_CONFIRMATION, todo_confirmation_cipher is not None, actor_list(todo_pilot_actor),
-              DOCUMENT_REPLY, actor_list(document_pilot.actor) if document_pilot else None)).fetchone()
+              TODO_CONFIRMATION, todo_confirmation_cipher is not None, actor_list(todo_pilot_actor))).fetchone()
         if row is not None:
             key = (*scope, *row[:2])
             conn.execute("""
@@ -119,7 +119,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 calendar_confirmation_cipher=calendar_confirmation_cipher, calendar_pilot_actor=calendar_pilot_actor,
                 todo_confirmation_cipher=todo_confirmation_cipher, todo_pilot_actor=todo_pilot_actor,
                 todo_mcp_actor=todo_mcp_actor, dws_mcp_actors=dws_mcp_actors,
-                document_pilot=document_pilot, oauth=oauth, calendar_read_actor=calendar_read_actor,
+                oauth=oauth, calendar_read_actor=calendar_read_actor,
                 card_callback=card_callback, form_card_enabled=form_card_enabled, group_search_actors=group_search_actors,
                 group_messages_actors=group_messages_actors, doc_search_actors=doc_search_actors,
                 doc_batch_cipher=doc_batch_cipher,

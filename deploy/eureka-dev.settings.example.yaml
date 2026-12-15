@@ -78,7 +78,7 @@ stringData:
 # 显式员工列表优先于旧版 EUREKA_CALENDAR_READ_ACTOR。
 #
 # 其他试点 Secret 参照 Helm values 绑定。员工名单用 EUREKA_<功能>_PILOT_ACTORS，
-# 兼容旧版 EUREKA_<功能>_PILOT_ACTOR。文档还需要指定试点知识库。
+# 兼容旧版 EUREKA_<功能>_PILOT_ACTOR。
 #
 # ---
 # apiVersion: v1
@@ -101,15 +101,3 @@ stringData:
 # stringData:
 #   EUREKA_TODO_PILOT_ACTORS: '["<approved-staff-1>","<approved-staff-2>"]'
 #   EUREKA_TODO_PILOT_KEY: "<existing-base64-key>"
-#
-# ---
-# apiVersion: v1
-# kind: Secret
-# metadata:
-#   name: eureka-v2-document-pilot
-#   namespace: eureka-dev
-# type: Opaque
-# stringData:
-#   EUREKA_DOCUMENT_PILOT_ACTORS: '["<approved-staff-1>","<approved-staff-2>"]'
-#   EUREKA_DOCUMENT_PILOT_KEY: "<existing-base64-key>"
-#   EUREKA_DOCUMENT_PILOT_WORKSPACE: "<approved-workspace-id>"

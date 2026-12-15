@@ -5,6 +5,9 @@ from eureka.workplace.entities import Candidate
 TEMPLATE = "contact_read_v1"
 GROUP_DIRECTORY = "directory"
 GROUP_MESSAGES = "messages"
+GROUP_DOCUMENTS = "documents"
+COMPOSED_GROUP_DOCUMENTS = "group_documents"
+COMPOSED_DOCUMENT_DIRECTORY = "document_directory"
 MAX_DISPLAYED_CANDIDATES = 10
 
 
@@ -97,14 +100,21 @@ def take_contact_reply(conn, principal, task_id, cipher):
     return _open_lookup_payload(conn, principal, task_id, cipher, row) if row is not None and row[2] is None else None
 
 
-def take_group_reply(conn, principal, task_id, cipher, *, directory_allowed, messages_allowed, documents_allowed=False):
+def take_group_reply(conn, principal, task_id, cipher, *, directory_allowed, messages_allowed,
+                     documents_allowed=False, contacts_allowed=False):
     row = _take_lookup_payload(conn, principal, task_id)
     if row is None:
         return None
     # Legacy group_read_v1 payloads can contain directory, message or document data.
     # Their ciphertext has no category binding, so require every possible permission.
-    allowed = {None: directory_allowed and messages_allowed and documents_allowed,
-               GROUP_DIRECTORY: directory_allowed, GROUP_MESSAGES: messages_allowed, "documents": documents_allowed}
+    allowed = {
+        None: directory_allowed and messages_allowed and documents_allowed,
+        GROUP_DIRECTORY: directory_allowed,
+        GROUP_MESSAGES: messages_allowed,
+        GROUP_DOCUMENTS: documents_allowed,
+        COMPOSED_GROUP_DOCUMENTS: messages_allowed and documents_allowed,
+        COMPOSED_DOCUMENT_DIRECTORY: contacts_allowed and documents_allowed,
+    }
     if row[0] is not None and not allowed.get(row[2], False):
         return None
     return _open_lookup_payload(conn, principal, task_id, cipher, row)

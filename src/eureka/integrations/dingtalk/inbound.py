@@ -9,7 +9,6 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_confirmation
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, PROPOSE_COMMAND
-from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, VERB as FIND_DOCUMENT
 from eureka.tasks.group_intent import HELP_CMD, GroupRequest, parse_group_request, parse_resume
 from eureka.tasks.group_interaction import COMMAND as GROUP_INTERACTION, resume_group_request
 from eureka.tasks.inbox import InboundEvent, receive
@@ -32,7 +31,7 @@ class StreamBinding:
 def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
                     calendar_confirmation_cipher=None, calendar_pilot_actor=None,
-                    todo_confirmation_cipher=None, todo_pilot_actor=None, document_pilot=None,
+                    todo_confirmation_cipher=None, todo_pilot_actor=None,
                     todo_mcp_actor=None, private_members=None, group_interaction_enabled=False, on_received=None) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
@@ -98,15 +97,6 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
             )):
                 raise ValueError("missing private continuation identity")
             return resume_group_request(connection, event, model_cipher, *resume)
-    if document_pilot is not None and command.startswith(FIND_DOCUMENT + " "):
-        actor = data.get("senderStaffId")
-        if kind != "private" or not isinstance(actor, str) or not actor_admitted(actor, document_pilot.actor):
-            return None
-        return receive(connection, InboundEvent(
-            binding.tenant_id, binding.installation_id, data.get("msgId"),
-            actor, data.get("conversationId"), kind, DOCUMENT_COMMAND,
-        ), document_query=command.removeprefix(FIND_DOCUMENT + " "),
-           document_workspace=document_pilot.workspace, cipher=document_pilot.cipher)
     if todo_confirmation_cipher is not None and command.startswith((PROPOSE_TODO + " ", CONFIRM_TODO + " ")):
         actor, conversation = data.get("senderStaffId"), data.get("conversationId")
         if kind != "private" or not todo_pilot_actor or not actor_admitted(actor, todo_pilot_actor):

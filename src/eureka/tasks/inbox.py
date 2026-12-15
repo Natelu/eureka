@@ -1,5 +1,6 @@
 """Transactional boundary for events normalized by a trusted inbound adapter."""
 from dataclasses import dataclass
+import json
 from uuid import UUID, uuid4
 
 from psycopg import Connection
@@ -8,7 +9,6 @@ from psycopg.pq import TransactionStatus
 from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, parse_todo_request, serialize_todo_request
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
-from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, validate_document_keyword
 from eureka.tasks.quoted_write import encode_question
 from eureka.tasks.request_cancellation import COMMAND_WORDS, control_pending_request
 
@@ -33,7 +33,7 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
 
 
 def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None, todo_draft=None,
-             document_query=None, group_payload=None, quoted_write=None, cipher=None, user_action=False, on_received=None, document_workspace=None):
+             group_payload=None, quoted_write=None, cipher=None, user_action=False, on_received=None):
     if (event.command == "group_interaction") != (group_payload is not None):
         raise ValueError("unexpected group interaction payload")
     if group_payload is not None and (
@@ -62,13 +62,6 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
         if event.command != TODO_COMMAND or event.conversation_kind != "private" or cipher is None:
             raise ValueError("unexpected todo request")
         parse_todo_request(todo_draft)
-    if (event.command == DOCUMENT_COMMAND) != (document_query is not None):
-        raise ValueError("unexpected document task payload")
-    if document_query is not None:
-        if (event.conversation_kind != "private" or cipher is None
-                or not isinstance(document_workspace, str) or not document_workspace.strip()):
-            raise ValueError("unexpected document query")
-        validate_document_keyword(document_query)
     fields = (event.tenant_id, event.installation_id, event.event_key,
               event.actor_ref, event.conversation_ref)
     if not all(isinstance(value, str) and value.strip() for value in fields):
@@ -86,11 +79,25 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
         """, installation).fetchone()
         if not allowed:
             raise PermissionError("inactive or unknown installation")
+        # Serialize only the short enqueue transaction. Transaction start times can
+        # be inverted when two Stream callbacks race for the same private chat.
+        received_at = None
+        if event.command == "model_query" or event.command in COMMAND_WORDS.values():
+            scope = (*installation, event.actor_ref, event.conversation_ref)
+            connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                               (json.dumps(["eureka-inbox", *scope]),))
+            received_at, = connection.execute("""
+                SELECT GREATEST(clock_timestamp(), max(received_at) + interval '1 microsecond')
+                FROM event_inbox
+                WHERE (tenant_id,installation_id,actor_ref,conversation_ref)=(%s,%s,%s,%s)
+                  AND conversation_kind='private' AND command='model_query'
+            """, scope).fetchone()
         inserted = connection.execute("""
             INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
-                                     conversation_kind, command, bot_user_ref)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING event_key
-        """, (*content, event.bot_user_ref)).fetchone()
+                                     conversation_kind, command, bot_user_ref, received_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, now()))
+            ON CONFLICT DO NOTHING RETURNING event_key
+        """, (*content, event.bot_user_ref, received_at)).fetchone()
         if not inserted:
             row = connection.execute("""
                 SELECT t.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, e.command
@@ -138,15 +145,8 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
                   (tenant_id,installation_id,task_id,part,ciphertext)
                 VALUES (%s,%s,%s,'request',%s)
             """, (*installation, task_id, sealed))
-        if document_query is not None:
-            principal = Principal(*installation, event.actor_ref)
-            sealed = cipher.seal_document_query(principal, task_id, document_query, workspace=document_workspace)
-            connection.execute("""
-                INSERT INTO eureka_secrets.document_payloads (tenant_id, installation_id, task_id, reply, ciphertext)
-                VALUES (%s,%s,%s,false,%s)
-            """, (*installation, task_id, sealed))
         if user_action and (
-            event.command in {"self_profile", "model_query", CALENDAR_COMMAND, TODO_COMMAND, DOCUMENT_COMMAND}
+            event.command in {"self_profile", "model_query", CALENDAR_COMMAND, TODO_COMMAND}
             or group_payload is not None and group_payload.action not in {"help", "private_command", "resume_unavailable"}
         ):
             record_personal_activity(connection, Principal(*installation, event.actor_ref))

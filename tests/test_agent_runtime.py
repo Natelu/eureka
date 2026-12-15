@@ -121,7 +121,7 @@ def test_composed_runtime_combines_document_and_directory_without_a_route(monkey
         ),
     }
     state = composed_read.execute_composed_read(
-        None, None, execution, None, planner, document, handlers, workspace="fixture-workspace",
+        None, None, execution, None, planner, document, handlers,
     )
     assert state.stop_reason == "no_next_action"
     document_handler.assert_called_once()

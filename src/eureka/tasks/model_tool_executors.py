@@ -148,6 +148,7 @@ class ToolContext:
     dws_mcp: DwsMcpSettings | None
     source_group: str | None = None
     question_cipher: CredentialCipher | None = None
+    recent_node_id: str | None = None
 
 
 from eureka.tasks.agent_outcomes import BatchHandoff, WriteDomain, WriteHandoff
@@ -398,12 +399,15 @@ def _exec_doc_search(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
 def _exec_doc_read(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
     if not ctx.caps.doc_search_enabled or not proposal.doc_query:
         return profile_outcome("PermissionDenied"), None
+    if proposal.recent_doc_position is not None and not ctx.recent_node_id:
+        return profile_outcome("PermissionDenied"), None
     if proposal.doc_content_keyword:
         ctx.stream.start_step(f"在文档中检索：「{proposal.doc_content_keyword}」")
     else:
         ctx.stream.start_step("读取文档内容")
     outcome = read_my_doc_by_query(
         ctx.conn, ctx.oauth, ctx.lease, proposal.doc_query,
+        **({"node_id": ctx.recent_node_id} if ctx.recent_node_id else {}),
         content_keyword=proposal.doc_content_keyword,
         dws_mcp=ctx.dws_mcp, credential_ref=ctx.credential_ref,
     )
