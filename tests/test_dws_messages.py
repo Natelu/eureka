@@ -720,3 +720,29 @@ def test_requested_source_limits_model_tools(monkeypatch, question, enabled, exp
     else:
         tools = dispatch.call_args.kwargs["json"]["tools"]
         assert [tool["function"]["name"] for tool in tools] == [expected]
+
+
+@pytest.mark.parametrize("period,days", [("最近三天", 3), ("近3天", 3), ("最近两天", 2), ("最近十四天", 14), ("最近", 14)])
+def test_group_history_recent_periods(period, days):
+    from eureka.tasks.group_history_summary import group_history_request
+
+    received = datetime(2026, 12, 14, 16, 1, tzinfo=timezone.utc)
+    for question in (f"机器人测试群{period}聊了什么？", f"总结一下机器人测试群{period}的讨论"):
+        request = group_history_request(question, received)
+        assert request.summarize
+        assert request.arguments == {
+            "group_name": "机器人测试群", "start_date": f"2026-12-{16 - days:02}", "end_date": "2026-12-15",
+        }
+    with pytest.raises(ValueError):
+        group_history_request("总结一下机器人测试群最近十五天的讨论", received)
+
+
+def test_explicit_group_topic_scope_and_compound_exclusions():
+    from eureka.tasks.group_history_summary import explicit_group_search
+
+    received = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    assert explicit_group_search("帮我搜索机器人测试群里最近三天关于「Eureka」的消息", received) == {
+        "group_name": "机器人测试群", "keyword": "Eureka", "start_date": "2026-12-13", "end_date": "2026-12-15",
+    }
+    for question in ("搜索关于 Eureka 的消息", "把项目群关于部署的消息转为待办", "搜索项目群关于部署的消息并总结"):
+        assert explicit_group_search(question, received) is None

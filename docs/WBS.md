@@ -981,3 +981,39 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 
 - IM-02 IN_PROGRESS。明确的文档查询只提供已准入的知识库检索，明确查群内分享走群消息检索；公开新闻直接说明能力边界。按原请求会话和消息标识过滤聊天自命中。沿用既有文档员工委托、节点权限复查和卡片。验收覆盖新闻、知识库、群内分享；文档试点需要指定知识库。
   - 2026-12-13：代码 9dfec5c，make release APPLY=1，705 项通过，Helm lint 与 smoke 通过，eureka-dev revision 31（前版 30）。三句已在 Eureka 桌面单聊发送。新闻直接提示未接入，文档提示知识库不可用，两者均无消息检索。群内分享由模型选择 workplace.messages.search，返回 group_not_found，正文提示核对群名；卡片摘要仍显示「已定位相关消息」。自命中过滤已覆盖本地分页测试。真实文档查询待指定知识库并启用试点。
+
+### 2026-12-15 E-005 / IM-02 单员工真机只读验收 · IN_PROGRESS
+
+在 eureka-dev revision 32，Eureka 桌面单聊逐条发送 10 条只读用例。Worker 执行 `scripts/e005-preflight.py --r3 --authorization-progress`，回调成功 1，有效委托 1，日程和待办均准入，文档试点、正文、组合关闭。用 `kubectl logs -l app.kubernetes.io/component=worker` 按事件脱敏核验，另以只读 SQL 统计本安装近 50 分钟私聊 model_query，10 条 SUCCEEDED。任务记录 trace_id 为空，部分时间和日志不一致，以下按工具、顺序与回显比对，前缀仅供日志定位。业务验收逐项判断。
+
+| 场景 | Worker 观察 | 客户端结果 |
+|---|---|---|
+| C11 今日、明日 | 模型选 workplace.calendar.list_events，57789720 ok、a1047b3a no_match，卡片均 ACCEPTED | 今日见收到，回看正文时客户端自动化中断，待核。明日正确显示 12 月 16 日主日历为空，1.9 秒 |
+| C14 未完成待办 | 11fc777f workplace.todo.list_tasks ok，卡片 ACCEPTED | 看见本人未完成列表，未逐项对账 |
+| C06 找群 | 38cc3312 workplace.groups.search resolved，卡片 ACCEPTED | 唯一找到机器人测试群，1.7 秒 |
+| C07/C08 近三天历史、近期总结、指定 Eureka 关键词 | ecaa3d9c、de127109、4b416a0f 各两轮 workplace.messages.search，均 no_match，卡片 ACCEPTED。未见首轮关键词 | 均失败。卡片最终词依次为「测试」「机器人」「注册中心」，耗时 7.7、5.3、5.8 秒，均误称已定位。profile_check.py 中消息摘要未区分 no_match。未证明真实命中或自命中过滤 |
+| C17 本人信息 | cf5f302a workplace.people.self_profile，卡片 ACCEPTED | 1.4 秒，仅核验个人授权，未展示资料字段 |
+| C09 文档、公开新闻 | 未能分别绑定唯一日志，未见对应新增聊天搜索 | 分别提示试点知识库不可用、无法检索实时公开新闻。仅通过边界提示 |
+
+仅改本记录和能力矩阵，基线 60c9d11，未提交。未改代码、部署或业务数据，无回滚。双员工、写入、恢复和文档组合不在本轮范围。
+
+### 2026-12-15 E-005 EurekaLocal 授权后单聊复测 · IN_PROGRESS
+
+独立测试团队 EurekaLocal 桌面单聊，授权前 /help 正常、日程提示授权。员工完成授权后复测 10 条原题，另用 /whoami 及两条日程复核。以下均为客户端观察。本机 HEAD 60c9d11，未找到对应本地 Bot/Worker 进程。只读检查 eureka-dev 部署列表及 Worker 近 6 分钟日志未取得可关联事件，不能将该机器人的运行版本、工具选择或权限归属于上一轮 Eureka。
+
+| 能力 | 回显与结论 |
+|---|---|
+| C04/C17 | /whoami 确认本人资料读取可用。自然语言查本人信息却提示没有个人资料工具，附带此前群查询上下文 |
+| C11 | 今日日程首次回复本人资料验证失败，明日安排、明确指定 12 月 15 日主日历、再次发送今日原句均回复近 24 小时无相关写入记录 |
+| C14 | 未完成待办同样回复无相关写入记录 |
+| C06 | 找群后显示已核验个人授权卡片，3.0 秒，无找群结果 |
+| C07/C08 | 历史、总结、关键词均提示缺群消息工具。最近三天显示 12 月 12 至 15 日，关键词 Eureka 保留在澄清中，未证实执行搜索 |
+| C09 和新闻 | 文档提示缺工具且重复前序请求，新闻返回帮助菜单 |
+
+仅更新 WBS 和能力矩阵，未提交，未部署或执行办公写入，无回滚。须在对应服务核验版本、工具准入、决策和回复映射，未确认根因。
+
+### 2026-12-15 IM-02 / C07、C08 Eureka 单聊群消息修复 · IN_PROGRESS
+
+依据本页 Eureka 的 ecaa3d9c、de127109、4b416a0f 三条失败记录。group_history_summary.py 识别中文天数和「最近」，按北京时间含当日计算，未给天数时沿用消息搜索的 14 日窗口。profile_check.py 对独立的「搜索指定群里关于 X 的消息」复用固定决策检查点和单步群消息搜索，保留群、日期与原词，不执行同义词补查。其他开放式请求保留原策略。group_messages_reply.py 按命中、缺群、消歧和不完整状态生成摘要。
+
+本地执行 `.venv/bin/python -m pytest -q tests/test_dws_messages{,_postgres}.py -x --tb=short` 初版 106 项通过，补充「近3天」后 `.venv/bin/python -m pytest -q --tb=short` 全量 716 项通过。两处测试模块使用合成数据与隔离 PostgreSQL。基线 60c9d11，工作树未提交，无迁移、未发布，无需回滚。按要求未复测客户端，实际群命中与卡片显示仍待验证。未调整 EurekaLocal 配置。

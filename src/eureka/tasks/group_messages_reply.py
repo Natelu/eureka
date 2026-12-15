@@ -187,6 +187,19 @@ def stage_group_messages_reply(conn, lease, principal, outcome, credential_ref, 
     )
 
 
+def group_card_summary(status, has_results, success):
+    """Delivery eligibility alone says nothing about whether a search matched."""
+    if status == "ok":
+        return success if has_results else "未找到相关消息"
+    return {
+        "no_match": "未找到相关消息",
+        "group_not_found": "未找到指定群",
+        "clarify_group": "请确认目标群",
+        "group_partial": "群查询结果不完整",
+        "partial": "消息查询结果不完整",
+    }.get(status, "消息查询未完成")
+
+
 def format_message_search_reply(outcome, *, authorized: bool, today: date | None = None,
                                 todo_selection: bool = False) -> str:
     label, _ = _span_label(outcome.date_range, today)

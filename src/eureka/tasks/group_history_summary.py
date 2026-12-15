@@ -8,6 +8,7 @@ from uuid import UUID
 
 from eureka.agent.planner import CALENDAR_ZONE
 from eureka.agent.telemetry import log_fields
+from eureka.integrations.dingtalk.dws_messages import DEFAULT_SEARCH_DAYS, MAX_SEARCH_KEYWORD
 from eureka.tasks.agent_model_steps import checkpoint_observation
 from eureka.tasks.agent_runtime import checkpoint_fixed_tool
 from eureka.tasks.group_messages_reply import unclassified_messages
@@ -18,7 +19,11 @@ from eureka.workplace.entities import Candidate
 from eureka.workplace.retrieval import Evidence, SearchScope
 
 _GROUP = r"(?:「(?P<quoted>[^「」\r\n]{1,80})」|(?P<plain>[^「」\s，、。；,;]{1,79}?群))"
-_PERIOD = r"(?P<period>今天|昨天|前天|本周|上周|最近\s*[0-9]{1,2}\s*天|[0-9]{4}-[0-9]{2}-[0-9]{2})"
+_DAY_COUNT = r"(?:[0-9]{1,2}|十[一二三四五六七八九]?|[一二两三四五六七八九])"
+_PERIOD = (
+    rf"(?P<period>今天|昨天|前天|本周|上周|最?近\s*{_DAY_COUNT}\s*天|最近|"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2})"
+)
 _SCOPE = rf"{_GROUP}\s*(?:里|中)?\s*{_PERIOD}?\s*的?"
 _SUMMARY = re.compile(
     rf"(?:请\s*)?(?:帮我\s*)?(?:总结|概括|梳理)(?:一下)?\s*"
@@ -28,6 +33,11 @@ _QUESTION = re.compile(rf"{_SCOPE}(?:聊了什么|讨论了什么)[。！!？?]?
 _READ = re.compile(
     rf"(?:请\s*)?(?:帮我\s*)?(?:看(?:看|一下)?|读取(?:一下)?|列出|查(?:看|询|一下)?)\s*"
     rf"{_SCOPE}(?:聊天记录|历史(?:消息|记录)?|消息)[。！!？?]?"
+)
+_TOPIC = re.compile(
+    rf"(?:请\s*)?(?:帮我\s*)?(?:搜索|搜|查找|找|查询|查)(?:一下)?\s*{_SCOPE}"
+    rf"\s*(?:关于|有关)\s*(?:「(?P<quoted_term>[^「」\r\n]{{1,{MAX_SEARCH_KEYWORD}}})」"
+    rf"|(?P<term>[^「」\r\n，、。；,;]{{1,{MAX_SEARCH_KEYWORD}}}?))\s*的消息[。！!？?]?"
 )
 logger = logging.getLogger(__name__)
 
@@ -43,6 +53,21 @@ class GroupHistoryOutcome:
     outcome: GroupMessagesOutcome = field(repr=False)
     credential_ref: UUID = field(repr=False)
     summarize: bool = False
+
+
+def explicit_group_search(question, received_at):
+    """Bind a standalone group/topic request to the literal term, including on replay."""
+    match = _TOPIC.fullmatch(question.strip())
+    if not match:
+        return None
+    keyword = (match["quoted_term"] or match["term"]).strip()
+    if not keyword or not keyword.isprintable():
+        raise ValueError("invalid explicit keyword")
+    arguments = {"group_name": (match["quoted"] or match["plain"]).strip(), "keyword": keyword}
+    if match["period"]:
+        start, end = _date_range(match["period"], received_at.astimezone(CALENDAR_ZONE).date())
+        arguments.update(start_date=start.isoformat(), end_date=end.isoformat())
+    return arguments
 
 
 def group_history_request(question, received_at):
@@ -71,8 +96,15 @@ def _date_range(period, today):
         if period == "本周":
             return monday, today
         return monday - timedelta(days=7), monday - timedelta(days=1)
-    if period.startswith("最近"):
-        count = int(period.removeprefix("最近").removesuffix("天"))
+    if period.startswith(("最近", "近")):
+        text = period.removeprefix("最").removeprefix("近").removesuffix("天").strip().replace("两", "二")
+        if not text:
+            count = DEFAULT_SEARCH_DAYS
+        elif text.isdecimal():
+            count = int(text)
+        else:
+            digits = "零一二三四五六七八九"
+            count = (10 if text.startswith("十") else 0) + digits.index(text.removeprefix("十") or "零")
         return today - timedelta(days=count - 1), today
     day = date.fromisoformat(period)
     if day > today:

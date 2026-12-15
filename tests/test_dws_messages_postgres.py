@@ -2065,3 +2065,50 @@ def test_document_first_combines_with_directory_in_worker(conn, database, monkey
     assert "EMP-" not in reply and "运营部" not in reply
     assert ("研发部" in reply) == (case == "resolved")
     assert ("节点 handover-doc" in reply) == (case != "document_acl_lost")
+
+
+@pytest.mark.parametrize("scenario", ["history", "summary", "keyword", "missing", "denied"])
+def test_eureka_private_group_regressions(conn, database, monkeypatch, scenario):
+    from eureka.tools.gateway_messages import GroupMessagesOutcome, MessageSearchOutcome
+
+    cipher, questions = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}),
+                         group_messages_enabled=scenario != "denied")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+    monkeypatch.setattr("requests.post", Mock(side_effect=AssertionError("unexpected model call")))
+    today = datetime.now(SHANGHAI).date()
+    span = (today - timedelta(days=2 if scenario == "history" else 13), today)
+    group = "机器人测试群"
+    read = Mock(return_value=GroupMessagesOutcome("no_match", group, date_range=span))
+    search = Mock(return_value=MessageSearchOutcome(
+        "group_not_found" if scenario == "missing" else "no_match", "Eureka", group,
+        date_range=span, group_ref="synthetic",
+    ))
+    monkeypatch.setattr("eureka.tasks.group_history_summary.read_group_messages", read)
+    monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", search)
+    question = {"history": "机器人测试群最近三天聊了什么？", "summary": "总结一下机器人测试群最近的讨论"}.get(
+        scenario, "帮我搜索机器人测试群里关于 Eureka 的消息",
+    )
+    task = receive(conn, InboundEvent("T", "I", "private-group", "A", "dm-A", "private", "model_query"),
+                   question=question, cipher=questions)
+    cards = _FakeAICardSender()
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
+                               message_search_followup="loop", ai_card_sender=cards) == task
+    if scenario == "denied":
+        search.assert_not_called()
+        read.assert_not_called()
+        return
+    final = cards.updates[-1][1]
+    assert "已定位相关消息" not in final and "已整理群讨论要点" not in final
+    assert ("未找到指定群" if scenario == "missing" else "未找到相关消息") in final
+    if scenario in ("history", "summary"):
+        read.assert_called_once()
+        assert read.call_args.args[3:] == (group, *span)
+        search.assert_not_called()
+    else:
+        read.assert_not_called()
+        search.assert_called_once()
+        assert search.call_args.args[3] == "Eureka"
+        assert search.call_args.kwargs["group_name"] == group

@@ -56,10 +56,11 @@ from eureka.tools.document_tools import DOCUMENT_SEARCH_TOOL
 from eureka.tools.group_tools import MESSAGE_SEARCH
 from eureka.tasks.group_document_read import execute_group_document_read
 from eureka.tasks.group_history_summary import (
-    GroupHistoryOutcome, classify_group_history, execute_group_history, group_history_request, read_group_history,
+    GroupHistoryOutcome, classify_group_history, execute_group_history, explicit_group_search, group_history_request, read_group_history,
 )
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply,
+    group_card_summary,
     format_message_search_reply,
     stage_group_messages_reply,
     stage_message_search_reply,
@@ -276,10 +277,13 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         body = escape_card_markdown(format_group_messages_reply(
             result.outcome, authorized=authorized, summarize=result.summarize,
         ))
-        if result.summarize:
-            summary = "已整理群讨论要点" if authorized else "群讨论整理未完成"
+        if authorized:
+            summary = group_card_summary(
+                result.outcome.status, bool(result.outcome.messages),
+                "已整理群讨论要点" if result.summarize else "已读取群历史消息",
+            )
         else:
-            summary = "已读取群历史消息" if authorized else "群历史消息读取未完成"
+            summary = "群讨论整理未完成" if result.summarize else "群历史消息读取未完成"
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
@@ -297,7 +301,10 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         body = escape_card_markdown(format_message_search_reply(
             result.outcome, authorized=authorized, todo_selection=result.todo_selection,
         ))
-        summary = "请选择要转为待办的消息" if result.todo_selection else "已定位相关消息"
+        summary = group_card_summary(
+            result.outcome.status, bool(result.outcome.hits),
+            "请选择要转为待办的消息" if result.todo_selection else "已定位相关消息",
+        )
         if not authorized:
             summary = "消息搜索未完成"
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
@@ -601,6 +608,24 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     except DelegationChanged:
                         return GroupHistoryOutcome(GroupMessagesOutcome("denied"), credential_ref), stream
                 return GroupHistoryOutcome(outcome, credential_ref, summarize=history.summarize), stream
+            if checkpoint is not None:
+                try:
+                    search = explicit_group_search(question, execution.received_at)
+                    if search:
+                        MESSAGE_SEARCH.parse_arguments(search)
+                except ValueError:
+                    return OfficeNoticeOutcome("请核对群名、关键词和消息日期范围。", credential_ref, ok=False), None
+                if search:
+                    if not group_messages_enabled:
+                        return _MessageSearchOutcome(MessageSearchOutcome("denied"), credential_ref), None
+                    proposal = checkpoint_fixed_tool(checkpoint, MESSAGE_SEARCH, search)
+                    # A literal query must not turn into a synonym or document lookup on zero hits.
+                    outcome = execute_message_search(
+                        conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
+                        cipher=cipher, question_cipher=question_cipher, planner=planner,
+                        policy=ExecutionPolicy(message_search_followup=False), stream=stream,
+                    )
+                    return _MessageSearchOutcome(outcome, credential_ref), stream
             message_todo = message_todo_request(question)
             choice = todo_candidate_position(question)
             position = choice if choice is not None else previous_message_position(question)
