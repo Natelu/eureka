@@ -1017,3 +1017,18 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 依据本页 Eureka 的 ecaa3d9c、de127109、4b416a0f 三条失败记录。group_history_summary.py 识别中文天数和「最近」，按北京时间含当日计算，未给天数时沿用消息搜索的 14 日窗口。profile_check.py 对独立的「搜索指定群里关于 X 的消息」复用固定决策检查点和单步群消息搜索，保留群、日期与原词，不执行同义词补查。其他开放式请求保留原策略。group_messages_reply.py 按命中、缺群、消歧和不完整状态生成摘要。
 
 本地执行 `.venv/bin/python -m pytest -q tests/test_dws_messages{,_postgres}.py -x --tb=short` 初版 106 项通过，补充「近3天」后 `.venv/bin/python -m pytest -q --tb=short` 全量 716 项通过。两处测试模块使用合成数据与隔离 PostgreSQL。基线 60c9d11，工作树未提交，无迁移、未发布，无需回滚。按要求未复测客户端，实际群命中与卡片显示仍待验证。未调整 EurekaLocal 配置。
+
+### 2026-12-15 IM-02 Eureka 单聊 revision 33 发布和复验
+
+本轮三条原句的路由、关键词和卡片状态修复 DONE。C07/C08 全面验收仍 IN_PROGRESS。提交 `9da0378`，执行 `make release APPLY=1`，716 passed，Helm lint、服务端预演、升级和 API live/ready smoke 均通过。镜像 `20261215-9da0`，摘要 `sha256:4eaf93563013b55e3da73bd317d185a0e97a1e1059f49afa5dda1a603ca1515b`。kubernetes-admin@kubernetes / eureka-dev 的 eureka-v2 revision 33，API 1/1、Bot 1/1、Worker 2/2 均核对同一摘要。无新迁移，回滚候选 revision 32，未执行回滚。
+
+发布前 e005-preflight.py --r3 显示有效委托 1。仅在 Eureka 单聊发送四条只读请求。逐个核对客户端、两个新 Worker 的 kubectl logs 和安装内只读 SQL。四条任务均 SUCCEEDED，按 received_at 对应日志，固定决策各调用一次工具，未见模型续搜，卡片均 ACCEPTED。下列耗时为客户端显示。
+
+| Trace 前缀 | 请求 | Gateway 与客户端 |
+|---|---|---|
+| 859b69da | 最近三天聊了什么 | workplace.groups.read_messages no_match，12 月 13–15 日，未找到相关消息，2.2 秒 |
+| e5a5e10a | 总结最近讨论 | workplace.groups.read_messages ok，12 月 2–15 日，读取 1 条测试指令，列入其他线索，2.0 秒。未验证实质讨论总结质量 |
+| 9c379a44 | 搜索 Eureka | workplace.messages.search no_match，原词不变，未找到相关消息，1.9 秒 |
+| b4ae6e95 | 用已有测试指令词搜索 | workplace.messages.search ok，命中 1 条，与历史的时间和来源一致，已定位相关消息，2.0 秒 |
+
+运维风险。并行通过 kubectl exec 读取进程时间，Worker tsz7c 比本机慢约 473 秒，6vcfl 和 Bot 与本机相差不到 1 秒。两 Worker 日志时间不可直接混排，需排查节点校时。未修改节点配置。未向群内发消息或执行办公写入。
