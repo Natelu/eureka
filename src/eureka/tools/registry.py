@@ -52,18 +52,15 @@ def resolve_admitted_tool(name: str, admitted: ModelTool | str) -> ModelTool:
     return tool
 
 
-def initial_tools(*, lookup_kind, scoped_summary, conditional_calendar, calendar_enabled, calendar_write_enabled,
-                  todo_read_enabled, todo_write_enabled, contact_search_enabled, meeting_invite_enabled,
-                  group_search_enabled, group_messages_enabled, form_card_enabled, doc_search_enabled=False, todo_manage_enabled=False):
-    """Select the enabled schema variants for an admitted private request."""
+def initial_tools(*, lookup_kind=None, scoped_summary=False, conditional_calendar=False, calendar_enabled=False,
+                  calendar_write_enabled=False, todo_read_enabled=False, todo_write_enabled=False,
+                  contact_search_enabled=False, meeting_invite_enabled=False, group_search_enabled=False,
+                  group_messages_enabled=False, form_card_enabled=False, doc_search_enabled=False,
+                  todo_manage_enabled=False):
+    """Select Step-0 enabled schema variants for a private request (capability-driven, no regex narrowing)."""
+    del lookup_kind, scoped_summary  # Deprecated regex pre-filters removed in P3.
     if conditional_calendar:
         return [CALENDAR_RANGE] if calendar_enabled else []
-    if scoped_summary:
-        return [MESSAGE_SEARCH] if group_messages_enabled else []
-    if lookup_kind == "group":
-        return [GROUP_SEARCH] if group_search_enabled else []
-    if lookup_kind == "person":
-        return [CONTACT_SEARCH] if contact_search_enabled else []
 
     tools = []
     if contact_search_enabled:
@@ -71,8 +68,8 @@ def initial_tools(*, lookup_kind, scoped_summary, conditional_calendar, calendar
     if group_search_enabled:
         tools.append(GROUP_SEARCH)
     if group_messages_enabled:
-        # Cohesive chat surface: keyword search + unified inbox (@me / unread).
-        # Raw C07 history remains internal for future Agent Loop summarization.
+        # Cohesive Step-0 chat surface: keyword search + unified inbox (@me / unread).
+        # Raw/summarized C07 history is progressively disclosed after a group is verified.
         tools.extend((MESSAGE_SEARCH, CHAT_INBOX))
     if doc_search_enabled:
         tools.extend((DOC_SEARCH, DOC_READ))

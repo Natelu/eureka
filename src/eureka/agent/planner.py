@@ -12,26 +12,29 @@ from zoneinfo import ZoneInfo
 import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES, model_usage_count
-from eureka.agent.runtime import DecisionContext
+from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
 from eureka.agent.skills import group_review_guidance, group_summary_kind
 from eureka.agent.telemetry import log_fields
+from eureka.agent.tool_availability import (
+    WRITE_TOOL_IDS,
+    disclose_group_chat_tools,
+    disclose_private_tools,
+    disclose_tools,
+    group_search_slot_properties,
+)
 from eureka.tasks.calendar_request import parse_calendar_request
 
-from eureka.tools.registry import admitted_tools, initial_tools, resolve_admitted_tool
+from eureka.tools.registry import admitted_tools, resolve_admitted_tool
 from eureka.tools.group_tools import GROUP_MESSAGE_LABELS
 from eureka.tasks.group_intent import (
-    GROUP_ENTITY_TYPES,
-    GROUP_HANDOFF_REASONS,
-    GROUP_REPLY_REASONS,
     GroupDateWindowError,
     GroupRouteDecision,
     GroupSearchSlots,
-    MAX_GROUP_HISTORY_DAYS,
-    MAX_SEARCH_KEYWORDS,
     parse_group_route_decision,
     parse_group_search_slots,
 )
-from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS, QuotedWrite
+from eureka.tasks.quoted_write import QuotedWrite
+from eureka.tasks.request_context import RequestContext
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE,
     CALENDAR_BATCH_CREATE_FUNCTION as CALENDAR_BATCH_CREATE_FUNCTION,
@@ -78,7 +81,6 @@ from eureka.tools.group_tools import (
     MY_MENTIONS,
     UNREAD_CHATS,
     UNREAD_CHATS_FUNCTION as UNREAD_CHATS_FUNCTION,
-    direct_lookup_kind,
 )
 from eureka.tools.profile_tools import (
     CONTACT_SEARCH,
@@ -243,6 +245,82 @@ class ChatPlanner:
                            operation, type(exc).__name__, (monotonic() - started) * 1000)
             raise PlanningFailed(f"{operation} unavailable") from None
 
+    def decide(
+        self,
+        ctx: RequestContext,
+        state: AgentState | None = None,
+        *,
+        caps=None,
+        tools=None,
+        observations: dict[str, str] | None = None,
+        checkpoint=None,
+        session=None,
+        calendar_context_dates=None,
+        meeting_times=None,
+        conditional_calendar: bool = False,
+        guidance: str = "",
+        phase: str = "agent_decide",
+        today: date | None = None,
+        now: datetime | None = None,
+        private_group_resume: bool = False,
+    ) -> ModelDecision:
+        """Unified natural-language decision entry point for private chat, group chat, and follow-up loops."""
+        if ctx.is_group or private_group_resume:
+            has_quote = bool(ctx.quoted_message or ctx.quoted_message_id)
+            route = self.route_group_request(
+                ctx.question,
+                has_quote=has_quote,
+                private=ctx.is_private,
+                today=today,
+                now=now or ctx.received_at,
+            )
+            if route.intent == "reply_in_group":
+                return ModelDecision(
+                    "CLARIFY", group_route=route, reason=route.reply_reason or "ambiguous",
+                )
+            if route.intent == "handoff_private":
+                return ModelDecision(
+                    "HANDOFF_PRIVATE",
+                    group_route=route,
+                    handoff_scope=route.handoff_scope,
+                    handoff_reason=route.handoff_reason,
+                )
+            if route.intent == "group_meeting":
+                return ModelDecision("PROPOSE_WRITE", group_route=route)
+            return ModelDecision("CALL_TOOL", group_route=route)
+
+        if state is not None and state.observations:
+            followup_tools = list(tools) if tools is not None else disclose_tools(ctx, caps, state)
+            if not followup_tools:
+                return ModelDecision("FINISH")
+            proposal = self.select_read_tool(
+                DecisionContext(ctx.question, observations or {}),
+                followup_tools,
+                checkpoint=checkpoint,
+                guidance=guidance,
+                phase=phase,
+            )
+            if proposal is None:
+                return ModelDecision("FINISH")
+            return ModelDecision("CALL_TOOL", proposal=proposal)
+
+        planner_kwargs = caps.to_planner_kwargs() if caps is not None else {}
+        proposal = self.plan_tool(
+            ctx.question,
+            today=today,
+            now=now or ctx.received_at,
+            checkpoint=checkpoint,
+            session=session,
+            calendar_context_dates=calendar_context_dates,
+            meeting_times=meeting_times,
+            conditional_calendar=conditional_calendar,
+            **planner_kwargs,
+        )
+        if proposal is None:
+            return ModelDecision("FINISH")
+        kind = "PROPOSE_WRITE" if proposal.tool_id in WRITE_TOOL_IDS else "CALL_TOOL"
+        return ModelDecision(kind, proposal=proposal)
+
     def select_tool(self, question, *, calendar_enabled=False):
         proposal = self.plan_tool(question, calendar_enabled=calendar_enabled)
         return proposal.tool_id if proposal is not None else None
@@ -252,10 +330,6 @@ class ChatPlanner:
                   meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None, checkpoint=None, calendar_context_dates=None,
                   session=None, conditional_calendar=False, doc_search_enabled=False, todo_manage_enabled=False, meeting_times=None) -> ToolProposal | None:
-        lookup_kind = direct_lookup_kind(question)
-        if (lookup_kind == "group" and not group_search_enabled
-                or lookup_kind == "person" and not contact_search_enabled):
-            return None
         current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
         reference_day = today if type(today) is date else current_dt.date()
         time_note = (
@@ -264,36 +338,33 @@ class ChatPlanner:
             else f"Current Beijing time (Asia/Shanghai): {current_dt.replace(microsecond=0).isoformat()} "
                  f"({WEEKDAYS[reference_day.weekday()]})"
         )
-        scoped_summary = (meeting_times is None and group_messages_enabled and lookup_kind is None and not conditional_calendar
-                          and group_summary_kind(question) is not None)
-        tools = initial_tools(
-            lookup_kind=lookup_kind, scoped_summary=scoped_summary, conditional_calendar=conditional_calendar,
-            calendar_enabled=calendar_enabled, calendar_write_enabled=calendar_write_enabled,
-            todo_read_enabled=todo_read_enabled, todo_write_enabled=todo_write_enabled,
-            contact_search_enabled=contact_search_enabled, meeting_invite_enabled=meeting_invite_enabled,
-            group_search_enabled=group_search_enabled, group_messages_enabled=group_messages_enabled,
-            doc_search_enabled=doc_search_enabled, todo_manage_enabled=todo_manage_enabled,
+        tools = disclose_private_tools(
+            conditional_calendar=conditional_calendar,
+            calendar_context_dates=calendar_context_dates,
+            meeting_times=meeting_times,
+            calendar_enabled=calendar_enabled,
+            calendar_write_enabled=calendar_write_enabled,
+            todo_read_enabled=todo_read_enabled,
+            todo_write_enabled=todo_write_enabled,
+            contact_search_enabled=contact_search_enabled,
+            meeting_invite_enabled=meeting_invite_enabled,
+            group_search_enabled=group_search_enabled,
+            group_messages_enabled=group_messages_enabled,
+            doc_search_enabled=doc_search_enabled,
+            todo_manage_enabled=todo_manage_enabled,
             form_card_enabled=form_card_enabled,
+            session=session,
         )
+        if not tools:
+            return None
         meeting_instructions = ""
         if meeting_times is not None:
-            if not calendar_write_enabled:
-                return None
-            tools = [CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE]
             start, end = meeting_times
             meeting_instructions = f"Prepare the draft for the original meeting request using the supplied start {start.isoformat()}. "
             if end is not None:
                 meeting_instructions += f"Use the supplied end {end.isoformat()}. "
-        if calendar_context_dates is not None:
-            # A follow-up bound to previous results can only propose a change to that selection.
-            if not calendar_write_enabled or meeting_times is not None:
-                return None
-            tools = [CALENDAR_UPDATE]
-        if session and session.document_count and doc_search_enabled:
-            tools = [with_recent_documents(session.document_count) if tool == DOC_READ else tool for tool in tools]
         allowed_tools = admitted_tools(*tools)
-        if (calendar_enabled and lookup_kind is None and not scoped_summary
-                and meeting_times is None and calendar_context_dates is None):
+        if calendar_enabled and meeting_times is None and calendar_context_dates is None and not conditional_calendar:
             # Accept the legacy today tool without advertising a second read schema.
             allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
         rules = [
@@ -302,7 +373,7 @@ class ChatPlanner:
         ]
         if calendar_context_dates is not None:
             rules.append("Only propose a calendar update to the preceding selection, subject to confirmation.")
-        elif (calendar_write_enabled or todo_write_enabled) and lookup_kind is None:
+        elif calendar_write_enabled or todo_write_enabled:
             write_parts = [
                 "Writes only draft confirmation/selection cards: use propose_* to create "
                 "(`events`/`items` for 2-10 batch when supported) and manage_* directly to "
@@ -322,23 +393,28 @@ class ChatPlanner:
         else:
             rules.append("For write actions, call no tool.")
 
-        if contact_search_enabled and lookup_kind != "group":
+        if contact_search_enabled:
             rules.append(
                 "Use search_org_contacts for colleague lookups. Never read another person's calendar/todo/profile."
             )
         else:
             rules.append("For requests about another person, call no tool.")
 
-        if group_messages_enabled and lookup_kind is None:
-            group_hint = "Use search_visible_groups only to find groups. " if group_search_enabled else ""
+        if group_messages_enabled:
+            group_hint = (
+                "Use search_visible_groups to find a group by name, OR as the first step when the user asks to "
+                "summarize, review, or read a named group's recent/historical messages over a time range without a "
+                "specific topic keyword (the server will unlock group history reading in the next step). "
+                if group_search_enabled else ""
+            )
             rules.append(
                 f"{group_hint}Use check_my_chat_inbox for @me (kind='mentions') or unread (kind='unread'); "
-                "use search_group_messages directly for keyword/sender search."
+                "use search_group_messages directly for keyword/topic/sender search."
             )
-        elif group_search_enabled and lookup_kind != "person":
+        elif group_search_enabled:
             rules.append("Use search_visible_groups only to find groups, never for chat messages.")
 
-        if doc_search_enabled and lookup_kind is None:
+        if doc_search_enabled:
             rules.append(
                 "Use search_my_docs to find/list docs; use read_my_doc_content directly for a doc title, "
                 "alidocs.dingtalk.com URL, or in-doc keyword."
@@ -353,13 +429,12 @@ class ChatPlanner:
             )
         conditional_rule = ("First select the requester's calendar for today only. Subsequent actions "
                             "depend on its result. " if conditional_calendar else "")
-        if scoped_summary:
+        if group_messages_enabled and group_summary_kind(question) is not None:
             rules.append(group_review_guidance())
         system_prompt = " ".join(rules + [calendar_reference, conditional_rule, meeting_instructions])
+
         def parse(body):
             proposal = parse_tool_proposal(body, allowed_tools)
-            if scoped_summary and proposal is not None and not proposal.group_query:
-                raise PlanningFailed("scoped summary search requires a group")
             if meeting_times is not None and proposal is not None:
                 request = parse_calendar_request(proposal.calendar_request)
                 start, end = meeting_times
@@ -536,67 +611,7 @@ class ChatPlanner:
 
     @staticmethod
     def _group_search_slot_properties() -> dict:
-        return {
-            "keywords": {
-                "type": "array",
-                "maxItems": MAX_SEARCH_KEYWORDS,
-                "items": {"type": "string"},
-                "description": (
-                    "Core search keywords split by semantics, stripping conversational wrappers "
-                    "(e.g. '搜本群'/'找一下'/'关于'/'的内容'/'的消息'). Preserve full semantic terms "
-                    "even if part of the sentence has quotes. When only an entity is requested, omit category words "
-                    "like '邮箱' and use [] with entity_type. An empty list requires another structured filter."
-                ),
-            },
-            "fallback_keyword": {
-                "type": "string",
-                "description": (
-                    "OPTIONAL. Only when the primary keyword is long or very specific (e.g. '柠檬茶' or '上线发布流程'), "
-                    "provide ONE broader 2-4 char fallback term (e.g. '柠檬' or '上线') distinct from keywords for 0-hit fallback."
-                ),
-            },
-            "sender_name": {
-                "type": "string",
-                "description": (
-                    "OPTIONAL. Sender name/nickname ONLY if the user specifies who sent the message "
-                    "('张三发的/说的'). Put people prefixed by @, mentioned, or assigned a task in keywords, "
-                    "never sender_name. E.g. '找 @张三 处理的报错' => keywords ['张三','报错']."
-                ),
-            },
-            "msg_type": {
-                "type": "string",
-                "enum": ["all", "file", "image", "link"],
-                "description": (
-                    "Message carrier type. Set file/image/link ONLY when explicitly looking for files/PDFs, "
-                    "images/screenshots, or links/URLs; otherwise 'all'."
-                ),
-            },
-            "start_date": {
-                "type": "string",
-                "description": "OPTIONAL inclusive Beijing start date YYYY-MM-DD. OMIT if user did not mention time.",
-            },
-            "end_date": {
-                "type": "string",
-                "description": "OPTIONAL inclusive Beijing end date YYYY-MM-DD. OMIT when the range ends at the present time.",
-            },
-            "sort_by": {
-                "type": "string",
-                "enum": ["relevance", "latest"],
-                "description": "Use 'latest' when user asks for '最新/最近一次/刚才'; otherwise 'relevance'.",
-            },
-            "mention_me": {
-                "type": "boolean",
-                "description": "True only for messages that @mention the requesting employee ('@我').",
-            },
-            "entity_type": {
-                "type": "string",
-                "enum": list(GROUP_ENTITY_TYPES),
-                "description": (
-                    "Match actual email addresses, phone numbers, URLs or codes in messages. "
-                    "E.g. '找小林昨天发的邮箱' => sender_name='小林', entity_type='email', keywords=[]."
-                ),
-            },
-        }
+        return group_search_slot_properties()
 
     def route_group_request(
         self,
@@ -609,162 +624,7 @@ class ChatPlanner:
     ) -> GroupRouteDecision:
         """Layer 2 unified structured router: select exactly one group-chat action and fill its slots in 1 call."""
         time_note = _format_time_note(today, now)
-
-        tools = []
-        if has_quote:
-            tools.append({
-                "type": "function",
-                "function": {
-                    "name": "summarize_quote",
-                    "description": (
-                        "Summarize the specific message that the user replied to / quoted in this group chat "
-                        "(e.g. '总结一下', '总结这条消息', '再精简成 3 条', '这段话什么意思'), "
-                        "including an explicitly quoted previous Eureka reply."
-                    ),
-                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
-                },
-            })
-
-        tools.extend([
-            {
-                "type": "function",
-                "function": {
-                    "name": "summarize_group_history",
-                    "description": (
-                        "Summarize recent discussion/messages in THIS current group chat over a Beijing date range "
-                        f"(up to {MAX_GROUP_HISTORY_DAYS} days), e.g. '总结本群今天的讨论', '帮我总结一下今天本群的讨论', "
-                        "'概括这个群最近3天的消息'. Set last_24_hours=true for an explicit rolling '近24小时' range. "
-                        "For '本周' or when no time is mentioned, omit the range (server defaults to this week). "
-                        "Do NOT use for keyword/sender/file search (use search_group_messages), "
-                        "or for other groups / personal summaries (use handoff_to_private)."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "start_date": {
-                                "type": "string",
-                                "description": "OPTIONAL inclusive Beijing start date YYYY-MM-DD. OMIT if unspecified.",
-                            },
-                            "end_date": {
-                                "type": "string",
-                                "description": "OPTIONAL inclusive Beijing end date YYYY-MM-DD. OMIT for a range through now.",
-                            },
-                            "last_24_hours": {
-                                "type": "boolean",
-                                "description": "Use only for an explicit rolling last 24 hours, without start_date or end_date.",
-                            },
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "search_group_messages",
-                    "description": (
-                        "Search or locate specific messages, files, images, links, announcements, meeting minutes, "
-                        "or someone's remarks strictly inside THIS current group chat (e.g. '搜本群关于柠檬的内容', "
-                        "'搜一下大家昨天开会的纪要', '搜一下本群管理员昨天发的公告', '张三这周发过什么文件'). "
-                        "Use this for searching PAST meeting notes or messages sent by admins/members — NEVER "
-                        "schedule_whole_group_meeting or read_group_detail."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": self._group_search_slot_properties(),
-                        "required": ["keywords", "msg_type", "sort_by"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "read_group_detail",
-                    "description": (
-                        "Read metadata (title, owner, member count) and the member list of THIS current group chat "
-                        "(e.g. '本群有哪些人', '查本群群主和管理员', '这个群有多少人'). "
-                        "Do NOT use when searching messages sent by an admin or member (use search_group_messages)."
-                    ),
-                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "schedule_whole_group_meeting",
-                    "description": (
-                        "Schedule / invite ALL members of THIS current group to a NEW meeting or calendar event "
-                        "(e.g. '明天下午3点给群里所有人拉个交流会', '邀请本群全体成员参加评审会'). "
-                        "Do NOT use for searching past meeting minutes (use search_group_messages), rescheduling/"
-                        "canceling meetings, or inviting only specific named colleagues (use handoff_to_private). "
-                        "Extract event fields if present; omit missing fields so the server can ask in the group."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": dict(CALENDAR_PROPOSE.parameters["properties"]),
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "reply_in_group",
-                    "description": (
-                        "Stay in the original conversation for greetings or thanks, ambiguous requests, "
-                        "and unsupported actions like writing a year-end report. Use missing_quote for "
-                        "'帮我总结一下' if no quote or group history context was specified."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"reason": {"type": "string", "enum": list(GROUP_REPLY_REASONS)}},
-                        "required": ["reason"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "handoff_to_private",
-                    "description": (
-                        "Transfer the request to private 1-on-1 chat with the requester. "
-                        + (
-                            "When the user wants to turn the quoted message into a todo or a new meeting, "
-                            "use scope='current_group' and reason='quote_todo' or 'quote_meeting'. "
-                            "For example, a reply saying ‘给我创建个待办，今天晚上8点’ uses quote_todo even when the "
-                            "request supplies only a deadline. Use the whole-group meeting tool for explicit whole-group invites."
-                            if has_quote else ""
-                        )
-                        + "For drafting a todo directly from a group request, use reason='group_todo' and "
-                        "scope='current_group', whether it is for named colleagues, the requester, or everyone in the "
-                        "current group. If the task is based on a quoted message, use quote_todo instead. "
-                        "Use reason='personal_data' and scope='personal' for other personal calendar, todo, "
-                        "document or meeting requests. Use 'cross_group' and 'personal' for queries about another "
-                        "chat. Use reason='user_requested_dm' only when the user explicitly asks for a private "
-                        "reply. For that reason, choose scope='current_group' if the topic is strictly in this group."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "scope": {
-                                "type": "string",
-                                "enum": ["personal", "current_group"],
-                                "description": "'current_group' keeps THIS group bound in DM; 'personal' routes to personal DM assistant.",
-                            },
-                            "reason": {"type": "string", "enum": [
-                                *GROUP_HANDOFF_REASONS, *(QUOTE_WRITE_ACTIONS if has_quote else ()),
-                            ]},
-                        },
-                        "required": ["scope", "reason"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-        ])
-        if private:
-            tools = [tool for tool in tools if tool["function"]["name"] != "handoff_to_private"]
+        tools = disclose_group_chat_tools(has_quote=has_quote, private=private)
 
         quote_note = (
             "The user replied to / quoted a specific message in this group."

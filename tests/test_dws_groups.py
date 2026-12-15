@@ -115,8 +115,6 @@ def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monke
     def respond(*_, json=None, **kwargs):
         names = {tool["function"]["name"] for tool in json["tools"]}
         assert (GROUP_SEARCH.name in names) == enabled
-        if enabled:
-            assert names == {GROUP_SEARCH.name}
         return streamed(Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": GROUP_SEARCH.name, "arguments": args},
         }]}}]}))
@@ -125,7 +123,8 @@ def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monke
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
     args = json.dumps({"name": QUERY.name})
     enabled = False
-    assert planner.plan_tool("找群：示例测试团队", contact_search_enabled=True) is None
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("找群：示例测试团队", contact_search_enabled=True)
     with pytest.raises(PlanningFailed):
         planner.plan_tool("帮我找李群", contact_search_enabled=True)
     enabled = True
@@ -157,9 +156,10 @@ def test_direct_group_intent_preserves_other_lookup_types(text, expected):
     assert is_group_lookup_request(text) is expected
 
 
-def test_explicit_person_lookup_only_allows_contact_tool_even_if_name_ends_in_group(monkeypatch):
+def test_person_lookup_is_capability_gated_without_regex_narrowing(monkeypatch):
     def respond(*_, json=None, **kwargs):
-        assert [tool["function"]["name"] for tool in json["tools"]] == [CONTACT_SEARCH.name]
+        names = {tool["function"]["name"] for tool in json["tools"]}
+        assert (CONTACT_SEARCH.name in names) == contact_enabled
         return streamed(Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {
             "tool_calls": [{"type": "function", "function": {
                 "name": CONTACT_SEARCH.name, "arguments": '{"name":"李群"}',
@@ -170,9 +170,11 @@ def test_explicit_person_lookup_only_allows_contact_tool_even_if_name_ends_in_gr
     monkeypatch.setattr(requests, "post", post)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
     question = "帮我找同事：李群"
-    assert planner.plan_tool(question, group_search_enabled=True) is None
-    post.assert_not_called()
+    contact_enabled = False
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool(question, group_search_enabled=True)
 
+    contact_enabled = True
     proposal = planner.plan_tool(question, group_search_enabled=True, contact_search_enabled=True,
                                  calendar_enabled=True)
     assert (proposal.tool_id, proposal.contact_query) == (CONTACT_SEARCH.tool_id, "李群")

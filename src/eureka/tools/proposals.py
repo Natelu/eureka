@@ -26,6 +26,7 @@ class ToolProposal:
     contact_query: str | None = None
     contact_job_number: str | None = field(default=None, repr=False)
     group_query: str | None = None
+    group_summarize: bool = False
     message_keyword: str | None = None
     message_sender: str | None = None
     unread_count: int | None = None

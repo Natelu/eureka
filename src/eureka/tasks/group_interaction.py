@@ -6,25 +6,30 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from eureka.identity.admission import actor_admitted
-from eureka.agent.group_summary import MAX_EVIDENCE, SUMMARY_SECTIONS
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.group_intent import (
     MAX_GROUP_HISTORY_DAYS, SHANGHAI, GroupDateWindowError, GroupRequest, GroupRouteDecision,
-    contains_hard_pii, resolve_date_window,
+    resolve_date_window,
 )
 from eureka.tasks.group_read_reply import format_group_detail_reply
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply
 from eureka.tasks.quoted_write import BOUND_WRITE_ACTIONS, QUOTE_WRITE_ACTIONS, QuotedWrite
+from eureka.tasks.reply_policy import (
+    ALL_PUBLIC_GROUPS,
+    evaluate_reply_audience,
+    group_allows_public_reply as _group_is_public,
+    parse_public_groups,
+)
+from eureka.tasks.request_context import RequestContext
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 from eureka.tools.gateway_group_interaction import read_group_interaction
 from eureka.tools.gateway_groups import GroupDetailOutcome
 from eureka.tools.gateway_meeting import resolve_group_meeting_proposal
-
-ALL_PUBLIC_GROUPS = "*"
+from eureka.tools.group_message_service import summarize_evidence
 
 COMMAND = "group_interaction"
 REPLY = "group_interaction_v1"
@@ -73,22 +78,6 @@ class GroupHandoffUnavailable(PermissionError):
     """The request has already been taken or is past its continuation window."""
 
 
-def _group_is_public(group: str, public_groups) -> bool:
-    return bool(public_groups) and (ALL_PUBLIC_GROUPS in public_groups or group in public_groups)
-
-
-def parse_public_groups(value):
-    if value is None or not str(value).strip() or str(value).strip() == ALL_PUBLIC_GROUPS:
-        return frozenset({ALL_PUBLIC_GROUPS})
-    groups = json.loads(value)
-    if not isinstance(groups, list) or any(
-        not isinstance(item, str) or not 1 <= len(item) <= 256 or any(c.isspace() for c in item)
-        for item in groups
-    ):
-        raise ValueError("invalid group interaction conversation policy")
-    return frozenset(groups) if groups else frozenset({ALL_PUBLIC_GROUPS})
-
-
 def _store(conn, principal, task_id, part, payload, cipher, *, credential=None):
     conn.execute("""
         INSERT INTO eureka_secrets.group_interaction_payloads
@@ -120,9 +109,8 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
     request = GroupRequest.decode(cipher.open_group_payload(principal, lease.task_id, "request", row[0]))
     if lease.bot_user_ref is not None:
         request = replace(request, bot_user_ref=lease.bot_user_ref)
-    private = lease.kind == "private"
-    if not private and request.group != lease.conversation:
-        raise PermissionError("group request does not match its original conversation")
+    ctx = RequestContext.from_group(lease, principal, request)
+    private = ctx.is_private
 
     if private and request.action in QUOTE_WRITE_ACTIONS:
         notice = _handoff_quoted_write(conn, lease, principal, request, cipher, oauth, dws_mcp)
@@ -162,10 +150,14 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             decision = None
             if planner is not None:
                 try:
-                    route_options = {"has_quote": has_quote}
-                    if private:
-                        route_options["private"] = True
-                    decision = planner.route_group_request(request.question, **route_options)
+                    if callable(getattr(type(planner), "decide", None)):
+                        model_decision = planner.decide(ctx, private_group_resume=private)
+                        decision = model_decision.group_route
+                    else:
+                        route_options = {"has_quote": has_quote}
+                        if private:
+                            route_options["private"] = True
+                        decision = planner.route_group_request(request.question, **route_options)
                 except GroupDateWindowError:
                     with conn.transaction():
                         _finish(conn, lease, principal, cipher, GROUP_DATE_NOTICE)
@@ -254,7 +246,7 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                     return lease.task_id
             else:
                 message, credential = (LEGACY_ATTENDEES_PROMPT if private else None), None
-        elif not private and not _group_is_public(request.group, public_groups):
+        elif evaluate_reply_audience(ctx, public_groups=public_groups) == "handoff_private":
             message, credential = None, None
         else:
             if request.action == "search" and slots is None and planner is not None and request.question:
@@ -274,7 +266,7 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                 message, credential, handoff_request = AUTHORIZE_NOTICE, None, None
             else:
                 message, credential = _format_result(request, material, summarizer), material.credential
-                if not private and contains_hard_pii(message):
+                if evaluate_reply_audience(ctx, public_groups=public_groups, reply_text=message) == "handoff_private":
                     message, credential = None, None
 
     with conn.transaction():
@@ -491,32 +483,14 @@ def _format_group_search(material):
 
 
 def _format_group_summary(request, material, summarizer):
-    evidence = sorted(
-        (item for item in material.evidence if item.content.strip()),
-        key=lambda item: (item.time is not None, item.time),
-    )
-    if not evidence:
-        return ("本次未在已读取的消息里找到结果，读取范围不完整。"
-                if material.status == "partial" else "这段时间未找到可用的文字消息。")
-    qualifiers = [material.span_label] if material.span_label else []
-    if material.status == "partial" or len(evidence) > MAX_EVIDENCE:
-        qualifiers.append("部分消息")
-    evidence = evidence[-MAX_EVIDENCE:]
-    try:
-        points = summarizer.summarize(evidence)
-    except PlanningFailed:
-        return "暂时无法生成总结，请稍后重试。"
-    if not points:
-        return "这些消息里没有识别到有明确依据的结论、待办或未决问题。"
-    sections = []
-    for section in SUMMARY_SECTIONS:
-        lines = [f"• {point.text}" for point in points if point.section == section]
-        if lines:
-            sections.append("\n".join([section, *lines]))
     title = "引用消息总结" if request.action == "quote" else "本群消息总结"
-    if qualifiers:
-        title += f"（{'，'.join(qualifiers)}）"
-    return "\n\n".join([title, *sections])
+    return summarize_evidence(
+        material.evidence,
+        summarizer=summarizer,
+        title=title,
+        span_label=material.span_label,
+        partial=material.status == "partial",
+    )
 
 
 def _finish(conn, lease, principal, cipher, message, *, credential=None, handoff=None):

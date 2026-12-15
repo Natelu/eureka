@@ -1305,3 +1305,15 @@ $testFiles = @(
 
 - 移除 OpenAPI `documentPilot` 模块、`/find-doc` 命令、`SERVER_DOCUMENT` 通道及 Helm `documentPilot` 配置，并将 R3 组合读取（`group_document_read.py` 群消息→文档/冲突对比、`document_directory_read.py` 文档→通讯录核验）统一切换至 DWS Doc MCP（`search_my_docs` + `read_my_doc`），新增迁移 `0055_composed_reply_kinds` 在投递时按组合类别校验权限。
 - 本地验证：R3 PostgreSQL 定向 `31 passed`、`helm lint deploy/helm/eureka` 0 失败、全量 pytest `803 passed` + 并发编辑后的取消用例复测 `4 passed`（全部通过）；暂未提交 Git（工作区含同分支并行会话的 `session_turns` 改动）与未做远端部署/真机验收（本机 Docker Desktop 未启动）。
+
+### 2026-12-15 · E-008 / E-005 · 单聊与群聊公共能力整合（P0 + P1） IN_PROGRESS
+
+- **P0（统一请求上下文与回复策略）**：新增 `src/eureka/tasks/request_context.py` 与 `src/eureka/tasks/reply_policy.py`，在 `model_query.py`（单聊）与 `group_interaction.py`（群聊）接入服务端可信 `RequestContext`；将群聊公开白名单与硬敏感 PII 外泄拦截统一收口至 `reply_policy.evaluate_reply_audience`，同时保留单/群各自独立的入口适配、授权边界与私聊交接确认绑定。
+- **P1（统一群消息服务）**：新增 `src/eureka/tools/group_message_service.py`（`GroupMessageService`），合并 `gateway_messages.py` 与 `gateway_group_interaction.py` 重复的 C06 群名解析、C07 历史读取、多关键词/实体/兜底检索、触发消息过滤及摘要渲染（`summarize_evidence`）；单聊、群聊相关模块净删约 193 行重复代码，且群聊复用可信 `group_id` 跳过 C06 查群。
+- **本地定向测试**：新增 `tests/test_shared_chat_capabilities.py`，运行定向 pytest（`test_shared_chat_capabilities.py`、`test_group_interaction.py`、`test_group_interaction_postgres.py`、`test_dws_messages.py`、`test_dws_messages_postgres.py`）实测 `189 passed`（临时 PostgreSQL 迁移与回归全部通过）。无数据库迁移，暂未提交或部署至 `alpha-eureka-v2`，下一步推进 P2（统一只读 Agent Loop 与渐进式工具披露）。
+
+### 2026-12-15 · E-005 / E-008 · 统一只读 Agent Loop、动态工具披露与去正则（P2 + P3） IN_PROGRESS
+
+- **P2（动态工具披露 + 统一只读 Loop）**：新增 `src/eureka/agent/tool_availability.py` 与 `src/eureka/tasks/agent_execution.py`（`execute_group_read_loop`），在 `group_tools.py` 新增服务端绑定 `group_id` 的渐进式续步工具 `BOUND_GROUP_MESSAGES`（支持 `summarize: bool`）、`BOUND_GROUP_DETAIL`、`BOUND_MESSAGE_SEARCH`。私聊发送「总结下测试群这周的内容」等任意自然语言表达时，Step 1 仅暴露 `search_visible_groups`，唯一命中群后 Step 2 动态披露绑定该群的读取/总结工具并跳过重复 C06 查群；用户仅找群时 Step 2 返回 `FINISH` 直接回复群结果。群聊因已绑定 `source_group_id` 直接披露本群工具并按引用动态开放 `summarize_quote`。
+- **P3（统一决策 + 移除重复意图正则）**：新增 `ModelDecision`（`CALL_TOOL` / `FINISH` / `CLARIFY` / `HANDOFF_PRIVATE` / `PROPOSE_WRITE`）与 `ChatPlanner.decide(...)` 统一私聊与群聊自然语言决策；移除 `model_query.py` 与 `planner.py` 中的 `group_history_request`、`direct_lookup_kind`、`is_group_lookup_request`、`is_todo_status_change_request`、`is_meeting_creation_request` 正则拦截及 `scoped_summary` 工具缩窄锁。
+- **本地定向测试**：新增 `tests/test_p2_p3_agent_loop.py`，并更新旧正则断言用例覆盖真实 PostgreSQL 两步渐进式披露、崩溃恢复、非成员隔离与三步语义归类检查点；7 个定向测试文件合计 `221 passed`（单元测试 `112 passed` + 群聊/消息 PostgreSQL 集成测试 `109 passed`）。无数据库迁移，暂未提交或部署至 `alpha-eureka-v2`。

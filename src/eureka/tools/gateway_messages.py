@@ -6,11 +6,9 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource
 from eureka.integrations.dingtalk.dws_messages import (
     DEFAULT_MENTION_DAYS,
     DEFAULT_SEARCH_DAYS,
-    DwsGroupMessagesMcpSource,
     MAX_MESSAGE_HISTORY_DAYS,
     MAX_MGET_MESSAGE_IDS,
     MAX_SEARCH_DAYS,
@@ -31,9 +29,10 @@ from eureka.integrations.dingtalk.dws_messages import (
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.leases import profile_subject, remaining_agent_seconds
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
+from eureka.tools.group_message_service import read_group_history_core, resolve_visible_group
 from eureka.workplace.entities import Candidate
-from eureka.workplace.query import DateRange, parse_query
-from eureka.workplace.retrieval import Evidence, SearchRequest, SearchScope, retrieve
+from eureka.workplace.query import parse_query
+from eureka.workplace.retrieval import Evidence
 
 GROUP_MESSAGES_TOOL = "workplace.groups.read_messages"
 MESSAGE_SEARCH_TOOL = "workplace.messages.search"
@@ -118,79 +117,56 @@ def read_group_messages(
     dws_mcp,
     credential_ref,
     expected_group_ref: str | None = None,
+    group_id: str | None = None,
 ) -> GroupMessagesOutcome:
-    """Resolve one visible internal group via C06 and retrieve bounded history via C07."""
+    """Resolve one visible internal group via C06 (unless group_id is bound) and retrieve bounded history via C07."""
     if (type(start_date) is not date or type(end_date) is not date
             or start_date > end_date or (end_date - start_date).days >= MAX_MESSAGE_HISTORY_DAYS):
         raise ValueError("expected a bounded group message date range")
-    query = parse_query({"kind": "group", "name": group_name})
+    display_name = group_name.strip() if isinstance(group_name, str) else ""
+    if group_id is None:
+        display_name = parse_query({"kind": "group", "name": group_name}).name
     span = (start_date, end_date)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
         deadline = monotonic() + min(MESSAGE_SEARCH_BUDGET_SECONDS, remaining_agent_seconds(conn, lease))
     if credential_ref is None or oauth is None or dws_mcp is None or not dws_mcp.allows_group_messages(principal):
-        return GroupMessagesOutcome("denied", query.name, date_range=span)
+        return GroupMessagesOutcome("denied", display_name, date_range=span)
     if monotonic() >= deadline:
-        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
+        return GroupMessagesOutcome("unavailable", display_name, date_range=span)
     try:
         ref, token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=credential_ref)
     except PermissionError:
-        return GroupMessagesOutcome("denied", query.name, date_range=span)
+        return GroupMessagesOutcome("denied", display_name, date_range=span)
     except AuthorizationUnavailable:
-        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
+        return GroupMessagesOutcome("unavailable", display_name, date_range=span)
 
     def current():
         with conn.transaction():
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
-    # 1. Resolve target group strictly within the requester's visible internal org groups.
-    group_source = DwsGroupMcpSource(principal, dws_mcp, token, current, deadline=deadline)
-    group_res = group_source.resolve(query)
-    if not current() or group_res.status == "denied":
-        return GroupMessagesOutcome("denied", query.name, date_range=span)
-    if group_res.status == "unavailable":
-        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
-    if group_res.status == "no_match":
-        return GroupMessagesOutcome("group_not_found", query.name, date_range=span)
-    if group_res.status == "clarify":
-        return GroupMessagesOutcome(
-            "clarify_group", query.name, group_candidates=group_res.candidates, date_range=span,
-        )
-    if group_res.status == "partial":
-        if not group_res.candidates:
-            return GroupMessagesOutcome("group_not_found", query.name, date_range=span)
-        return GroupMessagesOutcome(
-            "group_partial", query.name, group_candidates=group_res.candidates, date_range=span,
-        )
-    if group_res.status != "resolved" or len(group_res.candidates) != 1:
-        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
-
-    target = group_res.candidates[0]
-    if expected_group_ref is not None and target.ref != expected_group_ref:
-        return GroupMessagesOutcome("unavailable", query.name, date_range=span)
-    scope = SearchScope(principal.tenant, principal.installation, "message", target.ref)
     start_utc = datetime.combine(start_date, time.min, SHANGHAI).astimezone(timezone.utc)
     end_utc = datetime.combine(end_date + timedelta(days=1), time.min, SHANGHAI).astimezone(timezone.utc)
-    dates = DateRange(start_utc, end_utc, SHANGHAI.key)
-
-    # 2. Retrieve historical messages strictly bound to the resolved group & time interval.
-    msg_source = DwsGroupMessagesMcpSource(
-        principal, dws_mcp, target.ref, token, current, deadline=deadline, bot_user_ref=lease.bot_user_ref,
-    )
-    search_res = retrieve(msg_source, principal, SearchRequest(scope, dates), page_budget=MESSAGE_PAGE_BUDGET)
-    if not current() or search_res.status == "denied":
-        return GroupMessagesOutcome("denied", target.label, date_range=span)
-    if search_res.status in ("unavailable", "unsupported"):
-        return GroupMessagesOutcome("unavailable", target.label, date_range=span)
-
-    ordered = sorted(
-        search_res.items,
-        key=lambda ev: (ev.occurred_at or datetime.min.replace(tzinfo=timezone.utc), ev.resource_ref),
+    history = read_group_history_core(
+        principal,
+        dws_mcp,
+        token,
+        grant_is_current=current,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        group_id=group_id,
+        group_name=display_name or None,
+        expected_group_ref=expected_group_ref,
+        bot_user_ref=lease.bot_user_ref,
+        page_budget=MESSAGE_PAGE_BUDGET,
+        deadline=deadline,
+        date_range=span,
     )
     return GroupMessagesOutcome(
-        search_res.status,
-        target.label,
-        messages=tuple(ordered),
+        history.status,
+        history.group_name or display_name,
+        group_candidates=history.group_candidates,
+        messages=history.messages,
         date_range=span,
     )
 
@@ -208,6 +184,7 @@ def search_messages(
     dws_mcp,
     credential_ref,
     expected_group_ref: str | None = None,
+    group_id: str | None = None,
     reference_day: date | None = None,
     received_at: datetime | None = None,
 ) -> MessageSearchOutcome:
@@ -268,33 +245,28 @@ def search_messages(
         with conn.transaction():
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
-    resolved_group_id: str | None = None
-    resolved_group_label = ""
-    if group_query is not None:
-        group_source = DwsGroupMcpSource(principal, dws_mcp, token, current, deadline=deadline)
-        group_res = group_source.resolve(group_query)
-        if not current() or group_res.status == "denied":
-            return MessageSearchOutcome("denied", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
-        if group_res.status == "unavailable":
-            return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
-        if group_res.status == "no_match":
-            return MessageSearchOutcome("group_not_found", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
-        if group_res.status == "clarify":
+    resolved_group_id: str | None = group_id
+    resolved_group_label = raw_group_label if group_id is not None else ""
+    if resolved_group_id is None and group_query is not None:
+        resolution = resolve_visible_group(
+            principal,
+            dws_mcp,
+            token,
+            group_query.name,
+            grant_is_current=current,
+            deadline=deadline,
+        )
+        if resolution.status != "ok" or not resolution.group_id:
             return MessageSearchOutcome(
-                "clarify_group", cleaned_kw, raw_group_label, cleaned_sender,
-                group_candidates=group_res.candidates, date_range=span,
+                resolution.status,
+                cleaned_kw,
+                raw_group_label,
+                cleaned_sender,
+                group_candidates=resolution.candidates,
+                date_range=span,
             )
-        if group_res.status == "partial":
-            if not group_res.candidates:
-                return MessageSearchOutcome("group_not_found", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
-            return MessageSearchOutcome(
-                "group_partial", cleaned_kw, raw_group_label, cleaned_sender,
-                group_candidates=group_res.candidates, date_range=span,
-            )
-        if group_res.status != "resolved" or len(group_res.candidates) != 1:
-            return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)
-        resolved_group_id = group_res.candidates[0].ref
-        resolved_group_label = group_res.candidates[0].label
+        resolved_group_id = resolution.group_id
+        resolved_group_label = resolution.group_name
 
     if expected_group_ref is not None and resolved_group_id != expected_group_ref:
         return MessageSearchOutcome("unavailable", cleaned_kw, raw_group_label, cleaned_sender, date_range=span)

@@ -343,3 +343,15 @@ E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，�
 - 彻底移除旧 OpenAPI `documentPilot` 通道（`document_pilot.py`、`documents.py`、`document_jobs.py`、`/find-doc`、`SERVER_DOCUMENT`/`EUREKA_DWS_MCP_DOCUMENT_URL` 与 Helm `documentPilot` 配置），保留历史 Alembic 迁移表定义以确保既有数据库升级兼容。
 - 将 R3 组合读取 Loop（`group_document_read.py` 群消息→文档及冲突核验、`document_directory_read.py` 文档→通讯录工号核验）统一切换至 DWS Doc MCP（`SERVER_DOC` / `search_my_docs` + `read_my_doc`），复用 `dwsMcp.docSearchEnabled` 准入、E-004 个人委托与每步撤权校验，不再依赖 OpenAPI 知识库权限、`workspaceId` 或额外 Secret。
 - 新增迁移 `0055_composed_reply_kinds` 扩展 `eureka_secrets.contact_read_replies.group_kind` 支持 `group_documents` 与 `document_directory`，投递前分别复核 `messages_allowed & documents_allowed` 及 `contacts_allowed & documents_allowed`。真机组合 Loop 验收前 C09/C10 保持 `UNVERIFIED`。
+
+### 2026-12-15 · E-008 / E-005 整合单聊与群聊公共能力（P0 + P1）
+
+- **P0 统一请求上下文与回复范围策略**：新增 `src/eureka/tasks/request_context.py`（`RequestContext` 不可变对象，提供 `from_private` / `from_group` 服务端可信工厂，强制校验原发起人、会话类型与群聊 `source_group_id == conversation_id`，并对 `question` / `quoted_message` 做 `repr` 脱敏）与 `src/eureka/tasks/reply_policy.py`（`evaluate_reply_audience`、`parse_public_groups`、`group_allows_public_reply`，统一判定 `private` / `group` / `handoff_private`）。单聊（`model_query.py`）与群聊（`group_interaction.py`）均从可信租约与持久化事件构造 `RequestContext`，保留各自独立的入站适配、权限边界、PII 拦截与私聊交接确认绑定。
+- **P1 统一群消息服务**：新增 `src/eureka/tools/group_message_service.py`（`GroupMessageService`，收口 `resolve_visible_group`、`read_group_history_core`、`filter_scoped_group_hits`、`search_group_slots_core`、`extract_evidence`、`summarize_evidence` 及归一化 `GroupMessageEvidence`），不从 `eureka.agent.*` / `eureka.tasks.*` 引入顶层循环依赖。单聊（`gateway_messages.py`）与群聊（`gateway_group_interaction.py`、`group_interaction.py`）共用同一套群解析、C07 历史分页读取、多关键词/实体/兜底检索与摘要渲染；群聊直接传入可信 `group_id` 跳过 C06 群名解析，单聊按需解析 `group_name`。
+- 本阶段无数据库迁移、无新增第三方依赖；后续按规划推进 P2（统一只读 Agent Loop 与渐进式工具披露）至 P6。真机验收待后续联调，既有能力矩阵状态不变。
+
+### 2026-12-15 · E-005 / E-008 统一只读 Agent Loop、动态工具披露与自然语言决策（P2 + P3）
+
+- **P2 动态/渐进式工具披露与统一只读循环**：新增 `src/eureka/agent/tool_availability.py`（`disclose_tools`、`disclose_private_tools`、`disclose_group_followup_tools`、`disclose_group_chat_tools`、`WRITE_TOOL_IDS`），根据可信 `RequestContext`、已启用能力和 `AgentState` 动态控制模型可见工具；私聊首轮隐藏 `read_group_messages`，仅在 `search_visible_groups` 唯一解析目标群后，通过 `src/eureka/tasks/agent_execution.py`（`execute_group_read_loop`，复用 `run_read_loop` 与分步加密检查点）动态披露服务端绑定 `group_id` 的 `BOUND_GROUP_MESSAGES`（含 `summarize` 标志，无 `group_name` 参数）、`BOUND_GROUP_DETAIL` 与 `BOUND_MESSAGE_SEARCH`，第二步直接复用已核验 `group_id` 跳过 C06 查群。群聊因 `RequestContext.source_group_id` 已知，首轮即省略 `search_visible_groups` 并按引用元数据动态披露 `summarize_quote`。
+- **P3 统一自然语言决策并移除重复意图正则**：在 `src/eureka/agent/runtime.py` 定义 `DecisionKind`（`CALL_TOOL` / `FINISH` / `CLARIFY` / `HANDOFF_PRIVATE` / `PROPOSE_WRITE`）与 `ModelDecision`，在 `ChatPlanner` 新增统一入口 `decide(...)` 同时服务私聊首轮、群聊路由及渐进式续步循环；移除 `model_query.py` 与 `planner.py` 中重复或僵硬的意图正则拦截（`group_history_request`、`direct_lookup_kind`、`is_group_lookup_request`、`is_todo_status_change_request`、`is_meeting_creation_request` 及 `scoped_summary` 工具缩窄锁），权限边界继续由工具可见性控制与 Tool Gateway 双重保障。
+- 本阶段无数据库迁移、无新增第三方依赖；真机验收待部署 `alpha-eureka-v2` 后验证，既有能力矩阵状态不变。

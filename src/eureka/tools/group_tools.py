@@ -96,12 +96,17 @@ def _parse_group_detail_args(arguments) -> ToolProposal:
     return ToolProposal(GROUP_DETAIL_TOOL, group_query=name.strip())
 
 
-def _parse_group_messages_args(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or arguments.keys() != {"group_name", "start_date", "end_date"}:
+def _parse_group_messages_args(arguments, *, bound_group: bool = False) -> ToolProposal:
+    allowed = {"start_date", "end_date", "summarize"} if bound_group else {"group_name", "start_date", "end_date", "summarize"}
+    required = {"start_date", "end_date"} if bound_group else {"group_name", "start_date", "end_date"}
+    if not isinstance(arguments, dict) or not arguments.keys() <= allowed or not required <= arguments.keys():
         raise ValueError("unexpected group messages arguments")
-    name = arguments["group_name"]
-    if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= MAX_GROUP_NAME:
-        raise ValueError("invalid group_name")
+    group_name: str | None = None
+    if not bound_group:
+        name = arguments["group_name"]
+        if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= MAX_GROUP_NAME:
+            raise ValueError("invalid group_name")
+        group_name = name.strip()
     start_raw, end_raw = arguments["start_date"], arguments["end_date"]
     if (not isinstance(start_raw, str) or not isinstance(end_raw, str)
             or not _DATE_TEXT.fullmatch(start_raw) or not _DATE_TEXT.fullmatch(end_raw)):
@@ -110,7 +115,34 @@ def _parse_group_messages_args(arguments) -> ToolProposal:
     if (not 2000 <= start_day.year <= 2100 or not 2000 <= end_day.year <= 2100
             or start_day > end_day or (end_day - start_day).days >= MAX_MESSAGE_HISTORY_DAYS):
         raise ValueError("group messages date range out of bounds")
-    return ToolProposal(GROUP_MESSAGES_TOOL, start_date=start_day, end_date=end_day, group_query=name.strip())
+    summarize = arguments.get("summarize", False)
+    if summarize is None:
+        summarize = False
+    if type(summarize) is not bool:
+        raise ValueError("invalid summarize flag")
+    return ToolProposal(
+        GROUP_MESSAGES_TOOL,
+        start_date=start_day,
+        end_date=end_day,
+        group_query=group_name,
+        group_summarize=summarize,
+    )
+
+
+def _parse_bound_group_messages_args(arguments) -> ToolProposal:
+    return _parse_group_messages_args(arguments, bound_group=True)
+
+
+def _parse_bound_group_detail_args(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or arguments != {}:
+        raise ValueError("unexpected bound group detail arguments")
+    return ToolProposal(GROUP_DETAIL_TOOL)
+
+
+def _parse_bound_message_search_args(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or "group_name" in arguments:
+        raise ValueError("bound message search cannot specify group_name")
+    return _parse_message_search_args(arguments, mentions_only=False)
 
 
 def _parse_message_search_args(arguments, *, mentions_only=False) -> ToolProposal:
@@ -211,10 +243,13 @@ GROUP_SEARCH = ModelTool(
     "search_visible_groups",
     GROUP_SEARCH_TOOL,
     "Find an internal DingTalk group by name for the current requester, e.g. '帮我找项目评审群' or '找群：测试团队'. "
+    "ALSO call this FIRST whenever the user wants to summarize, review, or read a named group's recent/historical "
+    "messages over a time range without a specific search keyword (e.g. '总结下测试群这周的内容', "
+    "'测试群昨天聊了什么', '看看项目群最近3天的消息') — once the group is resolved, group history reading is unlocked in the next step. "
     "Set include_details=true ONLY when the user asks for group details, owner, or member list "
     "(e.g. '机器人测试群有哪些人', '查一下项目群的群主和成员'). "
-    "Use only the group name or name keyword, not message content. For searching messages or checking inbox updates, "
-    "use search_group_messages or check_my_chat_inbox instead if available.",
+    "Use only the group name or name keyword, not message content. For searching messages by a specific topic/keyword "
+    "or checking inbox updates, use search_group_messages or check_my_chat_inbox instead if available.",
     {
         "type": "object",
         "properties": {
@@ -257,6 +292,7 @@ GROUP_MESSAGES = ModelTool(
     f"for an inclusive Beijing date range (YYYY-MM-DD, up to {MAX_MESSAGE_HISTORY_DAYS} days), e.g. "
     "'看看机器人测试群今天的消息', '读取项目评审群昨天的聊天记录', '查看测试群最近3天的历史消息'. "
     "If the user does not specify a date, default to today (start_date == end_date == today). "
+    "Set summarize=true when the user wants a summary/recap ('总结/概括/梳理/聊了什么') instead of raw message lines. "
     "Do NOT call this to search for a group without reading messages (use search_visible_groups instead).",
     {
         "type": "object",
@@ -273,11 +309,81 @@ GROUP_MESSAGES = ModelTool(
                 "type": "string",
                 "description": "Inclusive end date YYYY-MM-DD (Asia/Shanghai).",
             },
+            "summarize": {
+                "type": "boolean",
+                "description": "OPTIONAL. Set true when the user wants a summary/recap of the discussion; false/omit for raw history.",
+            },
         },
         "required": ["group_name", "start_date", "end_date"],
         "additionalProperties": False,
     },
+    strict=False,
     parse_arguments=_parse_group_messages_args,
+)
+
+BOUND_GROUP_MESSAGES = ModelTool(
+    GROUP_MESSAGES_FUNCTION,
+    GROUP_MESSAGES_TOOL,
+    "Read or summarize historical chat messages from the ALREADY VERIFIED group in this conversation/step, "
+    f"for an inclusive Beijing date range (YYYY-MM-DD, up to {MAX_MESSAGE_HISTORY_DAYS} days). "
+    "The server already binds the verified group ID; do NOT pass group_name. "
+    "Set summarize=true when the user asks to summarize/recap ('总结/概括/梳理/聊了什么/这周的内容'), "
+    "or false/omit when they ask to list raw messages. If the user only wanted to find the group itself, call no tool.",
+    {
+        "type": "object",
+        "properties": {
+            "start_date": {
+                "type": "string",
+                "description": "Inclusive start date YYYY-MM-DD (Asia/Shanghai).",
+            },
+            "end_date": {
+                "type": "string",
+                "description": "Inclusive end date YYYY-MM-DD (Asia/Shanghai).",
+            },
+            "summarize": {
+                "type": "boolean",
+                "description": "Set true to summarize/recap the discussion; false/omit to list raw message history.",
+            },
+        },
+        "required": ["start_date", "end_date"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_bound_group_messages_args,
+)
+
+BOUND_GROUP_DETAIL = ModelTool(
+    GROUP_DETAIL_FUNCTION,
+    GROUP_DETAIL_TOOL,
+    "Read metadata (title, owner, member count) and the member list of the ALREADY VERIFIED group.",
+    {"type": "object", "properties": {}, "additionalProperties": False},
+    strict=False,
+    parse_arguments=_parse_bound_group_detail_args,
+)
+
+BOUND_MESSAGE_SEARCH = ModelTool(
+    MESSAGE_SEARCH_FUNCTION,
+    MESSAGE_SEARCH_TOOL,
+    "Search messages by keyword strictly inside the ALREADY VERIFIED group (server pins group ID).",
+    {
+        "type": "object",
+        "properties": {
+            "keyword": {
+                "type": "string",
+                "description": f"Required concise search keyword (1-{MAX_SEARCH_KEYWORD} chars).",
+            },
+            "sender_name": {
+                "type": "string",
+                "description": f"OPTIONAL. Sender's name (1-{MAX_SENDER_CHARS} chars).",
+            },
+            "start_date": _MESSAGE_SCOPE_PROPERTIES["start_date"],
+            "end_date": _MESSAGE_SCOPE_PROPERTIES["end_date"],
+        },
+        "required": ["keyword"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_bound_message_search_args,
 )
 
 MESSAGE_SEARCH = ModelTool(

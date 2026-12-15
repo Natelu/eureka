@@ -5,6 +5,20 @@ from typing import Generic, Literal, TypeVar
 
 Payload = TypeVar("Payload")
 Action = TypeVar("Action")
+DecisionKind = Literal["CALL_TOOL", "FINISH", "CLARIFY", "HANDOFF_PRIVATE", "PROPOSE_WRITE"]
+
+
+@dataclass(frozen=True)
+class ModelDecision:
+    """Unified natural-language planner decision shared across private and group chat."""
+
+    kind: DecisionKind
+    proposal: object | None = field(default=None, repr=False)
+    group_route: object | None = field(default=None, repr=False)
+    reason: str = ""
+    clarify_message: str = field(default="", repr=False)
+    handoff_scope: str | None = None
+    handoff_reason: str | None = None
 
 
 @dataclass(frozen=True)
