@@ -118,15 +118,26 @@ def prepare_todo_confirmation(conn, lease, source, request, cipher):
         details.append(f"优先级：{PRIORITY_LABELS[plan.arguments['priority']]}")
     if "description" in plan.arguments:
         details.append(f"描述：{plan.arguments['description']}")
+    title = "请确认创建个人待办"
     notice = "执行人：本人。无其他参与人。请在 5 分钟内确认。"
     if executors:
-        details.append("执行人：" + "、".join(person["name"] for person in executors))
-        notice = "确认后将向以上执行人创建同一条待办。请在 5 分钟内确认。"
+        names = "、".join(person["name"] for person in executors)
+        if len(executors) > 1:
+            title = f"请确认创建协作待办（共 {len(executors)} 人）"
+            details.append(f"执行人：{names}（共 {len(executors)} 人）")
+            notice = f"确认后将同时为以上 {len(executors)} 位执行人创建同一条待办，并回查确认名单。请在 5 分钟内确认。"
+        elif executors[0]["union_id"] != source.union_id:
+            title = "请确认指派待办"
+            details.append(f"执行人：{names}")
+            notice = f"确认后将为 {names} 创建该待办，并回查确认执行人。请在 5 分钟内确认。"
+        else:
+            details.append(f"执行人：{names}")
+            notice = "确认后将向以上执行人创建同一条待办。请在 5 分钟内确认。"
     spec = ConfirmationCardSpec(
         task_command=COMMAND,
         tool=TOOL,
         provider=PROVIDER,
-        title="请确认创建个人待办",
+        title=title,
         subject=plan.arguments["subject"],
         details=tuple(details),
         notice=notice,

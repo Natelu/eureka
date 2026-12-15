@@ -1317,3 +1317,8 @@ $testFiles = @(
 - **P2（动态工具披露 + 统一只读 Loop）**：新增 `src/eureka/agent/tool_availability.py` 与 `src/eureka/tasks/agent_execution.py`（`execute_group_read_loop`），在 `group_tools.py` 新增服务端绑定 `group_id` 的渐进式续步工具 `BOUND_GROUP_MESSAGES`（支持 `summarize: bool`）、`BOUND_GROUP_DETAIL`、`BOUND_MESSAGE_SEARCH`。私聊发送「总结下测试群这周的内容」等任意自然语言表达时，Step 1 仅暴露 `search_visible_groups`，唯一命中群后 Step 2 动态披露绑定该群的读取/总结工具并跳过重复 C06 查群；用户仅找群时 Step 2 返回 `FINISH` 直接回复群结果。群聊因已绑定 `source_group_id` 直接披露本群工具并按引用动态开放 `summarize_quote`。
 - **P3（统一决策 + 移除重复意图正则）**：新增 `ModelDecision`（`CALL_TOOL` / `FINISH` / `CLARIFY` / `HANDOFF_PRIVATE` / `PROPOSE_WRITE`）与 `ChatPlanner.decide(...)` 统一私聊与群聊自然语言决策；移除 `model_query.py` 与 `planner.py` 中的 `group_history_request`、`direct_lookup_kind`、`is_group_lookup_request`、`is_todo_status_change_request`、`is_meeting_creation_request` 正则拦截及 `scoped_summary` 工具缩窄锁。
 - **本地定向测试**：新增 `tests/test_p2_p3_agent_loop.py`，并更新旧正则断言用例覆盖真实 PostgreSQL 两步渐进式披露、崩溃恢复、非成员隔离与三步语义归类检查点；7 个定向测试文件合计 `221 passed`（单元测试 `112 passed` + 群聊/消息 PostgreSQL 集成测试 `109 passed`）。无数据库迁移，暂未提交或部署至 `alpha-eureka-v2`。
+
+### 2026-12-15 · E-012 / C15 · 多人待办回查与成功回执展示修复 IN_PROGRESS
+
+- 真机验证发现两个问题：① 钉钉 `personalTasks` 创建多人待办时详情回查会返回镜像 `participantIds == executorIds`，原有回查仅允许 `[]` / `[self]` 导致误报 `todo_unknown_v1`；② 多人/指派待办确认卡标题仍写「请确认创建个人待办」，且回查通过后未在卡片中显式标出已成功为哪些人创建待办。
+- 修复 `src/eureka/integrations/dingtalk/todo.py`、`src/eureka/tasks/todo_confirmation.py`、`src/eureka/tasks/delivery_handlers.py`，补充多人回查与成功卡片定向回归测试；定向 pytest（`test_dingtalk_todo.py` + `test_group_interaction_postgres.py -k "todo or readback"`）实测 **`40 passed`**。无数据库迁移，待部署至 `alpha-eureka-v2` 真机复测。

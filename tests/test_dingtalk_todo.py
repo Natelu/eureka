@@ -278,3 +278,32 @@ def test_partial_empty_todo_reply_reports_incomplete_coverage():
     assert "在本组织的未完成待办查询不完整" in text
     assert "暂未查到可展示的条目" in text
     assert "完整待办请查看钉钉待办" in text
+
+
+@pytest.mark.parametrize(("participants", "expected"), [
+    ([], "ok"),
+    (["fixture/user"], "ok"),
+    (["fixture/user", "colleague-b"], "ok"),
+    (["colleague-b", "fixture/user"], "ok"),
+    (["fixture/user", "colleague-b", "unconfirmed-c"], "mismatch"),
+    (["unconfirmed-c"], "mismatch"),
+])
+def test_multi_executor_readback_accepts_dingtalk_mirrored_participants_only(monkeypatch, participants, expected):
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "fixture/user", "fixture-access", lambda: True)
+    body = {
+        "id": "todo-multi",
+        "subject": "今晚6点吃饭",
+        "creatorId": "fixture/user",
+        "executorIds": ["colleague-b", "fixture/user"],
+        "participantIds": participants,
+        "tenantType": "user",
+        "tenantId": "fixture/user",
+        "done": False,
+    }
+    monkeypatch.setattr("requests.get", Mock(return_value=Mock(status_code=200, json=lambda: body)))
+    res = source.read_back(
+        actor, "todo-multi", "今晚6点吃饭",
+        expected_executor_ids=["fixture/user", "colleague-b"],
+    )
+    assert res.status == expected

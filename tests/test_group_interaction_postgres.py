@@ -443,9 +443,10 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
 
     expected_ids = ["union-A", "union-B", "union-C"] if whole_group else ["union-B", "union-C"]
     post = Mock(return_value=Mock(status_code=200, json=lambda: {"taskId": "created-assigned"}))
+    # Match real DingTalk response where personalTasks mirrors executorIds into participantIds.
     get = Mock(return_value=Mock(status_code=200, json=lambda: {
         "id": "created-assigned", "subject": "核对清单", "creatorId": "union-A",
-        "executorIds": expected_ids[::-1], "participantIds": [], "done": False,
+        "executorIds": expected_ids[::-1], "participantIds": expected_ids, "done": False,
     }))
     monkeypatch.setattr("requests.post", post)
     monkeypatch.setattr("requests.get", get)
@@ -456,16 +457,19 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
 
     card_sender = Mock()
     card_sender.send_confirmation_card.return_value = ("ACCEPTED", "card-receipt")
+    card_sender.update_confirmation_card.return_value = "ACCEPTED"
     card_sender.send_group_interaction.return_value = ("ACCEPTED", "notice-receipt")
+    card_cb = SimpleNamespace(callback_url="https://test.invalid/card", cipher=CIPHER)
     while deliver_one(conn, "T", "I", card_sender, group_cipher=CIPHER, oauth=oauth,
                       todo_confirmation_cipher=CIPHER, todo_pilot_actor="A",
-                      card_callback=SimpleNamespace(callback_url="https://test.invalid/card", cipher=CIPHER)):
+                      card_callback=card_cb):
         pass
     card_sender.send_confirmation_card.assert_called_once()
     args, card = card_sender.send_confirmation_card.call_args
     assert args == ("A",)
     card_text = json.dumps(card["card_data"], ensure_ascii=False)
     assert all(name in card_text for name in names)
+    assert f"请确认创建协作待办（共 {len(expected_ids)} 人）" in card_text
     callback_token = card["callback_url"].rsplit("/", 1)[-1]
     operation_id = UUID(card["card_biz_id"])
     callback = ParsedCardCallback("T", operation_id, "A", ACTION_CONFIRM)
@@ -476,6 +480,14 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
     assert post.call_args.kwargs["json"] == {"subject": "核对清单", "executorIds": expected_ids, "participantIds": []}
     get.assert_called_once()
     assert conn.execute("SELECT status FROM write_operations").fetchall() == [("VERIFIED",)]
+    while deliver_one(conn, "T", "I", card_sender, group_cipher=CIPHER, oauth=oauth,
+                      todo_confirmation_cipher=CIPHER, todo_pilot_actor="A",
+                      card_callback=card_cb):
+        pass
+    card_sender.update_confirmation_card.assert_called_once()
+    updated_text = json.dumps(card_sender.update_confirmation_card.call_args.kwargs["card_data"], ensure_ascii=False)
+    assert "已成功为 " in updated_text and "创建待办，并通过钉钉待办详情回查确认执行人名单" in updated_text
+    assert all(name in updated_text for name in names)
 
 
 def test_incomplete_group_meeting_asks_for_details_in_group(conn, monkeypatch):

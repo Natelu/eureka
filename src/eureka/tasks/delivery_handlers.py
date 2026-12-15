@@ -354,6 +354,11 @@ def _deliver_write_result(ctx: DeliveryContext, command, message, fallback, *arg
             operation_id, spec = card
             if message == CALENDAR_VERIFIED_REPLY and any(d.startswith("参会人：") for d in spec.details):
                 label = "会议日程已创建，已通过钉钉日历回查确认参会人名单。"
+            elif message == TODO_VERIFIED_REPLY and (
+                exec_line := next((d for d in spec.details if d.startswith("执行人：")), None)
+            ):
+                executors_display = exec_line.removeprefix("执行人：").strip()
+                label = f"已成功为 {executors_display} 创建待办，并通过钉钉待办详情回查确认执行人名单。"
             elif message in (CALENDAR_VERIFIED_REPLY, TODO_VERIFIED_REPLY):
                 label = VERIFIED_CARD_LABELS.get(spec.tool, message)
             else:

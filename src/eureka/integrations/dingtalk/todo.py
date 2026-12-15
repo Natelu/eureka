@@ -126,12 +126,26 @@ class OwnTodoSource:
         if not isinstance(body, dict):
             return TodoReadback("unavailable")
         participants = body.get("participantIds")
-        participants_ok = participants in ([], [self.union_id])
         try:
             expected_ids = [self.union_id] if expected_executor_ids is None else _validate_executor_ids(expected_executor_ids)
-            executors_ok = sorted(_validate_executor_ids(body.get("executorIds"))) == sorted(expected_ids)
+            expected_sorted = sorted(expected_ids)
+            executors_ok = sorted(_validate_executor_ids(body.get("executorIds"))) == expected_sorted
+            # DingTalk personalTasks may return [], [creator], or mirror the confirmed executors (with optional creator).
+            allowed_participants = {
+                (),
+                (self.union_id,),
+                tuple(expected_sorted),
+                tuple(sorted({*expected_sorted, self.union_id})),
+            }
+            participants_ok = (
+                isinstance(participants, list)
+                and all(_identifier(p) for p in participants)
+                and len(set(participants)) == len(participants)
+                and tuple(sorted(participants)) in allowed_participants
+            )
         except ValueError:
             executors_ok = False
+            participants_ok = False
         tenant_id = body.get("tenantId")
         tenant_ok = (
             tenant_id == self.union_id if body.get("tenantType") == "user"
