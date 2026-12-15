@@ -65,7 +65,14 @@ def load_session(conn, lease, execution, cipher, caps):
             if (conversation != chat or grant != str(ref) or (not card_at and expected != template)
                     or not allowed.get(data["topic"])):
                 break
-            turn = ReadTurn(data["topic"], tuple(data["dates"]), data["done"], tuple(data["nodes"]))
+            turn = ReadTurn(
+                data["topic"],
+                tuple(data.get("dates") or ()),
+                data.get("done"),
+                tuple(data.get("nodes") or ()),
+                tuple(data.get("groups") or ()),
+                data.get("summary") or "",
+            )
         except (PermissionError, ValueError, KeyError, TypeError):
             # An unauthenticated snapshot cannot supply even a topic hint.
             break

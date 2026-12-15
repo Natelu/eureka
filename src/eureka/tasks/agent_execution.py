@@ -94,6 +94,10 @@ UNIFIED_READ_TOOL_IDS = frozenset({
 
 _UNIFIED_FOLLOWUP_GUIDANCE = (
     "Use the verified observations below (never invent IDs or facts). "
+    "Call AT MOST ONE tool per turn. "
+    "If the user asked to read or summarize ALL or multiple unread/listed groups (see unread_groups / verified_candidates), "
+    "check already_read_groups and call read_group_messages for ONE unread group that has NOT been read yet before stopping. "
+    "Pass ONLY the bare verified ref (e.g. 'G2') or exact group name as group_name (never 'G2 · name'). "
     "If the user's request is already completely satisfied by the observations so far, STOP and call NO tool. "
     "If the user asked for a follow-up action — such as reading/summarizing messages from a found or unread group, "
     "reading a listed document, checking another domain (calendar/todo/contacts), creating a todo/meeting draft "
@@ -141,18 +145,32 @@ def _select_final_outcome(observations: tuple[Observation, ...], credential_ref)
         if (first.group_ref and first.group_ref == second.group_ref and first.date_range == second.date_range
                 and first.status in {"ok", "no_match"} and second.status == "ok"):
             return replace(last_outcome, outcome=merge_scoped_message_evidence(first, second, second.keyword))
-    # Navigation/discovery -> primary content read: return the primary typed outcome directly
-    # so existing rich formatters, message_context citations, and session memory stay intact.
-    if first_tool in {GROUP_SEARCH_TOOL, UNREAD_CHATS_TOOL, DOC_SEARCH_TOOL} and last_tool in {
+    # Single navigation/discovery -> single primary content read: return the primary typed outcome
+    # directly so existing rich formatters, message_context citations, and session memory stay intact.
+    if len(observations) == 2 and first_tool in {GROUP_SEARCH_TOOL, DOC_SEARCH_TOOL} and last_tool in {
         GROUP_MESSAGES_TOOL, GROUP_DETAIL_TOOL, MESSAGE_SEARCH_TOOL, DOC_READ_TOOL,
     }:
         return last_outcome
+    if len(observations) == 2 and first_tool == UNREAD_CHATS_TOOL and last_tool in {
+        GROUP_MESSAGES_TOOL, GROUP_DETAIL_TOOL, MESSAGE_SEARCH_TOOL,
+    }:
+        first_raw = observations[0].payload[1].raw if isinstance(observations[0].payload[1], ReadOutcome) else None
+        unread_groups = [
+            c for c in getattr(first_raw, "conversations", ())
+            if not getattr(c, "single_chat", False)
+        ]
+        if len(unread_groups) <= 1:
+            return last_outcome
 
-    # Independent multi-domain reads (e.g. calendar + todo, mentions + doc, unread + todo):
-    # combine each verified step's deterministic output with zero hallucination.
+    # Multi-group / multi-domain reads (e.g. unread -> group1 + group2, calendar + todo, mentions + doc):
+    # combine every verified content step's deterministic output with zero hallucination.
+    read_content_tools = {GROUP_MESSAGES_TOOL, GROUP_DETAIL_TOOL, MESSAGE_SEARCH_TOOL, DOC_READ_TOOL}
+    has_content_read = any(obs.payload[0] in read_content_tools for obs in observations[1:])
     sections: list[str] = []
-    for obs in observations:
+    for idx, obs in enumerate(observations):
         if obs.status not in {"ok", "no_match", "partial"}:
+            continue
+        if idx == 0 and has_content_read and obs.payload[0] in {GROUP_SEARCH_TOOL, DOC_SEARCH_TOOL}:
             continue
         rendered = _format_step_text(obs.payload[1])
         if rendered and rendered.strip():
@@ -313,7 +331,16 @@ def execute_unified_agent_loop(
         )
         wrapped = GroupHistoryOutcome(outcome, ref, summarize=bound.group_summarize)
         projected_steps[f"step_{prior_steps + step}_tool"] = "read_group_messages"
-        projected_steps[f"step_{prior_steps + step}_group"] = outcome.group_name or group_name
+        resolved_title = outcome.group_name or group_name
+        projected_steps[f"step_{prior_steps + step}_group"] = resolved_title
+        already_read = list(projected_steps.get("already_read_groups", []))
+        if resolved_title and resolved_title not in already_read:
+            already_read.append(resolved_title)
+        if pinned_id:
+            for gref, row in verified_groups.items():
+                if row[0] == pinned_id and gref not in already_read:
+                    already_read.append(gref)
+        projected_steps["already_read_groups"] = already_read
         projected_steps[f"step_{prior_steps + step}_status"] = outcome.status
         projected_steps[f"step_{prior_steps + step}_summarized"] = str(bool(bound.group_summarize)).lower()
         if outcome.status in {"ok", "partial"} and outcome.messages:
@@ -565,7 +592,11 @@ def execute_unified_agent_loop(
                 guidance=guidance,
                 phase=phase,
             )
-        except PlanningFailed:
+        except PlanningFailed as exc:
+            logger.warning("unified_loop_planning_failed", extra=log_fields(
+                "agent_tool_decision", step_id=next_step, outcome="planning_failed",
+                error_type=type(exc).__name__,
+            ))
             return ModelDecision("FINISH")
         if decision.kind != "FINISH":
             logger.info("unified_loop_decision", extra=log_fields(

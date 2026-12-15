@@ -339,3 +339,81 @@ def test_run_agent_loop_chains_arbitrary_reads_and_stops_on_write_clarify_repeat
     )
     assert out_denied.state.stop_reason == "denied"
     decide_mock.assert_not_called()
+
+
+def test_richtext_message_multi_unread_and_message_session_memory():
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from eureka.agent.runtime import Observation
+    from eureka.agent.session import ReadTurn, SessionView
+    from eureka.integrations.dingtalk.inbound import _extract_message_text
+    from eureka.tasks.agent_execution import _select_final_outcome
+    from eureka.tasks.agent_outcomes import OfficeNoticeOutcome
+    from eureka.tasks.group_history_summary import GroupHistoryOutcome
+    from eureka.tasks.model_read_outcomes import ReadOutcome
+    from eureka.tools.gateway_messages import (
+        GROUP_MESSAGES_TOOL,
+        UNREAD_CHATS_TOOL,
+        GroupMessagesOutcome,
+        UnreadChatsOutcome,
+    )
+    from eureka.workplace.retrieval import Evidence, SearchScope
+
+    # 1. richText with pasted text extracts cleanly; image-only falls back to help
+    assert _extract_message_text({
+        "msgtype": "richText",
+        "content": {"richText": [{"text": "熊关月：青橘项目明天早上9点开会排期"}]},
+    }) == (True, "熊关月：青橘项目明天早上9点开会排期")
+    assert _extract_message_text({
+        "msgtype": "richText",
+        "content": {"richText": [{"pictureDownloadCode": "abc"}]},
+    }) == (False, None)
+
+    # 2. Multi-group unread summary keeps EVERY summarized group (not just the last one!)
+    today = date(2026, 12, 15)
+    ref = uuid4()
+    unread_raw = UnreadChatsOutcome(
+        "ok",
+        conversations=(
+            SimpleNamespace(open_conversation_id="cid-1", title="测试群", single_chat=False, unread_count=2),
+            SimpleNamespace(open_conversation_id="cid-2", title="测试2群", single_chat=False, unread_count=1),
+        ),
+    )
+    unread_obs = Observation(
+        "ok", True,
+        (UNREAD_CHATS_TOOL, ReadOutcome(
+            status="ok", ok_statuses=frozenset({"ok"}), template="template", group_kind="unread",
+            credential_ref=ref, render=lambda ok: ("未读", "未读群聊：测试群、测试2群"), raw=unread_raw,
+        )),
+    )
+    g1 = GroupHistoryOutcome(
+        GroupMessagesOutcome(
+            "ok", group_name="测试群", date_range=(today, today),
+            messages=(Evidence(SearchScope("T", "I", "message", "cid-1"), "m1", title="张三", snippet="周五上线核对"),),
+        ),
+        ref, summarize=True,
+    )
+    g2 = GroupHistoryOutcome(
+        GroupMessagesOutcome(
+            "ok", group_name="测试2群", date_range=(today, today),
+            messages=(Evidence(SearchScope("T", "I", "message", "cid-2"), "m2", title="熊关月", snippet="青橘项目明天早上9点开会排期"),),
+        ),
+        ref, summarize=True,
+    )
+    combined = _select_final_outcome(
+        (unread_obs, Observation("ok", True, (GROUP_MESSAGES_TOOL, g1)), Observation("ok", True, (GROUP_MESSAGES_TOOL, g2))),
+        ref,
+    )
+    assert isinstance(combined, OfficeNoticeOutcome) and combined.ok
+    assert "测试群" in combined.message and "周五上线核对" in combined.message
+    assert "测试2群" in combined.message and "青橘项目明天早上9点开会排期" in combined.message
+
+    # 3. Short-term memory projects bounded group message summary (never doc titles/IDs)
+    view = SessionView(((uuid4(), ReadTurn(
+        "messages", dates=("2026-12-15", "2026-12-15"), groups=("测试2群",),
+        summary="熊关月: 青橘项目明天早上9点开会排期",
+    )),))
+    prompt = view.prompt()
+    assert "测试2群" in prompt and "青橘项目明天早上9点开会排期" in prompt
+    doc_view = SessionView(((uuid4(), ReadTurn("documents", nodes=("node-1",), summary="secret-doc-body")),))
+    assert "secret-doc-body" not in doc_view.prompt() and "node-1" not in doc_view.prompt()

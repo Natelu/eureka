@@ -97,6 +97,8 @@ def scenario(conn, database, monkeypatch):
 
     def model(url, *, json, **kwargs):
         assert url == "https://model.invalid/v1/chat/completions"
+        if not reply:
+            return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": ""}}]})
         calls.append(json)
         function = reply.pop(0)
         return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {

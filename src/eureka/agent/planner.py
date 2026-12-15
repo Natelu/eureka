@@ -608,6 +608,9 @@ class ChatPlanner:
             if memory:
                 sources.extend(value[1] for value in memory.contacts.values())
                 sources.extend(value[1] for value in memory.groups.values())
+                recent_summary = memory.facts.get("recent_read_summary")
+                if isinstance(recent_summary, str) and recent_summary:
+                    sources.append(recent_summary)
             if any(not any(name in text for text in sources) for name in proposal.calendar_attendee_names):
                 raise PlanningFailed("unverified attendee")
             if proposal.calendar_attendee_group_name and not any(
@@ -934,33 +937,43 @@ def _model_log_fields(phase, outcome, **fields):
 def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False, definitions=None) -> ToolProposal | None:
     if allowed_tools is None:
         allowed_tools = {FUNCTION: SELF_PROFILE.tool_id}
+    finish_reason = None
+    call_count = 0
+    tool_name = None
     try:
         choice, = body["choices"]
+        finish_reason = choice.get("finish_reason")
         message = choice["message"]
-        calls = message.get("tool_calls", [])
-        if choice["finish_reason"] == "stop" and not calls:
+        calls = message.get("tool_calls") or []
+        call_count = len(calls) if isinstance(calls, list) else -1
+        if finish_reason == "stop" and not calls:
             return None
         call, = calls
-        if choice["finish_reason"] != "tool_calls" or call["type"] != "function":
-            raise ValueError
+        if finish_reason != "tool_calls" or call["type"] != "function":
+            raise ValueError("unexpected finish_reason or tool call type")
         function = call["function"]
         name = function["name"]
+        tool_name = name if isinstance(name, str) else None
         if name not in allowed_tools:
-            raise ValueError
+            raise ValueError("tool not admitted")
         serialized = function["arguments"]
         if not isinstance(serialized, str):
-            raise ValueError
+            raise ValueError("arguments must be json string")
         arguments = _parse_model_json(serialized)
         tool = resolve_admitted_tool(name, allowed_tools[name] if definitions is None else definitions[allowed_tools[name]])
         if tool.parse_arguments is not None:
             proposal = tool.parse_arguments(arguments)
             if require_exact_tool and proposal.tool_id != tool.tool_id:
-                raise ValueError
+                raise ValueError("unexpected resolved tool_id")
             return proposal
         if arguments != {}:
-            raise ValueError
+            raise ValueError("unexpected arguments for zero-arg tool")
         return ToolProposal(tool.tool_id)
-    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        logger.warning(
+            "planner_proposal_rejected finish_reason=%s call_count=%s tool=%s reason=%s",
+            finish_reason, call_count, tool_name, type(exc).__name__,
+        )
         raise PlanningFailed("invalid model tool proposal") from None
 
 

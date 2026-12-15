@@ -76,6 +76,11 @@ class _MessageSearchOutcome:
     todo_selection: bool = False
 
 
+def _short_text(text: str, limit: int = 300) -> str:
+    cleaned = " ".join(str(text).split())
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
+
+
 def _remember_read(conn, lease, principal, cipher, result, *, card=False):
     if isinstance(result, ReadOutcome) and result.turn and result.status == "ok":
         template, turn = result.template, result.turn
@@ -85,8 +90,31 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
     elif isinstance(result, TodoReadOutcome) and result.result.status in {"ok", "no_match"}:
         template = TODO_MCP_REPLY if result.result.coverage == "personal_org" else TODO_REPLY
         turn = ReadTurn("todos", done=result.is_done)
-    elif isinstance(result, (GroupHistoryOutcome, _MessageSearchOutcome)) and result.outcome.status == "ok":
-        template, turn = GROUP_READ_REPLY, ReadTurn("messages")
+    elif isinstance(result, GroupHistoryOutcome) and result.outcome.status in {"ok", "partial"}:
+        template = GROUP_READ_REPLY
+        dates = tuple(day.isoformat() for day in result.outcome.date_range or ())
+        groups = (result.outcome.group_name,) if result.outcome.group_name else ()
+        excerpts = [
+            f"{ev.title}: {ev.snippet}" if ev.title else ev.snippet
+            for ev in result.outcome.messages[-5:]
+            if ev.snippet
+        ]
+        summary = _short_text(" | ".join(excerpts)) if excerpts else ""
+        turn = ReadTurn("messages", dates=dates, groups=groups, summary=summary)
+    elif isinstance(result, _MessageSearchOutcome) and result.outcome.status in {"ok", "partial"}:
+        template = GROUP_READ_REPLY
+        dates = tuple(day.isoformat() for day in result.outcome.date_range or ())
+        groups = (result.outcome.group_name,) if result.outcome.group_name else ()
+        excerpts = [
+            f"[{hit.conversation_title}] {hit.sender}: {hit.snippet}".strip()
+            for hit in result.outcome.hits[:5]
+            if hit.snippet
+        ]
+        summary = _short_text(" | ".join(excerpts)) if excerpts else ""
+        turn = ReadTurn("messages", dates=dates, groups=groups, summary=summary)
+    elif isinstance(result, OfficeNoticeOutcome) and result.ok and result.pending_question is None and result.message:
+        template = result.template
+        turn = ReadTurn("messages", summary=_short_text(result.message))
     else:
         return
     store_turn(conn, lease, principal, cipher, result.credential_ref, turn, template, card=card)
@@ -247,9 +275,12 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             current = cipher.credential_is_current(conn, principal, result.credential_ref)
         body = result.message if current else "个人授权已失效，请重新授权后再试。"
         ok = result.ok and current
-        if not _dispatch_final_card(conn, lease, stream, "日程与待办", body, failed=not ok):
+        card_title = "已完成查询" if ok and result.pending_question is None else "日程与待办"
+        if not _dispatch_final_card(conn, lease, stream, card_title, body, failed=not ok):
             return False
         with conn.transaction():
+            if result.pending_question is None:
+                remember_card(ok)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if ok else "FAILED", command=command)
         return True
 
@@ -724,6 +755,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     session = load_session(conn, lease, execution, cipher, caps)
                     if session.turns:
                         checkpoint = partial(checkpoint, observation_key=session.evidence_key)
+                        latest_turn = session.turns[0][1]
+                        if latest_turn.summary and latest_turn.topic != "documents":
+                            memory.facts["recent_read_summary"] = latest_turn.summary
+                        if latest_turn.groups and latest_turn.topic != "documents":
+                            memory.facts["recent_read_groups"] = ", ".join(latest_turn.groups)
                 if callable(getattr(type(planner), "decide", None)):
                     decision = planner.decide(
                         request_ctx, caps=caps, now=execution.received_at, checkpoint=checkpoint,

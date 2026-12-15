@@ -28,6 +28,29 @@ class StreamBinding:
     robot_code: str
 
 
+def _extract_message_text(data: dict) -> tuple[bool, str | None]:
+    """Extract plain text from DingTalk 'text' or 'richText' callbacks.
+
+    Returns `(supported, content)`: `(False, None)` falls back to help (non-text carrier),
+    `(True, None)` indicates malformed text payload (raises ValueError).
+    """
+    msgtype = data.get("msgtype")
+    if msgtype == "text" and isinstance(data.get("text"), dict):
+        content = data["text"].get("content")
+        return True, content if isinstance(content, str) else None
+    if msgtype == "richText" and isinstance(data.get("content"), dict):
+        items = data["content"].get("richText")
+        if isinstance(items, list):
+            parts = [
+                item["text"].strip()
+                for item in items
+                if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip()
+            ]
+            if parts:
+                return True, " ".join(parts)
+    return False, None
+
+
 def accept_callback(connection: Connection, binding: StreamBinding, topic: str, data: dict,
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
                     calendar_confirmation_cipher=None, calendar_pilot_actor=None,
@@ -63,12 +86,12 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     bot_user_ref = data["chatbotUserId"]
     if len(bot_user_ref) > 256 or any(ch.isspace() or not ch.isprintable() for ch in bot_user_ref):
         bot_user_ref = None
-    if data.get("msgtype") != "text" or not isinstance(data.get("text"), dict):
+    supported, content = _extract_message_text(data)
+    if not supported:
         return receive(connection, InboundEvent(
             binding.tenant_id, binding.installation_id, data.get("msgId"),
             data.get("senderStaffId"), data.get("conversationId"), kind, "help",
         ))
-    content = data["text"].get("content")
     if not isinstance(content, str):
         raise ValueError("unhandled command")
     command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
