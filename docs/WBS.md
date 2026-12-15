@@ -1335,3 +1335,11 @@ $testFiles = @(
 - 本地 .venv/Scripts/python.exe -m pytest tests/test_group_interaction_postgres.py tests/test_meeting_invite_postgres.py tests/test_meeting_draft.py tests/test_group_interaction.py tests/test_meeting_invite.py tests/test_p2_p3_agent_loop.py -q 使用独立临时目录，115 通过。合成模型及平台、真实本地 PostgreSQL。引用主题后修改标题、补日期时间和时长、指定原群所有人，最后仅一张私聊确认卡，账本 WAITING。无效参数可从空草案继续或取消。覆盖原群成员校验失败、委托变化、过期与回执门槛。
 - 扩展回归 pytest tests --ignore-glob="*postgres*" --ignore=tests/test_helm_image_placement.py --ignore=tests/test_merge_migrations.py 为 499 通过、4 跳过、1 失败。test_todo_write_lifecycle.py:435 提示词长度 1235 超出 1100 限制，git archive 7482138 独立复现。未更改此断言。
 - 风险为模型误判新任务或时间语义。五分钟从首轮私聊草案收件起算，仅接续相邻已受理提示。尚未构建、部署或执行真实写入。无迁移。回滚前先停止接收新草案，等待已有草案过期并清理待处理回复，再恢复前版 Worker。
+
+### 2026-12-15 E-005/E-010/E-011 · C13 通用 ask_user_question 恢复会议任务
+
+- IN_PROGRESS。本地候选替代 06fe3c4 的草案更新工具和私聊时间正则分支。Git 定位命令为 git log -1 --grep="E-010 通用 ask_user_question"。变更涉及 tools/ask_user_question.py、registry、proposals、calendar_tools，agent 的 planner、runtime、tool_availability，tasks 的 pending_question、model_query、agent_model_steps、agent_outcomes、group_interaction、quoted_write，对应测试和同日 ADR、C13。
+- 模型动态提供已知参数、问题和选项。普通私聊、引用消息及信息不全的全群会议可私聊接续。服务端绑定允许恢复的业务工具，校验结构和真实候选引用，原群与凭证不由模型指定。候选引用模式合成测试已覆盖，待办、选群和联系人消歧未启用。新请求独立重新规划。未增加依赖或表结构。
+- 本地 .venv/Scripts/python.exe -m pytest tests/test_meeting_invite_postgres.py tests/test_group_interaction_postgres.py tests/test_group_details_postgres.py tests/test_ask_user_question.py tests/test_group_interaction.py tests/test_meeting_invite.py tests/test_p2_p3_agent_loop.py tests/test_todo_write_lifecycle.py -q 使用独立临时目录，143 通过。真实本地 PostgreSQL，模拟模型与钉钉。覆盖动态多题、选项和自由回答、修改、取消、新请求、跨会话拒绝、受理时序、过期、换授权、重启重放、成员核验和单张私聊确认卡。未确认时账本保持 WAITING。
+- 扩展回归 pytest tests --ignore-glob="*postgres*" --ignore=tests/test_helm_image_placement.py --ignore=tests/test_merge_migrations.py -rs 为 504 通过、4 个可选 runtime-poc 用例跳过，与前组有重叠。精简公共工具说明后原提示词长度断言通过。git diff --check 通过。
+- 尚未构建、推送、部署或真实写入。真实模型的字段保留、相对时间解释、选项措辞及客户端投递待验证。发布与回滚均应待现有五分钟追问到期并处理完在途任务后统一切换 Worker 镜像，避免跨版本恢复旧状态。

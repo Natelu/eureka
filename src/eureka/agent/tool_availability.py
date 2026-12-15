@@ -144,7 +144,6 @@ def disclose_private_tools(
     form_card_enabled: bool = False,
     conditional_calendar: bool = False,
     calendar_context_dates=None,
-    meeting_times=None,
     session=None,
 ) -> list[ModelTool]:
     """Disclose Step-0 private-chat tools purely from capabilities & trusted state (no regex pre-routing).
@@ -152,10 +151,6 @@ def disclose_private_tools(
     `read_group_messages` (raw C07 history) is intentionally omitted here and progressively disclosed
     in `disclose_group_followup_tools` only after `search_visible_groups` verifies a single group.
     """
-    if meeting_times is not None:
-        if not calendar_write_enabled:
-            return []
-        return [CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE]
     if calendar_context_dates is not None:
         if not calendar_write_enabled:
             return []
@@ -300,7 +295,7 @@ def disclose_group_chat_tools(*, has_quote: bool = False, private: bool = False)
                     "(e.g. '明天下午3点给群里所有人拉个交流会', '邀请本群全体成员参加评审会'). "
                     "Do NOT use for searching past meeting minutes (use search_group_messages), rescheduling/"
                     "canceling meetings, or inviting only specific named colleagues (use handoff_to_private). "
-                    "Extract event fields if present; omit missing fields so the server can ask in the group."
+                    "Extract event fields if present; omit missing fields for private clarification."
                 ),
                 "parameters": {
                     "type": "object",
@@ -377,7 +372,6 @@ def disclose_tools(
     *,
     session=None,
     calendar_context_dates=None,
-    meeting_times=None,
     conditional_calendar: bool = False,
 ) -> list[ModelTool] | list[dict]:
     """Single entry point to disclose tools from `(RequestContext, ToolCapabilities, AgentState)`."""
@@ -392,6 +386,5 @@ def disclose_tools(
         **caps.to_planner_kwargs(),
         conditional_calendar=conditional_calendar,
         calendar_context_dates=calendar_context_dates,
-        meeting_times=meeting_times,
         session=session,
     )

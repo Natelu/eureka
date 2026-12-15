@@ -40,6 +40,7 @@ class ToolProposal:
     document_keyword: str | None = None
     document_node: str | None = None
     conflicting_excerpts: tuple[str, str] | None = None
+    user_questions: object | None = field(default=None, repr=False)
     message_labels: tuple[tuple[int, str], ...] = ()
 
 

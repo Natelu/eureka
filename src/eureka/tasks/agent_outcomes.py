@@ -5,7 +5,7 @@ from uuid import UUID
 
 from eureka.tasks.batch_selection import BatchSelectionSpec
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_READ_REPLY
-from eureka.tasks.meeting_clarification import PendingMeeting
+from eureka.tasks.pending_question import PendingQuestion
 
 
 type WriteDomain = Literal["calendar", "todo"]
@@ -41,4 +41,4 @@ class OfficeNoticeOutcome:
     credential_ref: UUID = field(repr=False)
     ok: bool = True
     template: str = CALENDAR_READ_REPLY
-    pending_meeting: PendingMeeting | None = field(default=None, repr=False)
+    pending_question: PendingQuestion | None = field(default=None, repr=False)

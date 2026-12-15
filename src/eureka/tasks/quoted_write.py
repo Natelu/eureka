@@ -55,7 +55,7 @@ def decode_question(payload: str) -> tuple[str, QuotedWrite | None]:
                 or (quoted_at is not None and quoted_at.utcoffset() is None)):
             raise ValueError
         if text is None:
-            if kind != "todo" or not source_group or quoted_at is not None:
+            if not source_group or quoted_at is not None:
                 raise ValueError
         elif not isinstance(text, str) or not text.strip() or len(text) > 2500:
             raise ValueError

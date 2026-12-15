@@ -57,13 +57,7 @@ GROUP_REPLIES = {
     "ambiguous": "请告诉我你要查的消息主题、时间，或想做的事。",
     "missing_quote": "请引用要总结的消息，或告诉我需要总结本群哪段时间的讨论。",
 }
-MEETING_DETAILS_REQUIRED = "请补充会议主题及起止时间，例如「明天下午 3 点到 4 点，项目评审会」。"
 GROUP_DATE_NOTICE = "请提供有效日期，结束日期最晚为今天，并缩短查询范围后重试。"
-LEGACY_ATTENDEES_PROMPT = (
-    "目前需要明确参会人姓名，才能为这场会议生成确认卡。\n\n"
-    "请在当前单聊中发送会议时间、主题和要邀请的同事姓名（多人用顿号分隔），"
-    "例如：明天下午3点约张三、李四开交流会。"
-)
 
 
 def _conservative_group_fallback(request: GroupRequest) -> GroupRouteDecision | None:
@@ -118,12 +112,18 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             with conn.transaction():
                 _finish(conn, lease, principal, cipher, notice)
         return lease.task_id
-    if private and request.action == "group_todo":
+    incomplete_group_meeting = request.action == "group_attendees" and not request.calendar_request
+    if private and (request.action == "group_todo" or incomplete_group_meeting):
+        if not request.question:
+            with conn.transaction():
+                _finish(conn, lease, principal, cipher, CONTINUE_UNAVAILABLE)
+            return lease.task_id
         if not request.requested_at:
             with conn.transaction():
                 _finish(conn, lease, principal, cipher, "这条请求缺少原始发送时间，请回原群重试。")
             return lease.task_id
-        context = QuotedWrite("todo", None, datetime.fromisoformat(request.requested_at), source_group=request.group)
+        context = QuotedWrite("calendar" if incomplete_group_meeting else "todo", None,
+                              datetime.fromisoformat(request.requested_at), source_group=request.group)
         _handoff_model_write(conn, lease, principal, request, cipher, oauth, context)
         return lease.task_id
 
@@ -220,14 +220,10 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             elif decision.intent == "group_detail":
                 request = replace(request, action="group_detail")
             elif decision.intent == "group_meeting":
-                if not (decision.calendar_request or request.calendar_request):
-                    with conn.transaction():
-                        _finish(conn, lease, principal, cipher, MEETING_DETAILS_REQUIRED)
-                    return lease.task_id
                 request = replace(
                     request,
                     action="group_attendees",
-                    calendar_request=decision.calendar_request or request.calendar_request,
+                    calendar_request=decision.calendar_request or request.calendar_request or "",
                 )
             handoff_request = request
 
@@ -245,7 +241,7 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                 if handled:
                     return lease.task_id
             else:
-                message, credential = (LEGACY_ATTENDEES_PROMPT if private else None), None
+                message, credential = ("当前无法使用群会议功能。" if private else None), None
         elif evaluate_reply_audience(ctx, public_groups=public_groups) == "handoff_private":
             message, credential = None, None
         else:
@@ -284,7 +280,7 @@ def _queue_group_write_in_private(conn, lease, principal, request, cipher, *, no
         conversation = _private_conversation(conn, principal)
         if conversation is None:
             return False
-        if request.action == "group_todo":
+        if request.action in ("group_todo", "group_attendees"):
             (received_at,) = conn.execute("""
                 SELECT e.received_at FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
                 WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
@@ -356,7 +352,7 @@ def _handoff_model_write(conn, lease, principal, request, cipher, oauth, quote):
             conn, principal, quote.credential_ref,
         ):
             return AUTHORIZE_NOTICE
-        prefix = "model-group-todo" if quote.text is None else "quoted-write"
+        prefix = f"model-group-{quote.kind}" if quote.text is None else "quoted-write"
         event = InboundEvent(
             lease.tenant, lease.installation, f"{prefix}:{lease.task_id}",
             actor, conversation, "private", "model_query", request.bot_user_ref,
@@ -406,20 +402,7 @@ def _handle_private_group_meeting(
     except AuthorizationUnavailable:
         return False, "钉钉授权服务暂时不可用，请稍后重试。", None
 
-    base_request_json = request.calendar_request or None
-    if not base_request_json:
-        try:
-            base_request_json = planner.extract_meeting_request(request.question)
-        except PlanningFailed:
-            return False, "暂时无法解析会议时间和主题，请稍后重试。", credential_ref
-    if not base_request_json:
-        return (
-            False,
-            "已收到你在群里发起的全群会议请求，但缺少明确的会议时间或主题。"
-            "请在当前单聊补充时间与主题（例如：明天下午3点给该群所有人拉个交流会）。",
-            credential_ref,
-        )
-
+    base_request_json = request.calendar_request
     kind, content = resolve_group_meeting_proposal(
         conn, oauth, lease, base_request_json,
         conversation_id=request.group,
@@ -563,7 +546,7 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
                 event.bot_user_ref or request.bot_user_ref,
             ), cipher=cipher, question=request.question, user_action=True)
         else:
-            if request.action in BOUND_WRITE_ACTIONS:
+            if request.action in BOUND_WRITE_ACTIONS or request.action == "group_attendees":
                 request = replace(request, requested_at=received_at.isoformat())
             queued = _receive(conn, event, cipher=cipher, group_payload=request, user_action=True)
         conn.execute("""

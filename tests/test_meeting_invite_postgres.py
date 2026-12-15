@@ -106,7 +106,7 @@ def _grant_actor(conn, principal: Principal, cipher: CredentialCipher, *, access
 @pytest.mark.parametrize("case", [
     "accepted", "different_chat", "late", "changed_time", "ambiguous", "restart_after_expiry", "reply_after_expiry",
     "cancel_before_handoff", "reauthorized_before_confirmation", "date_then_time", "time_then_date",
-    "duration_date_time",
+    "duration_date_time", "new_request",
 ])
 def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeypatch, caplog, case):
     import logging
@@ -115,7 +115,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
     from eureka.tasks.calendar_request import parse_calendar_request
     from eureka.tasks.model_query import discard_expired_questions
 
-    caplog.set_level(logging.INFO, logger="eureka.tasks.meeting_clarification")
+    caplog.set_level(logging.INFO, logger="eureka.tasks.pending_question")
     cipher, question_cipher = _cipher(b"a"), _cipher(b"b")
     binding = StreamBinding("T", "I", "bot")
     oauth = OAuthSettings(binding, REDIRECT, "fixture-app", "fixture-secret", database, cipher)
@@ -134,21 +134,46 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
     end = start + timedelta(minutes=90 if case == "time_then_date" else 45)
 
     def model(_url, *, json, **_kwargs):
-        assert first_question == json["messages"][1]["content"]
-        assert start.isoformat() in json["messages"][0]["content"]
-        assert end.isoformat() in json["messages"][0]["content"]
-        assert [tool["function"]["name"] for tool in json["tools"]] == ["propose_my_calendar_event"]
+        from json import dumps, loads
+
+        def call(name, args):
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": name, "arguments": dumps(args)},
+            }]}}]})
+
+        def ask(prompt):
+            return call("ask_user_question", {"known": [{"label": "主题", "value": "讨论上线"}],
+                                              "questions": [{"question": prompt, "parameter": "start_at"}]})
+
+        content = json["messages"][1]["content"]
+        names = [tool["function"]["name"] for tool in json["tools"]]
+        assert "ask_user_question" in names
+        if content == first_question:
+            return ask("这场会议几点开始？")
+        if case == "new_request" and content == reply_text:
+            assert "李明" not in dumps(json["messages"], ensure_ascii=False)
+            return call("ask_user_question", {"questions": [{"question": "新计划想安排在哪天？"}]})
+        if case in {"different_chat", "late", "reply_after_expiry"}:
+            assert content == reply_text
+            return _json_resp({"choices": [{"finish_reason": "stop", "message": {}}]})
+        data = loads(content)
+        assert data["request"] == first_question and data["current"]["known"] == {"主题": "讨论上线"}
+        assert names == ["propose_my_calendar_event", "ask_user_question"]
+        turns = intermediate.get(case, ())
+        n = len(data["history"])
+        if n < len(turns):
+            assert data["current"]["answer"] == turns[n][0]
+            return ask(turns[n][1])
+        assert data["current"]["answer"] == reply_text
+        if case == "new_request":
+            return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": "NEW_REQUEST"}}]})
+        if case == "ambiguous":
+            return ask("请确认是上午还是下午？")
         draft_start = start + timedelta(hours=1) if case == "changed_time" else start
-        arguments = {
+        return call("propose_my_calendar_event", {
             "summary": "讨论上线", "start_at": draft_start.isoformat(),
             "end_at": (draft_start + (end - start)).isoformat(), "attendee_names": ["李明"],
-        }
-        from json import dumps
-
-        return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-            "type": "function",
-            "function": {"name": "propose_my_calendar_event", "arguments": dumps(arguments)},
-        }]}}]})
+        })
 
     post = Mock(side_effect=model)
     monkeypatch.setattr("requests.post", post)
@@ -160,7 +185,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         return "proposal", args[3]
 
     resolve = Mock(side_effect=prepare_meeting)
-    monkeypatch.setattr("eureka.tasks.agent_calendar.resolve_meeting_proposal", resolve)
+    monkeypatch.setattr("eureka.tasks.model_tool_executors.resolve_meeting_proposal", resolve)
 
     def run(worker=conn):
         return process_model_query(
@@ -168,7 +193,8 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         )
 
     assert run() == first
-    post.assert_not_called()
+    post.assert_called_once()
+    post.reset_mock()
     sealed, expires_at = conn.execute("""
         SELECT ciphertext, expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s
     """, (first,)).fetchone()
@@ -194,10 +220,11 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert row == (expires_at,)
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_pilot_actor=pilot.actor)
         assert prompt in sender.send_calendar_read_result.call_args.args[1]
-        post.assert_not_called()
+        post.assert_called_once()
+        post.reset_mock()
         resolve.assert_not_called()
     reply_text = {
-        "ambiguous": "2点", "date_then_time": "下午2点，45分钟", "time_then_date": start.date().isoformat(),
+        "new_request": "另外给我安排一个个人会议", "changed_time": "14:00", "ambiguous": "2点", "date_then_time": "下午2点，45分钟", "time_then_date": start.date().isoformat(),
         "duration_date_time": "下午2点",
     }.get(case, "下午 2 点，45分钟")
     reply = receive(conn, InboundEvent(
@@ -229,6 +256,15 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert exists == ((1,) if case == "restart_after_expiry" else None)
     with psycopg.connect(database, autocommit=True) as replacement:
         assert run(replacement) == (None if case == "cancel_before_handoff" else reply)
+    if case == "new_request":
+        assert post.call_count == 2
+        resolve.assert_not_called()
+        saved, = conn.execute("SELECT ciphertext FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                              (reply,)).fetchone()
+        data = cipher.open_meeting_clarification(ACTOR_A, reply, saved)
+        assert reply_text in data and "李明" not in data and "讨论上线" not in data
+        assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+        return
     if multi_part or case in {"accepted", "restart_after_expiry", "reauthorized_before_confirmation"}:
         post.assert_called_once()
         assert resolve.call_count == (2 if case == "restart_after_expiry" else 1)
@@ -251,7 +287,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
             assert conn.execute("SELECT 1 FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
                                 (first,)).fetchone() is None
             events = [record.agent_event for record in caplog.records
-                      if record.name == "eureka.tasks.meeting_clarification"]
+                      if record.name == "eureka.tasks.pending_question"]
             assert len(events) == 2
             assert {event["task_id"] for event in events} == {str(reply)}
             assert {event["source_task_id"] for event in events} == {str(first)}
@@ -265,7 +301,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
     else:
         resolve.assert_not_called()
-        assert post.call_count == int(case == "changed_time")
+        post.assert_called_once()
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
         renewed = conn.execute("SELECT expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
                                (reply,)).fetchone()

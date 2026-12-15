@@ -20,6 +20,10 @@ class ModelDecision:
     handoff_scope: str | None = None
     handoff_reason: str | None = None
 
+    @property
+    def tool_id(self):
+        return self.proposal.tool_id if self.proposal else None
+
 
 @dataclass(frozen=True)
 class AgentDecision(Generic[Action]):

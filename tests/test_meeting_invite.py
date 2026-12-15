@@ -409,11 +409,14 @@ def test_calendar_readback_rejects_boolean_reminder_minutes():
 
 
 def test_meeting_time_clarification_keeps_original_relative_day_after_midnight():
-    from eureka.tasks.meeting_clarification import PendingMeeting, meeting_time_reply, resolve_meeting_time
+    from eureka.tasks.pending_question import PendingQuestion
+    from eureka.tools.ask_user_question import ASK_USER_QUESTION
 
     first = datetime(2026, 12, 10, 15, 59, tzinfo=timezone.utc)
     followup = datetime(2026, 12, 10, 16, 1, tzinfo=timezone.utc)
-    pending = PendingMeeting("帮我约李明明天下午开会", first)
-    start, end = resolve_meeting_time(meeting_time_reply("2 点半"), pending, followup)
-    assert start.isoformat() == "2026-12-11T14:30:00+08:00"
-    assert end is None
+    asked = ASK_USER_QUESTION.parse_arguments({"questions": [{"question": "哪一刻开始？"}]}).user_questions
+    pending = PendingQuestion.start("帮我约李明明天下午开会", first, "first", asked, business_tool="example")
+    context = pending.context("2 点半", followup)
+    assert context["requested_at"] == "2026-12-10T23:59:00+08:00"
+    assert context["current"]["answered_at"] == "2026-12-11T00:01:00+08:00"
+    assert context["current"]["answer"] == "2 点半"

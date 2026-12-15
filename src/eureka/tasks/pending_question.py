@@ -1,0 +1,147 @@
+"""Persist a bounded private question/answer continuation under its original delegation."""
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta
+from hashlib import sha256
+import json
+import logging
+from zoneinfo import ZoneInfo
+
+from eureka.agent.telemetry import log_fields
+from eureka.tasks.calendar_read_reply import TEMPLATE
+from eureka.tasks.leases import _require_owner
+from eureka.tools.ask_user_question import ASK, UserQuestions
+
+logger = logging.getLogger(__name__)
+_PREFIX = "eureka-pending-question-v1\n"
+_ZONE = ZoneInfo("Asia/Shanghai")
+
+
+def _time(value):
+    return value.astimezone(_ZONE).isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True, repr=False)
+class PendingQuestion:
+    business_tool: str
+    goal: str
+    requested_at: str
+    expires_at: datetime
+    call_id: str
+    asked: UserQuestions
+    history: tuple = ()
+    source_group: str | None = None
+    quote: str | None = None
+    quoted_at: str | None = None
+
+    @classmethod
+    def start(cls, goal, received, task, asked, quote=None, *, business_tool):
+        return cls(business_tool, goal, _time(quote.requested_at if quote else received), received + timedelta(minutes=5),
+                   str(task), asked, source_group=quote.source_group if quote else None,
+                   quote=quote.text if quote else None,
+                   quoted_at=_time(quote.quoted_at) if quote and quote.quoted_at else None)
+
+    def answer(self, reply, now):
+        return {"kind": "answer_to_pending_question", "tool": ASK, "call_id": self.call_id,
+                **asdict(self.asked), "answer": reply, "selected": self.asked.selection(reply), "answered_at": _time(now)}
+
+    def context(self, reply, now):
+        return {"request": self.goal, "requested_at": self.requested_at,
+                "quoted_message": self.quote, "quoted_at": self.quoted_at,
+                "history": self.history, "current": self.answer(reply, now)}
+
+    def advance(self, reply, now, task, asked):
+        return replace(self, call_id=str(task), asked=asked, history=(*self.history, self.answer(reply, now)))
+
+    def encode(self):
+        data = asdict(self)
+        del data["expires_at"]
+        return _PREFIX + json.dumps(data, ensure_ascii=False, sort_keys=True)
+
+    @property
+    def evidence_key(self):
+        return sha256(self.encode().encode()).hexdigest()
+
+
+def store_pending_question(conn, lease, principal, credential_ref, cipher, pending):
+    actor, _, kind, command = _require_owner(conn, lease)
+    if actor != principal.actor or kind != "private" or command != "model_query":
+        raise PermissionError("pending question requires the original private requester")
+    if not cipher.credential_is_current(conn, principal, credential_ref):
+        return
+    payload = pending.encode()
+    sealed = cipher.seal_meeting_clarification(principal, lease.task_id, payload)
+    conn.execute("""
+        INSERT INTO eureka_secrets.meeting_clarifications
+            (tenant_id, installation_id, task_id, credential_ref, ciphertext, expires_at)
+        SELECT %s,%s,%s,%s,%s,%s WHERE %s > clock_timestamp()
+    """, (*lease.key, credential_ref, sealed, pending.expires_at, pending.expires_at))
+
+
+def read_pending_question(conn, lease, execution, cipher):
+    principal = execution.principal
+    with conn.transaction():
+        actor, conversation, kind, command = _require_owner(conn, lease)
+        if actor != principal.actor or kind != "private" or command != "model_query":
+            raise PermissionError("pending question requires the original private requester")
+        if not cipher.credential_is_current(conn, principal, execution.credential_ref):
+            return None
+        row = conn.execute("""
+            WITH previous AS (
+                SELECT t.tenant_id, t.installation_id, t.task_id
+                FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+                WHERE (e.tenant_id,e.installation_id,e.actor_ref)=(%s,%s,%s) AND e.conversation_ref=%s
+                  AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
+                ORDER BY e.received_at DESC, t.task_id DESC LIMIT 1
+            )
+            SELECT c.task_id, c.ciphertext, c.expires_at
+            FROM previous p JOIN eureka_secrets.meeting_clarifications c USING (tenant_id, installation_id, task_id)
+            JOIN reply_outbox o USING (tenant_id, installation_id, task_id)
+            WHERE c.credential_ref=%s AND c.expires_at>%s
+              AND o.template=%s AND o.destination_ref=%s AND o.conversation_kind='private'
+              AND o.delivery_status IN ('ACCEPTED','DELIVERED') AND o.accepted_at<%s
+        """, (*principal.scope, conversation, execution.received_at, execution.credential_ref,
+              execution.received_at, TEMPLATE, actor, execution.received_at)).fetchone()
+    if row is None:
+        return None
+    task_id, sealed, expires_at = row
+    payload = cipher.open_meeting_clarification(principal, task_id, sealed)
+    logger.info("meeting_clarification_loaded", extra=log_fields(
+        "meeting_clarification_loaded", source_task_id=str(task_id),
+    ))
+    if not payload.startswith(_PREFIX):
+        return None  # Legacy time-only records cannot carry a verified question.
+    saved = json.loads(payload.removeprefix(_PREFIX))
+    if saved["call_id"] != str(task_id):
+        raise PermissionError("question binding mismatch")
+    saved["asked"] = UserQuestions(**saved["asked"])
+    saved["history"] = tuple(saved["history"])
+    return PendingQuestion(**saved, expires_at=expires_at)
+
+
+def discard_expired_pending_questions(conn, tenant, installation):
+    """Keep an expired prompt only while a timely follow-up may still need it."""
+    conn.execute("""
+        DELETE FROM eureka_secrets.meeting_clarifications c
+        USING tasks original, event_inbox request
+        WHERE (c.tenant_id,c.installation_id)=(%s,%s)
+          AND (original.tenant_id,original.installation_id,original.task_id)=(c.tenant_id,c.installation_id,c.task_id)
+          AND (request.tenant_id,request.installation_id,request.event_key)=
+              (original.tenant_id,original.installation_id,original.event_key)
+          AND c.expires_at<=clock_timestamp()
+          AND NOT EXISTS (
+              SELECT 1 FROM reply_outbox sent
+              JOIN eureka_secrets.model_questions q USING (tenant_id, installation_id)
+              JOIN tasks followup
+                ON (followup.tenant_id,followup.installation_id,followup.task_id)=(q.tenant_id,q.installation_id,q.task_id)
+              JOIN event_inbox answer
+                ON (answer.tenant_id,answer.installation_id,answer.event_key)=
+                   (followup.tenant_id,followup.installation_id,followup.event_key)
+              WHERE (sent.tenant_id,sent.installation_id,sent.task_id)=(c.tenant_id,c.installation_id,c.task_id)
+                AND sent.template=%s AND sent.destination_ref=request.actor_ref AND sent.conversation_kind='private'
+                AND sent.delivery_status IN ('ACCEPTED','DELIVERED') AND sent.accepted_at<answer.received_at
+                AND answer.actor_ref=request.actor_ref AND answer.conversation_ref=request.conversation_ref
+                AND answer.conversation_kind='private' AND answer.command='model_query'
+                AND answer.received_at>request.received_at AND answer.received_at<c.expires_at
+                AND q.expires_at>clock_timestamp()
+          )
+    """, (tenant, installation, TEMPLATE))
