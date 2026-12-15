@@ -38,6 +38,8 @@ from eureka.tasks.agent_runtime import AgentContextError, checkpoint_fixed_tool,
 from eureka.tasks.agent_todo import TodoReadOutcome, execute_todo_read
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
 from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
+from eureka.tasks.draft_update import DraftUpdate
+from eureka.tasks.meeting_draft import MeetingDraft
 from eureka.tasks.meeting_clarification import (
     CLOCK_PROMPT as MEETING_CLOCK_PROMPT, DATE_PROMPT as MEETING_DATE_PROMPT, PROMPT as MEETING_TIME_PROMPT, PendingMeeting,
     discard_expired_meeting_clarifications, meeting_clock_reply, meeting_time_reply, missing_meeting_time,
@@ -628,7 +630,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 
             session = None
 
-            def dispatch(proposal):
+            def dispatch(proposal, *, source_group=request_ctx.source_group_id):
                 node = None
                 if proposal.recent_doc_position is not None:
                     node = resolve_document(conn, lease, execution, cipher, caps, session, proposal.recent_doc_position)
@@ -637,8 +639,44 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 require_tool_dispatch(conn, lease, execution, cipher)
                 ctx = ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                   calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
-                                  request_ctx.source_group_id, question_cipher, recent_node_id=node)
+                                  source_group, question_cipher, recent_node_id=node)
                 return execute_tool(ctx, proposal)
+
+            def apply_meeting_update(patch, pending):
+                if patch.action == "cancel":
+                    return OfficeNoticeOutcome("已取消这份会议草案。", credential_ref), None
+                try:
+                    updated = pending.draft.update(patch, caps.meeting_invite_enabled)
+                    prompt = updated.prompt()
+                    if prompt is None:
+                        proposal = updated.proposal(caps.meeting_invite_enabled, execution.received_at)
+                except (ValueError, OverflowError, TypeError):
+                    prompt = "无法确认这次补充，请检查时间和参会人后重试。\n" + pending.draft.prompt()
+                    updated = pending.draft
+                if prompt is not None:
+                    return OfficeNoticeOutcome(
+                        prompt, credential_ref,
+                        pending_meeting=PendingMeeting("", pending.received_at, draft=updated),
+                    ), None
+                return dispatch(proposal, source_group=updated.source_group)
+
+            previous = None
+            if quote is None and caps.calendar_write_enabled:
+                previous = read_meeting_clarification(conn, lease, execution, cipher)
+                if previous and previous.draft is not None:
+                    try:
+                        patch = planner.update_meeting_draft(
+                            question, previous.draft, execution.received_at,
+                            meeting_invite_enabled=caps.meeting_invite_enabled,
+                        )
+                    except PlanningFailed:
+                        return OfficeNoticeOutcome(
+                            "暂时无法解析这条回复，请重新补充。\n" + previous.draft.prompt(),
+                            credential_ref, ok=False, pending_meeting=previous,
+                        ), None
+                    if patch.action != "new_request":
+                        return apply_meeting_update(patch, previous)
+                    previous = None
 
             if quote is not None:
                 if quote.credential_ref is not None and quote.credential_ref != credential_ref:
@@ -647,11 +685,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if not (caps.calendar_write_enabled if calendar else caps.todo_write_enabled):
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 proposal = planner.plan_quoted_write(question, quote, meeting_invite_enabled=caps.meeting_invite_enabled)
+                if calendar and (proposal is None or isinstance(proposal, DraftUpdate)):
+                    # A missing or rejected call carries no trusted fields. Keep only the server binding.
+                    pending = PendingMeeting("", execution.received_at, draft=MeetingDraft({}, quote.source_group))
+                    return apply_meeting_update(proposal or DraftUpdate("update", {}), pending)
                 if proposal is None:
-                    message = ("请明确会议主题、日期、起止时间和参会范围，再引用原消息发起会议。"
-                               if calendar else "请明确待办事项和执行人，再引用原消息发起待办。")
-                    return notice_outcome("error", message, credential_ref,
-                                          template=CALENDAR_REPLY if calendar else TODO_REPLY), None
+                    return notice_outcome("error", "请明确待办事项和执行人，再引用原消息发起待办。",
+                                          credential_ref, template=TODO_REPLY), None
                 return dispatch(proposal)
             status_commands = write_progress_commands(question)
             if status_commands:
@@ -746,7 +786,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         pending_meeting=PendingMeeting(question, execution.received_at),
                     ), None
                 if time_reply is not None:
-                    pending_meeting = read_meeting_clarification(conn, lease, execution, cipher)
+                    pending_meeting = previous
                     if pending_meeting is None and meeting_clock_reply(time_reply):
                         return OfficeNoticeOutcome(
                             "找不到可继续的会议请求。请告诉我会议主题和要安排的时间。", credential_ref,

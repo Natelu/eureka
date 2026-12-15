@@ -1327,3 +1327,11 @@ $testFiles = @(
 
 - 探测真实 DWS `list_conversation_message_v2` 返回结构，确认回复消息携带 `quotedMessage`（同群 `openConversationId` + `sender` + `content`）及 `atOpenDingTalkIds`。
 - 修复 `src/eureka/integrations/dingtalk/dws_messages.py` 提取经同群校验的 `quotedMessage` 前缀（跨群或缺失会话 ID 一律丢弃，防止越权泄漏）与 `atOpenDingTalkIds` 机器人自滤，并强化 `src/eureka/agent/group_summary.py` 提示词要求摘要保留话题上下文及「由谁做什么、发给谁」明确主体；定向 pytest（`test_shared_chat_capabilities.py`、`test_group_interaction.py`、`test_dws_messages.py`）实测 **`82 passed`**。无数据库迁移，待与多人待办修复一并部署至 `alpha-eureka-v2` 复测。
+
+### 2026-12-15 E-010/E-011 · C13 群引用会议分轮补全
+
+- IN_PROGRESS。本地已实现，真实模型和钉钉验收待做。提交可按 git log -1 --grep="E-010 群引用会议分轮补全" 定位。
+- agent/planner.py、tasks/draft_update.py、meeting_draft.py、meeting_clarification.py、model_query.py 和对应测试。新增可复用的草案更新协议，仅接入群引用会议。原有私聊时间补充和待办入口保留。见同日 ADR 和能力矩阵。
+- 本地 .venv/Scripts/python.exe -m pytest tests/test_group_interaction_postgres.py tests/test_meeting_invite_postgres.py tests/test_meeting_draft.py tests/test_group_interaction.py tests/test_meeting_invite.py tests/test_p2_p3_agent_loop.py -q 使用独立临时目录，115 通过。合成模型及平台、真实本地 PostgreSQL。引用主题后修改标题、补日期时间和时长、指定原群所有人，最后仅一张私聊确认卡，账本 WAITING。无效参数可从空草案继续或取消。覆盖原群成员校验失败、委托变化、过期与回执门槛。
+- 扩展回归 pytest tests --ignore-glob="*postgres*" --ignore=tests/test_helm_image_placement.py --ignore=tests/test_merge_migrations.py 为 499 通过、4 跳过、1 失败。test_todo_write_lifecycle.py:435 提示词长度 1235 超出 1100 限制，git archive 7482138 独立复现。未更改此断言。
+- 风险为模型误判新任务或时间语义。五分钟从首轮私聊草案收件起算，仅接续相邻已受理提示。尚未构建、部署或执行真实写入。无迁移。回滚前先停止接收新草案，等待已有草案过期并清理待处理回复，再恢复前版 Worker。

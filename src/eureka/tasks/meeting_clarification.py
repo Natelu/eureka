@@ -8,6 +8,7 @@ import re
 from eureka.agent.planner import CALENDAR_ZONE
 from eureka.agent.telemetry import log_fields
 from eureka.tasks.calendar_read_reply import TEMPLATE
+from eureka.tasks.meeting_draft import MeetingDraft
 from eureka.tasks.leases import _require_owner
 from eureka.tools.calendar_tools import is_meeting_creation_request
 
@@ -51,6 +52,7 @@ class PendingMeeting:
     day: date | None = None
     clock: tuple[int, int] | None = None
     duration_minutes: int | None = None
+    draft: MeetingDraft | None = field(default=None, repr=False)
 
     @property
     def expires_at(self):
@@ -153,8 +155,9 @@ def store_meeting_clarification(conn, lease, principal, credential_ref, cipher, 
         raise PermissionError("meeting clarification requires the original private requester")
     if not cipher.credential_is_current(conn, principal, credential_ref):
         return
-    payload = pending.question
-    if (pending.day, pending.clock, pending.duration_minutes) != (None, None, None):
+    if pending.draft is not None:
+        payload = _STATE_PREFIX + json.dumps({"draft": pending.draft.fields, "group": pending.draft.source_group})
+    else:
         payload = _STATE_PREFIX + json.dumps({
             "question": pending.question,
             "day": pending.day.isoformat() if pending.day is not None else None,
@@ -204,6 +207,8 @@ def read_meeting_clarification(conn, lease, execution, cipher):
     if not payload.startswith(_STATE_PREFIX):
         return PendingMeeting(payload, received_at)
     saved = json.loads(payload.removeprefix(_STATE_PREFIX))
+    if "draft" in saved:
+        return PendingMeeting("", received_at, draft=MeetingDraft(saved["draft"], saved["group"]))
     return PendingMeeting(saved["question"], received_at,
                           date.fromisoformat(saved["day"]) if saved["day"] else None,
                           tuple(saved["clock"]) if saved["clock"] is not None else None, saved["duration_minutes"])
