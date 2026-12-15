@@ -4251,7 +4251,6 @@ def test_write_progress_reports_own_private_ledger_state(conn, database, monkeyp
     from eureka.tasks.leases import claim
     from eureka.tasks.model_query import process_model_query
     from eureka.tasks.write_operations import WritePlan, offer_write
-    from eureka.tasks.write_progress import write_progress_commands
 
     actor, other = Principal("T", "I", "A"), Principal("T", "I", "B")
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
@@ -4287,6 +4286,9 @@ def test_write_progress_reports_own_private_ledger_state(conn, database, monkeyp
              ledger_state, write_task),
         )
 
+    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: {
+        "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{"type": "function",
+            "function": {"name": "read_write_progress", "arguments": '{"scope":"todo"}'}}]}}]})
     status_task = receive(conn, InboundEvent("T", "I", "status-query", "A", "dm-A", "private", "model_query"),
                           question="刚才的待办确认状态", cipher=question_cipher)
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, oauth=oauth) == status_task
@@ -4311,14 +4313,12 @@ def test_write_progress_reports_own_private_ledger_state(conn, database, monkeyp
     assert "最近 24 小时内没有可查询的相关写入记录" in sender2.send_calendar_read_result.call_args.args[1]
 
 
-def test_write_progress_command_parsing():
-    from eureka.tasks.write_progress import write_progress_commands
+def test_write_progress_scope_is_server_validated():
+    from eureka.tools.context_tools import READ_PROGRESS, COMMANDS
 
-    assert write_progress_commands("刚才的会议确认状态") == ("calendar_write", "calendar_batch")
-    assert write_progress_commands("查一下日程执行进度") == ("calendar_write", "calendar_batch")
-    assert write_progress_commands("刚才的待办创建成功了吗") == ("todo_write",)
-    assert write_progress_commands("刚才点了确认，执行了吗") == ("calendar_write", "calendar_batch", "todo_write")
-    assert write_progress_commands("帮我查今天的日程") == ()
+    assert COMMANDS[READ_PROGRESS.parse_arguments({"scope": "todo"}).progress_scope] == ("todo_write",)
+    with pytest.raises(ValueError):
+        READ_PROGRESS.parse_arguments({"scope": "latest", "actor": "B"})
 
 
 def test_private_query_receipt_only_for_first_accepted_message(conn):

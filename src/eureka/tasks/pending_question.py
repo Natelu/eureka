@@ -7,7 +7,7 @@ import logging
 from zoneinfo import ZoneInfo
 
 from eureka.agent.telemetry import log_fields
-from eureka.tasks.calendar_read_reply import TEMPLATE
+from eureka.tasks.calendar_read_reply import TEMPLATE, PRIVATE_NOTICE
 from eureka.tasks.leases import _require_owner
 from eureka.tools.ask_user_question import ASK, UserQuestions
 
@@ -29,6 +29,7 @@ class PendingQuestion:
     call_id: str
     asked: UserQuestions
     history: tuple = ()
+    loop_state: dict | None = None
     source_group: str | None = None
     quote: str | None = None
     quoted_at: str | None = None
@@ -97,10 +98,10 @@ def read_pending_question(conn, lease, execution, cipher):
             FROM previous p JOIN eureka_secrets.meeting_clarifications c USING (tenant_id, installation_id, task_id)
             JOIN reply_outbox o USING (tenant_id, installation_id, task_id)
             WHERE c.credential_ref=%s AND c.expires_at>%s
-              AND o.template=%s AND o.destination_ref=%s AND o.conversation_kind='private'
+              AND o.template IN (%s,%s) AND o.destination_ref=%s AND o.conversation_kind='private'
               AND o.delivery_status IN ('ACCEPTED','DELIVERED') AND o.accepted_at<%s
         """, (*principal.scope, conversation, execution.received_at, execution.credential_ref,
-              execution.received_at, TEMPLATE, actor, execution.received_at)).fetchone()
+              execution.received_at, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchone()
     if row is None:
         return None
     task_id, sealed, expires_at = row
@@ -137,11 +138,11 @@ def discard_expired_pending_questions(conn, tenant, installation):
                 ON (answer.tenant_id,answer.installation_id,answer.event_key)=
                    (followup.tenant_id,followup.installation_id,followup.event_key)
               WHERE (sent.tenant_id,sent.installation_id,sent.task_id)=(c.tenant_id,c.installation_id,c.task_id)
-                AND sent.template=%s AND sent.destination_ref=request.actor_ref AND sent.conversation_kind='private'
+                AND sent.template IN (%s,%s) AND sent.destination_ref=request.actor_ref AND sent.conversation_kind='private'
                 AND sent.delivery_status IN ('ACCEPTED','DELIVERED') AND sent.accepted_at<answer.received_at
                 AND answer.actor_ref=request.actor_ref AND answer.conversation_ref=request.conversation_ref
                 AND answer.conversation_kind='private' AND answer.command='model_query'
                 AND answer.received_at>request.received_at AND answer.received_at<c.expires_at
                 AND q.expires_at>clock_timestamp()
           )
-    """, (tenant, installation, TEMPLATE))
+    """, (tenant, installation, TEMPLATE, PRIVATE_NOTICE))

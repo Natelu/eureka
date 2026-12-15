@@ -126,3 +126,27 @@ def test_end_time_option_binds_end_instead_of_start(monkeypatch):
     assert resume(monkeypatch, response(CALENDAR_PROPOSE_FUNCTION, ARGS), answer="B", asked=asked).kind == "PROPOSE_WRITE"
     with pytest.raises(PlanningFailed):
         resume(monkeypatch, response(CALENDAR_PROPOSE_FUNCTION, ARGS), answer="A", asked=asked)
+
+
+def test_loop_memory_bind_allows_preference_options_and_narrows_docs():
+    from eureka.agent.loop_memory import LoopMemory
+
+    memory = LoopMemory()
+    memory.record_group("cid-1", "测试群")
+    memory.docs.extend([["node-1", "周报"], ["node-2", "评审方案"]])
+    bound_tool = memory.bind([ASK_USER_QUESTION])[0]
+
+    # Non-entity preference options are allowed even when verified candidates exist
+    time_q = ask({"question": "几点开会？", "parameter": "start_at", "options": ["14:00", "15:00"]}, tool=bound_tool)
+    assert time_q.questions[0]["options"] == ["14:00", "15:00"]
+
+    # Entity parameters still forbid fabricated options while allowing verified candidate_refs
+    with pytest.raises(ValueError):
+        ask({"question": "找哪位？", "parameter": "attendee_names", "options": ["虚构同事"]}, tool=bound_tool)
+    with pytest.raises(ValueError):
+        ask({"question": "选哪个？", "candidate_refs": ["D1"], "options": ["14:00"]}, tool=bound_tool)
+
+    doc_q = ask({"question": "查看哪份文档？", "candidate_refs": ["D1", "D2"]}, tool=bound_tool)
+    memory.select(doc_q, "B")
+    assert memory.docs == [["node-2", "评审方案"]]
+    assert memory.facts["selected_candidates"] == ["D2"]

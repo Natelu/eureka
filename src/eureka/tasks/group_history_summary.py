@@ -1,16 +1,13 @@
-"""Read one explicitly named group's messages through the Agent workflow."""
+"""Read one explicitly named group's messages through the unified Agent Loop."""
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 import logging
-import re
 from time import monotonic
 from uuid import UUID
 
 from eureka.agent.budget import MAX_AGENT_STEPS
-from eureka.agent.planner import CALENDAR_ZONE
 from eureka.agent.telemetry import log_fields
 from eureka.tasks.agent_model_steps import checkpoint_observation
-from eureka.tasks.agent_runtime import checkpoint_fixed_tool
 from eureka.tasks.group_messages_reply import unclassified_messages
 from eureka.tasks.group_summary_model import MAX_CLASSIFIED_MESSAGES, classify_message_excerpts
 from eureka.tools.gateway_messages import GroupMessagesOutcome, read_group_messages
@@ -18,25 +15,7 @@ from eureka.tools.group_tools import GROUP_MESSAGES
 from eureka.workplace.entities import Candidate
 from eureka.workplace.retrieval import Evidence, SearchScope
 
-_GROUP = r"(?:「(?P<quoted>[^「」\r\n]{1,80})」|(?P<plain>[^「」\s，、。；,;]{1,79}?群))"
-_PERIOD = r"(?P<period>今天|昨天|前天|本周|上周|最近\s*[0-9]{1,2}\s*天|[0-9]{4}-[0-9]{2}-[0-9]{2})"
-_SCOPE = rf"{_GROUP}\s*(?:里|中)?\s*{_PERIOD}?\s*的?"
-_SUMMARY = re.compile(
-    rf"(?:请\s*)?(?:帮我\s*)?(?:总结|概括|梳理)(?:一下)?\s*"
-    rf"{_SCOPE}(?:聊天记录|消息|讨论|聊了什么|讨论了什么)[。！!？?]?"
-)
-_QUESTION = re.compile(rf"{_SCOPE}(?:聊了什么|讨论了什么)[。！!？?]?")
-_READ = re.compile(
-    rf"(?:请\s*)?(?:帮我\s*)?(?:看(?:看|一下)?|读取(?:一下)?|列出|查(?:看|询|一下)?)\s*"
-    rf"{_SCOPE}(?:聊天记录|历史(?:消息|记录)?|消息)[。！!？?]?"
-)
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class GroupHistoryRequest:
-    arguments: dict[str, str] = field(repr=False)
-    summarize: bool
 
 
 @dataclass(frozen=True)
@@ -44,41 +23,6 @@ class GroupHistoryOutcome:
     outcome: GroupMessagesOutcome = field(repr=False)
     credential_ref: UUID = field(repr=False)
     summarize: bool = False
-
-
-def group_history_request(question, received_at):
-    """Recognize explicit group histories while leaving topic requests to search."""
-    text = question.strip()
-    summary = _SUMMARY.fullmatch(text) or _QUESTION.fullmatch(text)
-    match = summary or _READ.fullmatch(text)
-    if match is None:
-        return None
-    group_name = (match["quoted"] or match["plain"]).strip()
-    today = received_at.astimezone(CALENDAR_ZONE).date()
-    start, end = _date_range(match["period"], today)
-    arguments = {"group_name": group_name, "start_date": start.isoformat(), "end_date": end.isoformat()}
-    GROUP_MESSAGES.parse_arguments(arguments)
-    return GroupHistoryRequest(arguments, summarize=summary is not None)
-
-
-def _date_range(period, today):
-    if period in (None, "今天"):
-        return today, today
-    if period in ("昨天", "前天"):
-        day = today - timedelta(days=1 if period == "昨天" else 2)
-        return day, day
-    if period in ("本周", "上周"):
-        monday = today - timedelta(days=today.weekday())
-        if period == "本周":
-            return monday, today
-        return monday - timedelta(days=7), monday - timedelta(days=1)
-    if period.startswith("最近"):
-        count = int(period.removeprefix("最近").removesuffix("天"))
-        return today - timedelta(days=count - 1), today
-    day = date.fromisoformat(period)
-    if day > today:
-        raise ValueError("group summary cannot read future messages")
-    return day, day
 
 
 def _encode(outcome):
@@ -102,13 +46,6 @@ def _decode(saved):
     saved["messages"] = tuple(Evidence(**item) for item in saved["messages"])
     saved["summary_labels"] = tuple(tuple(entry) for entry in saved["summary_labels"])
     return GroupMessagesOutcome(**saved)
-
-
-def execute_group_history(conn, lease, execution, arguments, *, oauth, dws_mcp, question_cipher,
-                          expected_group_ref=None):
-    proposal = checkpoint_fixed_tool(execution.checkpoint, GROUP_MESSAGES, arguments)
-    return read_group_history(conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
-                              question_cipher=question_cipher, expected_group_ref=expected_group_ref)
 
 
 def classify_group_history(conn, lease, execution, outcome, *, planner, question_cipher,

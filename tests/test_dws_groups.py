@@ -14,7 +14,7 @@ from eureka.integrations.dingtalk.dws_groups import (
 )
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings, SERVER_IM
 from eureka.integrations.dingtalk.inbound import StreamBinding
-from eureka.tools.group_tools import GROUP_SEARCH, is_group_lookup_request
+from eureka.tools.group_tools import GROUP_SEARCH
 from eureka.tools.profile_tools import CONTACT_SEARCH
 from eureka.workplace.entities import resolve_entities
 from eureka.workplace.query import parse_query
@@ -134,26 +134,6 @@ def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monke
     args = json.dumps({"name": QUERY.name, "corpId": "foreign"})
     with pytest.raises(PlanningFailed):
         planner.plan_tool("找群：测试评审群", group_search_enabled=True)
-
-
-@pytest.mark.parametrize(("text", "expected"), [
-    ("找群 研发群", True),
-    ("请搜索群聊：部门工作组", True),
-    ("找群：李群", True),
-    # Natural language without explicit '找群：' prefix flows to ChatPlanner LLM instead of regex heuristics
-    ("帮我找 示例测试团队", False),
-    ("帮我找「示例测试团队」？", False),
-    ("帮我找项目评审群", False),
-    ("帮我找李群", False),
-    ("帮我找欧阳群", False),
-    ("帮我找同事：李群", False),
-    ("找联系人 李群", False),
-    ("帮我找测试团队的同事", False),
-    ("帮我找示例测试团队的消息", False),
-    ("查一下我的日程", False),
-])
-def test_direct_group_intent_preserves_other_lookup_types(text, expected):
-    assert is_group_lookup_request(text) is expected
 
 
 def test_person_lookup_is_capability_gated_without_regex_narrowing(monkeypatch):

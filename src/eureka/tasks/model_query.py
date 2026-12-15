@@ -2,12 +2,13 @@
 from dataclasses import dataclass, field, replace
 from functools import partial
 import logging
+import json
 from uuid import UUID, uuid4
 
-from eureka.agent.planner import (
-    CALENDAR_PROPOSE_TOOL, CALENDAR_UPDATE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed,
-)
+from eureka.agent.planner import CALENDAR_PROPOSE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed
 from eureka.agent.session import ReadTurn
+from eureka.agent.loop_memory import LoopMemory
+from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.tasks.session_memory import load_session, resolve_document, store_turn
 from eureka.identity.admission import actor_admitted
@@ -15,57 +16,46 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
-from eureka.tasks.agent_calendar import CALENDAR_READ_TOOL_IDS, CALENDAR_TOOL_IDS, CalendarReadOutcome, execute_calendar_tool
-from eureka.tasks.agent_directory import DIRECTORY_TOOL_IDS, ContactReadOutcome, GroupReadOutcome, execute_directory_tool
+from eureka.tasks.agent_calendar import CalendarReadOutcome
+from eureka.tasks.agent_directory import ContactReadOutcome, GroupReadOutcome
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, stage_calendar_message
 from eureka.tasks.contact_read_reply import stage_lookup_reply
 from eureka.tasks.leases import discard_model_question, has_earlier_reply
-from eureka.tasks.model_read_outcomes import ReadOutcome, notice_outcome
+from eureka.tasks.model_read_outcomes import ReadOutcome
 from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, execute_tool
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
-from eureka.tools.gateway import DOC_READ_TOOL, DOC_SEARCH_TOOL, GROUP_DETAIL_TOOL, MY_MENTIONS_TOOL, UNREAD_CHATS_TOOL
-from eureka.tools.todo_tools import TODO_MANAGE_TOOL
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff
-from eureka.tasks.agent_execution import execute_group_read_loop
-from eureka.tasks.agent_message_search import execute_message_search, observe_scoped_message_search
+from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop
+from eureka.tasks.agent_message_search import observe_scoped_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged, take_followup
-from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
-from eureka.tasks.agent_runtime import AgentContextError, checkpoint_fixed_tool, open_agent_context, require_tool_dispatch
-from eureka.tasks.agent_todo import TodoReadOutcome, execute_todo_read
+from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
+from eureka.tasks.agent_todo import TodoReadOutcome
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
 from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
-from eureka.tools.ask_user_question import ASK
+from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
 from eureka.tasks.pending_question import (
     PendingQuestion, discard_expired_pending_questions, read_pending_question, store_pending_question,
 )
-from eureka.tasks.message_todo import (
-    draft_history_todo, draft_message_todo, message_todo_request, previous_message_position,
-    todo_candidate_position, todo_message_candidates,
-)
+from eureka.tasks.message_todo import draft_history_todo, draft_message_todo
 from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
 from eureka.tasks.batch_selection import stage_batch_selection
-from eureka.tasks.calendar_context import read_calendar_context, refers_to_calendar_query, store_calendar_context
+from eureka.tasks.calendar_context import read_calendar_context, store_calendar_context
 from eureka.tasks.calendar_read_reply import (
-    MESSAGE_TODO_NOTICE, format_calendar_reply, stage_calendar_notice,
+    PRIVATE_NOTICE, format_calendar_reply, stage_calendar_notice,
     stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, bind_calendar_request
-from eureka.tasks.conditional_todo import execute_conditional_todo
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
 from eureka.tasks.document_content import DocumentReadOutcome, format_composed_document_reply
-from eureka.tasks.document_directory_read import execute_document_directory_read
-from eureka.tools.group_tools import MESSAGE_SEARCH
-from eureka.tasks.group_document_read import execute_group_document_read
-from eureka.tasks.group_history_summary import (
-    GroupHistoryOutcome, classify_group_history, execute_group_history, read_group_history,
-)
+from eureka.tools.group_tools import GROUP_MESSAGES, MESSAGE_SEARCH
+from eureka.tasks.group_history_summary import GroupHistoryOutcome, read_group_history
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply,
     format_message_search_reply,
@@ -75,19 +65,8 @@ from eureka.tasks.group_messages_reply import (
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY, format_group_reply, stage_group_reply
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_reply, todo_result_is_authorized
-from eureka.tasks.write_progress import read_write_progress, write_progress_commands
-from eureka.tools.gateway import (
-    GROUP_MESSAGES_TOOL,
-    GROUP_SEARCH_TOOL,
-    MESSAGE_SEARCH_TOOL,
-    SELF_PROFILE_TOOL,
-    TODO_LIST_TOOL,
-    GroupMessagesOutcome,
-    MessageSearchOutcome,
-    ReadResult,
-    invoke,
-)
-from eureka.workplace.entities import Resolution
+from eureka.tasks.write_progress import read_write_progress
+from eureka.tools.gateway import SELF_PROFILE_TOOL, MessageSearchOutcome, ReadResult, invoke
 
 
 @dataclass(frozen=True)
@@ -141,8 +120,7 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     ai_card_sender=ai_card_sender, ai_card_template_id=ai_card_template_id,
-                    ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
-                    conditional_todo_mode=conditional_todo_mode)
+                    ai_card_content_key=ai_card_content_key)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -418,7 +396,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
              dws_mcp=None, form_card_enabled=False, ai_card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
         if lease is None:
@@ -443,8 +421,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             result, stream = _read(
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
-                form_card_enabled=form_card_enabled, stream=progress, message_search_followup=message_search_followup,
-                conditional_todo_mode=conditional_todo_mode,
+                form_card_enabled=form_card_enabled, stream=progress,
             )
         if stream is not None and stream.started:
             with conn.transaction():
@@ -593,9 +570,34 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     return lease.task_id
 
 
+def _previous_message_todo(conn, lease, execution, cipher, position, oauth, dws_mcp,
+                           question_cipher, todo_pilot, step):
+    """Resolve the model-selected position against accepted evidence and re-read by trusted scope."""
+    context = read_message_context(conn, lease, execution, cipher, position=position)
+    payload = None
+    if context:
+        ref = context["group_ref"]
+        if context.get("from_history"):
+            proposal = GROUP_MESSAGES.parse_arguments(context["arguments"])
+            outcome = read_group_history(conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
+                                         question_cipher=question_cipher, expected_group_ref=ref, step_no=step)
+            payload = draft_history_todo(outcome, group_ref=ref, message_id=context["message_id"])
+        else:
+            proposal = MESSAGE_SEARCH.parse_arguments(context["arguments"])
+            outcome = observe_scoped_message_search(conn, oauth, lease, execution, proposal,
+                                                    question_cipher, dws_mcp, group_ref=ref, step_no=step)
+            hits = tuple(h for h in outcome.hits if h.open_message_id == context["message_id"])
+            if outcome.group_ref == ref:
+                payload = draft_message_todo(replace(outcome, hits=hits))
+    if not payload:
+        return OfficeNoticeOutcome("未能核实上一条消息，请重新搜索。", execution.credential_ref,
+                                   ok=False, template=PRIVATE_NOTICE), None
+    return WriteHandoff("todo", payload, execution.credential_ref, todo_pilot), None
+
+
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
           calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
-          form_card_enabled=False, stream=None, message_search_followup=False, conditional_todo_mode=None):
+          form_card_enabled=False, stream=None):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         try:
@@ -624,14 +626,45 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             )
 
             session = None
+            step_offset = 0
+            if quote is not None:
+                if quote.credential_ref is not None and quote.credential_ref != credential_ref:
+                    return ReadResult(ProfileCheck("CredentialRevoked")), None
+                if quote.kind != "clarify" and not (caps.calendar_write_enabled if quote.kind == "calendar" else caps.todo_write_enabled):
+                    return ReadResult(ProfileCheck("PermissionDenied")), None
+            elif checkpoint:
+                previous = read_pending_question(conn, lease, execution, cipher)
+            try:
+                memory = LoopMemory.restore(previous.loop_state if previous else None, caps)
+                if previous:
+                    memory.select(previous.asked, question)
+            except PermissionError:
+                return ReadResult(ProfileCheck("PermissionDenied")), None
 
-            def dispatch(proposal, *, source_group=request_ctx.source_group_id):
-                node = None
-                if proposal.recent_doc_position is not None:
+            def dispatch(proposal, *, recent_node_id=None):
+                require_tool_dispatch(conn, lease, execution, cipher)
+                if proposal.tool_id == PROGRESS:
+                    return read_write_progress(conn, lease, execution, COMMANDS[proposal.progress_scope], cipher), None
+                if proposal.previous_message is not None:
+                    if not (caps.group_messages_enabled and caps.todo_write_enabled and checkpoint):
+                        return ReadResult(ProfileCheck("PermissionDenied")), None
+                    return _previous_message_todo(conn, lease, execution, cipher, proposal.previous_message,
+                                                  oauth, dws_mcp, question_cipher, todo_pilot, step_offset + 1)
+                if proposal.previous_calendar:
+                    context = read_calendar_context(conn, lease, principal, credential_ref, cipher)
+                    if not context or not caps.calendar_write_enabled or not proposal.calendar_modify:
+                        return OfficeNoticeOutcome("找不到可引用的上一条日历结果。", credential_ref, ok=False), None
+                    start, end = context["dates"]
+                    proposal = replace(proposal, calendar_modify={
+                        **proposal.calendar_modify, "target_start_date": start, "target_end_date": end,
+                        "context_refs": context["refs"], "select_one": True,
+                    })
+                node = recent_node_id
+                if node is None and proposal.recent_doc_position is not None:
                     node = resolve_document(conn, lease, execution, cipher, caps, session, proposal.recent_doc_position)
                     if not node:
                         return OfficeNoticeOutcome("文档引用已失效，请重新搜索后选择。", credential_ref), None
-                require_tool_dispatch(conn, lease, execution, cipher)
+                source_group = previous.source_group if previous else request_ctx.source_group_id
                 ctx = ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                   calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
                                   source_group, question_cipher, recent_node_id=node)
@@ -639,273 +672,94 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 
             def ask(proposal):
                 asked = proposal.user_questions
-                if not caps.calendar_write_enabled or not asked:
-                    raise PlanningFailed("question not admitted")
+                if not asked:
+                    raise PlanningFailed("invalid question")
                 if previous:
                     pending = previous.advance(question, execution.received_at, lease.task_id, asked)
                 else:
-                    pending = PendingQuestion.start(
-                        question, execution.received_at, lease.task_id, asked, quote, business_tool=CALENDAR_PROPOSE_TOOL,
-                    )
+                    binding = ("agent" if quote is None or quote.kind == "clarify" else
+                               CALENDAR_PROPOSE_TOOL if quote.kind == "calendar" else TODO_PROPOSE_TOOL)
+                    pending = PendingQuestion.start(question, execution.received_at, lease.task_id, asked, quote,
+                                                    business_tool=binding)
+                if pending.business_tool == "agent":
+                    pending = replace(pending, loop_state=memory.snapshot())
                 if len(pending.history) >= 8 or len(pending.encode().encode()) > 18000:
-                    return OfficeNoticeOutcome("本次请求已达到对话上限，请重新发起。", credential_ref, ok=False), None
-                return OfficeNoticeOutcome(asked.render(), credential_ref, pending_question=pending), None
+                    return OfficeNoticeOutcome("本次请求已达到对话上限，请重新发起。", credential_ref, ok=False, template=PRIVATE_NOTICE), None
+                if stream and stream.started:
+                    stream.finish_with_result("等待补充", "请在私聊中回答接下来的问题。", failed=False)
+                return OfficeNoticeOutcome(asked.render(), credential_ref, template=PRIVATE_NOTICE, pending_question=pending), None
 
-            if quote is None and caps.calendar_write_enabled and checkpoint:
-                previous = read_pending_question(conn, lease, execution, cipher)
-                if previous:
-                    resumed = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint, pending_question=previous)
-                    if resumed.reason == "CANCEL":
-                        return OfficeNoticeOutcome("已取消本次请求。", credential_ref), None
-                    if resumed.reason == "NEW_REQUEST":
-                        checkpoint = take_followup(conn, lease, principal, question_cipher, credential_ref)
-                        if not checkpoint:
-                            raise PlanningFailed("new request checkpoint unavailable")
-                        previous = None
-                    elif resumed.kind == "CLARIFY":
-                        return ask(resumed.proposal)
-                    elif resumed.kind == "PROPOSE_WRITE":
-                        return dispatch(resumed.proposal, source_group=previous.source_group)
-                    else:
-                        raise PlanningFailed("unexpected resume decision")
-
-            if quote is not None:
-                if quote.credential_ref is not None and quote.credential_ref != credential_ref:
-                    return ReadResult(ProfileCheck("CredentialRevoked")), None
-                calendar = quote.kind == "calendar"
-                if not (caps.calendar_write_enabled if calendar else caps.todo_write_enabled):
-                    return ReadResult(ProfileCheck("PermissionDenied")), None
-                proposal = planner.plan_quoted_write(
-                    question, quote, meeting_invite_enabled=caps.meeting_invite_enabled,
-                    **({"checkpoint": checkpoint} if calendar and checkpoint else {}),
+            if quote and quote.kind == "clarify":
+                if quote.group_facts:
+                    memory.facts.update(quote.group_facts)
+                memory.record_group(quote.source_group, quote.group_name or "当前群聊")
+                ask_tool = (
+                    ask_user_question(candidates=memory.labels(), allow_preference_options=True)
+                    if memory.labels() else ASK_USER_QUESTION
                 )
-                if proposal is None:
-                    if calendar:
-                        raise PlanningFailed("meeting decision missing")
-                    return notice_outcome("error", "请明确待办事项和执行人，再引用原消息发起待办。",
-                                          credential_ref, template=TODO_REPLY), None
-                if calendar and proposal.tool_id == ASK:
-                    return ask(proposal)
-                return dispatch(proposal)
-            status_commands = write_progress_commands(question)
-            if status_commands:
-                return read_write_progress(conn, lease, execution, status_commands, cipher), None
-            calendar_enabled = caps.calendar_enabled
-            calendar_write_enabled = caps.calendar_write_enabled
-            todo_write_enabled = caps.todo_write_enabled
-            todo_mcp_enabled = caps.todo_mcp_enabled
-            dws_mcp_enabled = caps.dws_mcp_enabled
-            todo_read_enabled = caps.todo_read_enabled
-            contact_search_enabled = caps.contact_search_enabled
-            group_search_enabled = caps.group_search_enabled
-            group_messages_enabled = caps.group_messages_enabled
-            message_todo = message_todo_request(question)
-            choice = todo_candidate_position(question)
-            position = choice if choice is not None else previous_message_position(question)
-            if message_todo is not None or position is not None:
-                context = None
-                if (position is not None and group_messages_enabled
-                        and todo_write_enabled and checkpoint is not None):
-                    context = read_message_context(
-                        conn, lease, execution, cipher, position=position, require_todo_selection=choice is not None,
-                    )
-                    if context is not None:
-                        message_todo = context["arguments"]
-                if not message_todo:
-                    notice = "请补充群名和消息关键词，例如「把项目群里关于上线检查的消息加到我的待办」。"
-                    if position:
-                        notice = "未找到该编号对应的群消息。请重新搜索，再用结果中的编号选择。"
-                    elif position == 0:
-                        notice += " 若上一条搜索列出了多条消息，也可以指定消息编号。"
-                    return OfficeNoticeOutcome(
-                        notice,
-                        credential_ref, ok=True, template=MESSAGE_TODO_NOTICE,
-                    ), None
-                if not group_messages_enabled or not todo_write_enabled or checkpoint is None:
-                    return OfficeNoticeOutcome(
-                        "从群消息创建个人待办需要群消息查询和待办创建权限。", credential_ref, ok=False,
-                        template=MESSAGE_TODO_NOTICE,
-                    ), None
                 try:
-                    if context and context.get("from_history"):
-                        outcome = execute_group_history(
-                            conn, lease, execution, message_todo, oauth=oauth, dws_mcp=dws_mcp,
-                            question_cipher=question_cipher, expected_group_ref=context["group_ref"],
-                        )
-                        payload = draft_history_todo(outcome, group_ref=context["group_ref"],
-                                                     message_id=context["message_id"])
-                    else:
-                        proposal = checkpoint_fixed_tool(checkpoint, MESSAGE_SEARCH, message_todo)
-                        outcome = observe_scoped_message_search(
-                            conn, oauth, lease, execution, proposal, question_cipher, dws_mcp,
-                            group_ref=context["group_ref"] if context else None,
-                        )
-                        if context:
-                            selected = tuple(hit for hit in outcome.hits if hit.open_message_id == context["message_id"])
-                            outcome = replace(outcome, hits=selected if outcome.group_ref == context["group_ref"] else ())
-                        elif (candidates := todo_message_candidates(outcome)) is not None:
-                            stream.start_step("整理可转为待办的群消息")
-                            return _MessageSearchOutcome(candidates, credential_ref, todo_selection=True), stream
-                        payload = draft_message_todo(outcome)
+                    initial_question = ask_tool.parse_arguments(quote.clarification)
                 except ValueError:
-                    payload = None
-                if payload is None:
-                    return OfficeNoticeOutcome(
-                        "本次未能定位唯一可引用的群消息。请核对群名，或用更具体的关键词重试。",
-                        credential_ref, ok=False, template=MESSAGE_TODO_NOTICE,
-                    ), None
-                return WriteHandoff("todo", payload, credential_ref, todo_pilot), None
-            meeting_invite_enabled = caps.meeting_invite_enabled
-            context = None
-            if refers_to_calendar_query(question):
-                if not calendar_write_enabled:
-                    return ReadResult(ProfileCheck("PermissionDenied")), None
-                context = read_calendar_context(conn, lease, principal, credential_ref, cipher)
-                if context is None:
-                    notice = "找不到可引用的上一条日历结果，请先查询日程，或明确要修改的会议日期和名称。"
-                    return OfficeNoticeOutcome(notice, credential_ref, ok=True), None
-            policy = ExecutionPolicy(conditional_todo_mode, message_search_followup)
-            mode = policy.for_question(question, checkpoint_ready=checkpoint is not None)
-            conditional = mode is not ExecutionMode.SINGLE_STEP
-            if conditional and (not calendar_enabled or not (dws_mcp_enabled or todo_write_enabled)):
-                return OfficeNoticeOutcome(
-                    "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
-                    credential_ref, ok=False,
-                ), None
-            plan_checkpoint = checkpoint
-            if checkpoint and not (conditional or context):
-                session = load_session(conn, lease, execution, cipher, caps)
-                if session.turns:
-                    # Bind a restored decision to the same accepted history.
-                    plan_checkpoint = partial(checkpoint, observation_key=session.evidence_key)
-            if callable(getattr(type(planner), "decide", None)):
-                decision = planner.decide(
-                    request_ctx,
-                    caps=caps,
-                    now=execution.received_at,
-                    checkpoint=plan_checkpoint,
-                    session=session if session and session.turns else None,
-                    calendar_context_dates=context["dates"] if context is not None else None,
-                    conditional_calendar=conditional,
-                )
+                    raise PlanningFailed("invalid group clarification") from None
+                return ask(initial_question)
+            decision = None
+            if previous:
+                decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
+                                          pending_question=previous, loop_memory=memory)
+                if decision.reason == "CANCEL":
+                    return OfficeNoticeOutcome("已取消本次请求。", credential_ref, template=PRIVATE_NOTICE), None
+                if decision.reason == "NEW_REQUEST":
+                    previous = decision = None
+                    memory = LoopMemory.restore(None, caps)
+                    checkpoint = take_followup(conn, lease, principal, question_cipher, credential_ref)
+                    if not checkpoint:
+                        raise PlanningFailed("new request checkpoint unavailable")
+                    step_offset = 1
+                else:
+                    request_ctx = replace(request_ctx, question=json.dumps(
+                        previous.context(question, execution.received_at), ensure_ascii=False,
+                    ))
+            if decision is None:
+                if checkpoint and quote is None:
+                    session = load_session(conn, lease, execution, cipher, caps)
+                    if session.turns:
+                        checkpoint = partial(checkpoint, observation_key=session.evidence_key)
+                if callable(getattr(type(planner), "decide", None)):
+                    decision = planner.decide(
+                        request_ctx, caps=caps, now=execution.received_at, checkpoint=checkpoint,
+                        session=session if session and session.turns else None,
+                        **({"bound_write": quote} if quote else {}),
+                    )
+                elif quote:
+                    proposal = planner.plan_quoted_write(question, quote, meeting_invite_enabled=caps.meeting_invite_enabled)
+                else:
+                    proposal = planner.plan_tool(question, now=execution.received_at, **caps.to_planner_kwargs())
+            if decision is not None:
                 proposal = decision.proposal
-            else:
-                proposal = planner.plan_tool(
-                    question, now=execution.received_at, calendar_enabled=calendar_enabled,
-                    **({"session": session} if session and session.turns else {}),
-                    calendar_write_enabled=calendar_write_enabled,
-                    todo_read_enabled=todo_read_enabled,
-                    todo_write_enabled=todo_write_enabled,
-                    contact_search_enabled=contact_search_enabled,
-                    group_search_enabled=group_search_enabled,
-                    group_messages_enabled=group_messages_enabled,
-                    meeting_invite_enabled=meeting_invite_enabled,
-                    form_card_enabled=form_card_enabled,
-                    **({"doc_search_enabled": True} if caps.doc_search_enabled else {}),
-                    **({"todo_manage_enabled": True} if caps.todo_manage_enabled else {}),
-                    **({"checkpoint": plan_checkpoint} if plan_checkpoint is not None else {}),
-                    **({"calendar_context_dates": context["dates"]} if context is not None else {}),
-                    **({"conditional_calendar": True} if conditional else {}),
-                )
-            if proposal and proposal.tool_id == ASK:
-                return ask(proposal)
-            if proposal is None or (context is not None and proposal.tool_id != CALENDAR_UPDATE_TOOL):
+            if proposal is None:
                 return ReadResult(ProfileCheck("Unsupported")), None
-            if (proposal.tool_id == DOC_SEARCH_TOOL and proposal.doc_query
-                    and not proposal.doc_extensions and not proposal.doc_recent_mode
-                    and dws_mcp_enabled and caps.doc_search_enabled
-                    and dws_mcp.composed_read_enabled and dws_mcp.evidence_comparison_enabled
-                    and checkpoint is not None and message_search_followup == "loop"):
-                return execute_document_directory_read(
-                    conn, lease, execution, proposal, oauth=oauth,
-                    dws_mcp=dws_mcp, cipher=question_cipher, planner=planner,
-                ), None
-            if (proposal.tool_id in {MY_MENTIONS_TOOL, UNREAD_CHATS_TOOL, GROUP_DETAIL_TOOL,
-                                      DOC_SEARCH_TOOL, DOC_READ_TOOL, TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL}
-                    or proposal.calendar_attendee_group_name or proposal.calendar_invite_source_group):
-                return dispatch(proposal)
-            checkpointed_read = checkpoint is not None and proposal.tool_id in (
-                CALENDAR_READ_TOOL_IDS | DIRECTORY_TOOL_IDS | {TODO_LIST_TOOL, GROUP_MESSAGES_TOOL}
-            )
-            if mode is ExecutionMode.SINGLE_STEP and proposal.tool_id != MESSAGE_SEARCH_TOOL and not checkpointed_read:
-                require_tool_dispatch(conn, lease, execution, cipher)
-            if conditional:
-                message, ok = execute_conditional_todo(
-                    conn, lease, execution, proposal, oauth=oauth, calendar_actor=calendar_actor,
-                    todo_actor=todo_pilot.actor if todo_pilot else None,
-                    dws_mcp=dws_mcp if dws_mcp_enabled else None,
-                    question_cipher=question_cipher, planner=planner,
-                    model_followup=mode is ExecutionMode.BOUNDED_LOOP, stream=stream,
-                )
-                return OfficeNoticeOutcome(message, credential_ref, ok=ok), stream
-            if proposal.tool_id in CALENDAR_TOOL_IDS:
-                return execute_calendar_tool(
-                    conn, lease, execution, proposal, oauth=oauth, reader=calendar_actor if calendar_enabled else None,
-                    pilot=calendar_pilot if calendar_write_enabled else None, meeting_invites=meeting_invite_enabled,
-                    form_card_enabled=form_card_enabled, dws_mcp=dws_mcp, context=context, stream=stream,
-                    question_cipher=question_cipher,
-                )
-            if proposal.tool_id == TODO_LIST_TOOL:
-                return execute_todo_read(
-                    conn, lease, execution, proposal, oauth=oauth, pilot_actor=todo_pilot.actor if todo_pilot else None,
-                    todo_mcp=todo_mcp if todo_mcp_enabled else None, dws_mcp=dws_mcp if dws_mcp_enabled else None,
-                    enabled=todo_read_enabled, stream=stream, question_cipher=question_cipher,
-                )
-            if proposal.tool_id == GROUP_SEARCH_TOOL:
-                return execute_group_read_loop(
+            if proposal.tool_id == ASK:
+                return ask(proposal)
+            if proposal.tool_id in UNIFIED_READ_TOOL_IDS:
+                return execute_unified_agent_loop(
                     conn, lease, execution, request_ctx, proposal,
-                    caps=caps, oauth=oauth, dws_mcp=dws_mcp, question_cipher=question_cipher,
-                    planner=planner, stream=stream, message_search_outcome_factory=_MessageSearchOutcome,
+                    caps=caps, oauth=oauth, dws_mcp=dws_mcp,
+                    calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
+                    todo_pilot=todo_pilot, todo_mcp=todo_mcp,
+                    question_cipher=question_cipher, planner=planner,
+                    stream=stream, dispatch=dispatch, ask=ask,
+                    message_search_outcome_factory=_MessageSearchOutcome,
+                    memory=memory, step_offset=step_offset,
                 )
-            if proposal.tool_id in DIRECTORY_TOOL_IDS:
-                return execute_directory_tool(
-                    conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
-                    contact_enabled=contact_search_enabled, group_enabled=group_search_enabled,
-                    stream=stream, question_cipher=question_cipher,
-                )
-            if proposal.tool_id == GROUP_MESSAGES_TOOL:
-                if (not group_messages_enabled or not proposal.group_query
-                        or proposal.start_date is None or proposal.end_date is None):
-                    return ReadResult(ProfileCheck("PermissionDenied")), None
-                span = (proposal.start_date.isoformat()
-                        if proposal.start_date == proposal.end_date
-                        else f"{proposal.start_date.isoformat()} 至 {proposal.end_date.isoformat()}")
-                stream.start_step(escape_card_markdown(f"读取群历史消息：{proposal.group_query}（{span}）"))
-                outcome = read_group_history(
-                    conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp, question_cipher=question_cipher,
-                )
-                if proposal.group_summarize and dws_mcp is not None and dws_mcp.group_summary_model_enabled:
-                    outcome = classify_group_history(
-                        conn, lease, execution, outcome, planner=planner, question_cipher=question_cipher,
-                    )
-                return GroupHistoryOutcome(outcome, credential_ref, summarize=proposal.group_summarize), stream
-            if proposal.tool_id == MESSAGE_SEARCH_TOOL:
-                if not group_messages_enabled or not proposal.message_keyword:
-                    return ReadResult(ProfileCheck("PermissionDenied")), None
-                if (dws_mcp_enabled and dws_mcp.composed_read_enabled and caps.doc_search_enabled
-                        and proposal.group_query and execution.checkpoint is not None
-                        and policy.for_message_search(checkpoint_ready=True, group_scoped=True)
-                        is ExecutionMode.BOUNDED_LOOP):
-                    outcome = execute_group_document_read(
-                        conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
-                        cipher=question_cipher, planner=planner,
-                    )
-                    if isinstance(outcome, DocumentReadOutcome):
-                        return outcome, None
-                    return _MessageSearchOutcome(outcome, credential_ref), stream
-                outcome = execute_message_search(
-                    conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
-                    cipher=cipher, question_cipher=question_cipher, planner=planner, policy=policy, stream=stream,
-                )
-                return _MessageSearchOutcome(outcome, credential_ref), stream
-            tool = proposal.tool_id
+            if proposal.tool_id != SELF_PROFILE_TOOL:
+                return dispatch(proposal)
             stream.start_step("核验个人授权状态")
         except DelegationChanged:
             return ReadResult(ProfileCheck("CredentialRevoked")), stream
         except PlanningFailed:
             if previous is not None:
                 # Reissue the same validated questions without changing their original expiry.
-                return OfficeNoticeOutcome(previous.asked.render(), credential_ref, ok=False,
+                return OfficeNoticeOutcome(previous.asked.render(), credential_ref, ok=False, template=PRIVATE_NOTICE,
                                            pending_question=replace(previous, call_id=str(lease.task_id))), None
             return ReadResult(ProfileCheck("Transient")), None
         profile_res = invoke(conn, lease, tool, {}, version=1,

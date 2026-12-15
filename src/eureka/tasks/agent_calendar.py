@@ -5,6 +5,7 @@ import logging
 from time import monotonic
 from uuid import UUID
 
+from eureka.agent.budget import MAX_AGENT_STEPS
 from eureka.agent.planner import CALENDAR_ZONE
 from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
@@ -41,7 +42,8 @@ def _log(lease, tool_id, started, outcome):
     ))
 
 
-def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, question_cipher):
+def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, question_cipher,
+                   step_no=1, step_limit=MAX_AGENT_STEPS):
     today_only = proposal.tool_id == CALENDAR_TODAY_TOOL
     if today_only:
         day = execution.received_at.astimezone(CALENDAR_ZONE).date()
@@ -88,8 +90,8 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
         result = observe()
     else:
         result = checkpoint_observation(
-            conn, lease, execution.principal, question_cipher, ref, 1,
-            observe, encode=encode, decode=decode, failed=CalendarResult,
+            conn, lease, execution.principal, question_cipher, ref, step_no,
+            observe, encode=encode, decode=decode, failed=CalendarResult, step_limit=step_limit,
         )
     return CalendarReadOutcome(result, ref, (start, end)), stream
 
@@ -103,11 +105,12 @@ def _write_result(kind, content, ref, pilot):
 
 
 def execute_calendar_tool(conn, lease, execution, proposal, *, oauth, reader, pilot,
-                          meeting_invites, form_card_enabled, dws_mcp, context, stream, question_cipher):
+                          meeting_invites, form_card_enabled, dws_mcp, context, stream, question_cipher,
+                          step_no=1, step_limit=MAX_AGENT_STEPS):
     tool = proposal.tool_id
     if tool in CALENDAR_READ_TOOL_IDS:
         return _read_calendar(conn, lease, execution, proposal, oauth=oauth, reader=reader, stream=stream,
-                              question_cipher=question_cipher)
+                              question_cipher=question_cipher, step_no=step_no, step_limit=step_limit)
     denied = ReadResult(ProfileCheck("PermissionDenied"))
     if pilot is None:
         return denied, None

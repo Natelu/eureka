@@ -5,7 +5,9 @@ from zoneinfo import ZoneInfo
 from eureka.tasks.leases import finish_with_reply
 
 TEMPLATE = "calendar_read_v1"
-MESSAGE_TODO_NOTICE = "message_todo_notice_v1"
+# Shared private-only Outbox transport. Keep the persisted template name for compatibility.
+PRIVATE_NOTICE = "message_todo_notice_v1"
+MESSAGE_TODO_NOTICE = PRIVATE_NOTICE
 ZONE = ZoneInfo("Asia/Shanghai")
 
 

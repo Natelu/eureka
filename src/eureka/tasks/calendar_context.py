@@ -1,16 +1,7 @@
 """Resolve explicit references to the latest delivered calendar query in this private chat."""
 import json
-import re
 
 from eureka.tasks.leases import _require_owner
-
-_REFERENCE = re.compile(r"(?:刚才|刚刚|上一条)(?:的)?(?:那场|那个|那条|那次)(?:会|会议|日程|安排)")
-_UPDATE = re.compile(r"推迟|延后|顺延|提前|改期|修改|改到|改成|挪到|移到|调整")
-
-
-def refers_to_calendar_query(question: str) -> bool:
-    return bool(_REFERENCE.search(question) and _UPDATE.search(question))
-
 
 def store_calendar_context(conn, lease, principal, result, credential_ref, cipher, date_range):
     actor, _, kind, command = _require_owner(conn, lease)

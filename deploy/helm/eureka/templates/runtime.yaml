@@ -96,10 +96,6 @@ spec:
               value: "1"
             {{- end }}
             {{- if eq $component "worker" }}
-            {{- if $.Values.oauth.conditionalTodo }}
-            - name: EUREKA_CONDITIONAL_TODO_ENABLED
-              value: "1"
-            {{- end }}
             {{- if $.Values.oauth.calendarRead }}
             - name: EUREKA_CALENDAR_READ_ACTOR
               valueFrom:

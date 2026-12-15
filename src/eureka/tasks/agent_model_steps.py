@@ -59,7 +59,8 @@ def take_model_input(conn, lease, principal, cipher, credential_ref):
 
 
 def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispatch=True,
-                  observation_key=None, step_no=2, step_limit=MAX_AGENT_STEPS):
+                  observation_key=None, step_no=2, step_limit=MAX_AGENT_STEPS,
+                  enforce_token_budget: bool | None = None):
     """Reserve a continuation or recover it without repeating the model call."""
     _check_step(step_no, step_limit)
     if step_no == 1:
@@ -94,7 +95,7 @@ def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispa
                 return None
     return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, step_no, result,
                    model_dispatch=model_dispatch, observation_key=observation_key,
-                   step_limit=step_limit)
+                   step_limit=step_limit, enforce_token_budget=enforce_token_budget)
 
 
 def has_dispatch_time(conn, lease, minimum_seconds):
@@ -131,10 +132,14 @@ def _log_input_budget(step_no, outcome):
 
 def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse,
                                *, model_dispatch=True, observation_key=None,
-                               fixed_action=None, step_limit=MAX_AGENT_STEPS):
+                               fixed_action=None, step_limit=MAX_AGENT_STEPS,
+                               enforce_token_budget: bool | None = None):
     _check_step(step_no, step_limit)
     remaining_tokens = None
-    enforce_input_budget = step_limit > MAX_AGENT_STEPS and model_dispatch and fixed_action is None
+    enforce_input_budget = (
+        (step_limit > MAX_AGENT_STEPS if enforce_token_budget is None else enforce_token_budget)
+        and model_dispatch and fixed_action is None
+    )
     with conn.transaction():
         if profile_subject(conn, lease) != principal.actor:
             raise PermissionError("model step requires the original requester")

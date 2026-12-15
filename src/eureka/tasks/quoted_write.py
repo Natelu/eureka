@@ -12,12 +12,15 @@ _PREFIX = "\x1equote-write:"
 
 @dataclass(frozen=True)
 class QuotedWrite:
-    kind: Literal["todo", "calendar"]
+    kind: Literal["todo", "calendar", "clarify"]
     text: str | None = field(repr=False)
     requested_at: datetime
     credential_ref: UUID | None = field(default=None, repr=False)
     quoted_at: datetime | None = None
     source_group: str | None = field(default=None, repr=False)
+    clarification: dict | None = field(default=None, repr=False)
+    group_name: str | None = field(default=None, repr=False)
+    group_facts: dict | None = field(default=None, repr=False)
 
 
 def encode_question(question: str, quoted_write: QuotedWrite | None) -> str:
@@ -32,6 +35,9 @@ def encode_question(question: str, quoted_write: QuotedWrite | None) -> str:
             "credential_ref": str(quoted_write.credential_ref) if quoted_write.credential_ref else None,
             "quoted_at": quoted_write.quoted_at.isoformat() if quoted_write.quoted_at else None,
             "source_group": quoted_write.source_group,
+            "clarification": quoted_write.clarification,
+            "group_name": quoted_write.group_name,
+            "group_facts": quoted_write.group_facts,
         }
     return _PREFIX + json.dumps({"question": question, "quote": quote}, ensure_ascii=False)
 
@@ -51,7 +57,7 @@ def decode_question(payload: str) -> tuple[str, QuotedWrite | None]:
         quoted_at = datetime.fromisoformat(quote["quoted_at"]) if quote.get("quoted_at") is not None else None
         source_group = quote.get("source_group")
         raw_ref = quote["credential_ref"]
-        if (kind not in ("todo", "calendar") or requested_at.utcoffset() is None
+        if (kind not in ("todo", "calendar", "clarify") or requested_at.utcoffset() is None
                 or (quoted_at is not None and quoted_at.utcoffset() is None)):
             raise ValueError
         if text is None:
@@ -64,7 +70,18 @@ def decode_question(payload: str) -> tuple[str, QuotedWrite | None]:
             or any(ch.isspace() or not ch.isprintable() for ch in source_group)
         ):
             raise ValueError
-        return question, QuotedWrite(kind, text, requested_at, UUID(raw_ref) if raw_ref else None,
-                                     quoted_at=quoted_at, source_group=source_group)
+        group_name = quote.get("group_name")
+        if group_name is not None and (not isinstance(group_name, str) or len(group_name) > 128):
+            raise ValueError
+        group_facts = quote.get("group_facts")
+        if group_facts is not None and not isinstance(group_facts, dict):
+            raise ValueError
+        return question, QuotedWrite(
+            kind, text, requested_at, UUID(raw_ref) if raw_ref else None,
+            quoted_at=quoted_at, source_group=source_group,
+            clarification=quote.get("clarification"),
+            group_name=group_name,
+            group_facts=group_facts,
+        )
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError("invalid quoted model question") from None

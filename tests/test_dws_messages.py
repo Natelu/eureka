@@ -54,8 +54,6 @@ from eureka.tools.group_tools import (
     MESSAGE_SEARCH,
     MY_MENTIONS,
     UNREAD_CHATS,
-    direct_lookup_kind,
-    is_group_lookup_request,
 )
 from eureka.workplace.entities import Candidate
 from eureka.workplace.query import DateRange
@@ -460,13 +458,6 @@ def test_dws_messages_revocation_mid_pagination_aborts(monkeypatch):
 
 
 def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
-    # C06 narrow shortcut must NOT hijack group message history queries
-    assert direct_lookup_kind("看看测试群今天的消息") is None
-    assert direct_lookup_kind("查一下测试群聊天记录") is None
-    assert is_group_lookup_request("看看测试群今天的历史消息") is False
-    assert is_group_lookup_request("帮我找测试评审群") is False
-    assert is_group_lookup_request("找群：测试评审群") is True
-
     today = date(2026, 12, 8)
     parsed_single = GROUP_MESSAGES.parse_arguments({
         "group_name": " 项目评审群 ", "start_date": "2026-12-08", "end_date": "2026-12-08",
@@ -529,25 +520,6 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     assert proposal.message_sender == "张三"
     assert proposal.start_date == date(2026, 12, 1)
     assert proposal.end_date == date(2026, 12, 8)
-
-
-def test_group_history_date_scope_uses_beijing_inbox_time_and_preserves_topic_routing():
-    from eureka.tasks.group_history_summary import GroupHistoryRequest, group_history_request
-
-    received_at = datetime(2026, 12, 6, 16, 15, tzinfo=timezone.utc)  # Monday, 00:15 Beijing.
-    assert group_history_request("总结一下「项目评审群」上周的聊天记录", received_at) == GroupHistoryRequest({
-        "group_name": "项目评审群", "start_date": "2026-11-30", "end_date": "2026-12-06",
-    }, summarize=True)
-    assert group_history_request("项目评审群今天聊了什么？", received_at) == GroupHistoryRequest({
-        "group_name": "项目评审群", "start_date": "2026-12-07", "end_date": "2026-12-07",
-    }, summarize=True)
-    assert group_history_request("帮我查看项目评审群最近3天的历史消息", received_at) == GroupHistoryRequest({
-        "group_name": "项目评审群", "start_date": "2026-12-05", "end_date": "2026-12-07",
-    }, summarize=False)
-    assert group_history_request("总结项目评审群里关于压测的讨论", received_at) is None
-    assert group_history_request("查看项目评审群关于压测的消息", received_at) is None
-    with pytest.raises(ValueError):
-        group_history_request("查看项目评审群最近15天的消息", received_at)
 
 
 def test_format_group_messages_reply_all_branches():
@@ -1057,10 +1029,6 @@ def test_c16_unread_chats_contract_honesty_filtering_and_revocation(monkeypatch)
 
 
 def test_c16_unread_chats_tool_parser_planner_gating_and_reply_formatting(monkeypatch):
-    # direct_lookup_kind never hijacks unread group queries as pure group-name lookup
-    for q in ("帮我找一下未读群聊", "查一下未读消息的群", "我有哪些未读会话"):
-        assert direct_lookup_kind(q) is None
-
     # Argument parser validation
     p0 = UNREAD_CHATS.parse_arguments({})
     assert (p0.tool_id, p0.unread_count, p0.unread_exclude_muted) == (UNREAD_CHATS_TOOL, None, False)

@@ -1,27 +1,19 @@
-import pytest
-
-from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
+from eureka.tasks.agent_policy import resolve_verified_group
 
 
-@pytest.mark.parametrize(("configured", "ready", "expected"), [
-    (None, True, ExecutionMode.SINGLE_STEP),
-    ("fixed", True, ExecutionMode.WORKFLOW),
-    ("loop", True, ExecutionMode.BOUNDED_LOOP),
-    ("loop", False, ExecutionMode.SINGLE_STEP),
-])
-def test_mode_for_conditional_todo(configured, ready, expected):
-    policy = ExecutionPolicy(conditional_todo=configured)
-    request = "如果今天下午空闲，就帮我列出未完成待办"
-    assert policy.for_question(request, checkpoint_ready=ready) is expected
-    assert policy.for_question("我今天有什么日程", checkpoint_ready=ready) is ExecutionMode.SINGLE_STEP
+def test_resolve_verified_group_opaque_ref_and_collision_guard():
+    groups = {
+        "G1": ["cid-1", "测试群", "2人"],
+        "G2": ["cid-2", "项目群", "5人"],
+    }
+    assert resolve_verified_group(groups, "G1") == ("cid-1", "测试群")
+    assert resolve_verified_group(groups, "项目群") == ("cid-2", "项目群")
+    assert resolve_verified_group(groups, "不存在的群") == (None, "不存在的群")
 
-
-@pytest.mark.parametrize(("enabled", "ready", "scoped", "expected"), [
-    (True, True, True, ExecutionMode.BOUNDED_LOOP),
-    (False, True, True, ExecutionMode.SINGLE_STEP),
-    (True, False, True, ExecutionMode.SINGLE_STEP),
-    (True, True, False, ExecutionMode.SINGLE_STEP),
-])
-def test_mode_for_message_search(enabled, ready, scoped, expected):
-    policy = ExecutionPolicy(message_search_followup=enabled)
-    assert policy.for_message_search(checkpoint_ready=ready, group_scoped=scoped) is expected
+    # Duplicate titles must fail closed (never pick by insertion order)
+    dup = {
+        "G1": ["cid-1", "测试群", "2人"],
+        "G2": ["cid-2", "测试群", "8人"],
+    }
+    assert resolve_verified_group(dup, "测试群") == (None, "")
+    assert resolve_verified_group(dup, "G2") == ("cid-2", "测试群")

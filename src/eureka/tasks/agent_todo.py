@@ -4,6 +4,7 @@ import logging
 from time import monotonic
 from uuid import UUID
 
+from eureka.agent.budget import MAX_AGENT_STEPS
 from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
 from eureka.tasks.agent_model_steps import checkpoint_observation
@@ -20,7 +21,7 @@ class TodoReadOutcome:
 
 
 def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, todo_mcp, dws_mcp, enabled,
-                      stream, question_cipher):
+                      stream, question_cipher, step_no=1, step_limit=MAX_AGENT_STEPS):
     is_done, ref = proposal.todo_is_done, execution.credential_ref
     if not enabled:
         return TodoReadOutcome(TodoListResult("denied"), ref, is_done), None
@@ -59,6 +60,6 @@ def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, t
     if execution.checkpoint is None:
         result = observe()
     else:
-        result = checkpoint_observation(conn, lease, execution.principal, question_cipher, ref, 1,
-                                        observe, encode=encode, decode=decode, failed=failed)
+        result = checkpoint_observation(conn, lease, execution.principal, question_cipher, ref, step_no,
+                                        observe, encode=encode, decode=decode, failed=failed, step_limit=step_limit)
     return TodoReadOutcome(result, ref, is_done), stream

@@ -43,7 +43,6 @@ from eureka.tools.gateway_documents import (
     DocReadOutcome,
     DocSearchOutcome,
 )
-from eureka.tools.group_tools import direct_lookup_kind
 
 ACTOR_A = Principal("T", "I", "A")
 ACTOR_B = Principal("T", "I", "B")
@@ -467,10 +466,6 @@ def test_c10_read_doc_content_adoc_truncation_unsupported_type_and_mismatch(monk
 
 
 def test_doc_tools_parsing_and_planner_gating(monkeypatch):
-    # Direct lookup classifier never hijacks doc queries as group/person lookups
-    for q in ("帮我找一下算力方案文档", "搜一下项目评审群文档", "找文档：周报", "读一下《北辰方案》的内容"):
-        assert direct_lookup_kind(q) is None
-
     # Search args parsing (optional keyword + extensions + quote stripping)
     p1 = DOC_SEARCH.parse_arguments({})
     assert p1.tool_id == DOC_SEARCH_TOOL and p1.doc_query is None and p1.doc_extensions == ()

@@ -1,0 +1,251 @@
+"""PostgreSQL end-to-end tests for the unified Agent Loop across arbitrary tool combinations."""
+from base64 import b64encode
+from datetime import datetime, timedelta, timezone
+import json
+from unittest.mock import Mock
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from alembic import command
+from alembic.config import Config
+import psycopg
+import pytest
+
+from eureka.agent.planner import ChatPlanner
+from eureka.apps.oauth_callback import OAuthSettings
+from eureka.apps.write_pilot import WritePilot
+from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+from eureka.identity.vault import CredentialCipher
+from eureka.integrations.dingtalk.dws_mcp import (
+    DEFAULT_ADMISSION_URL,
+    DEFAULT_CONTACT_MCP_URL,
+    DwsMcpSettings,
+    IM_MCP_URL,
+    IM_MESSAGES_MCP_URL,
+)
+from eureka.integrations.dingtalk.inbound import StreamBinding
+from eureka.tasks.delivery import deliver_one
+from eureka.tasks.inbox import InboundEvent, receive
+from eureka.tasks.model_query import process_model_query
+from eureka.tools.group_tools import CHAT_INBOX, GROUP_MESSAGES
+from eureka.tools.todo_tools import TODO_PROPOSE
+
+REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
+ACTOR_A = Principal("T", "I", "A")
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+@pytest.fixture(scope="module")
+def database(tmp_path_factory):
+    pgserver = pytest.importorskip("pgserver", reason="uv run --group integration pytest")
+    server = pgserver.get_server(tmp_path_factory.mktemp("pgdata_unified_loop"), cleanup_mode="stop")
+    try:
+        uri = server.get_uri()
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("DATABASE_URL", uri)
+            cfg = Config("alembic.ini")
+            command.upgrade(cfg, "head")
+            yield uri
+            with psycopg.connect(uri) as conn:
+                conn.execute("TRUNCATE installations CASCADE")
+            command.downgrade(cfg, "base")
+    finally:
+        server.cleanup()
+
+
+@pytest.fixture
+def conn(database):
+    with psycopg.connect(database, autocommit=True) as connection:
+        connection.execute("TRUNCATE installations CASCADE")
+        connection.execute("INSERT INTO installations VALUES ('T', 'I', true)")
+        yield connection
+
+
+def _cipher(byte=b"u"):
+    return CredentialCipher(b64encode(byte * 32).decode())
+
+
+def _oauth(dsn, cipher):
+    return OAuthSettings(
+        StreamBinding("T", "I", "bot"), REDIRECT, "app-id", "app-secret", dsn, cipher,
+    )
+
+
+def _grant(conn, principal: Principal, cipher: CredentialCipher, *, access="token-A"):
+    task_id = receive(conn, InboundEvent(
+        principal.tenant, principal.installation,
+        f"auth-{principal.actor}-{uuid4().hex[:8]}",
+        principal.actor, "dm-" + principal.actor, "private", "authorize",
+    ))
+    state = begin_authorization(conn, principal, task_id, REDIRECT)
+    ref = uuid4()
+    exp = datetime.now(timezone.utc) + timedelta(hours=2)
+    complete_authorization(
+        conn, principal, state, REDIRECT, ref, exp,
+        sealed_token=cipher.seal(principal, ref, access),
+    )
+    return ref
+
+
+def _json_resp(payload, *, status=200):
+    text = json.dumps(payload, ensure_ascii=False)
+    return Mock(
+        status_code=status,
+        headers={"content-type": "application/json"},
+        text=text,
+        iter_content=Mock(side_effect=lambda **_: iter([text.encode("utf-8")])),
+        json=Mock(return_value=payload),
+        close=Mock(),
+    )
+
+
+def _mcp_resp(req_id, inner):
+    return _json_resp({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {"isError": False, "content": [{"type": "text", "text": json.dumps(inner, ensure_ascii=False)}]},
+    })
+
+
+def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, database, monkeypatch):
+    """Verify two previously unsupported combinations work seamlessly through ONE unified loop:
+    1) list_unread_chats -> read_group_messages(summarize=True) -> FINISH (summarized reply)
+    2) list_unread_chats -> read_group_messages -> propose_my_todo (PROPOSE_WRITE -> confirmation handoff, ZERO auto-write)
+    """
+    cipher, question_cipher = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(
+        StreamBinding("T", "I", "bot"), frozenset({"A"}),
+        group_search_enabled=True, group_messages_enabled=True,
+    )
+    todo_pilot = WritePilot("A", cipher)
+    _grant(conn, ACTOR_A, cipher, access="token-A")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+    today_str = datetime.now(SHANGHAI).date().isoformat()
+    c06_calls = []
+
+    def fake_get(url, **kwargs):
+        assert url == DEFAULT_ADMISSION_URL
+        return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+
+    mode = {"case": "unread_summary"}
+    model_turns = []
+
+    def fake_post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            model_turns.append(json)
+            tool_names = [t["function"]["name"] for t in json["tools"]]
+            user_msg = json["messages"][-1]["content"]
+            if len(model_turns) == 1:
+                # Step 1: pick check_my_chat_inbox(kind="unread")
+                assert CHAT_INBOX.name in tool_names and GROUP_MESSAGES.name not in tool_names
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": CHAT_INBOX.name, "arguments": '{"kind":"unread"}'},
+                }]}}]})
+            if len(model_turns) == 2 and mode["case"] == "unread_todo":
+                assert "ask_user_question" in tool_names
+                assert "G1" in user_msg and "G2" in user_msg and "cid-unread" not in user_msg
+                args = __import__("json").dumps({"questions": [{"question": "Which team?", "candidate_refs": ["G1", "G2"]}]})
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "ask_user_question", "arguments": args},
+                }]}}]})
+            if len(model_turns) == (2 if mode["case"] == "unread_summary" else 3):
+                # Step 2: server verified unread group -> bound read_group_messages dynamically disclosed!
+                assert GROUP_MESSAGES.name in tool_names
+                assert "测试群" in user_msg and "cid-unread-1" not in user_msg
+                summarize = mode["case"] == "unread_summary"
+                args = __import__("json").dumps({
+                    "start_date": today_str, "end_date": today_str, "summarize": summarize,
+                })
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": GROUP_MESSAGES.name, "arguments": args},
+                }]}}]})
+            if mode["case"] == "unread_summary":
+                # Step 3: already summarized -> FINISH!
+                return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": "", "tool_calls": []}}]})
+            # Step 3 for unread_to_todo: model reads projected excerpt and proposes todo (PROPOSE_WRITE)!
+            assert "今晚6点前提交鉴权文档" in user_msg
+            assert TODO_PROPOSE.name in tool_names
+            args = __import__("json").dumps({
+                "subject": "提交鉴权文档",
+                "due_time": f"{today_str}T18:00:00+08:00",
+                "executor_scope": "self",
+            }, ensure_ascii=False)
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": TODO_PROPOSE.name, "arguments": args},
+            }]}}]})
+
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        if url == IM_MCP_URL:
+            c06_calls.append(json)
+            return _mcp_resp(json["id"], {"result": {"groups": [], "hasMore": False}})
+        if url == IM_MESSAGES_MCP_URL:
+            tool = json["params"]["name"]
+            if tool == "unread_message_conversation_list":
+                return _mcp_resp(json["id"], {"success": True, "result": {
+                    "conversations": [{
+                        "openConversationId": cid,
+                        "title": "测试群",
+                        "singleChat": False,
+                        "unreadCount": 2,
+                    } for cid in (["cid-unread-1"] if mode["case"] == "unread_summary"
+                                   else ["cid-unread-1", "cid-unread-2"])],
+                }})
+            if tool == "list_conversation_message_v2":
+                cid = "cid-unread-1" if mode["case"] == "unread_summary" else "cid-unread-2"
+                assert json["params"]["arguments"]["openconversation_id"] == cid
+                return _mcp_resp(json["id"], {"success": True, "result": {
+                    "hasMore": False,
+                    "messages": [{
+                        "openMessageId": "m-1",
+                        "openConversationId": cid,
+                        "createTime": f"{today_str} 14:10:00",
+                        "sender": "熊关越",
+                        "content": "结论：今晚6点前提交鉴权文档。",
+                    }],
+                }})
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("requests.post", fake_post)
+
+    # Case 1: 查询未读 -> 总结未读群消息 (ZERO C06 calls because unread list already verified cid-unread-1!)
+    task1 = receive(conn, InboundEvent("T", "I", "loop-unread-summary", "A", "dm-A", "private", "model_query"),
+                    question="查一下我未读群的消息并帮我总结", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
+    ) == task1
+    assert c06_calls == []
+    sender = Mock()
+    sender.send_group_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
+    body = sender.send_group_read_result.call_args.args[1]
+    assert "提交鉴权文档" in body and "讨论结论" in body
+
+    # Case 2: 查询未读 -> 读未读群消息 -> 提议创建待办 (exits loop into todo_write confirmation handoff!)
+    mode["case"] = "unread_todo"
+    model_turns.clear()
+    task2 = receive(conn, InboundEvent("T", "I", "loop-unread-todo", "A", "dm-A", "private", "model_query"),
+                    question="看看我未读群里有没有要办的事，帮我建个待办", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
+    ) == task2
+    assert c06_calls == []
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+    assert "Which team?" in sender.send_calendar_read_result.call_args.args[1]
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_requests").fetchone() == (0,)
+    answer = receive(conn, InboundEvent("T", "I", "loop-answer", "A", "dm-A", "private", "model_query"),
+                     question="B", cipher=question_cipher)
+    assert process_model_query(conn, "T", "I", cipher, planner, question_cipher,
+                               oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot) == answer
+    assert len(model_turns) == 4 and not c06_calls
+    child_row = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchone()
+    assert child_row is not None
+    child_id, ct = child_row
+    assert "提交鉴权文档" in cipher.open_todo_request(ACTOR_A, child_id, ct)
+    # Write was NEVER auto-executed; it is queued for private confirmation!
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)

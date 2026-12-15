@@ -193,7 +193,7 @@ def group_access(conn, monkeypatch):
 def test_group_history_uses_new_members_visibility_and_excludes_trigger(conn, group_access):
     now = group_access.now
     planner = Mock()
-    planner.route_group_request.return_value = GroupRouteDecision(
+    planner.decide.return_value.group_route = GroupRouteDecision(
         "search", search_slots=GroupSearchSlots(
             keywords=("灰度清单",),
             start_date=(now - timedelta(days=2)).date(),
@@ -226,7 +226,7 @@ def test_revoked_employee_cannot_search_group_or_queue_calendar_confirmation(con
     revoke_task = _send(conn, "revoke-b", "/revoke", actor="B", private=True)
     assert process_revocation(conn, "T", "I") == revoke_task
     planner = Mock()
-    planner.route_group_request.return_value = GroupRouteDecision(
+    planner.decide.return_value.group_route = GroupRouteDecision(
         "search", search_slots=GroupSearchSlots(keywords=("灰度清单",)),
     )
     pilot = WritePilot(actor="B", cipher=CAL_CIPHER)
@@ -241,7 +241,7 @@ def test_revoked_employee_cannot_search_group_or_queue_calendar_confirmation(con
     assert run() == search_task
     assert take_group_delivery(conn, "T", "I", search_task, "group", GROUP_CID, REPLY,
                                QUESTION_CIPHER, oauth, {GROUP_CID}) == (AUTHORIZE_NOTICE, None)
-    planner.route_group_request.return_value = GroupRouteDecision(
+    planner.decide.return_value.group_route = GroupRouteDecision(
         "group_meeting",
         calendar_request="2026-12-10T15:00:00+08:00 2026-12-10T16:00:00+08:00 Asia/Shanghai 交流会",
     )
@@ -261,7 +261,7 @@ def test_former_group_member_cannot_search_by_name_or_resume_whole_group_meeting
     oauth, dws = group_access.oauth, group_access.dws
     planner = Mock()
     calendar_request = "2026-12-10T15:00:00+08:00 2026-12-10T16:00:00+08:00 Asia/Shanghai 交流会"
-    planner.route_group_request.return_value = GroupRouteDecision("group_meeting", calendar_request=calendar_request)
+    planner.decide.return_value.group_route = GroupRouteDecision("group_meeting", calendar_request=calendar_request)
     pilot = WritePilot(actor="B", cipher=CAL_CIPHER)
 
     def run_group():
@@ -316,7 +316,7 @@ def test_group_at_bot_whole_group_meeting_resolves_members_and_creates_private_c
     cal_pilot = WritePilot(actor="A", cipher=CAL_CIPHER)
 
     planner = Mock()
-    planner.route_group_request.return_value = GroupRouteDecision(
+    planner.decide.return_value.group_route = GroupRouteDecision(
         "group_meeting",
         calendar_request="2026-12-10T15:00:00+08:00 2026-12-10T16:00:00+08:00 Asia/Shanghai 交流会",
     )

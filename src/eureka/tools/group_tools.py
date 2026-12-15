@@ -50,27 +50,6 @@ GROUP_MESSAGE_LABELS = ModelTool(
      "required": ["labels"], "additionalProperties": False},
 )
 
-_LOOKUP = re.compile(r"(?:请\s*)?(?:帮我\s*)?(?:查找|搜索|找(?:一下|下)?|搜(?:一下|下)?)\s*(.+)")
-_PERSON_LABEL = re.compile(r"(?:同事|联系人|人名|员工|人员|人)[\s：:]+")
-_GROUP_LABEL = re.compile(r"群(?:聊|组)?[\s：:]+")
-
-
-def direct_lookup_kind(question: str) -> Literal["person", "group"] | None:
-    """Honor only explicit lookup prefixes ('找群：xxx' / '找同事：xxx'); leave natural language to the LLM."""
-    match = _LOOKUP.fullmatch(question.strip().rstrip("。？?！!").strip())
-    if match is None:
-        return None
-    target = match[1].strip()
-    if _PERSON_LABEL.match(target):
-        return "person"
-    if _GROUP_LABEL.match(target):
-        return "group"
-    return None
-
-
-def is_group_lookup_request(question: str) -> bool:
-    return direct_lookup_kind(question) == "group"
-
 
 def _parse_group_search_args(arguments) -> ToolProposal:
     if not isinstance(arguments, dict) or not set(arguments.keys()).issubset({"name", "include_details"}) or "name" not in arguments:

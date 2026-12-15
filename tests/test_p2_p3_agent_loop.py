@@ -10,13 +10,16 @@ import pytest
 import requests
 
 from eureka.agent.planner import ChatPlanner, PlanningFailed
-from eureka.agent.runtime import AgentState, Observation
+from eureka.agent.runtime import AgentState, ModelDecision, Observation, run_agent_loop
 from eureka.agent.tool_availability import (
+    WRITE_TOOL_IDS,
     disclose_group_chat_tools,
     disclose_group_followup_tools,
+    disclose_loop_followup_tools,
     disclose_private_tools,
     disclose_tools,
 )
+from eureka.tools.ask_user_question import ASK, UserQuestions
 from eureka.identity.authorization import Principal
 from eureka.tasks.group_intent import GroupRequest
 from eureka.tasks.model_tool_executors import ToolCapabilities
@@ -245,3 +248,94 @@ def test_disclose_private_tools_no_longer_narrows_by_regex():
     assert {GROUP_SEARCH.name, MESSAGE_SEARCH.name, "check_my_chat_inbox",
             CALENDAR_RANGE.name, TODO_LIST.name, TODO_MANAGE.name} <= names
     assert "read_group_messages" not in names
+
+
+def test_disclose_loop_followup_tools_adapts_to_verified_groups_and_docs():
+    caps = _caps()
+
+    # 1 verified group -> server-bound group tools + cross-domain reads + writes + clarify
+    t1 = disclose_loop_followup_tools(caps, verified_group_count=1, verified_doc_count=0)
+    names1 = {t.name for t in t1}
+    assert {BOUND_GROUP_MESSAGES.name, BOUND_GROUP_DETAIL.name, MESSAGE_SEARCH.name,
+            CALENDAR_RANGE.name, TODO_LIST.name, TODO_MANAGE.name, "ask_user_question"} <= names1
+    assert "group_name" not in next(t for t in t1 if t.name == BOUND_GROUP_MESSAGES.name).parameters["properties"]
+
+    # Multiple verified groups (e.g. from list_unread_chats) -> named GROUP_MESSAGES + GROUP_DETAIL unlocked!
+    t2 = disclose_loop_followup_tools(caps, verified_group_count=3, verified_doc_count=2)
+    names2 = {t.name for t in t2}
+    assert GROUP_MESSAGES.name in names2
+    assert "group_name" in next(t for t in t2 if t.name == GROUP_MESSAGES.name).parameters["properties"]
+    assert "position" in next(t for t in t2 if t.name == "read_my_doc_content").parameters["properties"]
+
+
+def test_run_agent_loop_chains_arbitrary_reads_and_stops_on_write_clarify_repeat_and_budget():
+    from eureka.tools.proposals import ToolProposal
+
+    calls = []
+
+    def make_handler(status="ok"):
+        def handler(decision, _state):
+            calls.append((decision.tool_id, decision.action))
+            return Observation(status, True, (decision.tool_id, f"obs-{len(calls)}"))
+        return handler
+
+    handlers = {
+        "read.unread": make_handler("ok"),
+        "read.group": make_handler("ok"),
+    }
+    write_prop = ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request="dummy")
+
+    # 1. Read -> Read -> PROPOSE_WRITE exits immediately without executing write inside loop!
+    next_steps = iter([
+        ModelDecision("CALL_TOOL", proposal=ToolProposal("read.group")),
+        ModelDecision("PROPOSE_WRITE", proposal=write_prop),
+    ])
+    out = run_agent_loop(
+        AgentState("未读转日程", remaining_steps=4),
+        ModelDecision("CALL_TOOL", proposal=ToolProposal("read.unread")),
+        handlers,
+        lambda _state: next(next_steps),
+        write_tool_ids=WRITE_TOOL_IDS,
+        clarify_tool_ids=frozenset({ASK}),
+    )
+    assert out.state.stop_reason == "propose_write"
+    assert out.terminal_decision is not None and out.terminal_decision.proposal == write_prop
+    assert [t for t, _ in calls] == ["read.unread", "read.group"]
+
+    # 2. Read -> CLARIFY exits immediately with terminal clarify decision!
+    calls.clear()
+    clarify_prop = ToolProposal(ASK, user_questions=UserQuestions({}, [{"question": "选哪个群？", "options": ["A", "B"], "multi_select": False, "candidate_refs": [], "parameter": None}]))
+    out_clarify = run_agent_loop(
+        AgentState("总结未读群", remaining_steps=4),
+        ModelDecision("CALL_TOOL", proposal=ToolProposal("read.unread")),
+        handlers,
+        lambda _state: ModelDecision("CLARIFY", proposal=clarify_prop),
+        write_tool_ids=WRITE_TOOL_IDS,
+        clarify_tool_ids=frozenset({ASK}),
+    )
+    assert out_clarify.state.stop_reason == "clarify"
+    assert out_clarify.terminal_decision.proposal == clarify_prop
+    assert len(calls) == 1
+
+    # 3. Repeated action guard stops loop cleanly!
+    calls.clear()
+    same_prop = ToolProposal("read.unread")
+    out_repeat = run_agent_loop(
+        AgentState("未读", remaining_steps=4),
+        ModelDecision("CALL_TOOL", proposal=same_prop),
+        handlers,
+        lambda _state: ModelDecision("CALL_TOOL", proposal=same_prop),
+    )
+    assert out_repeat.state.stop_reason == "repeated_action"
+    assert len(calls) == 1
+
+    # 4. Permission denied stops loop immediately without calling decide_next!
+    decide_mock = Mock()
+    out_denied = run_agent_loop(
+        AgentState("未读", remaining_steps=4),
+        ModelDecision("CALL_TOOL", proposal=ToolProposal("read.unread")),
+        {"read.unread": make_handler("denied")},
+        decide_mock,
+    )
+    assert out_denied.state.stop_reason == "denied"
+    decide_mock.assert_not_called()

@@ -40,6 +40,7 @@ class GroupDateWindowError(ValueError):
     """The requested group search dates fall outside the allowed window."""
 
 GroupIntent = Literal[
+    "clarify",
     "quote",
     "history",
     "search",
@@ -76,6 +77,14 @@ class GroupRouteDecision:
     handoff_reason: GroupHandoffReason | None = None
     reply_reason: GroupReplyReason | None = None
     last_24_hours: bool = False
+    clarification: dict | None = None
+
+
+@dataclass(frozen=True)
+class GroupToolAction:
+    """Unified Agent Loop action wrapper for bound-current-group tool calls."""
+    tool_id: str
+    route: GroupRouteDecision
 
 
 def _parse_optional_dates(arguments: dict) -> tuple[date | None, date | None]:
@@ -328,6 +337,9 @@ class GroupRequest:
     search_slots: GroupSearchSlots | None = None
     last_24_hours: bool = False
     requested_at: str = ""
+    clarification: dict | None = None
+    group_name: str = ""
+    group_facts: dict | None = None
 
     def encode(self):
         return json.dumps(asdict(self), default=date.isoformat, ensure_ascii=False)

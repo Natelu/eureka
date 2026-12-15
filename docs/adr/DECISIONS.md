@@ -378,3 +378,8 @@ E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，�
 - 只增加 ask_user_question。模型给出已知参数、问题、可选的单选或多选及自由文本补充。服务端按结构和预算校验、渲染，不生成会议问题。普通选项是建议，不能作为人员身份或权限依据。需要真实候选时，调用方传入已授权的候选映射，模型只能选择其中的引用，展示文案来自映射。候选为空时同样拒绝模型自填。会议参会人仍需通讯录解析，群成员由 Gateway 核实。待办、选群和联系人消歧尚未接入此工具。
 - 服务端保留业务工具标识、首轮请求和时间、原群绑定、引用快照、问题与历次回答，沿用加密表 meeting_clarifications 和私聊 Outbox。模型不接收服务端群标识和授权引用。同一安装、租户、私聊、本人、委托且上一条提示已受理方可恢复。首轮五分钟内可连续补充或修正，最多八轮提问，每轮最多六题、每题八项。旧版草案因缺少对应问题不能续接。新旧 Worker 切换应先让旧请求结束或过期。
 - 恢复只开放原业务工具与 ask_user_question。模型可选择继续询问、调用已有提案工具，或无工具返回取消和切换任务控制值。决策检查点绑定上下文摘要，切换任务重新规划。完整日程参数由原有日程解析器校验，仍需确认、幂等和回查。语义归纳和自然语言时间解释需真机验证。
+
+### 2026-12-15 · E-005 / E-008 升级为统一工具执行循环（Unified Agent Loop）
+
+- 在 `src/eureka/agent/runtime.py` 新增 `LoopOutcome` 与 `run_agent_loop(...)`（保留 `run_read_loop` 兼容），将原有只读循环升级为支持全部终态（`CALL_TOOL` / `PROPOSE_WRITE` / `CLARIFY` / `HANDOFF_PRIVATE` / `FINISH`）的统一执行引擎；内置步数预算（`MAX_UNIFIED_LOOP_STEPS = 4`）、重复动作拦截及非正常状态即时止损。写入工具（`PROPOSE_WRITE`）和追问工具（`CLARIFY`）一律作为终态立即退出循环，绝不在循环内自动落库，继续走既有确认卡、幂等写入账本、详情回查及 `ask_user_question` 恢复链路。
+- 在 `src/eureka/agent/tool_availability.py` 新增 `disclose_loop_followup_tools(...)`，根据服务端已核验实体（`verified_groups`、`verified_docs`，原始 `openConversationId` 与 `nodeId` 不进入模型上下文）动态渐进式披露全部后续可用工具；在 `src/eureka/tasks/agent_execution.py` 实现 `execute_unified_agent_loop(...)`（私聊）与 `execute_group_agent_loop(...)`（群聊），将私聊全部只读工具与群聊本群只读工具全部默认接入同一 `run_agent_loop` 引擎，移除了 worker/Helm 的旧循环开关及全部残留专用意图正则路由。`LoopMemory` 跨追问轮次持久化已核实群/人/文档与步数预算，`ask_user_question` 在带已核实候选时允许非实体偏好参数使用 `options`（实体参数仍强制 `candidate_refs` 校验），群聊追问在已有近期私聊会话时直接推私聊。无数据库迁移、无新增依赖。

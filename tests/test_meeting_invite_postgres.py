@@ -158,7 +158,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
             return _json_resp({"choices": [{"finish_reason": "stop", "message": {}}]})
         data = loads(content)
         assert data["request"] == first_question and data["current"]["known"] == {"主题": "讨论上线"}
-        assert names == ["propose_my_calendar_event", "ask_user_question"]
+        assert {"propose_my_calendar_event", "ask_user_question"} <= set(names)
         turns = intermediate.get(case, ())
         n = len(data["history"])
         if n < len(turns):

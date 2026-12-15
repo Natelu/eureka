@@ -48,12 +48,6 @@ def main():
     database = os.environ["DATABASE_URL"]
     oauth = OAuthSettings.from_env()
     card_callback = CardCallbackSettings.from_env()
-    conditional_todo_mode = "fixed" if os.getenv("EUREKA_CONDITIONAL_TODO_ENABLED") == "1" else None
-    message_search_followup = False
-    if os.getenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED") == "1":
-        message_search_followup = os.getenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE", "loop")
-        if message_search_followup not in {"fixed", "loop"}:
-            raise ValueError("invalid message search follow-up mode")
     form_card_enabled = os.getenv("EUREKA_FORM_CARD_ENABLED") == "1"
     ai_card_enabled = os.getenv("EUREKA_AI_CARD_ENABLED") == "1"
     ai_card_template_id = os.getenv("EUREKA_AI_CARD_TEMPLATE_ID") or DEFAULT_AI_CARD_TEMPLATE_ID
@@ -136,8 +130,7 @@ def main():
                         dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                         ai_card_sender=sender if ai_card_enabled else None,
                         ai_card_template_id=ai_card_template_id,
-                        ai_card_content_key=ai_card_content_key, message_search_followup=message_search_followup,
-                        conditional_todo_mode=conditional_todo_mode,
+                        ai_card_content_key=ai_card_content_key,
                     )
                     group_task = group_enabled and process_group_interaction(
                         conn, tenant, installation, question_cipher, group_summarizer,

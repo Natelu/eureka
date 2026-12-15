@@ -75,12 +75,6 @@
 - name: EUREKA_GROUP_SUMMARY_MODEL_ENABLED
   value: "1"
 {{- end }}
-{{- if .Values.dwsMcp.messageSearchFollowup }}
-- name: EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED
-  value: "1"
-- name: EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE
-  value: {{ .Values.dwsMcp.messageSearchFollowupMode | quote }}
-{{- end }}
 {{- end }}
 {{- if .Values.dwsMcp.docSearchEnabled }}
 - name: EUREKA_DWS_MCP_DOC_SEARCH_ENABLED

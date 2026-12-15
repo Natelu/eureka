@@ -16,6 +16,7 @@ from eureka.tasks.group_intent import (
     MAX_SEARCH_KEYWORDS,
 )
 from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS
+from eureka.tools.ask_user_question import ASK_USER_QUESTION
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE_TOOL,
     CALENDAR_CANCEL_TOOL,
@@ -28,6 +29,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_RANGE,
     CALENDAR_UPDATE,
     CALENDAR_UPDATE_TOOL,
+    quoted_calendar_tool,
 )
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH, with_recent_documents
 from eureka.tools.group_tools import (
@@ -35,6 +37,8 @@ from eureka.tools.group_tools import (
     BOUND_GROUP_MESSAGES,
     BOUND_MESSAGE_SEARCH,
     CHAT_INBOX,
+    GROUP_DETAIL,
+    GROUP_MESSAGES,
     GROUP_SEARCH,
     MESSAGE_SEARCH,
 )
@@ -201,6 +205,81 @@ def disclose_group_followup_tools(*, group_messages_enabled: bool) -> list[Model
     return [BOUND_GROUP_MESSAGES, BOUND_GROUP_DETAIL, BOUND_MESSAGE_SEARCH]
 
 
+def disclose_loop_followup_tools(
+    caps,
+    *,
+    verified_group_count: int = 0,
+    verified_doc_count: int = 0,
+    allow_writes: bool = True,
+    allow_clarify: bool = True,
+    source_group_bound: bool = False,
+) -> list[ModelTool]:
+    """Disclose ALL admitted next-step tools for the unified Agent Loop (no hardcoded pairwise rules).
+
+    Progressively unlocks group history/detail tools once one or more visible groups have been
+    verified by a prior read step (e.g. `search_visible_groups`, `list_unread_chats`, `list_my_mentions`),
+    and exposes admitted write-proposal tools (`PROPOSE_WRITE`) plus `ask_user_question` (`CLARIFY`)
+    so the model can freely chain reads -> reads or reads -> write confirmation / clarification.
+    """
+    tools: list[ModelTool] = []
+    seen_names: set[str] = set()
+
+    def add(tool: ModelTool):
+        if tool.name not in seen_names:
+            seen_names.add(tool.name)
+            tools.append(tool)
+
+    # 1. Group/message tools progressively unlocked by verified group state.
+    if caps.group_messages_enabled:
+        if verified_group_count == 1:
+            for tool in (BOUND_GROUP_MESSAGES, BOUND_GROUP_DETAIL, BOUND_MESSAGE_SEARCH):
+                add(tool)
+        elif verified_group_count > 1:
+            for tool in (GROUP_MESSAGES, GROUP_DETAIL, MESSAGE_SEARCH):
+                add(tool)
+        else:
+            add(MESSAGE_SEARCH)
+        add(CHAT_INBOX)
+
+    # 2. All other admitted read tools remain freely composable.
+    if caps.group_search_enabled and verified_group_count != 1:
+        add(GROUP_SEARCH)
+    if caps.contact_search_enabled:
+        add(CONTACT_SEARCH)
+    if caps.doc_search_enabled:
+        add(DOC_SEARCH)
+        add(with_recent_documents(verified_doc_count) if verified_doc_count > 0 else DOC_READ)
+    if caps.calendar_enabled:
+        add(CALENDAR_RANGE)
+    if caps.todo_read_enabled:
+        add(TODO_LIST)
+
+    # 3. Admitted write-proposal tools (calling any exits loop immediately for confirmation card).
+    if allow_writes:
+        if caps.calendar_write_enabled:
+            if source_group_bound:
+                add(quoted_calendar_tool(meeting_invite_enabled=caps.meeting_invite_enabled))
+            elif caps.meeting_invite_enabled:
+                add(CALENDAR_MEETING_PROPOSE_WITH_BATCH if caps.form_card_enabled else CALENDAR_MEETING_PROPOSE)
+            else:
+                add(CALENDAR_PROPOSE_WITH_BATCH if caps.form_card_enabled else CALENDAR_PROPOSE)
+            add(CALENDAR_MANAGE)
+        if caps.todo_write_enabled:
+            if source_group_bound:
+                add(todo_assignment_tool(group_bound=True, form_card_enabled=caps.form_card_enabled))
+            elif caps.contact_search_enabled:
+                add(todo_assignment_tool(form_card_enabled=caps.form_card_enabled))
+            else:
+                add(TODO_PROPOSE_WITH_BATCH if caps.form_card_enabled else TODO_PROPOSE)
+            if caps.todo_manage_enabled:
+                add(TODO_MANAGE)
+
+    # 4. Interactive clarification tool (calling exits loop to ask the user).
+    if allow_clarify:
+        add(ASK_USER_QUESTION)
+    return tools
+
+
 def disclose_group_chat_tools(*, has_quote: bool = False, private: bool = False) -> list[dict]:
     """Disclose bound-current-group action schemas for group chat (and bound-group DM resume).
 
@@ -360,6 +439,7 @@ def disclose_group_chat_tools(*, has_quote: bool = False, private: bool = False)
             },
         },
     ])
+    tools.append(ASK_USER_QUESTION.function_schema())
     if private:
         tools = [tool for tool in tools if tool["function"]["name"] != "handoff_to_private"]
     return tools

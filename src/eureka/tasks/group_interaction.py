@@ -9,10 +9,14 @@ from eureka.identity.admission import actor_admitted
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
+from eureka.tasks.agent_execution import (
+    execute_group_agent_loop,
+    materialize_group_request,
+    normalize_group_decision,
+)
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND
 from eureka.tasks.group_intent import (
-    MAX_GROUP_HISTORY_DAYS, SHANGHAI, GroupDateWindowError, GroupRequest, GroupRouteDecision,
-    resolve_date_window,
+    SHANGHAI, GroupDateWindowError, GroupRequest,
 )
 from eureka.tasks.group_read_reply import format_group_detail_reply
 from eureka.tasks.inbox import InboundEvent, _receive
@@ -39,6 +43,7 @@ CONTINUE_ACTION = "eureka_group_continue"
 GROUP_NOTICE = "请在与 Eureka 的单聊中发送「继续处理」。"
 GROUP_MEETING_NOTICE = "请在与 Eureka 的单聊中查看会议请求。"
 GROUP_TODO_NOTICE = "请在与 Eureka 的单聊中查看待办请求。"
+GROUP_CLARIFY_NOTICE = "请在与 Eureka 的单聊中回复补充信息。"
 GROUP_HELP = (
     "Eureka 群聊用法\n"
     "• 引用一条文字消息，再 @Eureka 总结、创建待办或安排会议\n"
@@ -58,14 +63,6 @@ GROUP_REPLIES = {
     "missing_quote": "请引用要总结的消息，或告诉我需要总结本群哪段时间的讨论。",
 }
 GROUP_DATE_NOTICE = "请提供有效日期，结束日期最晚为今天，并缩短查询范围后重试。"
-
-
-def _conservative_group_fallback(request: GroupRequest) -> GroupRouteDecision | None:
-    """10-line conservative fallback used ONLY when the Layer 2 LLM router is unavailable."""
-    has_quote = bool(request.quote or request.message_id)
-    if has_quote and "总结" in request.question:
-        return GroupRouteDecision("quote")
-    return None
 
 
 class GroupHandoffUnavailable(PermissionError):
@@ -144,91 +141,133 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
     elif request.action == "private" or (not private and request.action == "bound_private"):
         message, credential = None, None
     else:
-        # Layer 2 structured routing (when action is 'route', or 'bound_private' resumed in DM)
+        # Unified Agent Loop for group chat (`route` / `bound_private`) and resumed bound actions
+        handled_loop = False
         if request.action in ("route", "bound_private"):
-            has_quote = bool(request.quote or request.message_id)
-            decision = None
+            raw_decision = None
             if planner is not None:
                 try:
-                    if callable(getattr(type(planner), "decide", None)):
-                        model_decision = planner.decide(ctx, private_group_resume=private)
-                        decision = model_decision.group_route
-                    else:
-                        route_options = {"has_quote": has_quote}
-                        if private:
-                            route_options["private"] = True
-                        decision = planner.route_group_request(request.question, **route_options)
+                    raw_decision = planner.decide(ctx, private_group_resume=private)
                 except GroupDateWindowError:
                     with conn.transaction():
                         _finish(conn, lease, principal, cipher, GROUP_DATE_NOTICE)
                     return lease.task_id
                 except PlanningFailed:
-                    decision = None
-            if decision is None:
-                decision = _conservative_group_fallback(request)
-            if decision is None:
-                if private and request.action == "bound_private":
-                    # Bound current-group DM resume: never drop request.group even if router is busy.
-                    request = replace(request, action="search")
+                    raw_decision = None
+            initial_decision = normalize_group_decision(raw_decision)
+            if initial_decision is None:
+                with conn.transaction():
+                    _finish(conn, lease, principal, cipher, ROUTER_BUSY)
+                return lease.task_id
+
+            # Fail-closed audience gate before executing reads in non-public groups.
+            if (not private and initial_decision.kind == "CALL_TOOL"
+                    and evaluate_reply_audience(ctx, public_groups=public_groups) == "handoff_private"):
+                try:
+                    handoff_request = materialize_group_request(request, initial_decision.group_route)
+                except GroupDateWindowError:
+                    with conn.transaction():
+                        _finish(conn, lease, principal, cipher, GROUP_DATE_NOTICE)
+                    return lease.task_id
+                message, credential = None, None
+                handled_loop = True
+            else:
+                loop_result = execute_group_agent_loop(
+                    conn, principal, request, ctx, initial_decision,
+                    oauth=oauth, dws_mcp=dws_mcp, planner=planner,
+                    read_fn=read_group_interaction, private=private,
+                )
+                if loop_result.date_window_error:
+                    with conn.transaction():
+                        _finish(conn, lease, principal, cipher, GROUP_DATE_NOTICE)
+                    return lease.task_id
+                terminal = loop_result.terminal_decision
+                terminal_route = terminal.group_route if terminal is not None else None
+                if terminal is not None and terminal.kind == "CLARIFY" and terminal_route is not None:
+                    if terminal_route.intent == "clarify":
+                        group_entry = next(iter(loop_result.memory.groups.values()), None)
+                        resolved_name = (
+                            group_entry[1]
+                            if group_entry and group_entry[1] not in ("Current group", "当前群聊")
+                            else ""
+                        )
+                        loop_facts = dict(loop_result.memory.facts) if loop_result.observations else None
+                        if private:
+                            origin = QuotedWrite(
+                                "clarify", None, ctx.received_at or datetime.now(SHANGHAI),
+                                source_group=request.group, clarification=terminal_route.clarification,
+                                group_name=resolved_name or None, group_facts=loop_facts,
+                            )
+                            _handoff_model_write(conn, lease, principal, request, cipher, oauth, origin)
+                            return lease.task_id
+                        if _queue_group_clarify_in_private(
+                            conn, lease, principal, request, cipher,
+                            clarification=terminal_route.clarification,
+                            group_name=resolved_name or None,
+                            group_facts=loop_facts,
+                        ):
+                            return lease.task_id
+                        with conn.transaction():
+                            _finish(conn, lease, principal, cipher, None, handoff=replace(
+                                request, action="clarify", clarification=terminal_route.clarification,
+                                group_name=resolved_name, group_facts=loop_facts,
+                            ))
+                        return lease.task_id
+                    with conn.transaction():
+                        _finish(conn, lease, principal, cipher,
+                                GROUP_REPLIES[terminal_route.reply_reason or "ambiguous"])
+                    return lease.task_id
+                if terminal is not None and terminal.kind == "HANDOFF_PRIVATE" and terminal_route is not None:
+                    if private:
+                        with conn.transaction():
+                            _finish(conn, lease, principal, cipher, GROUP_REPLIES["ambiguous"])
+                        return lease.task_id
+                    target_action = "bound_private" if terminal_route.handoff_scope == "current_group" else "private"
+                    if terminal_route.handoff_reason in BOUND_WRITE_ACTIONS:
+                        target_action = terminal_route.handoff_reason
+                    target = replace(request, action=target_action)
+                    if target_action == "group_todo" and _queue_group_write_in_private(
+                        conn, lease, principal, target, cipher, notice=GROUP_TODO_NOTICE,
+                    ):
+                        return lease.task_id
+                    with conn.transaction():
+                        _finish(conn, lease, principal, cipher, None, handoff=target)
+                    return lease.task_id
+                if terminal is not None and terminal.kind == "PROPOSE_WRITE" and terminal_route is not None:
+                    request = materialize_group_request(request, terminal_route)
+                    handoff_request = request
+                elif loop_result.observations:
+                    handled_loop = True
+                    if any(mat.status == "authorization_required" for _, mat in loop_result.observations):
+                        message, credential, handoff_request = AUTHORIZE_NOTICE, None, None
+                    elif len(loop_result.observations) == 1:
+                        step_req, material = loop_result.observations[0]
+                        handoff_request = step_req
+                        message, credential = _format_result(step_req, material, summarizer), material.credential
+                        if evaluate_reply_audience(ctx, public_groups=public_groups, reply_text=message) == "handoff_private":
+                            message, credential = None, None
+                    else:
+                        sections = []
+                        credential = None
+                        for step_req, material in loop_result.observations:
+                            if material.credential is not None:
+                                credential = material.credential
+                            rendered = _format_result(step_req, material, summarizer)
+                            if rendered and rendered.strip():
+                                sections.append(rendered.strip())
+                        handoff_request = loop_result.observations[-1][0]
+                        message = "\n\n---\n\n".join(sections) if sections else ROUTER_BUSY
+                        if evaluate_reply_audience(ctx, public_groups=public_groups, reply_text=message) == "handoff_private":
+                            message, credential = None, None
                 else:
                     with conn.transaction():
                         _finish(conn, lease, principal, cipher, ROUTER_BUSY)
                     return lease.task_id
-            elif decision.intent == "reply_in_group":
-                with conn.transaction():
-                    _finish(conn, lease, principal, cipher, GROUP_REPLIES[decision.reply_reason or "ambiguous"])
-                return lease.task_id
-            elif decision.intent == "handoff_private":
-                if private:
-                    with conn.transaction():
-                        _finish(conn, lease, principal, cipher, GROUP_REPLIES["ambiguous"])
-                    return lease.task_id
-                target_action = "bound_private" if decision.handoff_scope == "current_group" else "private"
-                if decision.handoff_reason in BOUND_WRITE_ACTIONS:
-                    target_action = decision.handoff_reason
-                target = replace(request, action=target_action)
-                if target_action == "group_todo" and _queue_group_write_in_private(
-                    conn, lease, principal, target, cipher, notice=GROUP_TODO_NOTICE,
-                ):
-                    return lease.task_id
-                with conn.transaction():
-                    _finish(conn, lease, principal, cipher, None, handoff=target)
-                return lease.task_id
-            elif decision.intent == "quote":
-                request = replace(request, action="quote")
-            elif decision.intent == "history":
-                start_iso, end_iso = "", ""
-                if decision.last_24_hours:
-                    end_dt = datetime.now(SHANGHAI)
-                    start_iso, end_iso = (end_dt - timedelta(hours=24)).isoformat(), end_dt.isoformat()
-                elif decision.start_date is not None or decision.end_date is not None:
-                    try:
-                        start_dt, end_dt = resolve_date_window(
-                            decision.start_date, decision.end_date, max_days=MAX_GROUP_HISTORY_DAYS,
-                        )
-                    except GroupDateWindowError:
-                        with conn.transaction():
-                            _finish(conn, lease, principal, cipher, GROUP_DATE_NOTICE)
-                        return lease.task_id
-                    start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
-                request = replace(
-                    request, action="history", start=start_iso, end=end_iso, last_24_hours=decision.last_24_hours,
-                )
-            elif decision.intent == "search":
-                slots = decision.search_slots
-                request = replace(request, action="search", search_slots=slots)
-            elif decision.intent == "group_detail":
-                request = replace(request, action="group_detail")
-            elif decision.intent == "group_meeting":
-                request = replace(
-                    request,
-                    action="group_attendees",
-                    calendar_request=decision.calendar_request or request.calendar_request or "",
-                )
-            handoff_request = request
 
-        # Layer 3 controlled dispatcher
-        if request.action == "group_attendees":
+        # Controlled dispatcher for write handoffs and resumed bound reads
+        if handled_loop:
+            pass
+        elif request.action == "group_attendees":
             if not private and _queue_group_write_in_private(
                 conn, lease, principal, request, cipher, notice=GROUP_MEETING_NOTICE,
             ):
@@ -245,13 +284,6 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
         elif evaluate_reply_audience(ctx, public_groups=public_groups) == "handoff_private":
             message, credential = None, None
         else:
-            if request.action == "search" and slots is None and planner is not None and request.question:
-                try:
-                    slots = planner.extract_group_search_slots(request.question)
-                except (PlanningFailed, GroupDateWindowError):
-                    slots = None
-                else:
-                    handoff_request = replace(request, search_slots=slots)
             read_kwargs = {"private": private}
             if slots is not None:
                 read_kwargs["slots"] = slots
@@ -272,6 +304,31 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             handoff_request = None
         _finish(conn, lease, principal, cipher, message, credential=credential, handoff=handoff_request)
     return lease.task_id
+
+
+def _queue_group_clarify_in_private(
+    conn, lease, principal, request, cipher, *, clarification, group_name=None, group_facts=None,
+):
+    """Push a group clarification directly into the requester's recent private chat."""
+    with conn.transaction():
+        conversation = _private_conversation(conn, principal)
+        if conversation is None:
+            return False
+        (received_at,) = conn.execute("""
+            SELECT e.received_at FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
+            WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
+        """, lease.key).fetchone()
+        origin = QuotedWrite(
+            "clarify", None, received_at, source_group=request.group,
+            clarification=clarification, group_name=group_name, group_facts=group_facts,
+        )
+        event = InboundEvent(
+            lease.tenant, lease.installation, f"group-clarify:{lease.task_id}",
+            lease.actor, conversation, "private", "model_query", request.bot_user_ref,
+        )
+        _receive(conn, event, question=request.question, quoted_write=origin, cipher=cipher)
+        _finish(conn, lease, principal, cipher, GROUP_CLARIFY_NOTICE)
+    return True
 
 
 def _queue_group_write_in_private(conn, lease, principal, request, cipher, *, notice):
@@ -539,12 +596,18 @@ def resume_group_request(conn, event, cipher, source_id=None, *, card_token=None
         if event.conversation_ref is None:
             return None
         request = GroupRequest.decode(continuation["request"])
-        if request.action == "private":
+        if request.action in ("private", "clarify"):
+            origin = (QuotedWrite(
+                "clarify", None, received_at, source_group=request.group,
+                clarification=request.clarification,
+                group_name=request.group_name or None,
+                group_facts=request.group_facts,
+            ) if request.action == "clarify" else None)
             queued = _receive(conn, InboundEvent(
                 event.tenant_id, event.installation_id, event.event_key,
                 event.actor_ref, event.conversation_ref, "private", "model_query",
                 event.bot_user_ref or request.bot_user_ref,
-            ), cipher=cipher, question=request.question, user_action=True)
+            ), cipher=cipher, question=request.question, quoted_write=origin, user_action=True)
         else:
             if request.action in BOUND_WRITE_ACTIONS or request.action == "group_attendees":
                 request = replace(request, requested_at=received_at.isoformat())
@@ -711,7 +774,7 @@ def _private_conversation(conn, principal):
         SELECT conversation_ref FROM event_inbox
         WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND conversation_kind='private'
           AND event_key NOT LIKE 'group-card:%%' AND event_key NOT LIKE 'group-meeting:%%'
-          AND event_key NOT LIKE 'group-todo:%%'
+          AND event_key NOT LIKE 'group-todo:%%' AND event_key NOT LIKE 'group-clarify:%%'
           AND event_key NOT LIKE 'model-%%'
         ORDER BY received_at DESC LIMIT 1
     """, principal.scope).fetchone()

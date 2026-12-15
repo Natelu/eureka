@@ -1,28 +1,27 @@
-from datetime import date
-from unittest.mock import Mock
+from datetime import date, datetime
 
-from eureka.integrations.dingtalk.calendar import CalendarResult
-from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
-from eureka.tasks import conditional_todo
+from eureka.agent.planner import CALENDAR_ZONE
+from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+from eureka.tasks.conditional_todo import afternoon_status
 
 
-def test_cross_day_condition_preserves_todo_title(monkeypatch):
-    monkeypatch.setattr(conditional_todo, "checkpoint_observation", lambda *args, **kwargs: args[-1]())
-    def local_followup(*args, model_dispatch):
-        assert model_dispatch is False
-        def checkpoint(dispatch, _parse_legacy, *, fixed_action):
-            assert fixed_action["arguments"] == {"status": "undone"}
-            return dispatch()
+def test_afternoon_status_projects_free_busy_and_partial():
+    day = date(2026, 12, 9)
+    assert afternoon_status(CalendarResult("no_match"), day) == "free"
+    assert afternoon_status(CalendarResult("partial"), day) == "partial"
 
-        return checkpoint
-
-    monkeypatch.setattr(conditional_todo, "take_followup", local_followup)
-    message, ok = conditional_todo.run_conditional_todo(
-        None, None, None, None, None, day=date(2026, 12, 9), afternoon="2026-12-09 下午",
-        read_calendar=lambda: CalendarResult("no_match"),
-        read_todos=lambda: TodoListResult("ok", (TodoItem("test", "今天下午提交评审", False),)),
-        decide=None, on_todo=Mock(),
+    morning = CalendarEvent(
+        "e1",
+        datetime(2026, 12, 9, 9, 0, tzinfo=CALENDAR_ZONE),
+        datetime(2026, 12, 9, 10, 0, tzinfo=CALENDAR_ZONE),
+        "晨会",
     )
-    assert ok
-    assert message.startswith("2026-12-09 下午没有日程安排。")
-    assert "今天下午提交评审" in message
+    assert afternoon_status(CalendarResult("ok", (morning,)), day) == "free"
+
+    afternoon = CalendarEvent(
+        "e2",
+        datetime(2026, 12, 9, 14, 0, tzinfo=CALENDAR_ZONE),
+        datetime(2026, 12, 9, 15, 0, tzinfo=CALENDAR_ZONE),
+        "评审会",
+    )
+    assert afternoon_status(CalendarResult("ok", (afternoon,)), day) == "busy"

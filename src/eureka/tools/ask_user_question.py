@@ -78,7 +78,14 @@ class UserQuestions:
         return "\n".join(lines)
 
 
-def _parse(args, *, candidates):
+_ENTITY_PARAMETERS = frozenset({
+    "group", "group_name", "attendee", "attendees", "attendee_names",
+    "executor", "executors", "executor_names", "person", "people",
+    "contact", "contacts", "document", "doc", "doc_title", "candidate", "candidates",
+})
+
+
+def _parse(args, *, candidates, allow_preference_options=False):
     if not isinstance(args, dict) or args.keys() - {"known", "questions"}:
         raise ValueError("unexpected question parameters")
     known = {}
@@ -99,13 +106,18 @@ def _parse(args, *, candidates):
             raise ValueError("invalid question")
         refs = [_text(r, 48) for r in _items(item.get("candidate_refs", []), MAX_OPTIONS)]
         options = [_text(o, 48) for o in _items(item.get("options", []), MAX_OPTIONS)]
-        if (candidates is not None and options) or any(not candidates or r not in candidates for r in refs):
+        parameter = _text(item["parameter"], 48) if "parameter" in item else None
+        if refs and options:
+            raise ValueError("cannot mix candidate_refs and options")
+        if any(not candidates or r not in candidates for r in refs):
             raise ValueError("untrusted candidate")
+        if candidates is not None and options:
+            if not allow_preference_options or (parameter is not None and parameter.lower() in _ENTITY_PARAMETERS):
+                raise ValueError("untrusted candidate")
         if refs:
             options = [_text(candidates[r], 96) for r in refs]
         if len(set(options)) != len(options) or (multi and not options):
             raise ValueError("invalid options")
-        parameter = _text(item["parameter"], 48) if "parameter" in item else None
         questions.append(dict(question=question, options=options, multi_select=multi, candidate_refs=refs,
                               parameter=parameter))
     result = UserQuestions(known, questions)
@@ -114,13 +126,19 @@ def _parse(args, *, candidates):
     return ToolProposal(ASK, user_questions=result)
 
 
-def ask_user_question(*, candidates=None):
+def ask_user_question(*, candidates=None, allow_preference_options=False):
     """Candidate mode takes an authorized ref-to-display mapping from the caller, never from model data."""
     return ModelTool(
         ASK, ASK,
         "Ask only for missing or ambiguous information. Choose questions and optional choices dynamically. "
         "List known values. Accept free text. Never request secrets or authorization, confirm writes or claim success.",
-        _SCHEMA, parse_arguments=partial(_parse, candidates=None if candidates is None else dict(candidates)), strict=False,
+        _SCHEMA,
+        parse_arguments=partial(
+            _parse,
+            candidates=None if candidates is None else dict(candidates),
+            allow_preference_options=allow_preference_options,
+        ),
+        strict=False,
     )
 
 

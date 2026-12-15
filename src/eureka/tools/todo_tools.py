@@ -48,18 +48,6 @@ def _strip_quotes(value: str) -> str:
     return unquoted or stripped
 
 
-_TODO_STATUS_CHANGE = re.compile(
-    r"^(?:请|麻烦)?(?:帮我|给我)?(?:把|将)?"
-    r"(?:.{0,120}待办.{0,120}(?:标记为?|设为|改为|置为|更新为)(?:已?完成|未完成)"
-    r"|(?:完成|重新打开|取消完成|勾选|取消勾选)(?:这条|那条|这个|那个|一条|一个)?待办)"
-)
-
-
-def is_todo_status_change_request(question: str) -> bool:
-    """Identify explicit status mutations without treating completed-todo queries as writes."""
-    return _TODO_STATUS_CHANGE.match(question.strip()) is not None
-
-
 def _parse_todo_list_args(arguments) -> ToolProposal:
     if not isinstance(arguments, dict) or set(arguments.keys()) != {"status"}:
         raise ValueError("unexpected todo list arguments")

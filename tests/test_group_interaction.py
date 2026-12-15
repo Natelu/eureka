@@ -26,7 +26,6 @@ from eureka.tasks.group_intent import (
 from eureka.tasks.group_interaction import (
     ALL_PUBLIC_GROUPS,
     CONTINUE_ACTION,
-    _conservative_group_fallback,
     _format_result,
     group_continue_card,
     parse_group_click,
@@ -231,7 +230,7 @@ def test_quoted_meeting_requires_valid_model_attendee_scope(monkeypatch, questio
         assert (proposal.calendar_invite_source_group, proposal.calendar_attendee_names) == expected
 
 
-def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypatch):
+def test_planner__select_group_tool_omits_quote_tool_without_metadata(monkeypatch):
     captured = []
 
     def fake_post(url, **kw):
@@ -256,31 +255,22 @@ def test_planner_route_group_request_omits_quote_tool_without_metadata(monkeypat
     monkeypatch.setattr("requests.post", fake_post)
     planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
 
-    d1 = planner.route_group_request("搜一下本群管理员昨天发的公告", has_quote=False)
+    d1 = planner._select_group_tool("搜一下本群管理员昨天发的公告", has_quote=False)
     assert "summarize_quote" not in [t["function"]["name"] for t in captured[0]["tools"]]
     assert captured[0]["tool_choice"] == "required"
-    assert captured[0]["temperature"] == 0 and captured[0]["max_completion_tokens"] == 256
+    assert "ask_user_question" in [t["function"]["name"] for t in captured[0]["tools"]]
     assert "reply_in_group" in [t["function"]["name"] for t in captured[0]["tools"]]
     assert d1.intent == "search" and d1.search_slots.keywords == ("放假公告",)
     assert d1.search_slots.fallback_keyword == "公告" and d1.search_slots.sort_by == "latest"
 
-    d2 = planner.route_group_request("帮我总结一下", has_quote=True)
+    d2 = planner._select_group_tool("帮我总结一下", has_quote=True)
     assert "summarize_quote" in [t["function"]["name"] for t in captured[1]["tools"]]
     assert d2 == GroupRouteDecision(intent="quote")
 
     # Failure raises PlanningFailed
     monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=503)))
     with pytest.raises(PlanningFailed):
-        planner.route_group_request("搜本群柠檬", has_quote=False)
-
-
-def test_layer3_conservative_fallback_never_guesses_writes():
-    quoted_req = GroupRequest("route", "group-A", question="帮我总结一下", quote="周五上线", message_id="m-1")
-    assert _conservative_group_fallback(quoted_req) == GroupRouteDecision("quote")
-    no_quote_req = GroupRequest("route", "group-A", question="帮我总结一下")
-    assert _conservative_group_fallback(no_quote_req) is None
-    meeting_req = GroupRequest("route", "group-A", question="明天给群里所有人拉个会")
-    assert _conservative_group_fallback(meeting_req) is None
+        planner._select_group_tool("搜本群柠檬", has_quote=False)
 
 
 def test_group_route_rejects_multiple_calls_without_logging_model_content(monkeypatch, caplog):
@@ -290,9 +280,9 @@ def test_group_route_rejects_multiple_calls_without_logging_model_content(monkey
     post = Mock(return_value=Mock(status_code=200, json=lambda: body))
     monkeypatch.setattr(planner._session, "post", post)
     with pytest.raises(PlanningFailed):
-        planner.route_group_request("谢谢")
-    assert post.call_args.kwargs["timeout"] == (2, 8)
-    assert "operation=group_route" in caplog.text
+        planner._select_group_tool("谢谢")
+    assert post.call_args.kwargs["timeout"] == (3, 25)
+    assert "operation=group_tool" in caplog.text
     assert "MODEL_CONTENT_TO_KEEP_OUT_OF_LOGS" not in caplog.text
 
 
@@ -532,27 +522,59 @@ def test_gateway_structured_filters_keep_the_original_group(monkeypatch, mode):
         )
 
 
-def test_planner_extract_group_search_slots(monkeypatch):
+def test_group_unified_agent_loop_chains_reads_and_stops(monkeypatch):
+    from eureka.identity.authorization import Principal
+    from eureka.integrations.dingtalk.dws_group_details import GroupDetailResult, GroupInfo, GroupMember
+    from eureka.tasks.agent_execution import execute_group_agent_loop, normalize_group_decision
+    from eureka.tasks.request_context import RequestContext
+
     planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
-    monkeypatch.setattr("requests.post", Mock(return_value=Mock(status_code=200, json=lambda: {
-        "choices": [{
-            "finish_reason": "tool_calls",
-            "message": {"tool_calls": [{
-                "type": "function",
-                "function": {
-                    "name": "extract_group_search",
-                    "arguments": json.dumps({
-                        "keywords": ["关于我们", "报错"],
-                        "fallback_keyword": "报错",
-                        "sender_name": None,
-                        "msg_type": "all",
-                        "sort_by": "latest",
-                    }, ensure_ascii=False),
-                },
-            }]},
-        }],
-    })))
-    slots = planner.extract_group_search_slots("搜本群最新关于「关于我们」页面报错的内容")
-    assert slots.keywords == ("关于我们", "报错")
-    assert slots.fallback_keyword is None
-    assert slots.sort_by == "latest"
+    responses = iter([
+        # Step 0: read group detail
+        Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "read_group_detail", "arguments": "{}"},
+        }]}}]}),
+        # Step 1: follow up with search_group_messages inside the same unified loop
+        Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {
+                "name": "search_group_messages",
+                "arguments": json.dumps({
+                    "keywords": ["报错"], "msg_type": "all", "sort_by": "latest",
+                }, ensure_ascii=False),
+            },
+        }]}}]}),
+        # Step 2: finish with no tool call
+        Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": ""}}]}),
+    ])
+    monkeypatch.setattr(planner._session, "post", lambda *a, **kw: next(responses))
+
+    principal = Principal("T", "I", "A")
+    req = GroupRequest("route", "cid-test", question="本群有哪些人，顺便搜一下报错消息")
+    ctx = RequestContext(principal, "cid-test", "group", req.question, source_group_id="cid-test")
+
+    read_calls = []
+
+    def fake_read(conn, oauth, dws_mcp, principal_, step_req, *, private, slots=None):
+        read_calls.append((step_req.action, slots))
+        if step_req.action == "group_detail":
+            info = GroupInfo(open_conversation_id="cid-test", corp_id="T", title="测试群", member_count=2, owner_nick="张三")
+            members = (
+                GroupMember(open_dingtalk_id="oid-1", emp_name="张三", role_desc="群主"),
+                GroupMember(open_dingtalk_id="oid-2", emp_name="李四", role_desc="成员"),
+            )
+            return GroupMaterial("ok", (), detail=GroupDetailResult("ok", info=info, members=members))
+        return GroupMaterial("ok", (GroupEvidence("登录页报错已修复", sender="李四"),))
+
+    initial = normalize_group_decision(planner.decide(ctx))
+    assert initial is not None and initial.kind == "CALL_TOOL" and initial.tool_id == "group.group_detail"
+
+    loop_result = execute_group_agent_loop(
+        None, principal, req, ctx, initial,
+        oauth=None, dws_mcp=None, planner=planner, read_fn=fake_read, private=False,
+    )
+    assert [action for action, _ in read_calls] == ["group_detail", "search"]
+    assert read_calls[1][1].keywords == ("报错",)
+    assert len(loop_result.observations) == 2
+    assert loop_result.terminal_decision is not None and loop_result.terminal_decision.kind == "FINISH"
+    # Real group title upgraded from placeholder inside LoopMemory
+    assert loop_result.memory.groups["G1"][1] == "测试群"

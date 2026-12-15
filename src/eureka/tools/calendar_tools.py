@@ -573,10 +573,12 @@ def _parse_calendar_manage(arguments) -> ToolProposal:
     action = arguments.get("action")
     if action not in ("update", "cancel"):
         raise ValueError("invalid calendar manage action")
-    rest = {k: v for k, v in arguments.items() if k != "action"}
-    if action == "cancel":
-        return _parse_calendar_cancel(rest)
-    return _parse_calendar_update(rest)
+    previous = arguments.get("previous_calendar", False)
+    if type(previous) is not bool:
+        raise ValueError("invalid calendar reference")
+    rest = {k: v for k, v in arguments.items() if k not in ("action", "previous_calendar")}
+    proposal = _parse_calendar_cancel(rest) if action == "cancel" else _parse_calendar_update(rest)
+    return replace(proposal, previous_calendar=previous)
 
 
 CALENDAR_MANAGE = ModelTool(
@@ -592,6 +594,7 @@ CALENDAR_MANAGE = ModelTool(
     {
         "type": "object",
         "properties": {
+            "previous_calendar": {"type": "boolean", "description": "True only for an explicit reference to the previous calendar result. Server pins matching events."},
             "action": {
                 "type": "string",
                 "enum": ["update", "cancel"],

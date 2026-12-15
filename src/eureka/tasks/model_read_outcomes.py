@@ -33,6 +33,7 @@ class ReadOutcome:
 
     group_kind: str | None = None
     turn: ReadTurn | None = None
+    raw: object | None = field(default=None, repr=False)
 
     def is_authorized(self, conn, principal, cipher) -> bool:
         return (self.status in self.ok_statuses
@@ -40,12 +41,12 @@ class ReadOutcome:
                 and cipher.credential_is_current(conn, principal, self.credential_ref))
 
 
-def _formatted(status, credential_ref, template, ok_statuses, body, summaries, *, group_kind=None, turn=None):
+def _formatted(status, credential_ref, template, ok_statuses, body, summaries, *, group_kind=None, turn=None, raw=None):
     def render(authorized):
         success, failure = summaries
         return (success if authorized else failure), body(authorized=authorized)
 
-    return ReadOutcome(status, ok_statuses, credential_ref, template, render, group_kind, turn)
+    return ReadOutcome(status, ok_statuses, credential_ref, template, render, group_kind, turn, raw)
 
 
 def calendar_outcome(result, credential_ref, date_range):
@@ -75,32 +76,33 @@ def group_outcome(result, credential_ref, *, enabled=True):
 def group_detail_outcome(result, credential_ref):
     return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_DETAIL_OK,
                       partial(format_group_detail_reply, result),
-                      ("已查询群详情与成员", "群详情查询未完成"), group_kind="directory")
+                      ("已查询群详情与成员", "群详情查询未完成"), group_kind="directory", raw=result)
 
 
 def group_messages_outcome(result, credential_ref):
     return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_MESSAGE_OK,
                       partial(format_group_messages_reply, result),
-                      ("已读取群历史消息", "群历史消息读取未完成"), group_kind="messages")
+                      ("已读取群历史消息", "群历史消息读取未完成"), group_kind="messages", raw=result)
 
 
 def message_search_outcome(result, credential_ref):
     summaries = (("已查询 @ 你的消息", "未完成 @ 提及查询") if result.keyword is None
                  else ("已定位相关消息", "消息搜索未完成"))
     return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_MESSAGE_OK,
-                      partial(format_message_search_reply, result), summaries, group_kind="messages")
+                      partial(format_message_search_reply, result), summaries, group_kind="messages", raw=result)
 
 
 def unread_chats_outcome(result, credential_ref):
     return _formatted(result.status, credential_ref, GROUP_REPLY, frozenset({"ok", "no_match"}),
                       partial(format_unread_chats_reply, result),
-                      ("已查询未读会话", "未读会话查询未完成"), group_kind="messages")
+                      ("已查询未读会话", "未读会话查询未完成"), group_kind="messages", raw=result)
 
 
 def doc_search_outcome(result, credential_ref):
     return _formatted(result.status, credential_ref, GROUP_REPLY, _QUERY_OK,
                       partial(format_doc_search_reply, result), ("已搜索文档", "文档搜索未完成"), group_kind="documents",
-                      turn=ReadTurn("documents", nodes=tuple(item.node_id for item in result.items[:MAX_DISPLAYED_DOCS])))
+                      turn=ReadTurn("documents", nodes=tuple(item.node_id for item in result.items[:MAX_DISPLAYED_DOCS])),
+                      raw=result)
 
 
 def doc_read_outcome(result, credential_ref):
@@ -116,7 +118,7 @@ def doc_read_outcome(result, credential_ref):
         summary = "已定位文档"
     return _formatted(result.status, credential_ref, GROUP_REPLY, _DOC_READ_OK,
                       partial(format_doc_read_reply, result), (summary, "文档读取未完成"), group_kind="documents",
-                      turn=ReadTurn("documents", nodes=(result.doc.node_id,) if result.doc else ()))
+                      turn=ReadTurn("documents", nodes=(result.doc.node_id,) if result.doc else ()), raw=result)
 
 
 def notice_outcome(status, message, credential_ref, *, template):

@@ -1,19 +1,10 @@
 """Report the latest known write state without confirming or dispatching it."""
-import re
 
 from eureka.agent.planner import CALENDAR_ZONE
 from eureka.tasks.agent_outcomes import OfficeNoticeOutcome
 from eureka.tasks.calendar_read_reply import MESSAGE_TODO_NOTICE
 from eureka.tasks.leases import _require_owner
 
-_TARGET = r"(?P<kind>会议|日程|待办)"
-_STATUS = re.compile(
-    rf"(?:请\s*)?(?:帮我\s*)?(?:查(?:看|一下)?\s*)?(?:刚才(?:的)?|最近一次(?:的)?)?\s*{_TARGET}\s*"
-    r"(?:确认状态|执行状态|执行进度|处理进度|创建进度|(?:有|是否)?(?:建好|创建成功|执行完成|确认成功)(?:了吗|没有|吗)?)\s*[。！!？?]?"
-)
-_CLICKED = re.compile(r"(?:刚才)?(?:点(?:击|了)?(?:了)?确认)[，,\s]*(?:执行了吗|成功了吗|有结果了吗)[。！!？?]?")
-_COMMANDS = {"会议": ("calendar_write", "calendar_batch"), "日程": ("calendar_write", "calendar_batch"),
-             "待办": ("todo_write",)}
 _LABELS = {"calendar_write": "日程变更", "calendar_batch": "批量日程任务", "todo_write": "待办创建"}
 _LEDGER_MESSAGES = {
     "WAITING": "正在等你在原卡片上确认，尚未提交。",
@@ -25,16 +16,6 @@ _LEDGER_MESSAGES = {
     "CANCELLED": "已取消。",
     "EXPIRED": "确认窗口已过期，未提交。",
 }
-
-
-def write_progress_commands(question):
-    text = question.strip()
-    match = _STATUS.fullmatch(text)
-    if match:
-        return _COMMANDS[match["kind"]]
-    if _CLICKED.fullmatch(text):
-        return (*_COMMANDS["日程"], *_COMMANDS["待办"])
-    return ()
 
 
 def _describe(command, task_status, ledger_status, expired):
