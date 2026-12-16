@@ -403,6 +403,10 @@ def resolve_todo_modification(conn, oauth, lease, spec: dict, *, pilot_actor: st
         return "notice", f"当前未找到你在本组织的{label}待办，无需操作。"
 
     candidates = list(listed.items)
+    if "context_ref" in spec:
+        candidates = [item for item in candidates if item.ref == spec["context_ref"]]
+        if listed.status != "ok" or len(candidates) != 1:
+            return "notice", "无法核实之前选择的待办，请重新查询。"
     target_priority = spec.get("target_priority")
     if target_priority is not None:
         candidates = [item for item in candidates if item.priority == target_priority]

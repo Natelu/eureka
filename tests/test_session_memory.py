@@ -12,6 +12,7 @@ import requests
 from test_dws_docs_postgres import (
     ACTOR_A, ACTOR_B, _FakeAICardSender, _cipher, _grant_employee, _json_resp, _oauth, conn, database,
 )
+from eureka.agent.conversation import ConversationContext
 from eureka.agent.planner import ChatPlanner
 from eureka.agent.session import ReadTurn, SessionView
 from eureka.integrations.dingtalk.dws_docs import DwsDocItem
@@ -60,6 +61,33 @@ def test_backoff_and_locked_head_never_allow_overtaking(conn, database):
                 lease = claim(worker, "T", "I", command="model_query")
                 assert lease.task_id == expected
                 finish_with_reply(worker, lease, template="help_v1")
+
+
+def test_reference_scope_is_narrowed_by_each_admitted_contract():
+    from eureka.tools.calendar_tools import CALENDAR_MANAGE
+    from eureka.tools.context_tools import MESSAGE_TODO
+    from eureka.tools.group_tools import BOUND_MESSAGE_SEARCH, MESSAGE_SEARCH
+    from eureka.tools.todo_tools import TODO_MANAGE
+
+    turns = tuple((uuid4(), ReadTurn(topic, references=((kind, "hidden-" + kind, "item"),)))
+                  for kind, topic in zip("GCMET", ("groups", "contacts", "messages", "calendar", "todos")))
+    ctx = ConversationContext(SessionView(turns))
+    search, bound, draft, events, todos = ctx.bind([
+        MESSAGE_SEARCH, BOUND_MESSAGE_SEARCH, MESSAGE_TODO, CALENDAR_MANAGE, TODO_MANAGE,
+    ])
+
+    def keys(tool):
+        return {k[0]: k for k in tool.parameters["properties"]["context_ref"]["enum"]}
+
+    assert set(keys(search)) == set("GCM") and set(keys(bound)) == {"C"}
+    assert set(keys(events)) == {"E"} and set(keys(todos)) == {"T"}
+    assert "hidden-" not in ctx.prompt() and all(key in ctx.prompt() for key in ctx.references())
+    message = keys(search)["M"]
+    assert draft.parse_arguments({"context_ref": message}).previous_message == 1
+    with pytest.raises(ValueError):
+        search.parse_arguments({"context_ref": message, "group_name": "另一个群"})
+    with pytest.raises(ValueError):
+        todos.parse_arguments({"context_ref": keys(events)["E"]})
 
 
 def test_projection_is_bounded_and_never_exposes_identifiers():
@@ -124,10 +152,13 @@ def scenario(conn, database, monkeypatch):
     monkeypatch.setattr(model_tool_executors, "read_my_doc_by_query", read)
     reply = []
 
-    def run(task, *, card=True, position=None, today=False, day=None):
+    def run(task, *, card=True, position=None, today=False, day=None, reference=None):
         reply.append({"name": DOC_SEARCH.name if position is None else DOC_READ.name,
                       "arguments": json.dumps({"keyword": "project"} if position is None else
                                               {"position": position, "keyword": "风险"})})
+        if reference:
+            reply[-1] = {"name": DOC_READ.name, "arguments": json.dumps({
+                "context_ref": reference, "keyword": "风险"})}
         if today:
             reply[-1] = {"name": "list_my_calendar_today", "arguments": "{}"}
         if day:
@@ -298,3 +329,15 @@ def test_two_zone_compaction_survives_more_than_four_turns_and_intermediate_non_
     assert "documents(2份)" in system_prompt
     # Stale doc position is still blocked because Turn 8 was calendar, not documents!
     assert not position_available(req9)
+
+
+def test_explicit_document_handle_survives_interruption_but_not_other_chats(conn, scenario):
+    scenario.run(enqueue(conn))
+    prompt = scenario.run(enqueue(conn, question="换一个话题"), today=True)
+    tool = next(t["function"] for t in prompt["tools"] if t["function"]["name"] == DOC_READ.name)
+    key = tool["parameters"]["properties"]["context_ref"]["enum"][1]
+    assert key in prompt["messages"][0]["content"] and "node-second" not in str(prompt)
+    scenario.run(enqueue(conn, chat="elsewhere"), reference=key)
+    assert not scenario.reads
+    scenario.run(enqueue(conn, question="回到刚才第二份文档"), reference=key)
+    assert scenario.reads == [("node-second", "风险")]

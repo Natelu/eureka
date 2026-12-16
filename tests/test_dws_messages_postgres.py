@@ -1706,13 +1706,24 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
     dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), group_messages_enabled=True)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
-    model = Mock(return_value=_json_resp({"choices": [{
-        "finish_reason": "tool_calls", "message": {"tool_calls": [{
-            "type": "function", "function": {
-                "name": MESSAGE_SEARCH.name, "arguments": '{"group_name":"试点群","keyword":"压测"}',
-            },
-        }]},
-    }]}))
+    # The unified loop asks the model to finish the read, then plans the new inbound turn.
+    def tool_call(name, args):
+        return _json_resp({"choices": [{
+            "finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+            }]},
+        }]})
+
+    responses = [tool_call(MESSAGE_SEARCH.name, {"group_name": "试点群", "keyword": "压测"})]
+    if case == "numbered_followup":
+        responses.append(tool_call(MESSAGE_SEARCH.name, {"keyword": "DEC-42"}))
+    finish = _json_resp({"choices": [{"finish_reason": "stop", "message": {"tool_calls": []}}]})
+    responses.append(finish)
+    positions = {"numbered_summary": 2, "numbered_followup": 1, "unknown_number": 3}
+    position = 2 if case.startswith("todo_choice_") else positions.get(case, 0)
+    responses.append(finish if case == "ordinary_search_choice" else
+                     tool_call("propose_todo_from_previous_message", {"position": position}))
+    model = Mock(side_effect=responses)
     monkeypatch.setattr("requests.post", model)
     hit = MessageSearchHit("m-1", "cid", "试点群", False, datetime.now(timezone.utc), "合成员工", "原文压测证据")
     day = hit.occurred_at.astimezone(SHANGHAI).date()
@@ -1727,7 +1738,8 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         repeated_result = replace(repeated_result, hits=(rechecked, other))
     if case in {"numbered_summary", "unknown_number", "ambiguous_reference"}:
         conclusion = replace(hit, open_message_id="m-2", snippet="大家一致决定先核验样本。")
-        result = replace(result, hits=(replace(hit, snippet="我来补齐采样。"), conclusion))
+        result = replace(result, summary_kind="discussion",
+                         hits=(replace(hit, snippet="我来补齐采样。"), conclusion))
         repeated_result = replace(repeated_result, hits=(conclusion, rechecked))
     search_results = [result, repeated_result]
     if case == "numbered_followup":
@@ -1778,10 +1790,10 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     if case == "late":
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, **options) == followup
-    if is_todo_choice:
-        model.assert_not_called()
-    else:
-        model.assert_called_once()
+    assert model.call_count == len(responses)
+    assert "propose_todo_from_previous_message" in {
+        tool["function"]["name"] for tool in model.call_args.kwargs["json"]["tools"]
+    }
     drafts = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchall()
     if case == "numbered_followup":
         assert search.call_count == 3

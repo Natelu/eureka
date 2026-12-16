@@ -217,6 +217,7 @@ def execute_unified_agent_loop(
     memory=None,
     step_offset=0,
     session_doc_count=0,
+    lookup=None,
 ):
     """Run all admitted actions under one bounded read loop."""
     ref = execution.credential_ref
@@ -233,7 +234,20 @@ def execute_unified_agent_loop(
     today = now_local.date()
 
     # Server-owned verified entity tables (raw DingTalk IDs never leak into model context).
+    conversation = getattr(request_ctx, "conversation", None)
     verified_groups = memory.groups
+
+    def group_target(proposal):
+        if proposal.context_ref and proposal.context_ref.startswith("G-"):
+            prior = lookup(proposal.context_ref)
+            if request_ctx.source_group_id and request_ctx.source_group_id != prior.resource:
+                raise PlanningFailed("group scope changed")
+            if proposal.group_query and proposal.group_query not in (prior.label, proposal.context_ref):
+                raise PlanningFailed("conflicting group reference")
+            if approved_group and approved_group != prior.resource:
+                raise PlanningFailed("group outside approved scope")
+            return prior.resource, prior.label
+        return resolve_verified_group(verified_groups, proposal.group_query)
     verified_docs = memory.docs
     projected_steps = memory.facts
     # Checkpoint indices restart on a new inbound task. Keep observation indices cumulative.
@@ -323,7 +337,7 @@ def execute_unified_agent_loop(
     def handle_group_messages(decision, state: AgentState):
         step = _step_no(state)
         proposal = decision.action
-        pinned_id, group_name = resolve_verified_group(verified_groups, proposal.group_query)
+        pinned_id, group_name = group_target(proposal)
         if not caps.group_messages_enabled or proposal.start_date is None or proposal.end_date is None:
             return Observation("denied", True, (GROUP_MESSAGES_TOOL, GroupHistoryOutcome(GroupMessagesOutcome("denied"), ref)))
         if not pinned_id and not group_name:
@@ -371,7 +385,7 @@ def execute_unified_agent_loop(
     def handle_group_detail(decision, state: AgentState):
         step = _step_no(state)
         proposal = decision.action
-        pinned_id, group_name = resolve_verified_group(verified_groups, proposal.group_query)
+        pinned_id, group_name = group_target(proposal)
         if not caps.group_messages_enabled or (not pinned_id and not group_name):
             return Observation("denied", True, (GROUP_DETAIL_TOOL, None))
         if stream is not None:
@@ -401,9 +415,17 @@ def execute_unified_agent_loop(
     def handle_message_search(decision, state: AgentState):
         step = _step_no(state)
         proposal = decision.action
+        if caps.group_messages_enabled and proposal.context_ref and proposal.context_ref.startswith("M-"):
+            wrapped, _ = dispatch(proposal, message_step=step)
+            projected_steps[f"step_{prior_steps + step}_tool"] = "search_group_messages"
+            if not isinstance(wrapped, GroupHistoryOutcome):
+                projected_steps[f"step_{prior_steps + step}_status"] = "unavailable"
+                return Observation("no_match", True, (GROUP_MESSAGES_TOOL, wrapped))
+            projected_steps[f"step_{prior_steps + step}_hits"] = _trim(wrapped.outcome.messages[0].snippet)
+            return Observation("ok", True, (GROUP_MESSAGES_TOOL, wrapped))
         if not caps.group_messages_enabled or not proposal.message_keyword:
             return Observation("denied", True, (MESSAGE_SEARCH_TOOL, None))
-        pinned_id, group_name = resolve_verified_group(verified_groups, proposal.group_query)
+        pinned_id, group_name = group_target(proposal)
         if proposal.group_query and not group_name:
             return Observation("ambiguous", False, (MESSAGE_SEARCH_TOOL, None))
         if approved_group:
@@ -411,6 +433,12 @@ def execute_unified_agent_loop(
                 return Observation("denied", False, (MESSAGE_SEARCH_TOOL, None))
             pinned_id = approved_group
         sender = memory.contact_name(proposal.message_sender)
+        by_contact = bool(proposal.context_ref and proposal.context_ref.startswith("C-"))
+        if by_contact:
+            person = lookup(proposal.context_ref)
+            if sender and sender not in (person.label, proposal.context_ref):
+                raise PlanningFailed("conflicting sender")
+            sender = person.label
         bound = replace(proposal, group_query=group_name or proposal.group_query, message_sender=sender)
         if stream is not None:
             scope_hint = f"群「{bound.group_query}」" if bound.group_query else "可见会话"
@@ -429,7 +457,7 @@ def execute_unified_agent_loop(
                 reference_day=today, received_at=execution.received_at,
             )
         outcome = restrict_group_search_outcome(outcome, pinned_id)
-        if sender and sender in memory.contact_bindings():
+        if sender and (by_contact or sender in memory.contact_bindings()):
             outcome = replace(outcome, sender_name_only=True)
             projected_steps["sender_identity"] = "Name filter only. Same-name senders cannot be distinguished."
         if outcome.group_ref and outcome.group_name:
@@ -468,7 +496,7 @@ def execute_unified_agent_loop(
         step = _step_no(state)
         proposal = decision.action
         try:
-            node_override = memory.document_node(proposal)
+            node_override = None if proposal.context_ref else memory.document_node(proposal)
         except ValueError:
             raise PlanningFailed("invalid document reference") from None
         outcome, _ = dispatch(proposal, recent_node_id=node_override)
@@ -591,6 +619,8 @@ def execute_unified_agent_loop(
         followup_tools = disclose_loop_followup_tools(
             caps,
             verified_group_count=len(verified_groups),
+            has_history_groups=bool(conversation and conversation.has_groups),
+            source_group_bound=bool(getattr(request_ctx, "source_group_id", None)),
             verified_doc_count=len(verified_docs) or session_doc_count,
             allow_writes=True,
             allow_clarify=True,
@@ -598,6 +628,8 @@ def execute_unified_agent_loop(
             allow_enable_tools=deferred_active,
         )
         followup_tools = memory.bind(followup_tools)
+        if conversation:
+            followup_tools = conversation.bind(followup_tools)
         has_business_obs = any(obs.payload[0] != ENABLE_TOOLS_TOOL for obs in state.observations)
         domain_hint = domain_guidance(memory.unlocked_domains, caps) if deferred_active else ""
         unlock_prefix = (
@@ -622,8 +654,9 @@ def execute_unified_agent_loop(
         if not followup_tools:
             return ModelDecision("FINISH")
 
-        facts = memory.project()
-        evidence_key = sha256(json.dumps(memory.snapshot(), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        facts = conversation.project(memory) if conversation else memory.project()
+        evidence = [memory.snapshot(), conversation.evidence_key] if conversation else memory.snapshot()
+        evidence_key = sha256(json.dumps(evidence, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         step_checkpoint = take_followup(
             conn, lease, execution.principal, question_cipher, ref,
             observation_key=evidence_key, step_no=next_step, step_limit=step_limit,
@@ -685,7 +718,10 @@ def execute_unified_agent_loop(
     # Terminal write proposal or clarification from inside the loop -> hand off cleanly!
     if outcome.terminal_decision is not None:
         if outcome.terminal_decision.kind == "PROPOSE_WRITE" and outcome.terminal_decision.proposal is not None:
-            return dispatch(outcome.terminal_decision.proposal)
+            action = outcome.terminal_decision.proposal
+            if action.previous_message is not None:
+                return dispatch(action, message_step=_step_no(outcome.state))
+            return dispatch(action)
         if outcome.terminal_decision.kind == "CLARIFY" and outcome.terminal_decision.proposal is not None:
             memory.remaining = outcome.state.remaining_steps
             return ask(outcome.terminal_decision.proposal)

@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
+from eureka.agent.conversation import ConversationContext
 from eureka.identity.authorization import Principal
 
 ConversationKind = Literal["private", "group"]
@@ -23,6 +24,7 @@ class RequestContext:
     received_at: datetime | None = None
     trigger_message_id: str | None = None
     trigger_open_message_id: str | None = None
+    conversation: ConversationContext | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.conversation_kind not in ("private", "group"):

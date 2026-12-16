@@ -462,6 +462,8 @@ class ChatPlanner:
             return None
         if interactive and calendar_context_dates is None and not conditional_calendar:
             tools = [*tools, *context_tools(group_messages_enabled, todo_write_enabled), ASK_USER_QUESTION]
+        if session and hasattr(session, "bind"):
+            tools = session.bind(tools)
         allowed_tools = admitted_tools(*tools)
         if calendar_enabled and calendar_context_dates is None and not conditional_calendar:
             # Accept the legacy today tool without advertising a second read schema.
@@ -628,6 +630,7 @@ class ChatPlanner:
         return checkpoint(dispatch, lambda body: parse_tool_proposal(body, admitted_tools(report)))
 
     def _resume_question(self, ctx, pending, caps, checkpoint, memory=None):
+        conversation = ctx.conversation
         # Binding is selected by the server when the task is suspended, never by tool arguments.
         if pending.business_tool == "agent":
             memory = memory or LoopMemory.restore(pending.loop_state, caps)
@@ -636,6 +639,7 @@ class ChatPlanner:
                 base_tools = deferred if deferred is not None else disclose_loop_followup_tools(
                     caps,
                     verified_group_count=len(memory.groups),
+                    has_history_groups=bool(conversation and conversation.has_groups),
                     verified_doc_count=len(memory.docs),
                     source_group_bound=bool(pending.source_group),
                 )
@@ -643,6 +647,7 @@ class ChatPlanner:
                 base_tools = disclose_loop_followup_tools(
                     caps,
                     verified_group_count=len(memory.groups),
+                    has_history_groups=bool(conversation and conversation.has_groups),
                     verified_doc_count=len(memory.docs),
                     source_group_bound=bool(pending.source_group),
                     unlocked_domains=memory.unlocked_domains if self.deferred_tools else None,
@@ -662,8 +667,17 @@ class ChatPlanner:
         else:
             raise PlanningFailed("suspended operation not admitted")
         data = pending.context(ctx.question, ctx.received_at)
+        alternatives = {}
+        if conversation:
+            alternatives = {key: task for key, task in conversation.task_index().items()
+                            if task.call_id != pending.call_id}
+            if alternatives:
+                data["task_choices"] = conversation.task_labels()
+                data["active_choice"] = next(key for key, task in conversation.task_index().items()
+                                             if task.call_id == pending.call_id)
+            tools = conversation.bind(tools, memory=memory, switching=True)
         if memory:
-            obs = memory.project()
+            obs = conversation.project(memory) if conversation else memory.project()
             if ctx.received_at is not None:
                 now_local = ctx.received_at.astimezone(CALENDAR_ZONE)
                 obs["now_beijing"] = now_local.replace(microsecond=0).isoformat()
@@ -690,6 +704,12 @@ class ChatPlanner:
             "For an unrelated task return exactly NEW_REQUEST without tools."
         )
 
+        if alternatives:
+            rules += (" If the user refers to another task in task_choices, return exactly SWITCH Qn "
+                      "(replace Qn by its key) without tools. Never mix task arguments. If ambiguous ask one "
+                      "question via ask_user_question with candidate_refs of the relevant Q keys only, no parameter. "
+                      "Never treat a choice of task as approval or a candidate selection within that task.")
+
         def dispatch():
             return self._request_selection(payload, rules, tools, phase="resume_question")
 
@@ -697,6 +717,8 @@ class ChatPlanner:
             proposal = parse_tool_proposal(body, admitted_tools(*tools), require_exact_tool=pending.business_tool != "agent")
             if proposal is None:
                 control = body["choices"][0]["message"].get("content")
+                if control in [f"SWITCH {key}" for key in alternatives]:
+                    return ModelDecision("FINISH", reason=control)
                 if control not in ("CANCEL", "NEW_REQUEST"):
                     raise PlanningFailed("invalid question continuation")
                 return ModelDecision("FINISH", reason=control)
@@ -717,6 +739,10 @@ class ChatPlanner:
                     value for value in memory.facts.values()
                     if isinstance(value, str) and value
                 )
+            if conversation and proposal.context_ref:
+                person = conversation.references().get(proposal.context_ref)
+                if person and person.kind == "C":
+                    sources.append(person.label)
             if any(not any(name in text for text in sources) for name in proposal.calendar_attendee_names):
                 raise PlanningFailed("unverified attendee")
             if proposal.calendar_attendee_group_name and not any(
@@ -743,7 +769,8 @@ class ChatPlanner:
                         raise PlanningFailed("proposal changed selected clock")
             return ModelDecision("PROPOSE_WRITE", proposal=proposal)
 
-        return checkpoint(dispatch, parse, observation_key=pending.evidence_key) if checkpoint else parse(dispatch())
+        evidence = conversation.evidence_key if conversation else pending.evidence_key
+        return checkpoint(dispatch, parse, observation_key=evidence) if checkpoint else parse(dispatch())
 
     def plan_quoted_write(self, question: str, quote: QuotedWrite, *,
                           meeting_invite_enabled: bool = False, checkpoint=None) -> ToolProposal | None:

@@ -28,7 +28,8 @@ def load_session(conn, lease, execution, cipher, caps):
     allowed = {
         "calendar": caps.calendar_enabled,
         "todos": caps.todo_read_enabled,
-        "messages": caps.group_messages_enabled or caps.group_search_enabled,
+        "messages": caps.group_messages_enabled,
+        "groups": caps.group_search_enabled,
         "documents": caps.doc_search_enabled,
         "contacts": caps.contact_search_enabled,
         "calendar_write": caps.calendar_write_enabled,
@@ -54,7 +55,11 @@ def load_session(conn, lease, execution, cipher, caps):
                 ORDER BY e.received_at DESC,t.task_id DESC LIMIT %s
             )
             SELECT r.task_id, r.status, s.ciphertext, s.credential_ref,
-                   s.expires_at > clock_timestamp(), s.card_accepted_at, o.template, o.accepted_at
+                   s.expires_at > clock_timestamp(), s.card_accepted_at, o.template, o.accepted_at,
+                   EXISTS (SELECT 1 FROM eureka_secrets.message_context m
+                           WHERE (m.tenant_id,m.installation_id,m.task_id,m.credential_ref)=
+                                 (s.tenant_id,s.installation_id,s.task_id,s.credential_ref)
+                             AND m.expires_at > clock_timestamp())
             FROM recent r
             LEFT JOIN eureka_secrets.session_turns s
               ON (s.tenant_id,s.installation_id,s.task_id)=(r.tenant_id,r.installation_id,r.task_id)
@@ -66,7 +71,7 @@ def load_session(conn, lease, execution, cipher, caps):
         """, (*principal.scope, chat, execution.received_at, MAX_LOOKBACK, actor)).fetchall()
     turns = []
     latest_is_contiguous = True
-    for idx, (task, task_status, sealed, stored_ref, not_expired, card_at, template, text_at) in enumerate(rows):
+    for idx, (task, task_status, sealed, stored_ref, not_expired, card_at, template, text_at, live_message) in enumerate(rows):
         if stored_ref is not None and stored_ref != ref:
             if idx == 0:
                 latest_is_contiguous = False
@@ -101,6 +106,7 @@ def load_session(conn, lease, execution, cipher, caps):
                 tuple(data.get("nodes") or ()),
                 tuple(data.get("groups") or ()),
                 data.get("summary") or "",
+                tuple(tuple(row) for row in data.get("references", ()) if live_message or row[0] != "M"),
             )
         except (PermissionError, ValueError, KeyError, TypeError):
             # An unauthenticated or tampered snapshot stops lookback immediately.
@@ -118,3 +124,15 @@ def resolve_document(conn, lease, execution, cipher, caps, session, position):
             or type(position) is not int or not 1 <= position <= current.document_count):
         return None
     return current.turns[0][1].nodes[position - 1]
+
+
+def resolve_reference(conn, lease, execution, cipher, caps, conversation, key):
+    """Re-read the accepted source after model latency. Never trust an ID in model arguments."""
+    from eureka.agent.conversation import ConversationContext
+    from eureka.agent.planner import PlanningFailed
+
+    expected = conversation.references().get(key)
+    current = ConversationContext(load_session(conn, lease, execution, cipher, caps))
+    if expected is None or current.references().get(key) != expected:
+        raise PlanningFailed("conversation reference expired or changed")
+    return expected

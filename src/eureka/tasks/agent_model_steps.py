@@ -190,7 +190,8 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             for call in choice["message"].get("tool_calls", [])
         ]
         envelope["response"] = {"choices": [{"finish_reason": choice["finish_reason"], "message": {"tool_calls": calls}}]}
-        if not calls and getattr(proposal, "reason", None) in ("CANCEL", "NEW_REQUEST"):
+        if not calls and (getattr(proposal, "reason", None) in ("CANCEL", "NEW_REQUEST")
+                          or getattr(proposal, "reason", "").startswith("SWITCH Q")):
             envelope["response"]["choices"][0]["message"]["content"] = proposal.reason
     else:
         proposal = dispatch()

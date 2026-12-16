@@ -136,6 +136,18 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
             model_turns.append(json)
             tool_names = [t["function"]["name"] for t in json["tools"]]
             user_msg = json["messages"][-1]["content"]
+            if mode["case"] == "recall":
+                if len(model_turns) > 1:
+                    return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": "", "tool_calls": []}}]})
+                search = next(t["function"] for t in json["tools"] if t["function"]["name"] == "search_group_messages")
+                history = json["messages"][0]["content"]
+                keys = search["parameters"]["properties"]["context_ref"]["enum"]
+                key = next(k for k in keys if k.startswith("M-") and "鉴权文档" in history.split(k)[1].split('"')[2])
+                assert "cid-unread-1" not in history
+                args = __import__("json").dumps({"context_ref": key})
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": search["name"], "arguments": args},
+                }]}}]})
             if len(model_turns) == 1:
                 # Step 1: pick check_my_chat_inbox(kind="unread")
                 assert CHAT_INBOX.name in tool_names and GROUP_MESSAGES.name not in tool_names
@@ -177,6 +189,13 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
 
         if url == DEFAULT_CONTACT_MCP_URL:
             return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        if url == IM_MCP_URL and json["params"]["name"] == "list_messages_by_ids":
+            assert mode["case"] == "recall" and json["params"]["arguments"]["openMsgIds"] == ["m-1"]
+            return _mcp_resp(json["id"], {"success": True, "result": {"messages": [
+                {"openMessageId": mid, "openConversationId": "cid-unread-1",
+                 "createTime": f"{today_str} 14:10:00", "sender": "同事", "content": text}
+                for mid, text in (("m-2", "无关内容"), ("m-1", "回查到的鉴权文档"))
+            ]}})
         if url == IM_MCP_URL:
             c06_calls.append(json)
             return _mcp_resp(json["id"], {"result": {"groups": [], "hasMore": False}})
@@ -203,6 +222,12 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
                         "createTime": f"{today_str} 14:10:00",
                         "sender": "熊关越",
                         "content": "结论：今晚6点前提交鉴权文档。",
+                    }, {
+                        "openMessageId": "m-2",
+                        "openConversationId": cid,
+                        "createTime": f"{today_str} 14:11:00",
+                        "sender": "同事",
+                        "content": "无关内容",
                     }],
                 }})
         raise AssertionError(f"unexpected URL {url}")
@@ -223,6 +248,16 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
     body = sender.send_group_read_result.call_args.args[1]
     assert "提交鉴权文档" in body and "讨论结论" in body
+
+    mode["case"] = "recall"
+    model_turns.clear()
+    recall = receive(conn, InboundEvent("T", "I", "recall", "A", "dm-A", "private", "model_query"),
+                     question="刚才鉴权文档那条消息再发我一下", cipher=question_cipher)
+    assert process_model_query(conn, "T", "I", cipher, planner, question_cipher,
+                               oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot) == recall
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
+    body = sender.send_group_read_result.call_args.args[1]
+    assert "回查到的鉴权文档" in body and "无关内容" not in body
 
     # Case 2: 查询未读 -> 读未读群消息 -> 提议创建待办 (exits loop into todo_write confirmation handoff!)
     mode["case"] = "unread_todo"
@@ -472,3 +507,89 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, oauth=oauth)
     assert "待办创建" in sender.send_calendar_read_result.call_args.args[1]
+
+
+@pytest.mark.parametrize("case", ["interruption", "choose", "switch"])
+def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    pilot = WritePilot("A", cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture")
+    day = datetime.now(SHANGHAI).date() + timedelta(days=1)
+    start = datetime.combine(day, datetime.min.time(), tzinfo=SHANGHAI) + timedelta(hours=14)
+    events = CalendarResult("ok", (CalendarEvent("private-event", start, start + timedelta(hours=1), "项目例会"),))
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", Mock(return_value=events))
+    first = "明天安排设计评审"
+    second = "明天有什么日程" if case == "interruption" else "帮我建上线待办"
+    responses = []
+    def model(content, prompt, tools, *, phase="initial", **kwargs):
+        assert "private-event" not in content + prompt
+        if phase == "initial":
+            if content == first or content == "无关问题" or case != "interruption":
+                name, args = "ask_user_question", {"questions": [{"question": "请提供时间"}]}
+            else:
+                name, args = "list_my_calendar_events", {"start_date": str(day), "end_date": str(day)}
+        elif phase == "unified_agent_step":
+            return {"choices": [{"finish_reason": "stop", "message": {}}]}
+        else:
+            assert phase == "resume_question"
+            data = json.loads(content)
+            goal, answer = data["request"], data["current"]["answer"]
+            responses.append((goal, answer))
+            def control(value):
+                return {"choices": [{"finish_reason": "stop", "message": {"content": value}}]}
+            if answer == second:
+                return control("NEW_REQUEST")
+            if goal == second:
+                if answer == "取消待办":
+                    assert "task_choices" not in data
+                    return control("CANCEL")
+                assert data["task_choices"]["Q2"].endswith(first)
+                if case == "switch":
+                    return control("SWITCH Q2")
+                name, args = "ask_user_question", {"questions": [
+                    {"question": "要继续哪项？", "candidate_refs": ["Q1", "Q2"]}]}
+            elif case == "interruption":
+                assert answer == "那就明天下午四点"
+                assert "项目例会" in data["observations"]["session_history"]
+                name, args = "propose_my_calendar_event", {
+                    "summary": "设计评审", "is_all_day": False,
+                    "start_at": f"{day}T16:00:00+08:00", "end_at": f"{day}T17:00:00+08:00"}
+            else:
+                assert goal == first and answer == "取消刚才那项"
+                return control("CANCEL")
+        assert name in [tool.name for tool in tools]
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}]}
+
+    monkeypatch.setattr(planner, "_request_selection", model)
+    def turn(text, *, deliver=True):
+        task = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                       question=text, cipher=questions)
+        assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                                   calendar_actor="A", calendar_pilot=pilot, todo_pilot=pilot) == task
+        if deliver:
+            sender = Mock()
+            sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+            return sender.send_calendar_read_result.call_args.args[1]
+
+    turn(first)
+    turn(second)
+    if case == "interruption":
+        turn("那就明天下午四点", deliver=False)
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (1,)
+    else:
+        result = turn("取消刚才那项")
+        if case == "choose":
+            assert first in result and second in result
+            result = turn("B")
+        assert "已取消" in result
+        assert responses[-1] == (first, "取消刚才那项")
+        assert "已取消" in turn("取消待办")
+        assert responses[-1] == (second, "取消待办")
+    assert not conn.execute("SELECT 1 FROM write_operations").fetchone()

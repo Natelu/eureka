@@ -34,6 +34,7 @@ class PendingQuestion:
     source_group: str | None = None
     quote: str | None = None
     quoted_at: str | None = None
+    task_choices: dict | None = None
 
     @classmethod
     def start(cls, goal, received, task, asked, quote=None, *, business_tool):
@@ -80,45 +81,78 @@ def store_pending_question(conn, lease, principal, credential_ref, cipher, pendi
     """, (*lease.key, credential_ref, sealed, pending.expires_at, pending.expires_at))
 
 
-def read_pending_question(conn, lease, execution, cipher):
+MAX_SUSPENDED = 3
+
+
+def load_pending(conn, lease, execution, cipher):
+    """Return recent delivered prompts, newest first. A picker is valid for one immediate reply."""
     principal = execution.principal
     with conn.transaction():
-        actor, conversation, kind, command = _require_owner(conn, lease)
-        if actor != principal.actor or kind != "private" or command != "model_query":
-            raise PermissionError("pending question requires the original private requester")
+        actor, chat, kind, command = _require_owner(conn, lease)
+        if principal.scope != (*lease.key[:2], actor) or (kind, command) != ("private", "model_query"):
+            raise PermissionError("private owner required")
         if not cipher.credential_is_current(conn, principal, execution.credential_ref):
-            return None
-        row = conn.execute("""
-            WITH previous AS (
-                SELECT t.tenant_id, t.installation_id, t.task_id
-                FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
-                WHERE (e.tenant_id,e.installation_id,e.actor_ref)=(%s,%s,%s) AND e.conversation_ref=%s
-                  AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
-                ORDER BY e.received_at DESC, t.task_id DESC LIMIT 1
+            return (), None
+        rows = conn.execute("""
+            WITH recent AS (
+                SELECT t.tenant_id,t.installation_id,t.task_id,
+                       row_number() OVER (ORDER BY e.received_at DESC,t.task_id DESC) AS seq
+                FROM event_inbox e JOIN tasks t USING (tenant_id,installation_id,event_key)
+                WHERE (e.tenant_id,e.installation_id,e.actor_ref,e.conversation_ref)=(%s,%s,%s,%s)
+                  AND e.command='model_query' AND e.conversation_kind='private'
+                  AND e.received_at<%s AND e.received_at >= %s
             )
-            SELECT c.task_id, c.ciphertext, c.expires_at
-            FROM previous p JOIN eureka_secrets.meeting_clarifications c USING (tenant_id, installation_id, task_id)
-            JOIN reply_outbox o USING (tenant_id, installation_id, task_id)
+            SELECT c.task_id,c.ciphertext,c.expires_at,r.seq
+            FROM recent r JOIN eureka_secrets.meeting_clarifications c USING (tenant_id,installation_id,task_id)
+            JOIN reply_outbox o USING (tenant_id,installation_id,task_id)
             WHERE c.credential_ref=%s AND c.expires_at>%s
+              AND (c.resumed_by IS NULL OR c.resumed_by=%s)
               AND o.template IN (%s,%s) AND o.destination_ref=%s AND o.conversation_kind='private'
               AND o.delivery_status IN ('ACCEPTED','DELIVERED') AND o.accepted_at<%s
-        """, (*principal.scope, conversation, execution.received_at, execution.credential_ref,
-              execution.received_at, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchone()
-    if row is None:
-        return None
-    task_id, sealed, expires_at = row
-    payload = cipher.open_meeting_clarification(principal, task_id, sealed)
-    logger.info("meeting_clarification_loaded", extra=log_fields(
-        "meeting_clarification_loaded", source_task_id=str(task_id),
-    ))
-    if not payload.startswith(_PREFIX):
-        return None  # Legacy time-only records cannot carry a verified question.
-    saved = json.loads(payload.removeprefix(_PREFIX))
-    if saved["call_id"] != str(task_id):
-        raise PermissionError("question binding mismatch")
-    saved["asked"] = UserQuestions(**saved["asked"])
-    saved["history"] = tuple(saved["history"])
-    return PendingQuestion(**saved, expires_at=expires_at)
+            ORDER BY r.seq LIMIT 20
+        """, (*principal.scope, chat, execution.received_at, execution.received_at - PENDING_QUESTION_TTL,
+              execution.credential_ref,
+              execution.received_at, lease.task_id, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchall()
+    tasks, picker = [], None
+    for task_id, sealed, expires_at, seq in rows:
+        payload = cipher.open_meeting_clarification(principal, task_id, sealed)
+        if not payload.startswith(_PREFIX):
+            continue
+        saved = json.loads(payload.removeprefix(_PREFIX))
+        if saved["call_id"] != str(task_id):
+            raise PermissionError("question binding mismatch")
+        saved["asked"] = UserQuestions(**saved["asked"])
+        saved["history"] = tuple(saved["history"])
+        pending = PendingQuestion(**saved, expires_at=expires_at)
+        if pending.task_choices:
+            if seq == 1:
+                picker = pending
+            continue
+        tasks.append(pending)
+        if len(tasks) == MAX_SUSPENDED:
+            break
+    return tuple(tasks), picker
+
+
+def claim_pending(conn, lease, execution, cipher, pending):
+    """A new topic leaves the original prompt available. A real answer consumes it once."""
+    with conn.transaction():
+        actor, _, kind, command = _require_owner(conn, lease)
+        if (execution.principal.scope != (*lease.key[:2], actor) or (kind, command) != ("private", "model_query")
+                or not cipher.credential_is_current(conn, execution.principal, execution.credential_ref)):
+            return False
+        row = conn.execute("""
+            UPDATE eureka_secrets.meeting_clarifications SET resumed_by=%s
+            WHERE (tenant_id,installation_id,task_id,credential_ref)=(%s,%s,%s,%s)
+              AND expires_at>%s AND (resumed_by IS NULL OR resumed_by=%s)
+            RETURNING task_id
+        """, (lease.task_id, *lease.key[:2], pending.call_id, execution.credential_ref,
+              execution.received_at, lease.task_id)).fetchone()
+    if row:
+        logger.info("meeting_clarification_loaded", extra=log_fields(
+            "meeting_clarification_loaded", source_task_id=pending.call_id,
+        ))
+    return bool(row)
 
 
 def discard_expired_pending_questions(conn, tenant, installation):

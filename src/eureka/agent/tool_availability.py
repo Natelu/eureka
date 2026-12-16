@@ -251,6 +251,7 @@ def disclose_loop_followup_tools(
     caps,
     *,
     verified_group_count: int = 0,
+    has_history_groups: bool = False,
     verified_doc_count: int = 0,
     allow_writes: bool = True,
     allow_clarify: bool = True,
@@ -282,7 +283,7 @@ def disclose_loop_followup_tools(
             if verified_group_count == 1:
                 for tool in (BOUND_GROUP_MESSAGES, BOUND_GROUP_DETAIL, BOUND_MESSAGE_SEARCH):
                     add(tool)
-            elif verified_group_count > 1:
+            elif verified_group_count > 1 or has_history_groups:
                 for tool in (GROUP_MESSAGES, GROUP_DETAIL, MESSAGE_SEARCH):
                     add(tool)
             else:

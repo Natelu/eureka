@@ -1,5 +1,14 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-16 · E-005 / E-008 / E-010 私聊统一短期上下文 · IN_PROGRESS
+
+- 本地实现。新增 `agent/conversation.py` 和迁移 `0058_pending_resume`。更新私聊规划、工具披露、Agent Loop、会话与追问存储、群消息凭据与详情读取、待办筛选。三处规划使用同一份有界历史，模型可暂离任务、显式切换、追问选择或取消。新请求保留旧任务，服务端只允许一个后续收件任务消费同一追问。设计、期限和限制见 ADR 同日条目。
+- 本机使用 `.venv/Scripts/python.exe -m pytest -q --tb=short`，以合成数据运行 PostgreSQL、Alembic 升降级和模拟模型、网关。没有全量回归。证据为以下可复跑用例。
+  - `tests/test_unified_agent_loop_postgres.py tests/test_session_memory.py -k "suspended_tasks or explicit_document_handle or expiry_during_model or deferred_tools_end_to_end"` 在组合验证中通过。覆盖插入新查询后继续会议、两任务切换和选择、定向取消、隔轮文档、异会话和过期、领域解锁。
+  - 旧消息测试先因模拟模型反复调用已绑定群的搜索、摘要夹具未标识分类而失败。按 Loop 补齐结束读取和下一轮提议动作，并按实际摘要展示顺序验证。最终 `tests/test_dws_messages_postgres.py tests/test_unified_agent_loop_postgres.py -k "unread_to_group_summary or (previous_message_to_todo and (different_message or numbered_summary or different_chat))"` 4 项通过。只向已有详情网关请求选中 ID，过滤无关结果，跨私聊或回查不符不生成待办。
+  - `tests/test_session_memory.py -k reference_scope_is_narrowed` 1 项通过。引用按已准入工具限定类型，禁止传入其他群覆盖历史消息范围。另已定向执行姓名纠正、会议恢复与取消、双区压缩用例。未覆盖所有日程及待办修改组合。
+- 未部署，未进行真实模型、钉钉客户端或业务写入验收。短期历史 60 分钟，任务 30 分钟，消息精确回查沿用 5 分钟凭据。待验证实际模型的任务选择与指代消歧。发布需授权，先升级至 0058 再切换 Worker，避免混跑。回滚前排空在途任务并等待挂起问题过期，再恢复旧镜像，必要时经批准降至 0057。提交见当前分支 `feat: 统一私聊短期上下文和可信引用，支持多任务挂起续办`。
+
 ## 2026-12-14 · E-008 / C08 / C16 消息搜索排除机器人单聊
 
 本地修复 DONE，真机复验待部署。Gateway 传递当前私聊标识，DWS 消息适配器在去重后、发送人过滤和计数前排除整个 Eureka 单聊，Agent 恢复旧检查点时复核。群聊沿用逐条排除触发问句和机器人回复的规则。34 项单元测试和 116 项 PostgreSQL 集成测试通过，详见[检索证据](evidence/E-008/c08-message-search.md)。未部署、未修改数据库结构。通过 `git log -1 --grep="E-008 排除 Eureka 单聊搜索结果"` 查找修复提交，需要回退时可还原该提交。

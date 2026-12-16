@@ -29,6 +29,7 @@ class ReadTurn:
     nodes: tuple[str, ...] = field(default=(), repr=False)
     groups: tuple[str, ...] = field(default=(), repr=False)
     summary: str = field(default="", repr=False)
+    references: tuple = field(default=(), repr=False)
 
     def view(self):
         data = {"topic": self.topic}

@@ -62,7 +62,7 @@ def _store_context(conn, lease, principal, credential_ref, cipher, context, *, c
     """, (*lease.key, credential_ref, sealed, card_accepted))
 
 
-def read_message_context(conn, lease, execution, cipher, *, position, require_todo_selection=False):
+def read_message_context(conn, lease, execution, cipher, *, position, require_todo_selection=False, source_task=None):
     principal = execution.principal
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
@@ -76,6 +76,7 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
                 FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
                 WHERE (t.tenant_id,t.installation_id,e.actor_ref)=(%s,%s,%s) AND e.conversation_ref=%s
                   AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
+                AND (%s::uuid IS NULL OR t.task_id=%s)
                 ORDER BY e.received_at DESC,t.task_id DESC LIMIT 1
             )
             SELECT c.task_id,c.ciphertext
@@ -85,7 +86,7 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
                 AND o.delivery_status IN ('ACCEPTED','DELIVERED')
             WHERE c.credential_ref=%s AND c.expires_at>clock_timestamp()
               AND COALESCE(c.card_accepted_at,o.accepted_at)<%s
-        """, (*principal.scope, conversation, execution.received_at, TEMPLATE, actor,
+        """, (*principal.scope, conversation, execution.received_at, source_task, source_task, TEMPLATE, actor,
               execution.credential_ref, execution.received_at)).fetchone()
         if row is None:
             return None

@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 import logging
+from zoneinfo import ZoneInfo
 from time import monotonic
 from uuid import UUID
 
@@ -10,7 +11,7 @@ from eureka.agent.telemetry import log_fields
 from eureka.tasks.agent_model_steps import checkpoint_observation
 from eureka.tasks.group_messages_reply import unclassified_messages
 from eureka.tasks.group_summary_model import MAX_CLASSIFIED_MESSAGES, classify_message_excerpts
-from eureka.tools.gateway_messages import GroupMessagesOutcome, read_group_messages
+from eureka.tools.gateway_messages import GroupMessagesOutcome, fetch_messages_by_ids, read_group_messages
 from eureka.tools.group_tools import GROUP_MESSAGES
 from eureka.workplace.entities import Candidate
 from eureka.workplace.retrieval import Evidence, SearchScope
@@ -82,6 +83,31 @@ def read_group_history(conn, lease, execution, proposal, *, oauth, dws_mcp, ques
         ))
         return outcome
 
+    return _checkpoint_history(conn, lease, execution, question_cipher, request, observe, step_no, step_limit)
+
+
+def read_referenced_message(conn, lease, execution, *, oauth, dws_mcp, question_cipher,
+                            group_ref, group_name, message_id, step_no, step_limit):
+    """Use only IDs from the accepted, sealed evidence. Never broaden a failed lookup."""
+    def observe():
+        result = fetch_messages_by_ids(conn, oauth, lease, [message_id], expected_conversation_id=group_ref,
+                                       dws_mcp=dws_mcp, credential_ref=execution.credential_ref)
+        if result.status != "ok" or len(result.messages) != 1:
+            return GroupMessagesOutcome("unavailable")
+        item, = result.messages
+        if (item.open_conversation_id != group_ref or item.open_message_id != message_id
+                or not item.content or not item.occurred_at):
+            return GroupMessagesOutcome("unavailable")
+        scope = SearchScope(lease.tenant, lease.installation, "message", group_ref)
+        evidence = Evidence(scope, message_id, item.occurred_at, item.sender, item.content)
+        day = item.occurred_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        return GroupMessagesOutcome("ok", group_name, messages=(evidence,), date_range=(day, day))
+
+    request = ["message", group_ref, message_id]
+    return _checkpoint_history(conn, lease, execution, question_cipher, request, observe, step_no, step_limit)
+
+
+def _checkpoint_history(conn, lease, execution, question_cipher, request, observe, step_no, step_limit):
     def encode(outcome):
         return {"tool": GROUP_MESSAGES.tool_id, "request": request, "outcome": _encode(outcome)}
 
