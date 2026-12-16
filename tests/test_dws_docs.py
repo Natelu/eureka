@@ -1072,3 +1072,78 @@ def test_c10_downloadable_pptx_xlsx_encrypted_and_zip_bomb(monkeypatch):
     )
     assert bomb_res.status == "file_too_large"
 
+
+def test_search_my_docs_relaxes_adoc_filter_and_falls_back_to_recent_pdf(monkeypatch):
+    s = _settings()
+    conn = SimpleNamespace(transaction=lambda: nullcontext())
+    lease = SimpleNamespace(tenant="T", installation="I", task_id="task-doc-search")
+    oauth = SimpleNamespace(cipher=SimpleNamespace(credential_is_current=lambda *_: True))
+    monkeypatch.setattr(gateway_documents, "profile_subject", lambda *_: "A")
+    monkeypatch.setattr(gateway_documents, "resolve_active_delegated_token", lambda *_: ("cred-1", "tok-A"))
+    monkeypatch.setattr("requests.get", Mock(return_value=_admission_ok()))
+
+    # 1. Over-narrow extensions=('adoc',) returns 0 hits -> retries without extensions and finds PDF
+    post_relax = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "documents": [], "hasMore": False}),
+        _mcp_resp(2, {"success": True, "documents": [
+            {"nodeId": "n-pdf-1", "name": "概念偏移研究.pdf", "extension": "pdf", "nodeType": "file",
+             "docUrl": "https://alidocs.dingtalk.com/i/nodes/n-pdf-1"},
+        ], "hasMore": False}),
+    ])
+    monkeypatch.setattr("requests.post", post_relax)
+    res_relax = gateway_documents.search_my_docs(
+        conn, oauth, lease, "概念偏移", extensions=("adoc",), dws_mcp=s, credential_ref="cred-1",
+    )
+    assert res_relax.status == "ok" and len(res_relax.items) == 1
+    assert res_relax.items[0].node_id == "n-pdf-1" and res_relax.items[0].extension == "pdf"
+    assert post_relax.call_args_list[1].kwargs["json"]["params"]["arguments"]["extensions"] == ["adoc"]
+    assert "extensions" not in post_relax.call_args_list[2].kwargs["json"]["params"]["arguments"]
+
+    # 2. search_documents returns 0 hits -> falls back to get_recent_list and finds title-matching PDF
+    post_recent = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "documents": [], "hasMore": False}),
+        _mcp_resp(2, {"success": True, "recentItems": [
+            {"nodeId": "n-other", "name": "季度周报.adoc", "extension": "adoc", "nodeType": "file"},
+            {"nodeId": "n-pdf-2", "name": "概念偏移分析报告.pdf", "extension": "pdf", "nodeType": "file",
+             "docUrl": "https://alidocs.dingtalk.com/i/nodes/n-pdf-2"},
+        ], "hasMore": False}),
+    ])
+    monkeypatch.setattr("requests.post", post_recent)
+    res_recent = gateway_documents.search_my_docs(
+        conn, oauth, lease, "概念偏移", dws_mcp=s, credential_ref="cred-1",
+    )
+    assert res_recent.status == "ok" and [i.node_id for i in res_recent.items] == ["n-pdf-2"]
+
+    # 3. Explicit non-adoc filter (e.g. 'able') is NOT relaxed and never surfaces a PDF from recent list
+    post_strict = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "documents": [], "hasMore": False}),
+        _mcp_resp(2, {"success": True, "recentItems": [
+            {"nodeId": "n-pdf-2", "name": "概念偏移分析报告.pdf", "extension": "pdf", "nodeType": "file"},
+        ], "hasMore": False}),
+        _mcp_resp(2, {"success": True, "recentItems": [], "hasMore": False}),
+    ])
+    monkeypatch.setattr("requests.post", post_strict)
+    res_strict = gateway_documents.search_my_docs(
+        conn, oauth, lease, "概念偏移", extensions=("able",), dws_mcp=s, credential_ref="cred-1",
+    )
+    assert res_strict.status == "no_match" and res_strict.items == ()
+
+    # 4. Unrelated recent docs are NEVER surfaced on no_match
+    post_miss = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "documents": [], "hasMore": False}),
+        _mcp_resp(2, {"success": True, "recentItems": [
+            {"nodeId": "n-other", "name": "季度周报.adoc", "extension": "adoc", "nodeType": "file"},
+        ], "hasMore": False}),
+        _mcp_resp(2, {"success": True, "recentItems": [], "hasMore": False}),
+    ])
+    monkeypatch.setattr("requests.post", post_miss)
+    res_miss = gateway_documents.search_my_docs(
+        conn, oauth, lease, "火星殖民计划", dws_mcp=s, credential_ref="cred-1",
+    )
+    assert res_miss.status == "no_match" and res_miss.items == ()
+
+

@@ -320,3 +320,85 @@ def test_selected_contact_is_revalidated_by_staff_id_before_drafting():
     assert resolve("resolved", first).error == "denied"
     assert resolve("partial", second).error == "denied"
     assert resolve("resolved", Candidate("T", "other", "person", "id-b", "Alex")).error == "denied"
+
+
+def test_selection_supports_chinese_ordinals_refs_and_guards_free_text():
+    from eureka.agent.loop_memory import LoopMemory
+
+    memory = LoopMemory(contacts={"C1": ["id-1", "熊关越", "2组 · 测试"], "C2": ["id-2", "熊关越", "人事专员"]})
+    single = ask({"question": "请问要查哪一位？", "candidate_refs": ["C1", "C2"]},
+                 tool=memory.bind([ASK_USER_QUESTION])[0])
+    for reply in ("A", "选A", "选 A", "第一位", "我要查第一位", "第1位", "第一个", "查第一", "1", "C1", "我要查C1", "就第一位吧"):
+        sel = single.selection(reply)
+        assert sel is not None and [s["ref"] for s in sel] == ["C1"], f"failed on {reply!r}"
+    for reply in ("B", "选B项", "第二位", "我要查第二位", "第2个", "2", "C2"):
+        sel = single.selection(reply)
+        assert sel is not None and [s["ref"] for s in sel] == ["C2"], f"failed on {reply!r}"
+    for free_text in ("下午3点半", "明天3点开会", "第一位，下午3点", "第一位，第二位", "第9位", "3", "C3"):
+        assert single.selection(free_text) is None, f"unexpectedly matched {free_text!r}"
+
+    multi = ask({"question": "要查哪几位？", "candidate_refs": ["C1", "C2"], "multi_select": True},
+                tool=memory.bind([ASK_USER_QUESTION])[0])
+    assert [s["ref"] for s in multi.selection("第一位，第二位")] == ["C1", "C2"]
+    assert [s["ref"] for s in multi.selection("C1、C2")] == ["C1", "C2"]
+
+
+def test_resume_contact_disambiguation_finishes_deterministically(monkeypatch):
+    from eureka.agent.loop_memory import LoopMemory
+    from eureka.tasks.model_tool_executors import ToolCapabilities
+
+    caps = ToolCapabilities(
+        calendar_enabled=False, calendar_write_enabled=False, todo_read_enabled=False,
+        todo_write_enabled=False, todo_manage_enabled=False, todo_mcp_enabled=False,
+        dws_mcp_enabled=True, contact_search_enabled=True, group_search_enabled=False,
+        group_messages_enabled=True, doc_search_enabled=False, meeting_invite_enabled=False,
+        form_card_enabled=False,
+    )
+    memory = LoopMemory(
+        contacts={"C1": ["id-1", "熊关越", "2组 · 测试"], "C2": ["id-2", "熊关越", "人事专员"]},
+        unlocked_domains=["contacts"],
+        permissions=tuple(sorted(k for k, v in caps.to_planner_kwargs().items() if v)),
+    )
+    asked = ask({"question": "通讯录里有两位「熊关越」，请问要查哪一位？", "candidate_refs": ["C1", "C2"]},
+                tool=memory.bind([ASK_USER_QUESTION])[0])
+    pending = PendingQuestion.start("查一下通讯录里的熊关越", NOW, "task-c", asked, business_tool="agent")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
+
+    # 1. User replies "第一位" -> memory.select binds C1; even if model returns prose, finish deterministically as DONE
+    mem1 = LoopMemory.restore(memory.snapshot(), caps)
+    mem1.select(asked, "我要查第一位")
+    assert mem1.facts["selected_candidates"] == ["C1"]
+    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: {
+        "choices": [{"finish_reason": "stop", "message": {"content": "您要查的第一位是熊关越（2组 · 测试）。"}}]
+    })
+    ctx1 = RequestContext(Principal("T", "I", "A"), "dm", "private", "我要查第一位", received_at=NOW)
+    d1 = planner.decide(ctx1, caps=caps, pending_question=pending, loop_memory=mem1)
+    assert d1.kind == "FINISH" and d1.reason == "DONE"
+
+    # 2. Non-ordinal reply ("2组那个") + model returns "DONE C1" -> verified ref accepted
+    mem2 = LoopMemory.restore(memory.snapshot(), caps)
+    mem2.select(asked, "2组那个")
+    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: {
+        "choices": [{"finish_reason": "stop", "message": {"content": "DONE C1"}}]
+    })
+    ctx2 = RequestContext(Principal("T", "I", "A"), "dm", "private", "2组那个", received_at=NOW)
+    d2 = planner.decide(ctx2, caps=caps, pending_question=pending, loop_memory=mem2)
+    assert d2.kind == "FINISH" and d2.reason == "DONE C1"
+
+    # 3. Unverified ref "DONE C99" is strictly rejected
+    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: {
+        "choices": [{"finish_reason": "stop", "message": {"content": "DONE C99"}}]
+    })
+    with pytest.raises(PlanningFailed):
+        planner.decide(ctx2, caps=caps, pending_question=pending, loop_memory=mem2)
+
+    # 4. Cross-domain task (contacts + messages) with prose reply is still rejected so message search isn't dropped
+    mem3 = LoopMemory.restore(memory.snapshot(), caps)
+    mem3.unlock_domains(["messages"])
+    mem3.select(asked, "第一位")
+    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: {
+        "choices": [{"finish_reason": "stop", "message": {"content": "已为您选中第一位。"}}]
+    })
+    with pytest.raises(PlanningFailed):
+        planner.decide(ctx1, caps=caps, pending_question=pending, loop_memory=mem3)
+

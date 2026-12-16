@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from functools import partial
 from datetime import date, time
+import re
 
 from eureka.tools.proposals import ModelTool, ToolProposal
 
@@ -44,6 +45,42 @@ def _items(values, limit):
     return values
 
 
+_CHOICE_PREFIX = r"(?:(?:那就|那|我要|我想|请|帮我|就|用|看|查|选|选择|读|查看|找)\s*){0,3}"
+_LETTER_CHOICE_RE = re.compile(rf"^{_CHOICE_PREFIX}([A-Ha-h])(?:选项|项)?[。！!\.]?$")
+_REF_CHOICE_RE = re.compile(rf"^{_CHOICE_PREFIX}([A-Za-z]\d+)[。！!\.]?$")
+_ORDINAL_CHOICE_RE = re.compile(
+    rf"^{_CHOICE_PREFIX}第\s*([1-8一二两三四五六七八])\s*(?:位|个|条|份|项|篇|人|群)?(?:吧|呗|好了|就行)?[。！!\.]?$"
+)
+_BARE_DIGIT_CHOICE_RE = re.compile(r"^([1-8])[。！!\.]?$")
+_CN_ORDINALS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8}
+
+
+def _match_option_index(part: str, options: list[str], refs: list[str]) -> int | None:
+    if not part or not options:
+        return None
+    if part in options:
+        return options.index(part)
+    letters = {chr(65 + n): n for n in range(len(options))}
+    upper = part.upper()
+    if upper in letters:
+        return letters[upper]
+    m_letter = _LETTER_CHOICE_RE.fullmatch(part)
+    if m_letter:
+        return letters.get(m_letter.group(1).upper())
+    if refs:
+        ref_map = {r.upper(): i for i, r in enumerate(refs) if isinstance(r, str) and r and r[0].isalpha()}
+        m_ref = _REF_CHOICE_RE.fullmatch(part)
+        if m_ref and m_ref.group(1).upper() in ref_map:
+            return ref_map[m_ref.group(1).upper()]
+    m_ord = _ORDINAL_CHOICE_RE.fullmatch(part) or _BARE_DIGIT_CHOICE_RE.fullmatch(part)
+    if m_ord:
+        token = m_ord.group(1)
+        pos = int(token) if token.isascii() else _CN_ORDINALS.get(token)
+        if pos is not None and 1 <= pos <= len(options):
+            return pos - 1
+    return None
+
+
 @dataclass(frozen=True)
 class UserQuestions:
     known: dict[str, str] = field(repr=False)
@@ -51,24 +88,20 @@ class UserQuestions:
 
     def selection(self, reply):
         """Bind unambiguous single-question choices. Other replies remain free text."""
-        if len(self.questions) != 1:
+        if len(self.questions) != 1 or not isinstance(reply, str) or not reply.strip():
             return None
         item = self.questions[0]
         options = item["options"]
-        letters = {chr(65 + n): n for n in range(len(options))}
-        parts = [part.strip() for part in reply.replace("，", ",").split(",")]
+        refs = item["candidate_refs"]
+        parts = [part.strip() for part in reply.replace("，", ",").replace("、", ",").split(",")]
         indices = []
         for part in parts:
-            if part in options:
-                index = options.index(part)
-            elif part.upper() in letters:
-                index = letters[part.upper()]
-            else:
+            index = _match_option_index(part, options, refs)
+            if index is None:
                 return None
             if index in indices or (indices and not item["multi_select"]):
                 return None
             indices.append(index)
-        refs = item["candidate_refs"]
         return [{"label": options[n], "ref": refs[n] if refs else None} for n in indices]
 
     def render(self):

@@ -233,7 +233,11 @@ def domain_guidance(domains, caps) -> str:
         else:
             parts.append("Todo writes require confirmation; do not assign todos to other people.")
     if "contacts" in active:
-        parts.append("Use search_org_contacts for colleague lookups; never read another person's calendar/todo/profile.")
+        parts.append(
+            "Use search_org_contacts for colleague lookups; for a standalone contact lookup, stop after "
+            "search_org_contacts returns results (even with multiple matches) instead of calling ask_user_question; "
+            "never read another person's calendar/todo/profile."
+        )
     if "messages" in active:
         parts.append(
             "Use search_visible_groups before reading a named group history without keywords; "

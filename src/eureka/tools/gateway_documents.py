@@ -320,6 +320,11 @@ def search_my_docs(
         with conn.transaction():
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
+    mcp_client = DwsMcpClient(dws_mcp)
+    verified = verify_doc_principal(mcp_client, principal, token, current)
+    if verified != "ok":
+        return DocSearchOutcome(verified, cleaned_kw, recent_mode=effective_recent_mode)
+
     if use_recent:
         res = list_recent_docs_dws_mcp(
             principal=principal,
@@ -327,6 +332,8 @@ def search_my_docs(
             access_token=token,
             grant_is_current=current,
             operate_mode=effective_recent_mode,
+            client=mcp_client,
+            principal_verified=True,
         )
     else:
         res = search_docs_dws_mcp(
@@ -337,7 +344,59 @@ def search_my_docs(
             keyword=cleaned_kw or None,
             extensions=extensions,
             page_budget=DOC_PAGE_BUDGET,
+            client=mcp_client,
+            principal_verified=True,
         )
+        # Fallback 1: generic Chinese "文档" is often over-narrowed to ['adoc'], hiding PDF/Word/PPT matches.
+        if (cleaned_kw and res.status == "no_match" and extensions
+                and {ext.casefold() for ext in extensions} == {"adoc"} and current()):
+            res = search_docs_dws_mcp(
+                principal=principal,
+                settings=dws_mcp,
+                access_token=token,
+                grant_is_current=current,
+                keyword=cleaned_kw,
+                extensions=None,
+                page_budget=DOC_PAGE_BUDGET,
+                client=mcp_client,
+                principal_verified=True,
+            )
+            extensions = None
+        # Fallback 2: search_documents may miss uploaded/recent PDFs or files not yet full-text indexed;
+        # inspect recently visited/edited docs for close title matches only (never surface unrelated docs).
+        if cleaned_kw and res.status == "no_match" and current():
+            ext_filter = {ext.casefold() for ext in extensions} if extensions else set()
+            fallback_kw = _fallback_title_query(cleaned_kw)
+            for mode in ("visited", "edited"):
+                if not current():
+                    return DocSearchOutcome("denied", cleaned_kw, recent_mode=effective_recent_mode)
+                recent_res = list_recent_docs_dws_mcp(
+                    principal=principal,
+                    settings=dws_mcp,
+                    access_token=token,
+                    grant_is_current=current,
+                    operate_mode=mode,
+                    max_results=20,
+                    page_budget=1,
+                    client=mcp_client,
+                    principal_verified=True,
+                )
+                if not current() or recent_res.status == "denied":
+                    return DocSearchOutcome("denied", cleaned_kw, recent_mode=effective_recent_mode)
+                if recent_res.status not in ("ok", "partial") or not recent_res.items:
+                    continue
+                filtered_items = tuple(
+                    item for item in recent_res.items
+                    if not ext_filter or (item.extension or _doc_title_parts(item.name)[1]).casefold() in ext_filter
+                )
+                recent_candidates = _title_candidates(filtered_items, "")
+                if not recent_candidates:
+                    continue
+                rec_reason, rec_matches = _weak_title_candidates(cleaned_kw, recent_candidates)
+                if rec_reason == "body_only_fallback" and fallback_kw:
+                    rec_reason, rec_matches = _weak_title_candidates(fallback_kw, recent_candidates)
+                if rec_reason in ("title_contains", "title_fuzzy"):
+                    return DocSearchOutcome("ok", cleaned_kw, items=rec_matches, recent_mode=effective_recent_mode)
     if not current() or res.status == "denied":
         return DocSearchOutcome("denied", cleaned_kw, recent_mode=effective_recent_mode)
     if res.status == "unavailable":

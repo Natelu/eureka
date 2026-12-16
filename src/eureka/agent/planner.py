@@ -700,6 +700,7 @@ class ChatPlanner:
             "already passed and suggest future time options (keeping all confirmed fields in known). "
             "If incomplete call ask_user_question again with all known values and only remaining questions. "
             "Choose the next admitted tool, including a read if needed. Only propose explicitly requested writes. Never approve or execute a write. "
+            "If the original request was ONLY to look up a person or group in the directory and the user's reply uniquely selects a verified candidate with no further tool needed, return exactly DONE <ref> (e.g. DONE C1) without tools. "
             "For cancellation of this draft only, return exactly CANCEL without tools. "
             "For an unrelated task return exactly NEW_REQUEST without tools."
         )
@@ -716,12 +717,29 @@ class ChatPlanner:
         def parse(body):
             proposal = parse_tool_proposal(body, admitted_tools(*tools), require_exact_tool=pending.business_tool != "agent")
             if proposal is None:
-                control = body["choices"][0]["message"].get("content")
+                raw_control = body["choices"][0]["message"].get("content")
+                control = raw_control.strip() if isinstance(raw_control, str) else raw_control
                 if control in [f"SWITCH {key}" for key in alternatives]:
                     return ModelDecision("FINISH", reason=control)
-                if control not in ("CANCEL", "NEW_REQUEST"):
-                    raise PlanningFailed("invalid question continuation")
-                return ModelDecision("FINISH", reason=control)
+                if control in ("CANCEL", "NEW_REQUEST"):
+                    return ModelDecision("FINISH", reason=control)
+                if pending.business_tool == "agent" and memory:
+                    verified_refs = set(memory.contacts) | set(memory.groups)
+                    if isinstance(control, str) and control.startswith("DONE "):
+                        ref_key = control.split(None, 1)[1].strip()
+                        if ref_key in verified_refs:
+                            return ModelDecision("FINISH", reason=f"DONE {ref_key}")
+                    selected = memory.facts.get("selected_candidates") or []
+                    selected_verified = [r for r in selected if r in verified_refs]
+                    if control == "DONE" and selected_verified:
+                        return ModelDecision("FINISH", reason="DONE")
+                    # If the user already unambiguously picked a verified directory candidate
+                    # during a standalone contact lookup and the model replied in prose instead
+                    # of calling a tool, finish deterministically from server-verified memory.
+                    if (selected_verified and all(r in memory.contacts for r in selected_verified)
+                            and set(memory.unlocked_domains) <= {"contacts"}):
+                        return ModelDecision("FINISH", reason="DONE")
+                raise PlanningFailed("invalid question continuation")
             if proposal.tool_id == ASK:
                 return ModelDecision("CLARIFY", proposal=proposal)
             if proposal.tool_id != CALENDAR_PROPOSE_TOOL:

@@ -116,8 +116,10 @@ DOC_SEARCH = ModelTool(
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "OPTIONAL. File extension filter (e.g. ['adoc'] for online docs, ['able'] for AI tables, "
-                    "['pdf'] for PDFs). ONLY set when the user explicitly requests a specific file type."
+                    "OPTIONAL. File extension filter (e.g. ['pdf'] for PDFs, ['able'] for AI tables, "
+                    "['axls'] for spreadsheets, ['docx'] for Word, ['adoc'] for DingTalk online docs). "
+                    "MUST OMIT when the user generically asks for '文档' or '文件' (which may be PDF/Word/PPT/adoc); "
+                    "ONLY set when the user explicitly names a specific file format."
                 ),
             },
             "recent_mode": {

@@ -19,8 +19,10 @@ from eureka.tasks.session_memory import load_session, resolve_document, resolve_
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
+from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
+from eureka.workplace.entities import Candidate, Resolution
 from eureka.tasks.agent_calendar import CalendarReadOutcome
 from eureka.tasks.agent_directory import ContactReadOutcome, GroupReadOutcome
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
@@ -651,6 +653,47 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     return lease.task_id
 
 
+def _resolved_selection_outcome(principal, memory, credential_ref, caps, *, explicit_ref: str | None = None):
+    """Build a deterministic verified directory outcome from server-owned LoopMemory candidates."""
+    if not memory:
+        return None
+    if explicit_ref:
+        refs = [explicit_ref]
+    else:
+        refs = list(memory.facts.get("selected_candidates") or ())
+    if not refs:
+        return None
+    contact_refs = [r for r in refs if r in memory.contacts]
+    if contact_refs and len(contact_refs) == len(refs):
+        if not caps.contact_search_enabled:
+            return None
+        candidates = tuple(
+            Candidate(
+                principal.tenant, principal.installation, "person",
+                memory.contacts[r][0], memory.contacts[r][1],
+                memory.contacts[r][2] if len(memory.contacts[r]) > 2 else "",
+            )
+            for r in contact_refs
+        )
+        status = "resolved" if len(candidates) == 1 else "clarify"
+        return ContactReadOutcome(ContactSearchResult(Resolution(status, candidates)), credential_ref, candidates[0].label)
+    group_refs = [r for r in refs if r in memory.groups]
+    if group_refs and len(group_refs) == len(refs):
+        if not caps.group_search_enabled:
+            return None
+        candidates = tuple(
+            Candidate(
+                principal.tenant, principal.installation, "group",
+                memory.groups[r][0], memory.groups[r][1],
+                memory.groups[r][2] if len(memory.groups[r]) > 2 else "",
+            )
+            for r in group_refs
+        )
+        status = "resolved" if len(candidates) == 1 else "clarify"
+        return GroupReadOutcome(Resolution(status, candidates), credential_ref, enabled=caps.group_search_enabled)
+    return None
+
+
 def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
                       question_cipher, todo_pilot, step, prior=None, *, read_only=False, source_group=None):
     """Resolve the model-selected position against accepted evidence and re-read by trusted scope."""
@@ -899,6 +942,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                            business_tool="task_choice")
                             return OfficeNoticeOutcome(asked.render(), credential_ref, template=PRIVATE_NOTICE,
                                                        pending_question=replace(picker, task_choices=choices)), None
+                    if decision.reason == "DONE" or decision.reason.startswith("DONE "):
+                        explicit = decision.reason.split(None, 1)[1].strip() if " " in decision.reason else None
+                        resolved = _resolved_selection_outcome(principal, memory, credential_ref, caps, explicit_ref=explicit)
+                        if resolved is None:
+                            raise PlanningFailed("no verified selection to finish")
+                        if not claim_pending(conn, lease, execution, cipher, previous):
+                            return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
+                                                       ok=False, template=PRIVATE_NOTICE), None
+                        return resolved, None
                     if not claim_pending(conn, lease, execution, cipher, previous):
                         return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
                                                    ok=False, template=PRIVATE_NOTICE), None
@@ -955,10 +1007,18 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return OfficeNoticeOutcome(notice, credential_ref, ok=False, template=PRIVATE_NOTICE,
                                            pending_question=replace(previous, call_id=str(lease.task_id))), None
             return ReadResult(ProfileCheck("Transient")), None
-        except PlanningFailed:
+        except PlanningFailed as exc:
             if previous is not None and claim_pending(conn, lease, execution, cipher, previous):
+                msg = str(exc)
+                detail = msg if msg and len(msg) <= 64 and all(ch.isascii() and ch.isprintable() for ch in msg) else None
+                with task_log_context(lease):
+                    logging.getLogger(__name__).warning(
+                        "resume_planning_failed detail=%s", detail,
+                        extra=log_fields("resume_planning_failed", **({"error_detail": detail} if detail else {})),
+                    )
                 # Reissue the same validated questions without changing their original expiry.
-                return OfficeNoticeOutcome(previous.asked.render(), credential_ref, ok=False, template=PRIVATE_NOTICE,
+                hint = "请直接回复选项字母（如 A / B）或具体信息，也可回复“取消”结束当前问题：\n\n"
+                return OfficeNoticeOutcome(hint + previous.asked.render(), credential_ref, ok=False, template=PRIVATE_NOTICE,
                                            pending_question=replace(previous, call_id=str(lease.task_id))), None
             return ReadResult(ProfileCheck("Transient")), None
         profile_res = invoke(conn, lease, tool, {}, version=1,

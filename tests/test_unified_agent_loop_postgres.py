@@ -593,3 +593,68 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
         assert "已取消" in turn("取消待办")
         assert responses[-1] == (second, "取消待办")
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+
+
+def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch):
+    from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
+    from eureka.workplace.entities import Candidate, Resolution
+
+    cipher, questions = _cipher(b"7"), _cipher(b"8")
+    oauth = _oauth(database, cipher)
+    _grant(conn, Principal("T", "I", "A"), cipher)
+    dws = DwsMcpSettings(
+        StreamBinding("T", "I", "bot"), frozenset({"A"}),
+        group_search_enabled=False, group_messages_enabled=False,
+    )
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
+    candidates = (
+        Candidate("T", "I", "person", "staff-1", "熊关越", "2组 · 测试"),
+        Candidate("T", "I", "person", "staff-2", "熊关越", "Eureka 测试团队 · 人事专员"),
+    )
+    monkeypatch.setattr(
+        "eureka.tasks.agent_directory.search_org_contacts",
+        Mock(return_value=ContactSearchResult(Resolution("clarify", candidates))),
+    )
+
+    calls = iter([
+        {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "enable_tools", "arguments": json.dumps({"domains": ["contacts"]})},
+        }]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "search_org_contacts", "arguments": json.dumps({"name": "熊关越"})},
+        }]}}]},
+        {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "ask_user_question", "arguments": json.dumps({
+                "questions": [{"question": "通讯录里有两位「熊关越」，请问要查哪一位？", "candidate_refs": ["C1", "C2"]}],
+            })},
+        }]}}]},
+        # Simulate model replying in prose when user picks "我要查第一位" (previously caused infinite reissue loop)
+        {"choices": [{"finish_reason": "stop", "message": {"content": "您要查的第一位是熊关越（2组 · 测试）。"}}]},
+    ])
+    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: next(calls))
+
+    t1 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                 question="查一下通讯录里的熊关越", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == t1
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    sender.send_contact_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    asked_msg = sender.send_calendar_read_result.call_args.args[1]
+    assert "请问要查哪一位" in asked_msg and "C1 · 熊关越" in asked_msg
+
+    # User replies with Chinese ordinal "我要查第一位" -> must deterministically finish with verified C1, not loop!
+    t2 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                 question="我要查第一位", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == t2
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    final_msg = sender.send_contact_read_result.call_args.args[1]
+    assert "找到唯一匹配同事" in final_msg and "熊关越（2组 · 测试）" in final_msg
+    assert "人事专员" not in final_msg
+    # Pending question is consumed and no longer lingers
+    assert conn.execute(
+        "SELECT count(*) FROM eureka_secrets.meeting_clarifications WHERE resumed_by IS NULL"
+    ).fetchone() == (0,)
+    # Verified contact turn is persisted to unified short-term memory
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.session_turns").fetchone() == (1,)
+
