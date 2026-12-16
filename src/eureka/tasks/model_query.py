@@ -5,7 +5,9 @@ import logging
 import json
 from uuid import UUID, uuid4
 
-from eureka.agent.planner import CALENDAR_PROPOSE_TOOL, TODO_PROPOSE_TOOL, PlanningFailed
+from eureka.agent.planner import (
+    CALENDAR_PROPOSE_TOOL, CALENDAR_ZONE, TODO_PROPOSE_TOOL, PastMeetingTimeError, PlanningFailed,
+)
 from eureka.agent.session import ReadTurn
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
@@ -696,9 +698,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     if not node:
                         return OfficeNoticeOutcome("文档引用已失效，请重新搜索后选择。", credential_ref), None
                 source_group = previous.source_group if previous else request_ctx.source_group_id
+                selected_staff = memory.contact_bindings()
+                if selected_staff:
+                    proposal = replace(proposal,
+                        calendar_attendee_names=tuple(memory.contact_name(n) for n in proposal.calendar_attendee_names),
+                        todo_executor_names=tuple(memory.contact_name(n) for n in proposal.todo_executor_names),
+                    )
                 ctx = ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                   calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
-                                  source_group, question_cipher, recent_node_id=node)
+                                  source_group, question_cipher, recent_node_id=node, selected_staff=selected_staff)
                 return execute_tool(ctx, proposal)
 
             def ask(proposal):
@@ -792,6 +800,16 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             stream.start_step("核验个人授权状态")
         except DelegationChanged:
             return ReadResult(ProfileCheck("CredentialRevoked")), stream
+        except PastMeetingTimeError:
+            if previous is not None:
+                current_hm = execution.received_at.astimezone(CALENDAR_ZONE).strftime("%H:%M")
+                notice = (
+                    f"所选会议时间已过（当前北京时间 {current_hm}），请提供未来的日期和时间：\n\n"
+                    + previous.asked.render()
+                )
+                return OfficeNoticeOutcome(notice, credential_ref, ok=False, template=PRIVATE_NOTICE,
+                                           pending_question=replace(previous, call_id=str(lease.task_id))), None
+            return ReadResult(ProfileCheck("Transient")), None
         except PlanningFailed:
             if previous is not None:
                 # Reissue the same validated questions without changing their original expiry.

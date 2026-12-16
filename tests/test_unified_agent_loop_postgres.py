@@ -249,3 +249,96 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
     assert "提交鉴权文档" in cipher.open_todo_request(ACTOR_A, child_id, ct)
     # Write was NEVER auto-executed; it is queued for private confirmation!
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("operation", ["messages", "todo", "meeting"])
+def test_correct_name_retry_invalid_question_and_resume_original_goal(conn, database, monkeypatch, operation):
+    from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
+    from eureka.tools.gateway import MessageSearchOutcome
+    from eureka.workplace.entities import Candidate, Resolution
+
+    cipher, questions = _cipher(b"3"), _cipher(b"4")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), group_messages_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture")
+    goal = {"messages": "查本周小林的评审消息", "todo": "给小林建待办核对清单",
+            "meeting": "约小林明天下午三点开一小时评审会"}[operation]
+    candidates = tuple(Candidate("T", "I", "person", "opaque-" + dept, "小琳", dept) for dept in ("QA", "IT"))
+    phases = []
+    def model(content, prompt, tools, *, phase="initial", **kwargs):
+        phases.append(phase)
+        assert "opaque-" not in content
+        if phase == "initial":
+            name, args = "ask_user_question", {"questions": [{"question": "请核对姓名"}]}
+        elif phase == "resume_question":
+            data = json.loads(content)
+            assert data["request"] == goal
+            if data["current"]["answer"] == "小琳":
+                name, args = "search_org_contacts", {"name": "小琳"}
+            else:
+                assert data["observations"]["selected_candidates"] == ["C2"]
+                assert data["history"][0]["answer"] == "小琳"
+                if operation == "meeting":
+                    tomorrow = datetime.now(SHANGHAI).date() + timedelta(days=1)
+                    name, args = "propose_my_calendar_event", {
+                        "summary": "评审", "is_all_day": False, "attendee_names": ["小琳"],
+                        "start_at": f"{tomorrow}T15:00:00+08:00", "end_at": f"{tomorrow}T16:00:00+08:00",
+                    }
+                elif operation == "todo":
+                    name, args = "propose_my_todo", {"subject": "核对清单", "executor_scope": "named",
+                                                  "executor_names": ["小琳"]}
+                else:
+                    today = datetime.now(SHANGHAI).date()
+                    name, args = "search_group_messages", {"keyword": "评审", "sender_name": "小琳",
+                        "start_date": (today - timedelta(days=today.weekday())).isoformat(), "end_date": today.isoformat()}
+        elif phase == "repair_question":
+            assert [t.name for t in tools] == ["ask_user_question"]
+            name, args = "ask_user_question", {"questions": [{"question": "这次是哪一个团队？",
+                                                            "candidate_refs": ["C1", "C2"]}]}
+        elif len(phases) == 3:
+            name, args = "ask_user_question", {"questions": [{"question": "选择", "options": ["假同事"]}]}
+        else:
+            return {"choices": [{"finish_reason": "stop", "message": {}}]}
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}]}
+
+    monkeypatch.setattr(planner, "_request_selection", model)
+    monkeypatch.setattr("eureka.tasks.agent_directory.search_org_contacts",
+                        Mock(return_value=ContactSearchResult(Resolution("clarify", candidates))))
+    monkeypatch.setattr("eureka.tools.gateway_todo.resolve_contact_search",
+                        Mock(return_value=Resolution("clarify", candidates[::-1])))
+    monkeypatch.setattr("eureka.tools.gateway_meeting.resolve_contact_search",
+                        Mock(return_value=Resolution("clarify", candidates[::-1])))
+    meeting = Mock(return_value=("notice", "Verified draft participants"))
+    monkeypatch.setattr("eureka.tools.gateway_meeting.build_confirmed_meeting_request", meeting)
+    mapping = Mock(return_value={"opaque-IT": "union-selected"})
+    monkeypatch.setattr("eureka.tools.gateway.resolve_staff_union_ids", mapping)
+    search = Mock(return_value=MessageSearchOutcome("no_match", keyword="评审", sender_name="小琳"))
+    monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", search)
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    sender.send_group_read_result.return_value = ("ACCEPTED", None)
+    for i, text in enumerate((goal, "小琳", "B")):
+        task = receive(conn, InboundEvent("T", "I", f"correct-{i}", "A", "dm-A", "private", "model_query"),
+                       question=text, cipher=questions)
+        assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                                   dws_mcp=dws, todo_pilot=WritePilot("A", cipher),
+                                   calendar_pilot=WritePilot("A", cipher) if operation == "meeting" else None) == task
+        if i < 2:
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+            if i == 1:
+                assert "这次是哪一个团队" in sender.send_calendar_read_result.call_args.args[1]
+    assert phases[:5] == ["initial", "resume_question", "unified_agent_step", "repair_question", "resume_question"]
+    if operation == "meeting":
+        assert meeting.call_args.args[4] == [{"staff_id": "opaque-IT", "name": "小琳", "hint": "IT"}]
+    elif operation == "todo":
+        assert mapping.call_args.args[2] == ["opaque-IT"]
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.todo_requests").fetchone() == (1,)
+    else:
+        assert search.call_args.kwargs["sender_name"] == "小琳"
+        assert search.call_args.kwargs["start_date"].weekday() == 0
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
+        assert "无法区分同名同事" in sender.send_group_read_result.call_args.args[1]
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)

@@ -383,3 +383,16 @@ E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，�
 
 - 在 `src/eureka/agent/runtime.py` 新增 `LoopOutcome` 与 `run_agent_loop(...)`（保留 `run_read_loop` 兼容），将原有只读循环升级为支持全部终态（`CALL_TOOL` / `PROPOSE_WRITE` / `CLARIFY` / `HANDOFF_PRIVATE` / `FINISH`）的统一执行引擎；内置步数预算（`MAX_UNIFIED_LOOP_STEPS = 4`）、重复动作拦截及非正常状态即时止损。写入工具（`PROPOSE_WRITE`）和追问工具（`CLARIFY`）一律作为终态立即退出循环，绝不在循环内自动落库，继续走既有确认卡、幂等写入账本、详情回查及 `ask_user_question` 恢复链路。
 - 在 `src/eureka/agent/tool_availability.py` 新增 `disclose_loop_followup_tools(...)`，根据服务端已核验实体（`verified_groups`、`verified_docs`，原始 `openConversationId` 与 `nodeId` 不进入模型上下文）动态渐进式披露全部后续可用工具；在 `src/eureka/tasks/agent_execution.py` 实现 `execute_unified_agent_loop(...)`（私聊）与 `execute_group_agent_loop(...)`（群聊），将私聊全部只读工具与群聊本群只读工具全部默认接入同一 `run_agent_loop` 引擎，移除了 worker/Helm 的旧循环开关及全部残留专用意图正则路由。`LoopMemory` 跨追问轮次持久化已核实群/人/文档与步数预算，`ask_user_question` 在带已核实候选时允许非实体偏好参数使用 `options`（实体参数仍强制 `candidate_refs` 校验），群聊追问在已有近期私聊会话时直接推私聊。无数据库迁移、无新增依赖。
+
+### 2026-12-15 · E-005 / E-010 追问续接窗口、当前时刻注入与 `read_write_progress` 防误触发修复
+
+- 真实联调（`alpha-eureka-dev`，任务 `d8e051d9` → `12958518`）暴露 4 个叠加问题：(1) 统一循环续步（`unified_agent_step` / `group_loop_step`）仅写入 `today_beijing` 未传入当前北京时间 `now_beijing`，导致模型在 17:38 仍向用户推荐已过期的 `14:00-17:00` 会议选项；(2) `PendingQuestion` 5 分钟 TTL 过期后静默失效，用户 28 分钟后回复「下午3.30，主题用A」进入 Step-0 `plan_tool`，而 `read_write_progress` 工具描述过于宽泛且无负向约束，导致模型误调 `read_write_progress(scope="calendar")` 返回 4 小时前的无关批量日程状态；(3) `_resume_question` 参会人核验仅扫描 `pending.goal`/`ctx.question`/`memory.contacts`/`recent_read_summary`，遗漏 `memory.facts` 中服务端已核验的只读工具观测（如 `step_1_hits` 里的发件人），会误拒跨工具查出的参会人；(4) `_resume_question` 拦截已过期会议时间时抛出通用 `PlanningFailed`，被静默降级为原样重发旧追问而未说明时间已过。
+- 修复措施：`PENDING_QUESTION_TTL` 调整为 30 分钟（仍受同会话紧邻任务、同 `credential_ref` 撤权即失效与加密存储约束）；在 `execute_unified_agent_loop`、`execute_group_agent_loop`、`select_read_tool` 与 `_resume_question` 注入精确当前北京时间 `now_beijing` 并禁止推荐过去时段；收紧 `READ_PROGRESS` 工具描述与 `plan_tool` 规则，并从 `_resume_question` 移除 `read_write_progress`；在 `_resume_question` 将服务端已核验 `memory.facts` 字符串观测纳入参会人/群名证据源，并区分 `PastMeetingTimeError` 以明确提示当前北京时间并要求未来时间。无数据库迁移、无新增依赖。
+- 续步追问校验中断（任务 `db16fb70`）发生在已恢复任务、第二次查询返回同名候选后。保留脱敏校验日志，候选校验及失败处理见 12 月 16 日记录。
+
+### 2026-12-16 · E-005 / E-008 / E-010 追问恢复与候选身份绑定
+
+- 私聊读取后的规划失败时，在原授权和检查点下只开放 `ask_user_question`，让模型重新生成一次问题。仍失败时保存任务并提示继续或取消。服务端不生成联系人或群聊的业务问题。
+- 单个问题的候选必须属于同一类型。有服务端候选时，仅接受可核验引用、唯一匹配的显示文案或可校验的时间、日期、分钟数。其他偏好可用自由文本回答。文档编号随任务保存，缩小候选范围后仍按原编号读取。
+- 同名联系人选择保存在加密任务状态中。会议和待办草稿生成前，网关在原组织、安装和当前个人委托下复查姓名及员工标识。候选缺失、结果不完整或身份不一致时拒绝替换。写入继续使用确认卡和操作账本。
+- 当前消息搜索只按发送人姓名过滤。已选同名联系人时在结果中说明限制，不宣称已精确定位到个人。未增加依赖或迁移。

@@ -173,13 +173,14 @@ DOC_READ = ModelTool(
 )
 
 
-def with_recent_documents(count: int) -> ModelTool:
+def with_recent_documents(count: int, *, positions=None) -> ModelTool:
     """Extend the admitted read contract only for a delivered document list."""
     def parse(arguments):
         if not isinstance(arguments, dict) or "position" not in arguments:
             return _parse_doc_read_args(arguments)
         position = arguments["position"]
-        if (type(position) is not int or not 1 <= position <= count
+        allowed = positions if positions is not None else range(1, count + 1)
+        if (type(position) is not int or position not in allowed
                 or set(arguments) - {"position", "keyword"}):
             raise ValueError("invalid document position")
         proposal = _parse_doc_read_args({"query": f"第{position}份文档", "keyword": arguments.get("keyword")})
@@ -192,6 +193,11 @@ def with_recent_documents(count: int) -> ModelTool:
         "type": "integer", "minimum": 1, "maximum": count,
         "description": "1-based index in the last reply. Use only for explicit references to that reply.",
     }
+    if positions:
+        parameters["properties"]["position"] = {
+            "type": "integer", "enum": positions,
+            "description": "Number from the verified document reference. D2 always means position 2.",
+        }
     return replace(DOC_READ, parameters=parameters, parse_arguments=parse,
                    description=DOC_READ.description + " Supply exactly one of query or position. "
                    "For a reference like 第二份 use position=2. If ambiguous, call no tool.")

@@ -148,6 +148,7 @@ class ToolContext:
     source_group: str | None = None
     question_cipher: CredentialCipher | None = None
     recent_node_id: str | None = None
+    selected_staff: dict = field(default_factory=dict, repr=False)
 
 
 from eureka.tasks.agent_outcomes import BatchHandoff, WriteDomain, WriteHandoff
@@ -204,6 +205,7 @@ def _exec_calendar_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExec
         kind, content = resolve_group_meeting_proposal(
             ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_request,
             extra_attendee_names=proposal.calendar_attendee_names, expected_ref=ctx.credential_ref,
+            **({"selected_staff": ctx.selected_staff} if ctx.selected_staff else {}),
             pilot_actor=ctx.calendar_pilot.actor, dws_mcp=ctx.dws_mcp,
             form_card_enabled=ctx.caps.form_card_enabled, **group,
         )
@@ -213,6 +215,7 @@ def _exec_calendar_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExec
             return profile_outcome("PermissionDenied"), None
         kind, content = resolve_meeting_proposal(
             ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_request, proposal.calendar_attendee_names, expected_ref=ctx.credential_ref,
+            **({"selected_staff": ctx.selected_staff} if ctx.selected_staff else {}),
             pilot_actor=ctx.calendar_pilot.actor, dws_mcp=ctx.dws_mcp,
             form_card_enabled=ctx.caps.form_card_enabled,
         )
@@ -270,6 +273,7 @@ def _exec_todo_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExecutio
             ctx.conn, ctx.oauth, ctx.lease, proposal.todo_subject,
             pilot_actor=ctx.todo_pilot.actor, dws_mcp=ctx.dws_mcp,
             executor_names=proposal.todo_executor_names, include_self=proposal.todo_include_self,
+            **({"selected_staff": ctx.selected_staff} if ctx.selected_staff else {}),
             expected_ref=ctx.credential_ref,
             conversation_id=ctx.source_group if proposal.todo_assign_source_group else None,
         )

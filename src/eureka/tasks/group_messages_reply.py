@@ -190,6 +190,13 @@ def stage_group_messages_reply(conn, lease, principal, outcome, credential_ref, 
 
 def format_message_search_reply(outcome, *, authorized: bool, today: date | None = None,
                                 todo_selection: bool = False) -> str:
+    text = _format_search(outcome, authorized=authorized, today=today, todo_selection=todo_selection)
+    if authorized and getattr(outcome, "sender_name_only", False):
+        return "仅按发送人姓名筛选，无法区分同名同事。\n" + text
+    return text
+
+
+def _format_search(outcome, *, authorized, today, todo_selection):
     if outcome.keyword is None:
         return _format_mentions(outcome, authorized=authorized, today=today)
     label, _ = _span_label(outcome.date_range, today)

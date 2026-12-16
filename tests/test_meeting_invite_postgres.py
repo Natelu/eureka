@@ -27,6 +27,7 @@ from eureka.tasks.batch_selection import ParsedFormCallback, handle_batch_form_c
 from eureka.integrations.dingtalk.calendar_write import CALENDAR_DETAIL_ATTENDEE_LIMIT
 from eureka.tasks.calendar_request import serialize_calendar_request
 from eureka.tasks.delivery import deliver_one
+from eureka.tasks.pending_question import PENDING_QUESTION_TTL
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.model_query import process_model_query
 from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot
@@ -198,7 +199,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
     sealed, expires_at = conn.execute("""
         SELECT ciphertext, expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s
     """, (first,)).fetchone()
-    assert first_question.encode() not in sealed and expires_at - original_received == timedelta(minutes=5)
+    assert first_question.encode() not in sealed and expires_at - original_received == PENDING_QUESTION_TTL
     assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
     sender = Mock()
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
@@ -234,7 +235,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_pilot_actor=pilot.actor)
     if case in {"restart_after_expiry", "reply_after_expiry"}:
         cutoff, = conn.execute("SELECT clock_timestamp() - interval '1 second'").fetchone()
-        first_received = cutoff - timedelta(minutes=5)
+        first_received = cutoff - PENDING_QUESTION_TTL
         start = (first_received.astimezone(CALENDAR_ZONE) + timedelta(days=1)).replace(
             hour=14, minute=0, second=0, microsecond=0,
         )

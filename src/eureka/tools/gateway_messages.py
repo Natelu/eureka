@@ -81,6 +81,7 @@ class MessageSearchOutcome:
     conflicting_keys: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     summary_kind: str | None = None
     summary_labels: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    sender_name_only: bool = False
 
 
 @dataclass(frozen=True)

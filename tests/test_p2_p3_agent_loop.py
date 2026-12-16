@@ -417,3 +417,100 @@ def test_richtext_message_multi_unread_and_message_session_memory():
     assert "测试2群" in prompt and "青橘项目明天早上9点开会排期" in prompt
     doc_view = SessionView(((uuid4(), ReadTurn("documents", nodes=("node-1",), summary="secret-doc-body")),))
     assert "secret-doc-body" not in doc_view.prompt() and "node-1" not in doc_view.prompt()
+
+
+def test_followup_step_includes_current_beijing_time_and_guards_read_write_progress(monkeypatch):
+    from eureka.tools.context_tools import READ_PROGRESS
+
+    assert "NEVER call for fragmented replies" in READ_PROGRESS.description
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    caps = _caps()
+    captured = []
+
+    def fake_post(url, *, json, **kwargs):
+        captured.append(json["messages"][0]["content"])
+        return _streamed({"choices": [{"finish_reason": "stop", "message": {"content": "", "tool_calls": []}}]})
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    now = datetime(2026, 12, 15, 17, 38, tzinfo=SHANGHAI)
+    principal = Principal("T", "I", "user-A")
+    lease = SimpleNamespace(
+        tenant="T", installation="I", task_id=uuid4(),
+        actor="user-A", conversation="dm-A", kind="private", bot_user_ref="bot-1",
+    )
+    ctx = RequestContext.from_private(lease, principal, "下午3.30，主题用A", received_at=now)
+    planner.decide(ctx, caps=caps)
+    assert "read_write_progress ONLY" in captured[-1]
+
+    state = AgentState(ctx.question, remaining_steps=2, observations=(Observation("ok", True, (MESSAGE_SEARCH_TOOL, object())),))
+    planner.decide(
+        ctx, state, caps=caps,
+        observations={"now_beijing": now.isoformat(), "today_beijing": "2026-12-15"},
+        checkpoint=lambda dispatch, parse: parse(dispatch()),
+    )
+    assert "2026-12-15T17:38:00+08:00" in captured[-1]
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_unified_loop_retries_dynamic_question_or_pauses(monkeypatch, recover):
+    from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
+    from eureka.tasks.agent_directory import ContactReadOutcome
+    from eureka.tasks.agent_execution import execute_unified_agent_loop
+    from eureka.tools.gateway import CONTACT_SEARCH_TOOL
+    from eureka.tools.proposals import ToolProposal
+    from eureka.workplace.entities import Candidate, Resolution
+
+    ref = uuid4()
+    contact_out = ContactReadOutcome(
+        ContactSearchResult(Resolution("clarify", (
+            Candidate("T", "I", "person", "uid-1", "同事甲", "测试部"),
+            Candidate("T", "I", "person", "uid-2", "同事甲", "人事部"),
+        ))),
+        ref, "同事甲",
+    )
+    monkeypatch.setattr(
+        "eureka.tasks.agent_execution.execute_directory_tool",
+        lambda *a, **kw: (contact_out, None),
+    )
+    monkeypatch.setattr(
+        "eureka.tasks.agent_execution.take_followup",
+        lambda *a, **kw: (lambda dispatch, parse: parse(dispatch())),
+    )
+
+    class FailingPlanner:
+        def decide(self, *a, **kw):
+            if kw["phase"] == "repair_question" and recover:
+                from eureka.agent.runtime import ModelDecision
+                only, = kw["tools"]
+                assert only.name == "ask_user_question"
+                return ModelDecision("CLARIFY", proposal=only.parse_arguments({
+                    "questions": [{"question": "Which team sent the update?", "candidate_refs": ["C1", "C2"]}],
+                }))
+            raise PlanningFailed("invalid model tool proposal")
+
+    asked_proposals = []
+
+    def ask(proposal):
+        asked_proposals.append(proposal)
+        return ("asked", None)
+
+    ctx = _dm_ctx("同事甲")
+    execution = SimpleNamespace(
+        principal=ctx.principal, credential_ref=ref, received_at=ctx.received_at,
+        checkpoint=object(),
+    )
+    res, _ = execute_unified_agent_loop(
+        None, None, execution, ctx, ToolProposal(CONTACT_SEARCH_TOOL, contact_query="同事甲"),
+        caps=_caps(), oauth=None, dws_mcp=None, calendar_actor=None, calendar_pilot=None,
+        todo_pilot=None, todo_mcp=None, question_cipher=None, planner=FailingPlanner(),
+        stream=None, dispatch=lambda *a, **kw: (None, None), ask=ask,
+        message_search_outcome_factory=lambda *a, **kw: None,
+    )
+    assert res == "asked" and len(asked_proposals) == 1
+    q = asked_proposals[0].user_questions
+    if not recover:
+        assert not q.questions and "继续" in q.render()
+        return
+    assert "Which team sent the update?" in q.render()
+    assert q.questions[0]["candidate_refs"] == ["C1", "C2"]
+    assert "测试部" in q.render() and "人事部" in q.render()

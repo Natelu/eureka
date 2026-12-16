@@ -27,7 +27,7 @@ class NamedStaffMatches:
     error: str | None = None
 
 
-def resolve_named_staff(source, principal: Principal, names: tuple[str, ...], *, lookup=resolve_contact_search):
+def resolve_named_staff(source, principal: Principal, names: tuple[str, ...], *, lookup=resolve_contact_search, selected_staff=None):
     """Resolve people in the requester's visible organization, preserving unresolved names for clarification."""
     matches = NamedStaffMatches()
     seen: set[str] = set()
@@ -36,6 +36,20 @@ def resolve_named_staff(source, principal: Principal, names: tuple[str, ...], *,
         if res.status in ("denied", "unavailable"):
             matches.error = res.status
             return matches
+        pinned = (selected_staff or {}).get(name)
+        if pinned:
+            # Never replace a stale selection with another colleague of the same name.
+            visible = {c.ref: c for c in res.candidates if c.kind == "person" and c.label == name
+                       and (c.tenant, c.installation) == (principal.tenant, principal.installation)}
+            if res.status not in {"resolved", "clarify"} or any(uid not in visible for uid in pinned):
+                matches.error = "denied"
+                return matches
+            for uid in pinned:
+                if uid not in seen:
+                    seen.add(uid)
+                    candidate = visible[uid]
+                    matches.staff.append({"staff_id": uid, "name": name, "hint": candidate.hint})
+            continue
         if res.status == "resolved" and len(res.candidates) == 1:
             candidate = res.candidates[0]
             if candidate.ref not in seen:

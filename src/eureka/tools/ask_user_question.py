@@ -1,6 +1,7 @@
 """The only model-facing user interaction tool. No office data access or write authority."""
 from dataclasses import dataclass, field
 from functools import partial
+from datetime import date, time
 
 from eureka.tools.proposals import ModelTool, ToolProposal
 
@@ -8,7 +9,7 @@ ASK = "ask_user_question"
 MAX_QUESTIONS = 6
 MAX_OPTIONS = 8
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 160}
-_OPTION = {"type": "string", "minLength": 1, "maxLength": 48}
+_OPTION = {"type": "string", "minLength": 1, "maxLength": 80}
 _SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["questions"],
     "properties": {
@@ -22,9 +23,9 @@ _SCHEMA = {
                 "parameter": {**_OPTION, "description": "Optional name of the single business argument being requested."},
                 "multi_select": {"type": "boolean"},
                 "options": {"type": "array", "maxItems": MAX_OPTIONS, "items": _OPTION,
-                            "description": "Optional preference suggestions only. Never invent people, groups or search results."},
+                            "description": "Optional preference suggestions only (OMIT when using candidate_refs). Never invent people, groups or documents."},
                 "candidate_refs": {"type": "array", "maxItems": MAX_OPTIONS, "items": _OPTION,
-                                   "description": "Only references from the supplied verified candidates."},
+                                   "description": "Use ONLY bare ref keys from verified_candidates (e.g. ['C1','C2'] or ['G1','G2'], never 'C1 · name'). OMIT options on the same question."},
             },
         }},
     },
@@ -71,6 +72,8 @@ class UserQuestions:
         return [{"label": options[n], "ref": refs[n] if refs else None} for n in indices]
 
     def render(self):
+        if not self.questions:
+            return "暂时无法继续，已保留当前任务。请回复“继续”重试，或回复“取消”。"
         lines = [f"• {key}：{value}" for key, value in self.known.items()]
         for index, item in enumerate(self.questions, 1):
             lines.append(f"{index}. {item['question']}" + ("（可多选）" if item["multi_select"] else ""))
@@ -78,18 +81,73 @@ class UserQuestions:
         return "\n".join(lines)
 
 
-_ENTITY_PARAMETERS = frozenset({
-    "group", "group_name", "attendee", "attendees", "attendee_names",
-    "executor", "executors", "executor_names", "person", "people",
-    "contact", "contacts", "document", "doc", "doc_title", "candidate", "candidates",
-})
+_ENTITY_TYPES = {
+    **dict.fromkeys(("group", "group_name", "groups", "attendee_group_name"), "G"),
+    **dict.fromkeys(("attendee", "attendees", "attendee_names", "executor", "executors", "executor_names",
+                     "person", "people", "contact", "contacts", "sender", "sender_name", "contact_name"), "C"),
+    **dict.fromkeys(("document", "doc", "doc_title", "document_title", "position"), "D"),
+}
+
+
+def _typed_preferences(parameter, options):
+    # Only independently checkable values can coexist with trusted entity choices.
+    try:
+        if parameter in {"start_at", "end_at", "time"}:
+            return all(len(v) == 5 and time.fromisoformat(v).isoformat(timespec="minutes") == v for v in options)
+        if parameter in {"date", "start_date", "end_date"}:
+            return all(date.fromisoformat(v).isoformat() == v for v in options)
+        if parameter == "duration_minutes":
+            return all(v.isascii() and v.isdecimal() and 0 < int(v) <= 1440 for v in options)
+    except ValueError:
+        return False
+    return False
+
+
+def _normalize_candidate_ref(raw: str, candidates: dict | None) -> str:
+    if not candidates:
+        return raw
+    if raw in candidates:
+        return raw
+    if "·" in raw:
+        head = raw.split("·", 1)[0].strip()
+        if head in candidates and raw == candidates[head]:
+            return head
+    return raw
+
+
+def _match_verified_options(options: list[str], candidates: dict) -> list[str] | None:
+    """If every option uniquely matches a server-verified candidate label, bind to its ref."""
+    if not options or not candidates:
+        return None
+    by_text: dict[str, list[str]] = {}
+    for ref, label in candidates.items():
+        clean_full = " ".join(label.split())
+        by_text.setdefault(clean_full, []).append(ref)
+        if "·" in label:
+            tail = " ".join(label.split("·", 1)[1].split())
+            if tail:
+                by_text.setdefault(tail, []).append(ref)
+                # Also accept full-width parentheses in verified display labels.
+                normalized = tail.replace("（", "(").replace("）", ")").replace(" ", "")
+                by_text.setdefault(normalized, []).append(ref)
+    resolved: list[str] = []
+    for opt in options:
+        clean = " ".join(opt.split())
+        matches = by_text.get(clean) or by_text.get(clean.replace("（", "(").replace("）", ")").replace(" ", ""))
+        if not matches or len(set(matches)) != 1:
+            return None
+        resolved.append(matches[0])
+    if len(set(resolved)) != len(resolved):
+        return None
+    return resolved
 
 
 def _parse(args, *, candidates, allow_preference_options=False):
     if not isinstance(args, dict) or args.keys() - {"known", "questions"}:
         raise ValueError("unexpected question parameters")
     known = {}
-    for pair in _items(args.get("known", []), 16):
+    raw_known = args.get("known")
+    for pair in _items([] if raw_known is None else raw_known, 16):
         if not isinstance(pair, dict) or pair.keys() != {"label", "value"}:
             raise ValueError("invalid known parameter")
         label = _text(pair["label"], 48)
@@ -101,20 +159,38 @@ def _parse(args, *, candidates, allow_preference_options=False):
         if not isinstance(item, dict) or item.keys() - {"question", "parameter", "options", "multi_select", "candidate_refs"}:
             raise ValueError("unexpected question")
         question = _text(item.get("question"))
-        multi = item.get("multi_select", False)
+        raw_multi = item.get("multi_select")
+        multi = False if raw_multi is None else raw_multi
         if type(multi) is not bool or any(q["question"] == question for q in questions):
             raise ValueError("invalid question")
-        refs = [_text(r, 48) for r in _items(item.get("candidate_refs", []), MAX_OPTIONS)]
-        options = [_text(o, 48) for o in _items(item.get("options", []), MAX_OPTIONS)]
-        parameter = _text(item["parameter"], 48) if "parameter" in item else None
+        raw_refs = item.get("candidate_refs")
+        raw_options = item.get("options")
+        refs = [_normalize_candidate_ref(_text(r, 96), candidates) for r in _items([] if raw_refs is None else raw_refs, MAX_OPTIONS)]
+        options = [_text(o, 80) for o in _items([] if raw_options is None else raw_options, MAX_OPTIONS)]
+        raw_param = item.get("parameter")
+        parameter = _text(raw_param, 48) if raw_param is not None else None
         if refs and options:
             raise ValueError("cannot mix candidate_refs and options")
         if any(not candidates or r not in candidates for r in refs):
             raise ValueError("untrusted candidate")
-        if candidates is not None and options:
-            if not allow_preference_options or (parameter is not None and parameter.lower() in _ENTITY_PARAMETERS):
+        if not refs and options and candidates:
+            matched_refs = _match_verified_options(options, candidates)
+            if matched_refs is not None:
+                refs = matched_refs
+                options = []
+        field_name = (parameter or "").casefold()
+        expected = _ENTITY_TYPES.get(field_name)
+        if options and (candidates is not None or expected or field_name in {"candidate", "candidates"}):
+            if not allow_preference_options or not _typed_preferences(field_name, options):
                 raise ValueError("untrusted candidate")
         if refs:
+            kinds = {ref[0] if ref[0] in "CGD" else "opaque" for ref in refs}
+            if len(kinds) != 1 or (expected and kinds != {expected}):
+                raise ValueError("incompatible candidate types")
+            if field_name and field_name not in {"candidate", "candidates"} and not expected:
+                raise ValueError("unknown candidate parameter")
+            if len(set(refs)) != len(refs):
+                raise ValueError("invalid options")
             options = [_text(candidates[r], 96) for r in refs]
         if len(set(options)) != len(options) or (multi and not options):
             raise ValueError("invalid options")
@@ -131,7 +207,10 @@ def ask_user_question(*, candidates=None, allow_preference_options=False):
     return ModelTool(
         ASK, ASK,
         "Ask only for missing or ambiguous information. Choose questions and optional choices dynamically. "
-        "List known values. Accept free text. Never request secrets or authorization, confirm writes or claim success.",
+        "List known values. Accept free text. Never request secrets or authorization, confirm writes or claim success."
+        + (" For entities use candidate_refs of one type. Omit parameter or use contact, group, document. "
+           "Only offer other options for time (HH:MM), date (YYYY-MM-DD) or duration_minutes (digits). "
+           "Otherwise ask for free text." if candidates is not None else ""),
         _SCHEMA,
         parse_arguments=partial(
             _parse,

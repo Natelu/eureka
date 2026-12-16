@@ -39,7 +39,7 @@ BEIJING = ZoneInfo("Asia/Shanghai")
 
 def resolve_todo_assignment(conn, oauth, lease, request: str, *, pilot_actor: str, dws_mcp,
                             executor_names: tuple[str, ...], include_self: bool,
-                            conversation_id: str | None = None, expected_ref=None) -> tuple[str, str]:
+                            conversation_id: str | None = None, expected_ref=None, selected_staff=None) -> tuple[str, str]:
     """Resolve the complete roster before handing off one shared todo for private confirmation."""
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
@@ -77,7 +77,7 @@ def resolve_todo_assignment(conn, oauth, lease, request: str, *, pilot_actor: st
         include_self = True
     else:
         source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
-        matches = resolve_named_staff(source, principal, executor_names, lookup=resolve_contact_search)
+        matches = resolve_named_staff(source, principal, executor_names, lookup=resolve_contact_search, selected_staff=selected_staff)
         if matches.error == "denied":
             return "error", "查询执行人缺少有效个人授权，请发送 /authorize 后重试。"
         if matches.error:

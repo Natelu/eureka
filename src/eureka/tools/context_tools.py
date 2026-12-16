@@ -23,7 +23,10 @@ def _reference(args):
 
 
 READ_PROGRESS = ModelTool(
-    "read_write_progress", PROGRESS, "Check my latest operation or confirmation status in this DM without executing it.",
+    "read_write_progress", PROGRESS,
+    "ONLY call when the user explicitly asks about the progress or confirmation status of a previously submitted "
+    "calendar/todo write or confirmation card in this DM (e.g. '提交好了吗', '刚才创建成功了吗', '确认状态', '进度怎么样'). "
+    "NEVER call for fragmented replies, option letters/choices (e.g. '选A', '下午3.30，主题用A'), or unclear requests.",
     {"type": "object", "properties": {"scope": {"type": "string", "enum": list(COMMANDS)}},
      "required": ["scope"], "additionalProperties": False}, parse_arguments=_progress,
 )

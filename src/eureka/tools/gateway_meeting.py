@@ -153,7 +153,7 @@ def build_confirmed_meeting_request(
 
 def resolve_meeting_proposal(
     conn, oauth, lease, base_request_json: str, attendee_names: tuple[str, ...],
-    *, pilot_actor, dws_mcp, expected_ref, form_card_enabled: bool = False,
+    *, pilot_actor, dws_mcp, expected_ref, form_card_enabled: bool = False, selected_staff=None,
 ) -> tuple[str, object]:
     """Resolve meeting attendee names via C05, returning ('proposal'|'batch'|'notice', payload).
 
@@ -185,7 +185,7 @@ def resolve_meeting_proposal(
             return oauth.cipher.credential_is_current(conn, principal, ref)
 
     source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
-    matches = resolve_named_staff(source, principal, attendee_names, lookup=resolve_contact_search)
+    matches = resolve_named_staff(source, principal, attendee_names, lookup=resolve_contact_search, selected_staff=selected_staff)
     if matches.error == "denied":
         return "error", "通讯录查找缺少有效授权，请检查权限或发送 /authorize。"
     if matches.error == "unavailable":
@@ -265,6 +265,7 @@ def resolve_group_meeting_proposal(
     group_name: str | None = None,
     conversation_id: str | None = None,
     extra_attendee_names: tuple[str, ...] = (),
+    selected_staff=None,
     pilot_actor: str,
     dws_mcp,
     form_card_enabled: bool = False,
@@ -377,7 +378,7 @@ def resolve_group_meeting_proposal(
 
     if extra_attendee_names:
         source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
-        matches = resolve_named_staff(source, principal, extra_attendee_names, lookup=resolve_contact_search)
+        matches = resolve_named_staff(source, principal, extra_attendee_names, lookup=resolve_contact_search, selected_staff=selected_staff)
         if matches.error == "denied":
             return "error", "通讯录查找缺少有效授权，请检查权限或发送 /authorize。"
         if matches.error == "unavailable":

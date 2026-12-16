@@ -14,6 +14,7 @@ from eureka.tools.ask_user_question import ASK, UserQuestions
 logger = logging.getLogger(__name__)
 _PREFIX = "eureka-pending-question-v1\n"
 _ZONE = ZoneInfo("Asia/Shanghai")
+PENDING_QUESTION_TTL = timedelta(minutes=30)
 
 
 def _time(value):
@@ -36,7 +37,8 @@ class PendingQuestion:
 
     @classmethod
     def start(cls, goal, received, task, asked, quote=None, *, business_tool):
-        return cls(business_tool, goal, _time(quote.requested_at if quote else received), received + timedelta(minutes=5),
+        return cls(business_tool, goal, _time(quote.requested_at if quote else received),
+                   received + PENDING_QUESTION_TTL,
                    str(task), asked, source_group=quote.source_group if quote else None,
                    quote=quote.text if quote else None,
                    quoted_at=_time(quote.quoted_at) if quote and quote.quoted_at else None)

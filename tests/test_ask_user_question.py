@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from eureka.agent.planner import CALENDAR_ZONE, ChatPlanner, PlanningFailed
-from eureka.tasks.pending_question import PendingQuestion
+from eureka.agent.planner import CALENDAR_ZONE, ChatPlanner, PastMeetingTimeError, PlanningFailed
+from eureka.tasks.pending_question import PENDING_QUESTION_TTL, PendingQuestion
 from eureka.tasks.request_context import RequestContext
 from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
 from eureka.tools.calendar_tools import CALENDAR_PROPOSE_TOOL
@@ -150,3 +150,173 @@ def test_loop_memory_bind_allows_preference_options_and_narrows_docs():
     memory.select(doc_q, "B")
     assert memory.docs == [["node-2", "评审方案"]]
     assert memory.facts["selected_candidates"] == ["D2"]
+    from eureka.tools.doc_tools import DOC_READ
+    assert "D2" in memory.labels() and "D1" not in memory.labels()
+    read = memory.bind([DOC_READ])[0].parse_arguments
+    assert memory.document_node(read({"position": 2})) == "node-2"
+    assert memory.document_node(read({"query": "D2"})) == "node-2"
+    with pytest.raises(ValueError):
+        read({"position": 1})
+    with pytest.raises(ValueError):
+        memory.document_node(read({"query": "D1"}))
+
+
+def test_agent_resume_uses_verified_facts_time_guard_and_excludes_read_progress(monkeypatch):
+    from eureka.agent.loop_memory import LoopMemory
+    from eureka.tasks.model_tool_executors import ToolCapabilities
+
+    caps = ToolCapabilities(
+        calendar_enabled=True, calendar_write_enabled=True, todo_read_enabled=True,
+        todo_write_enabled=True, todo_manage_enabled=True, todo_mcp_enabled=False,
+        dws_mcp_enabled=True, contact_search_enabled=True, group_search_enabled=True,
+        group_messages_enabled=True, doc_search_enabled=True, meeting_invite_enabled=True,
+        form_card_enabled=True,
+    )
+    memory = LoopMemory(
+        facts={"step_1_hits": "[1] [测试群] 同事甲: 今天下午讨论青柠项目灰度方案"},
+        permissions=tuple(sorted(k for k, v in caps.to_planner_kwargs().items() if v)),
+    )
+    memory.record_group("cid-1", "测试群")
+    asked_at = datetime(2026, 12, 15, 17, 38, tzinfo=CALENDAR_ZONE)
+    answered_at = datetime(2026, 12, 15, 18, 6, tzinfo=CALENDAR_ZONE)
+    pending = PendingQuestion.start(
+        "查一下群里关于灰度的消息并和发消息的人约会", asked_at, "task-1",
+        ask({"question": "什么时候开会？"}), business_tool="agent",
+    )
+    assert pending.expires_at == asked_at + PENDING_QUESTION_TTL
+    assert answered_at < pending.expires_at
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
+    ctx = RequestContext(Principal("T", "I", "A"), "dm", "private", "明天下午3点半，主题用A", received_at=answered_at)
+    seen = {}
+
+    def select_ok(payload, instruction, tools, *, phase):
+        seen["payload"] = json.loads(payload)
+        seen["instruction"] = instruction
+        seen["tools"] = [t.name for t in tools]
+        return response(CALENDAR_PROPOSE_FUNCTION, {
+            "summary": "青柠项目灰度方案评审",
+            "is_all_day": False,
+            "start_at": "2026-12-16T15:30:00+08:00",
+            "end_at": "2026-12-16T16:30:00+08:00",
+            "attendee_names": ["同事甲"],
+        })
+
+    monkeypatch.setattr(planner, "_request_selection", select_ok)
+    decision = planner.decide(ctx, caps=caps, pending_question=pending, loop_memory=memory)
+    assert decision.kind == "PROPOSE_WRITE"
+    assert decision.proposal.calendar_attendee_names == ("同事甲",)
+    assert "read_write_progress" not in seen["tools"]
+    assert "2026-12-15T18:06:00+08:00" in seen["instruction"]
+    assert seen["payload"]["observations"]["now_beijing"] == "2026-12-15T18:06:00+08:00"
+
+    # Past start_at raises PastMeetingTimeError (subclass of PlanningFailed)
+    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: response(CALENDAR_PROPOSE_FUNCTION, {
+        "summary": "青柠项目灰度方案评审",
+        "is_all_day": False,
+        "start_at": "2026-12-15T15:30:00+08:00",
+        "end_at": "2026-12-15T16:30:00+08:00",
+        "attendee_names": ["同事甲"],
+    }))
+    with pytest.raises(PastMeetingTimeError):
+        planner.decide(ctx, caps=caps, pending_question=pending, loop_memory=memory)
+
+    # Fabricated attendee not in request/replies/verified memory is still rejected
+    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: response(CALENDAR_PROPOSE_FUNCTION, {
+        "summary": "青柠项目灰度方案评审",
+        "is_all_day": False,
+        "start_at": "2026-12-16T15:30:00+08:00",
+        "end_at": "2026-12-16T16:30:00+08:00",
+        "attendee_names": ["虚构人员"],
+    }))
+    with pytest.raises(PlanningFailed):
+        planner.decide(ctx, caps=caps, pending_question=pending, loop_memory=memory)
+
+
+def test_ask_user_question_normalizes_refs_nulls_and_verified_option_labels():
+    from eureka.agent.loop_memory import LoopMemory
+
+    memory = LoopMemory()
+    memory.contacts["C1"] = ["uid-1", "同事甲", "测试部"]
+    memory.contacts["C2"] = ["uid-2", "同事甲", "人事部"]
+    bound_tool = memory.bind([ASK_USER_QUESTION])[0]
+
+    # 1. Formatted ref labels like 'C1 · ...' normalize to bare 'C1' and null optionals are accepted
+    parsed_refs = bound_tool.parse_arguments({
+        "known": None,
+        "questions": [{
+            "question": "请问您指的是哪位同事甲？",
+            "parameter": None,
+            "multi_select": None,
+            "options": None,
+            "candidate_refs": ["C1 · 同事甲 (测试部)", "C2 · 同事甲 (人事部)"],
+        }],
+    }).user_questions
+    assert parsed_refs.questions[0]["candidate_refs"] == ["C1", "C2"]
+    assert [s["ref"] for s in parsed_refs.selection("A")] == ["C1"]
+
+    # 2. Exact verified candidate labels placed in options bind to verified candidate_refs
+    parsed_opts = bound_tool.parse_arguments({
+        "questions": [{
+            "question": "请问要查哪位同事？",
+            "parameter": "contact",
+            "options": ["同事甲（测试部）", "同事甲（人事部）"],
+        }],
+    }).user_questions
+    assert parsed_opts.questions[0]["candidate_refs"] == ["C1", "C2"]
+    assert [s["ref"] for s in parsed_opts.selection("B")] == ["C2"]
+
+    # 3. Fabricated contact options are still strictly rejected
+    with pytest.raises(ValueError):
+        bound_tool.parse_arguments({
+            "questions": [{
+                "question": "请问要查哪位同事？",
+                "parameter": "contact",
+                "options": ["同事甲（测试部）", "伪造同事（研发）"],
+            }],
+        })
+
+    # 4. Longer Chinese preference options (up to 80 chars) are allowed
+    long_opt = "仍按发送人姓名在聊天记录中搜索（我会补充具体关键词，如项目名称、评审方案、灰度进展、发布计划或上线时间等）"
+    assert 48 < len(long_opt) <= 80
+    pref = ASK_USER_QUESTION.parse_arguments({
+        "questions": [{"question": "如何继续？", "options": [long_opt, "指定群聊"]}],
+    }).user_questions
+    assert pref.questions[0]["options"][0] == long_opt
+
+
+def test_candidate_scope_rejects_missing_or_misleading_parameter_and_wrong_kind():
+    from eureka.agent.loop_memory import LoopMemory
+    memory = LoopMemory(docs=[["node", "Review"]], contacts={"C1": ["uid", "Alex", "QA"]})
+    tool = memory.bind([ASK_USER_QUESTION])[0]
+    for fields in ({"options": ["Fake", "Invented"]}, {"parameter": "other", "options": ["Fake"]},
+                   {"parameter": "start_at", "options": ["Fake"]},
+                   {"parameter": "contact", "candidate_refs": ["D1"]},
+                   {"candidate_refs": ["C1", "D1"]}, {"candidate_refs": ["C1 · Fake"]}):
+        with pytest.raises(ValueError):
+            ask({"question": "Choose", **fields}, tool=tool)
+
+
+def test_selected_contact_is_revalidated_by_staff_id_before_drafting():
+    from eureka.agent.loop_memory import LoopMemory
+    from eureka.identity.authorization import Principal
+    from eureka.tools.gateway_contacts import resolve_named_staff
+    from eureka.workplace.entities import Candidate, Resolution
+
+    memory = LoopMemory(contacts={"C1": ["id-a", "Alex", "IT"], "C2": ["id-b", "Alex", "QA"]})
+    asked = ask({"question": "Which colleague?", "candidate_refs": ["C1", "C2"]},
+                tool=memory.bind([ASK_USER_QUESTION])[0])
+    memory.select(asked, "B")
+    restored = LoopMemory(**memory.snapshot())
+    assert restored.contact_name("C2") == "Alex"
+    assert "id-b" not in str(restored.project())
+    first = Candidate("T", "I", "person", "id-a", "Alex", "IT")
+    second = Candidate("T", "I", "person", "id-b", "Alex", "QA")
+    def resolve(status, *candidates):
+        return resolve_named_staff(None, Principal("T", "I", "A"), ("Alex",),
+                                   lookup=lambda *_: Resolution(status, candidates),
+                                   selected_staff=restored.contact_bindings())
+    assert resolve("clarify", second, first).staff == [{"staff_id": "id-b", "name": "Alex", "hint": "QA"}]
+    assert resolve("resolved", first).error == "denied"
+    assert resolve("partial", second).error == "denied"
+    assert resolve("resolved", Candidate("T", "other", "person", "id-b", "Alex")).error == "denied"
