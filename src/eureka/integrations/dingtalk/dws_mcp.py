@@ -34,6 +34,11 @@ SERVER_CALENDAR = "calendar"
 SERVER_IM = "im"
 SERVER_IM_MESSAGES = "im_messages"
 SERVER_DOC = "doc"
+SERVER_DRIVE = "drive"
+SERVER_WIKI = "wiki"
+# Public service routes from DingTalk-Real-AI/dingtalk-workspace-cli internal/syncdata/endpoints.go.
+DRIVE_MCP_URL = "https://mcp-gw.dingtalk.com/server/536f3b329ee774322b14361c666d6e9471e5bbb281b91ded8ca033b3ce7189af"
+WIKI_MCP_URL = "https://mcp-gw.dingtalk.com/server/wiki"
 DEFAULT_DOC_MCP_URL = "https://mcp-gw.dingtalk.com/server/doc"
 IM_MCP_URL = (
     "https://mcp-gw.dingtalk.com/server/"
@@ -159,7 +164,7 @@ class DwsMcpSettings:
         _validate_dingtalk_https_url(self.todo_url, "DWS MCP todo_url")
         _validate_dingtalk_https_url(self.calendar_url, "DWS MCP calendar_url")
         _validate_dingtalk_https_url(self.doc_url, "DWS MCP doc_url")
-        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES, SERVER_DOC}
+        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES, SERVER_DOC, SERVER_DRIVE, SERVER_WIKI}
         for name, url in self.extra_servers:
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ValueError("invalid DWS MCP extra server name")
@@ -184,6 +189,10 @@ class DwsMcpSettings:
             return IM_MCP_URL if (self.group_search_enabled or self.group_messages_enabled) else None
         if server_key == SERVER_IM_MESSAGES:
             return IM_MESSAGES_MCP_URL if self.group_messages_enabled else None
+        if server_key == SERVER_DRIVE:
+            return DRIVE_MCP_URL if self.doc_search_enabled else None
+        if server_key == SERVER_WIKI:
+            return WIKI_MCP_URL if self.doc_search_enabled else None
         if server_key == SERVER_DOC:
             return self.doc_url if self.doc_search_enabled else None
         for name, url in self.extra_servers:

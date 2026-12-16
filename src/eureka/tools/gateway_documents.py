@@ -38,6 +38,7 @@ from eureka.integrations.dingtalk.dws_docs import (
     verify_doc_principal,
 )
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpClient
+from eureka.integrations.dingtalk.dws_spaces import SPACE_LABELS, discover_spaces, list_children, validate_space
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS, BatchOption, BatchSelectionSpec
 from eureka.tasks.leases import _require_owner, profile_subject
@@ -84,6 +85,7 @@ class DocSearchOutcome:
     recent_mode: str = ""
     folder: str = field(default="", repr=False)
     folder_issue: str = ""
+    space_names: tuple[str, ...] = field(default=(), repr=False)
     unchecked: int = 0
 
 
@@ -296,6 +298,8 @@ def search_my_docs(
     extensions: tuple[str, ...] | None = None,
     recent_mode: str | None = None,
     folder: str | None = None,
+    space_type: str | None = None,
+    space_name: str | None = None,
     dws_mcp,
     credential_ref,
 ) -> DocSearchOutcome:
@@ -306,14 +310,17 @@ def search_my_docs(
     if recent_mode is not None and recent_mode not in VALID_RECENT_MODES:
         raise ValueError("invalid document recent_mode")
 
+    validate_space(space_type, space_name, recent_mode)
     if folder is not None:
         if (recent_mode or not isinstance(folder, str) or not folder.strip() or not folder.isprintable()
                 or (len(folder.strip()) > MAX_DOC_KEYWORD and not is_dingtalk_doc_url(folder.strip()))):
             raise ValueError("invalid folder scope")
-        return _search_folder(conn, oauth, lease, folder.strip(), cleaned_kw, extensions,
-                              dws_mcp=dws_mcp, credential_ref=credential_ref)
+        folder = folder.strip()
+        if not space_type:
+            return _search_folder(conn, oauth, lease, folder, cleaned_kw, extensions,
+                                  dws_mcp=dws_mcp, credential_ref=credential_ref)
 
-    use_recent = not cleaned_kw and not extensions
+    use_recent = not space_type and not cleaned_kw and not extensions
     effective_recent_mode = (recent_mode or "visited") if use_recent else ""
 
     with conn.transaction():
@@ -338,6 +345,10 @@ def search_my_docs(
     if verified != "ok":
         return DocSearchOutcome(verified, cleaned_kw, recent_mode=effective_recent_mode)
 
+    if space_type:
+        return _search_space(conn, oauth, lease, space_type, space_name.strip() if space_name else None,
+                             folder, cleaned_kw, extensions, client=mcp_client, principal=principal,
+                             token=token, current=current, dws_mcp=dws_mcp, credential_ref=credential_ref)
     if use_recent:
         res = list_recent_docs_dws_mcp(
             principal=principal,
@@ -777,6 +788,43 @@ def _search_folder(conn, oauth, lease, folder, keyword, extensions, *, dws_mcp, 
         label = folder
 
     listing = list_my_doc_nodes(conn, oauth, lease, folder_id=folder_id, **scope)
+    return _filter_children(conn, oauth, lease, listing, label, keyword, extensions, **scope)
+
+
+def _search_space(conn, oauth, lease, kind, name, folder, keyword, extensions, *,
+                  client, principal, token, current, dws_mcp, credential_ref):
+    label = SPACE_LABELS[kind]
+    status, spaces = discover_spaces(client, token, current, kind)
+    if status in ("denied", "unavailable"):
+        return DocSearchOutcome(status, folder=label)
+    if status != "ok":
+        return DocSearchOutcome("partial", folder=label, folder_issue="space_incomplete")
+    selected = [s for s in spaces if not name or s.name == name]
+    if len(selected) != 1:
+        reason = "space_missing" if not selected else "space_ambiguous"
+        return DocSearchOutcome("partial", folder=label, folder_issue=reason,
+                                space_names=tuple(s.name for s in spaces if s.name)[:10])
+    space, = selected
+    if space.name and space.name != label:
+        label += " / " + space.name
+    params = dict(client=client, principal=principal, settings=dws_mcp, token=token, current=current)
+    listing = list_children(space, None, **params)
+    if folder and listing.status not in ("denied", "unavailable"):
+        if listing.status == "partial":
+            return DocSearchOutcome("partial", folder=label, folder_issue="incomplete")
+        # Never pass a model-supplied folder ID or URL straight through a scoped request.
+        candidates = [d for d in listing.items if (d.node_type == "folder" or d.extension == "folder")
+                      and (d.doc_url == folder if is_dingtalk_doc_url(folder) else d.name == folder)]
+        if len(candidates) != 1:
+            return DocSearchOutcome("partial", folder=label,
+                                    folder_issue="ambiguous" if candidates else "missing")
+        label += " / " + candidates[0].name
+        listing = list_children(space, candidates[0].node_id, **params)
+    return _filter_children(conn, oauth, lease, listing, label, keyword, extensions,
+                            dws_mcp=dws_mcp, credential_ref=credential_ref)
+
+
+def _filter_children(conn, oauth, lease, listing, label, keyword, extensions, **scope):
     if listing.status in ("denied", "unavailable"):
         return DocSearchOutcome(listing.status, folder=label)
     matches = []

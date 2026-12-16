@@ -46,6 +46,11 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
     keyword = (outcome.keyword or "").strip()
     if getattr(outcome, "folder", ""):
         scope = f"「{outcome.folder}」"
+        if outcome.folder_issue.startswith("space_"):
+            reason = {"space_missing": "未找到指定的可见空间", "space_ambiguous": "有多个可见空间，请指定空间名称",
+                      "space_incomplete": "空间列表未获取完整，暂时无法确认范围"}[outcome.folder_issue]
+            choices = "、".join(outcome.space_names)
+            return f"{scope}：{reason}。" + (f"可见空间包括 {choices}。" if choices else "")
         if outcome.folder_issue:
             reason = {"ambiguous": "找到多个同名文件夹", "missing": "未找到可确认的同名文件夹",
                       "incomplete": "文件夹搜索结果不完整"}[outcome.folder_issue]

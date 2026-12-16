@@ -383,7 +383,9 @@ def _exec_unread_chats(ctx: ToolContext, proposal: ToolProposal) -> ToolExecutio
 def _exec_doc_search(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
     if not ctx.caps.doc_search_enabled:
         return profile_outcome("PermissionDenied"), None
-    if proposal.doc_folder:
+    if proposal.doc_space_type:
+        step_label = "核对文档空间并检索文件" if proposal.doc_query else "核对文档空间并列出内容"
+    elif proposal.doc_folder:
         step_label = "核对文件夹并检索文件" if proposal.doc_query else "列出文件夹内容"
     elif proposal.doc_query:
         step_label = f"搜索可见文档：「{proposal.doc_query}」"
@@ -395,6 +397,8 @@ def _exec_doc_search(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
     outcome = search_my_docs(
         ctx.conn, ctx.oauth, ctx.lease, proposal.doc_query,
         **({"folder": proposal.doc_folder} if proposal.doc_folder else {}),
+        **({"space_type": proposal.doc_space_type, "space_name": proposal.doc_space_name}
+           if proposal.doc_space_type else {}),
         extensions=proposal.doc_extensions or None,
         recent_mode=proposal.doc_recent_mode,
         dws_mcp=ctx.dws_mcp, credential_ref=ctx.credential_ref,

@@ -423,3 +423,18 @@ E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，�
 本地实现，真实联调待验。扩展 `search_my_docs.folder`，复用现有 `list_my_doc_nodes` 与个人委托。仅在上游完整结果中存在唯一同名文件夹或给出合法钉钉链接时列举直接子项。目录检索后收回该轮后续全局文档搜索和读取工具。文件名匹配以外，单次最多尝试 5 份正文，开始扫描 20 秒后停止发起新的正文读取。未检查文件及分页不全标注部分结果。单文档失败按元数据、下载、解析、正文服务及响应校验阶段提示。
 
 业务错误通过卡片正文说明，卡片本身正常结束。最终更新成功才确认交付。明确失败时回退文本，状态未知时不重复发送。两次请求中只有流式部分送达时，客户端可能看到卡片和兜底文本。
+
+### 2026-12-16 · E-005 / E-008 区分钉盘和文档空间
+
+本地实现，远端联调待验。沿用统一 Loop 和 `search_my_docs`，由模型按请求填入 `space_type`、可选的 `space_name`、`folder` 与 `keyword`。无空间约束时保留原搜索。准入仍使用本人委托、文档权限、组织和本人核验。仅接受服务端查到的空间与目录标识。
+
+| 用户范围 | space_type | 空间与目录读取 |
+|---|---|---|
+| 团队文件 | orgSpace | drive/list_spaces → drive/list_files |
+| 钉盘我的文件 | mySpace | drive/list_spaces → drive/list_files |
+| 我的文档 | myWikiSpace | wiki/list_wikiSpaces → doc/list_nodes |
+| 组织知识库 | orgWikiSpace | wiki/list_wikiSpaces → doc/list_nodes |
+
+同类多空间按名称精确选择。无法唯一确认时返回可见名称，缺页、范围冲突或撤权时停止，不扩大到全局。根目录下的指定文件夹需从该空间目录列表解析。沿用直接子项和有界正文检索限制。指定空间不与全局最近访问模式混用。
+
+依据钉钉官方 DWS 的 [空间参数路由](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/helpers/wiki.go)、[钉盘目录参数](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/helpers/drive.go) 和 [服务地址](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/syncdata/endpoints.go)。公开元数据请求未获授权，模拟契约仍待本人委托实测。

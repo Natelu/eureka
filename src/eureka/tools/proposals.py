@@ -33,6 +33,8 @@ class ToolProposal:
     unread_exclude_muted: bool = False
     doc_query: str | None = None
     doc_folder: str | None = None
+    doc_space_type: str | None = None
+    doc_space_name: str | None = None
     recent_doc_position: int | None = None
     doc_extensions: tuple[str, ...] = ()
     doc_recent_mode: str | None = None

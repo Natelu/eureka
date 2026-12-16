@@ -938,3 +938,99 @@ def test_doc_failure_stage_is_visible_without_disclosing_query():
     outcome = DocReadOutcome("unavailable", "隐藏标题", failure_stage="download")
     body = format_doc_read_reply(outcome, authorized=False)
     assert "下载" in body and "隐藏标题" not in body
+
+
+@pytest.mark.parametrize("kind", ["orgSpace", "mySpace", "myWikiSpace", "orgWikiSpace"])
+def test_explicit_space_is_pinned_through_agent_loop(conn, database, monkeypatch, kind):
+    import requests
+    from eureka.integrations.dingtalk.dws_mcp import DRIVE_MCP_URL, WIKI_MCP_URL
+    from eureka.integrations.dingtalk.dws_spaces import SPACE_LABELS
+
+    cipher, questions = _cipher(), _cipher(b"q")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), doc_search_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    cards = _FakeAICardSender()
+    drive = kind in ("orgSpace", "mySpace")
+    key = {"orgSpace": "101", "mySpace": "102", "myWikiSpace": "w1", "orgWikiSpace": "w2"}[kind]
+    calls = []
+
+    def post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            if calls:
+                assert key + "-folder" not in str(json)
+                return _json_resp({"choices": [{"finish_reason": "stop", "message": {"tool_calls": []}}]})
+            schema = next(t["function"] for t in json["tools"] if t["function"]["name"] == DOC_SEARCH.name)
+            assert kind in schema["parameters"]["properties"]["space_type"]["enum"]
+            args = {"space_type": kind, "folder": "测试1", "keyword": "概念偏移"}
+            if kind == "orgWikiSpace":
+                args["space_name"] = "产品库"
+            fn = {"name": DOC_SEARCH.name, "arguments": __import__("json").dumps(args)}
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {
+                "tool_calls": [{"type": "function", "function": fn}]}}]})
+        assert headers["x-user-access-token"] == "token-A"
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        name, args = json["params"]["name"], json["params"]["arguments"]
+        calls.append(name)
+        if len(calls) == 1:
+            if drive:
+                assert url == DRIVE_MCP_URL and name == "list_spaces" and args["spaceType"] == kind
+                data = {"items": [{"spaceId": key, "spaceType": kind, "rootFolderId": "root"}]}
+            else:
+                assert url == WIKI_MCP_URL and name == "list_wikiSpaces" and args["wikiSpaceType"] == kind
+                data = {"wikiSpaces": [{"workspaceId": key, "name": "产品库"}]}
+                if kind == "orgWikiSpace":
+                    data["wikiSpaces"].append({"workspaceId": "other", "name": "其他库"})
+        else:
+            root = len(calls) == 2
+            title = "测试1" if root else "概念偏移案例"
+            node = key + ("-folder" if root else "-file")
+            if drive:
+                assert url == DRIVE_MCP_URL and name == "list_files"
+                assert args["spaceId"] == key and args["parentId"] == ("root" if root else key + "-folder")
+                data = {"items": [{"fileId": node, "name": title, "type": "folder" if root else "file"}]}
+            else:
+                assert url == DEFAULT_DOC_MCP_URL and name == "list_nodes"
+                assert args.get("workspaceId" if root else "folderId") == (key if root else key + "-folder")
+                data = {"nodes": [{"nodeId": node, "workspaceId": key, "name": title,
+                                   "nodeType": "folder" if root else "file"}]}
+        return _mcp_resp(json["id"], {"success": True, "result": {"hasMore": False, **data}})
+
+    monkeypatch.setattr(requests, "get", lambda *a, **k: _json_resp({"success": True, "result": {"cliAuthEnabled": True}}))
+    monkeypatch.setattr(requests, "post", post)
+    task = receive(conn, InboundEvent("T", "I", kind, "A", "dm-A", "private", "model_query"),
+                   question=f"在{SPACE_LABELS[kind]}的测试1文件夹中查概念偏移", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                               dws_mcp=dws, ai_card_sender=cards) == task
+    assert len(calls) == 3
+    body = cards.updates[-1][1]
+    assert SPACE_LABELS[kind] in body and "测试1" in body and "概念偏移案例" in body
+
+
+def test_space_contract_rejects_guessed_ids_and_conflicting_evidence():
+    from eureka.integrations.dingtalk.dws_spaces import discover_spaces
+    for args in ({"space_type": "drive"}, {"space_type": "mySpace", "recent_mode": "edited"},
+                 {"space_name": "研发"}, {"space_type": "orgSpace", "spaceId": "42"}):
+        with pytest.raises(ValueError):
+            DOC_SEARCH.parse_arguments(args)
+    client = Mock()
+    client.call_tool.return_value = ("ok", [{"items": [{"spaceId": "1", "spaceType": "mySpace"}]}])
+    assert discover_spaces(client, "fake", lambda: True, "orgSpace") == ("denied", ())
+    client.call_tool.reset_mock()
+    assert discover_spaces(client, "fake", lambda: False, "mySpace") == ("denied", ())
+    client.call_tool.assert_not_called()
+    client.call_tool.return_value = ("ok", [{"wikiSpaces": [{"workspaceId": "w"}], "hasMore": True}])
+    assert discover_spaces(client, "fake", lambda: True, "orgWikiSpace") == ("partial", ())
+
+    from eureka.tools.gateway_documents import _search_space
+    client.call_tool.reset_mock()
+    client.call_tool.return_value = ("ok", [{"wikiSpaces": [
+        {"workspaceId": "one", "name": "产品库"}, {"workspaceId": "two", "name": "设计库"},
+    ], "hasMore": False}])
+    result = _search_space(None, None, None, "orgWikiSpace", None, "测试1", "主题", None,
+                           client=client, principal=None, token="fake", current=lambda: True,
+                           dws_mcp=None, credential_ref=None)
+    assert result.folder_issue == "space_ambiguous" and result.space_names == ("产品库", "设计库")
+    client.call_tool.assert_called_once()
