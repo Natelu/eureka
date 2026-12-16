@@ -705,6 +705,12 @@ class ChatPlanner:
             "For an unrelated task return exactly NEW_REQUEST without tools."
         )
 
+        if any(t.tool_id == ENABLE_TOOLS_TOOL for t in tools):
+            rules += (
+                " If the needed domain tools are not yet loaded, call enable_tools first to unlock the 1-2 needed "
+                "capability domains (e.g. ['docs'], ['calendar'], ['messages']) instead of replying in plain text."
+            )
+
         if alternatives:
             rules += (" If the user refers to another task in task_choices, return exactly SWITCH Qn "
                       "(replace Qn by its key) without tools. Never mix task arguments. If ambiguous ask one "

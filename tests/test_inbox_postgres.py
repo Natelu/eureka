@@ -124,6 +124,10 @@ def test_runtime_role_can_send_and_read_back_help_but_cannot_change_installation
                 runtime.execute(statement)
         with pytest.raises(psycopg.errors.CheckViolation):
             runtime.execute("UPDATE installations SET lock_marker=true")
+        assert runtime.execute("""
+            SELECT has_column_privilege(current_user, 'eureka_secrets.meeting_clarifications', 'resumed_by', 'UPDATE'),
+                   has_column_privilege(current_user, 'eureka_secrets.meeting_clarifications', 'ciphertext', 'UPDATE')
+        """).fetchone() == (True, False)
 
 
 @pytest.mark.parametrize("role", ["postgres", "fixture_runtime_with_active_write", "fixture_missing_runtime"])

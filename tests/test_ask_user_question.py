@@ -402,3 +402,35 @@ def test_resume_contact_disambiguation_finishes_deterministically(monkeypatch):
     with pytest.raises(PlanningFailed):
         planner.decide(ctx1, caps=caps, pending_question=pending, loop_memory=mem3)
 
+
+def test_resume_question_instructs_enable_tools_when_no_domains_unlocked(monkeypatch):
+    from eureka.agent.loop_memory import LoopMemory
+    from eureka.tasks.model_tool_executors import ToolCapabilities
+    from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
+
+    caps = ToolCapabilities(
+        calendar_enabled=True, calendar_write_enabled=False, todo_read_enabled=False,
+        todo_write_enabled=False, todo_manage_enabled=False, todo_mcp_enabled=False,
+        dws_mcp_enabled=True, contact_search_enabled=True, group_search_enabled=False,
+        group_messages_enabled=False, doc_search_enabled=True, meeting_invite_enabled=False,
+        form_card_enabled=False,
+    )
+    memory = LoopMemory(permissions=tuple(sorted(k for k, v in caps.to_planner_kwargs().items() if v)))
+    asked = ask({"question": "要在团队文件里搜索什么关键词？"})
+    pending = PendingQuestion.start("在团队文件中搜索", NOW, "task-doc", asked, business_tool="agent")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
+    seen = {}
+
+    def select(payload, instruction, tools, *, phase):
+        seen["instruction"] = instruction
+        seen["tools"] = [t.name for t in tools]
+        return response("enable_tools", {"domains": ["docs"]})
+
+    monkeypatch.setattr(planner, "_request_selection", select)
+    ctx = RequestContext(Principal("T", "I", "A"), "dm", "private", "概念偏移", received_at=NOW)
+    decision = planner.decide(ctx, caps=caps, pending_question=pending, loop_memory=memory)
+    assert decision.kind == "CALL_TOOL" and decision.tool_id == ENABLE_TOOLS_TOOL
+    assert decision.proposal.enabled_domains == ("docs",)
+    assert "enable_tools" in seen["instruction"] and "enable_tools" in seen["tools"]
+
+
