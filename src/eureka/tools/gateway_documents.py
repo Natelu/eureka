@@ -5,6 +5,7 @@ from datetime import datetime
 from difflib import SequenceMatcher
 import json
 import re
+from time import monotonic
 from typing import Literal
 import unicodedata
 from zoneinfo import ZoneInfo
@@ -81,6 +82,9 @@ class DocSearchOutcome:
     keyword: str = field(default="", repr=False)
     items: tuple[DwsDocItem, ...] = field(default=(), repr=False)
     recent_mode: str = ""
+    folder: str = field(default="", repr=False)
+    folder_issue: str = ""
+    unchecked: int = 0
 
 
 @dataclass(frozen=True)
@@ -96,6 +100,7 @@ class DocReadOutcome:
     clarify_reason: Literal["multiple_titles", "title_contains", "title_fuzzy", "body_only_fallback"] | None = None
     search_incomplete: bool = False
     search_truncated: bool = False
+    failure_stage: str = ""
 
 
 def _unwrap_doc_title(title: str) -> str:
@@ -290,6 +295,7 @@ def search_my_docs(
     *,
     extensions: tuple[str, ...] | None = None,
     recent_mode: str | None = None,
+    folder: str | None = None,
     dws_mcp,
     credential_ref,
 ) -> DocSearchOutcome:
@@ -299,6 +305,13 @@ def search_my_docs(
         raise ValueError("invalid document search keyword")
     if recent_mode is not None and recent_mode not in VALID_RECENT_MODES:
         raise ValueError("invalid document recent_mode")
+
+    if folder is not None:
+        if (recent_mode or not isinstance(folder, str) or not folder.strip() or not folder.isprintable()
+                or (len(folder.strip()) > MAX_DOC_KEYWORD and not is_dingtalk_doc_url(folder.strip()))):
+            raise ValueError("invalid folder scope")
+        return _search_folder(conn, oauth, lease, folder.strip(), cleaned_kw, extensions,
+                              dws_mcp=dws_mcp, credential_ref=credential_ref)
 
     use_recent = not cleaned_kw and not extensions
     effective_recent_mode = (recent_mode or "visited") if use_recent else ""
@@ -694,7 +707,8 @@ def read_my_doc_by_query(
             keyword_matches=kw_matches,
             search_truncated=bool(cleaned_ckw) and body.truncated,
         )
-    return DocReadOutcome(body.status, cleaned, doc=resolved_doc, content_keyword=cleaned_ckw)
+    return DocReadOutcome(body.status, cleaned, doc=resolved_doc, content_keyword=cleaned_ckw,
+                          failure_stage=body.failure_stage)
 
 
 def list_my_doc_nodes(
@@ -738,6 +752,61 @@ def list_my_doc_nodes(
     if res.status == "unavailable":
         return DocSearchOutcome("unavailable")
     return DocSearchOutcome(res.status, items=res.items)
+
+
+_FOLDER_READ_LIMIT = 5
+_FOLDER_READ_SECONDS = 20
+
+
+def _search_folder(conn, oauth, lease, folder, keyword, extensions, *, dws_mcp, credential_ref):
+    """Resolve the container first. Never use global keyword matches as folder results."""
+    scope = dict(dws_mcp=dws_mcp, credential_ref=credential_ref)
+    if is_dingtalk_doc_url(folder):
+        folder_id = folder
+        label = "指定文件夹"
+    else:
+        found = search_my_docs(conn, oauth, lease, folder, **scope)
+        if found.status in ("denied", "unavailable"):
+            return DocSearchOutcome(found.status, folder=folder)
+        candidates = {item.node_id: item for item in found.items
+                      if item.node_type == "folder" and item.name.strip() == folder and item.node_id}
+        if found.status == "partial" or len(candidates) != 1:
+            reason = "incomplete" if found.status == "partial" else "ambiguous" if candidates else "missing"
+            return DocSearchOutcome("partial", keyword, folder=folder, folder_issue=reason)
+        folder_id = next(iter(candidates))
+        label = folder
+
+    listing = list_my_doc_nodes(conn, oauth, lease, folder_id=folder_id, **scope)
+    if listing.status in ("denied", "unavailable"):
+        return DocSearchOutcome(listing.status, folder=label)
+    matches = []
+    unchecked = reads = 0
+    deadline = monotonic() + _FOLDER_READ_SECONDS
+    for item in listing.items:
+        if item.node_type == "folder" and (keyword or extensions):
+            continue
+        if extensions and (item.extension or _doc_title_parts(item.name)[1]).casefold() not in extensions:
+            continue
+        if not keyword or keyword.casefold() in item.name.casefold():
+            matches.append(item)
+            continue
+        if (not item.is_readable_markdown or not _valid_node_id(item.node_id)
+                or reads >= _FOLDER_READ_LIMIT or monotonic() >= deadline):
+            unchecked += 1
+            continue
+        reads += 1
+        # Keep the original credential pinned on every child read, including after revocation.
+        result = read_my_doc_by_query(conn, oauth, lease, "文件夹内文档", node_id=item.node_id,
+                                      content_keyword=keyword, **scope)
+        if result.status == "denied":
+            return DocSearchOutcome("denied")
+        if result.status == "ok" and result.keyword_matches:
+            matches.append(item)
+        elif result.status not in ("ok", "empty_text") or result.search_truncated:
+            unchecked += 1
+    partial = listing.status == "partial" or unchecked > 0
+    status = "partial" if partial else "ok" if matches else "no_match"
+    return DocSearchOutcome(status, keyword, tuple(matches), folder=label, unchecked=unchecked)
 
 
 def list_my_doc_versions(

@@ -176,7 +176,9 @@ class AICardStreamReporter:
                 out_track_id=self.out_track_id,
                 content_key=self._content_key,
                 content=content,
-                failed=failed,
+                # The body already explains a business failure. Finish the transport normally
+                # so DingTalk can still render that explanation.
+                failed=False,
             )
         except Exception as exc:
             # The transport may have accepted the final payload before raising.

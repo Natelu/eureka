@@ -852,3 +852,89 @@ def test_legacy_group_reply_cannot_bypass_document_or_group_permissions(missing)
     with patch.object(CredentialCipher, "credential_is_current", return_value=True):
         result = take_group_reply(conn, principal, task, cipher, **permissions)
     assert result == ("旧版文档摘要" if missing is None else None)
+
+
+@pytest.mark.parametrize("final_update", ["ACCEPTED", "FAILED"])
+def test_folder_scoped_search_through_agent_loop(conn, database, monkeypatch, final_update):
+    import requests
+    cipher, questions = _cipher(), _cipher(b"q")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), doc_search_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    cards = _FakeAICardSender()
+    if final_update == "FAILED":
+        cards.finish_ai_card = Mock(return_value="FAILED")
+    calls = []
+
+    def post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            if calls:
+                return _json_resp({"choices": [{"finish_reason": "stop", "message": {"tool_calls": []}}]})
+            schema = next(t["function"] for t in json["tools"] if t["function"]["name"] == DOC_SEARCH.name)
+            assert "folder" in schema["parameters"]["properties"]
+            fn = {"name": DOC_SEARCH.name, "arguments": '{"folder":"测试1","keyword":"概念偏移"}'}
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {
+                "tool_calls": [{"type": "function", "function": fn}]}}]})
+        assert headers["x-user-access-token"] == "token-A"
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        assert url == DEFAULT_DOC_MCP_URL
+        name, args = json["params"]["name"], json["params"]["arguments"]
+        calls.append(name)
+        if name == "search_documents":
+            assert args["keyword"] == "测试1"
+            data = {"documents": [{"nodeId": "folder1", "nodeType": "folder", "name": "测试1"},
+                                  {"nodeId": "outside", "name": "概念偏移外部文件", "extension": "adoc"}]}
+        elif name == "list_nodes":
+            assert args["folderId"] == "folder1"
+            data = {"nodes": [{"nodeId": "inside", "name": "评审材料", "extension": "adoc", "nodeType": "file"},
+                              {"nodeId": "image", "name": "图示", "extension": "png", "nodeType": "file"}]}
+        else:
+            assert args["nodeId"] == "inside" and name in ("get_document_info", "get_document_content")
+            data = {"nodeId": "inside", "name": "评审材料", "extension": "adoc", "nodeType": "file",
+                    "markdown": "这份报告提到概念偏移。"}
+        return _mcp_resp(json["id"], {"success": True, "hasMore": False, **data})
+
+    monkeypatch.setattr(requests, "get", lambda *a, **k: _json_resp({"success": True, "result": {"cliAuthEnabled": True}}))
+    monkeypatch.setattr(requests, "post", post)
+    task = receive(conn, InboundEvent("T", "I", "folder", "A", "dm-A", "private", "model_query"),
+                   question="在测试1文件夹搜索包含概念偏移的文档", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                               dws_mcp=dws, ai_card_sender=cards) == task
+    assert calls == ["search_documents", "list_nodes", "get_document_info", "get_document_content"]
+    if final_update == "FAILED":
+        cards.finish_ai_card.assert_called_once()
+        sender = SimpleNamespace(send_group_read_result=Mock(return_value=("ACCEPTED", "rcpt")))
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors)
+        actor, text = sender.send_group_read_result.call_args.args
+        assert actor == "A"
+    else:
+        text = cards.updates[-1][1]
+        assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (0,)
+    assert "评审材料" in text and "外部文件" not in text and "未能完整检查" in text
+
+
+def test_folder_refuses_ambiguous_names_and_revoked_read(monkeypatch):
+    from eureka.integrations.dingtalk.dws_docs import DwsDocItem
+    from eureka.tools import gateway_documents as gateway
+    a, b = (DwsDocItem(k, "同名", node_type="folder") for k in ("a", "b"))
+    listed = Mock(return_value=gateway.DocSearchOutcome("ok", items=(DwsDocItem("n", "文档", extension="adoc"),)))
+    monkeypatch.setattr(gateway, "list_my_doc_nodes", listed)
+    monkeypatch.setattr(gateway, "search_my_docs", Mock(side_effect=[
+        gateway.DocSearchOutcome("ok", items=(a, b)), gateway.DocSearchOutcome("ok", items=(a,))]))
+    monkeypatch.setattr(gateway, "read_my_doc_by_query", Mock(return_value=gateway.DocReadOutcome("denied")))
+    args = (None, None, None, "同名", "关键词", None)
+    assert gateway._search_folder(*args, dws_mcp=None, credential_ref=None).folder_issue == "ambiguous"
+    listed.assert_not_called()
+    assert gateway._search_folder(*args, dws_mcp=None, credential_ref=None).status == "denied"
+    with pytest.raises(ValueError):
+        DOC_SEARCH.parse_arguments({"folder": "目录", "recent_mode": "visited"})
+
+
+def test_doc_failure_stage_is_visible_without_disclosing_query():
+    from eureka.tasks.doc_read_reply import format_doc_read_reply
+    from eureka.tools.gateway_documents import DocReadOutcome
+    outcome = DocReadOutcome("unavailable", "隐藏标题", failure_stage="download")
+    body = format_doc_read_reply(outcome, authorized=False)
+    assert "下载" in body and "隐藏标题" not in body

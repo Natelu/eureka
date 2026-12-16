@@ -1,5 +1,12 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-16 · E-005 / E-008 · C03 / C09 / C10 文件夹检索与卡片失败提示 · IN_PROGRESS
+
+- 测试环境曾出现搜索命中一项、读取返回 `unavailable`、卡片记录 `ACCEPTED` 但客户端空白。历史日志无法确认上游失败阶段或客户端实际渲染原因。
+- 本地修改模型工具、领域提示、Agent Loop、文档网关、DWS 错误分类及回复格式。指定目录先核实再列出直接子项，文件名匹配或受限正文命中才返回。处理同名、部分结果和撤权。卡片正常展示业务错误，最终更新明确失败时沿用文本 Outbox，未知投递不重复发送。
+- 本地 `.venv/Scripts/python.exe -m pytest tests/test_ai_card_stream.py tests/test_dws_docs_postgres.py -k "robot_replies_ai_card_streaming or reporter_handles_failures or final_update or folder_scoped or folder_refuses or doc_failure_stage" -q` 7 项通过。PostgreSQL、模拟模型与模拟钉钉覆盖目录外排除、正文匹配、未读完提示、拒绝歧义与越权、卡片状态及文本投递。未全量回归。
+- 未部署或真机验收。待验证团队文件夹能否被上游按名称召回、模型选择和钉钉失败提示显示。无迁移和新依赖，获准后更新 Worker，回滚恢复旧镜像。提交见 `fix: 限定文件夹检索并修复文档读取失败时的卡片回复`。
+
 ## 2026-12-16 · E-005 / E-008 / E-010 私聊统一短期上下文 · IN_PROGRESS
 
 - 本地实现。新增 `agent/conversation.py` 和迁移 `0058_pending_resume`。更新私聊规划、工具披露、Agent Loop、会话与追问存储、群消息凭据与详情读取、待办筛选。三处规划使用同一份有界历史，模型可暂离任务、显式切换、追问选择或取消。新请求保留旧任务，服务端只允许一个后续收件任务消费同一追问。设计、期限和限制见 ADR 同日条目。

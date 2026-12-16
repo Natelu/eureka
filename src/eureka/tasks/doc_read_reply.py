@@ -44,6 +44,24 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
         return "搜索钉钉文档需要有效的个人授权，请检查权限或发送 /authorize。"
 
     keyword = (outcome.keyword or "").strip()
+    if getattr(outcome, "folder", ""):
+        scope = f"「{outcome.folder}」"
+        if outcome.folder_issue:
+            reason = {"ambiguous": "找到多个同名文件夹", "missing": "未找到可确认的同名文件夹",
+                      "incomplete": "文件夹搜索结果不完整"}[outcome.folder_issue]
+            return f"{scope}：{reason}，无法确定检索范围。可用钉钉文件夹链接精确定位。"
+        title = f"{scope} 内名称或正文包含「{keyword}」的文件" if keyword else f"{scope} 的内容"
+        lines = [title + "（仅当前层）"]
+        lines.extend(_format_doc_line(item) for item in outcome.items[:MAX_DISPLAYED_DOCS])
+        if not outcome.items:
+            lines.append("已检查的范围内没有匹配文件。" if keyword else "暂未列出符合条件的项目。")
+        if len(outcome.items) > MAX_DISPLAYED_DOCS:
+            lines.append(f"仅展示前 {MAX_DISPLAYED_DOCS} 项。")
+        if outcome.unchecked:
+            lines.append(f"有 {outcome.unchecked} 个文件正文未能完整检查，结果可能不全。")
+        if outcome.status == "partial":
+            lines.append("本次检索未覆盖全部内容，可提供更具体的文档链接。")
+        return "\n".join(lines)
     recent_mode = getattr(outcome, "recent_mode", "") or ""
     if outcome.status == "no_match" or (outcome.status == "ok" and not outcome.items):
         if keyword:
@@ -88,7 +106,13 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
 def format_doc_read_reply(outcome, *, authorized: bool) -> str:
     if not authorized:
         if outcome.status == "unavailable":
-            return "暂时无法读取文档正文，请稍后重试。"
+            return {
+                "metadata": "暂时无法获取文档信息，请稍后重试。",
+                "download": "文件下载未完成，暂时无法检索正文，请稍后重试。",
+                "parse": "文件已下载，但未能解析正文。请检查文件格式或加密状态。",
+                "content": "钉钉文档正文接口暂不可用，请稍后重试。",
+                "invalid_response": "未能核实返回的文档内容，请检查链接或稍后重试。",
+            }.get(getattr(outcome, "failure_stage", ""), "暂时无法读取文档正文，请稍后重试。")
         return "读取文档正文需要有效的个人授权，请检查权限或发送 /authorize。"
 
     query = (outcome.query or "").strip()

@@ -463,9 +463,13 @@ class RobotReplies:
             out_track_id=out_track_id,
             card_param_map=card_params,
         )
-        if "ACCEPTED" in (stream_status, update_status):
+        # Only the final update commits flowStatus and the full body. A successful
+        # stream alone cannot confirm it. Avoid duplicate sends on ambiguous delivery.
+        if update_status == "ACCEPTED":
             return "ACCEPTED"
-        return "UNKNOWN" if "UNKNOWN" in (stream_status, update_status) else "FAILED"
+        if "UNKNOWN" in (stream_status, update_status):
+            return "UNKNOWN"
+        return "FAILED"
 
     def _send_text(self, kind, destination, text):
         if kind not in {"private", "group"} or not destination:

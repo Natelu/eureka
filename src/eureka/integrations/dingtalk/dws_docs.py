@@ -228,6 +228,7 @@ class DwsDocContentResult:
     outline: tuple[DwsDocHeading, ...] = field(default=(), repr=False)
     pdf_pages: tuple[DwsPdfPageSpan, ...] = ()
     office_sections: tuple[OfficeSectionSpan, ...] | None = None
+    failure_stage: str = ""
 
 
 @dataclass(frozen=True)
@@ -853,7 +854,8 @@ def read_doc_content_dws_mcp(
         if grant_is_current() is not True:
             return DwsDocContentResult("denied")
         if info_status != "ok":
-            return DwsDocContentResult("denied" if info_status == "denied" else "unavailable", node_id="" if target_is_url else clean_target)
+            return DwsDocContentResult("denied" if info_status == "denied" else "unavailable", node_id="" if target_is_url else clean_target,
+                                       failure_stage="metadata")
 
         info_obj = next(
             (part for part in (info_payloads or ()) if isinstance(part.get("nodeId"), str)),
@@ -904,7 +906,7 @@ def read_doc_content_dws_mcp(
             return DwsDocContentResult("denied")
         if dl_status != "ok":
             return DwsDocContentResult(
-                "denied" if dl_status == "denied" else "unavailable",
+                "denied" if dl_status == "denied" else "unavailable", failure_stage="download",
                 node_id=resolved_id,
                 title=info_title,
                 doc_url=info_url,
@@ -917,7 +919,7 @@ def read_doc_content_dws_mcp(
         )
         if not isinstance(dl_obj, dict):
             return DwsDocContentResult(
-                "unavailable", node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
+                "unavailable", failure_stage="download", node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
             )
         reported_size = dl_obj.get("fileSize")
         if type(reported_size) is int and reported_size > MAX_DOWNLOAD_FILE_BYTES:
@@ -935,13 +937,14 @@ def read_doc_content_dws_mcp(
             return DwsDocContentResult("denied")
         if file_status != "ok":
             return DwsDocContentResult(
-                file_status, node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
+                file_status, failure_stage="download", node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope,
             )
         extracted = _extract_downloaded_file_text(info_ext, raw_bytes, max_chars=max_chars)
         if grant_is_current() is not True:
             return DwsDocContentResult("denied")
         return replace(
             extracted,
+            failure_stage="parse" if extracted.status == "unavailable" else "",
             node_id=resolved_id,
             title=info_title,
             doc_url=info_url,
@@ -978,7 +981,7 @@ def read_doc_content_dws_mcp(
         return DwsDocContentResult("denied")
     if content_status != "ok":
         return DwsDocContentResult(
-            "denied" if content_status == "denied" else "unavailable",
+            "denied" if content_status == "denied" else "unavailable", failure_stage="content",
             node_id=resolved_id,
             title=info_title,
             doc_url=info_url,
@@ -992,10 +995,10 @@ def read_doc_content_dws_mcp(
         None,
     )
     if not isinstance(body_obj, dict):
-        return DwsDocContentResult("unavailable", node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope)
+        return DwsDocContentResult("unavailable", failure_stage="invalid_response", node_id=resolved_id, title=info_title, doc_url=info_url, extension=info_ext, scope=scope)
     returned_id = body_obj.get("nodeId")
     if isinstance(returned_id, str) and returned_id.strip() and returned_id.strip() != resolved_id:
-        return DwsDocContentResult("unavailable", node_id=resolved_id, scope=scope)
+        return DwsDocContentResult("unavailable", failure_stage="invalid_response", node_id=resolved_id, scope=scope)
 
     final_title = (
         _clean_single_line(body_obj["title"], max_len=MAX_DOC_TITLE_CHARS)

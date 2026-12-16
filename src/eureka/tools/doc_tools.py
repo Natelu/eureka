@@ -13,7 +13,7 @@ from eureka.tools.proposals import ModelTool, ToolProposal
 DOC_SEARCH_FUNCTION = "search_my_docs"
 DOC_READ_FUNCTION = "read_my_doc_content"
 
-_ALLOWED_DOC_SEARCH_KEYS = frozenset({"keyword", "extensions", "recent_mode"})
+_ALLOWED_DOC_SEARCH_KEYS = frozenset({"keyword", "extensions", "recent_mode", "folder"})
 _ALLOWED_DOC_READ_KEYS = frozenset({"query", "keyword"})
 _EXT_PATTERN = re.compile(r"[a-zA-Z0-9]{1,12}")
 _MAX_EXTENSIONS = 5
@@ -61,8 +61,16 @@ def _parse_doc_search_args(arguments) -> ToolProposal:
             raise ValueError("invalid document recent_mode")
         recent_mode = raw_mode.strip().lower()
 
+    folder = arguments.get("folder")
+    if folder is not None:
+        if (not isinstance(folder, str) or not folder.strip() or not folder.isprintable() or recent_mode
+                or (len(folder.strip()) > MAX_DOC_KEYWORD and not is_dingtalk_doc_url(folder.strip()))):
+            raise ValueError("invalid folder scope")
+        folder = folder.strip()
+
     return ToolProposal(
         DOC_SEARCH_TOOL,
+        doc_folder=folder,
         doc_query=keyword,
         doc_extensions=tuple(extensions),
         doc_recent_mode=recent_mode,
@@ -98,6 +106,9 @@ DOC_SEARCH = ModelTool(
     DOC_SEARCH_TOOL,
     "Search or list DingTalk documents and files visible to the current requester (C09), e.g. "
     "'帮我找一下算力方案文档', '搜一下周报模板', '我最近看过哪些文档', '我最近编辑过哪些文档', '查一下我可见的多维表'. "
+    "When a folder is specified, always pass folder separately and keyword for the requested term. "
+    "This checks direct child filenames and supported file contents. Omit keyword to browse the folder. "
+    "Never substitute a global search or try to read the folder itself. "
     "Omit `keyword` when the user asks to list recently visited or recently edited documents without a specific topic "
     "(set `recent_mode='edited'` for recently edited, or `'visited'` for recently viewed). "
     "Use this when the user wants to FIND or LIST documents; if the user explicitly asks to READ or VIEW "
@@ -105,6 +116,10 @@ DOC_SEARCH = ModelTool(
     {
         "type": "object",
         "properties": {
+            "folder": {
+                "type": "string",
+                "description": "Exact folder name or DingTalk folder link supplied by the user. No recent_mode.",
+            },
             "keyword": {
                 "type": "string",
                 "description": (

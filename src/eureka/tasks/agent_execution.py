@@ -488,11 +488,19 @@ def execute_unified_agent_loop(
             tool_call_id=f"{lease.task_id}:{step}", outcome=status,
             item_count=len(items),
             has_extensions=bool(decision.action.doc_extensions),
+            folder_scoped=bool(decision.action.doc_folder), unchecked_count=getattr(raw, "unchecked", 0),
             recent_mode=decision.action.doc_recent_mode or "",
             elapsed_ms=int((monotonic() - started) * 1000),
         ))
         projected_steps[f"step_{prior_steps + step}_tool"] = "search_my_docs"
         projected_steps[f"step_{prior_steps + step}_status"] = status
+        if decision.action.doc_folder:
+            projected_steps["folder_search"] = {
+                "scope": "direct children only; names and supported contents checked when keyword supplied",
+                "issue": raw.folder_issue if raw else "unavailable",
+                "unchecked": raw.unchecked if raw else 0,
+                "instruction": "Finish with these results. Never widen the scope. For ambiguous folders ask for a folder link.",
+            }
         if status in {"ok", "partial"} and raw is not None:
             verified_docs.clear()
             for item in items[:10]:
@@ -501,7 +509,9 @@ def execute_unified_agent_loop(
                 if node_id and title:
                     verified_docs.append((node_id, title))
             labels = [f"{key} · {row[1]}" for key, row in memory.documents().items()]
-            projected_steps[f"step_{prior_steps + step}_docs"] = " | ".join(labels) or "无匹配文档"
+            projected_steps[f"step_{prior_steps + step}_docs"] = " | ".join(labels) or (
+                "检索未完成" if status == "partial" else "无匹配文档"
+            )
         return Observation(status, status in {"ok", "no_match"}, (DOC_SEARCH_TOOL, outcome))
 
     def handle_doc_read(decision, state: AgentState):
@@ -519,6 +529,7 @@ def execute_unified_agent_loop(
             "agent_tool_result", tool_id=DOC_READ_TOOL, step_id=step,
             tool_call_id=f"{lease.task_id}:{step}", outcome=status,
             has_content_keyword=bool(proposal.doc_content_keyword),
+            failure_stage=getattr(raw, "failure_stage", ""),
             elapsed_ms=int((monotonic() - started) * 1000),
         ))
         projected_steps[f"step_{prior_steps + step}_tool"] = "read_my_doc_content"
@@ -652,6 +663,10 @@ def execute_unified_agent_loop(
             unlocked_domains=memory.unlocked_domains if deferred_active else None,
             allow_enable_tools=deferred_active,
         )
+        if "folder_search" in projected_steps:
+            # The scoped search already inspected file contents. Do not let a later
+            # global search/read silently expand the requested folder.
+            followup_tools = [t for t in followup_tools if t.tool_id not in (DOC_SEARCH_TOOL, DOC_READ_TOOL)]
         followup_tools = memory.bind(followup_tools)
         if conversation:
             followup_tools = conversation.bind(followup_tools)

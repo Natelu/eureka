@@ -514,7 +514,9 @@ class ChatPlanner:
 
         if doc_search_enabled:
             rules.append(
-                "Use search_my_docs to find/list docs; use read_my_doc_content directly for a doc title, "
+                "Use search_my_docs for finding/listing documents. For a specified folder pass folder and "
+                "the separate keyword to search_my_docs, including for full-text matches. "
+                "Use read_my_doc_content directly for a specific document title, "
                 "alidocs.dingtalk.com URL, or in-doc keyword."
             )
 
