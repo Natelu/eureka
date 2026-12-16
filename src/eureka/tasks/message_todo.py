@@ -6,16 +6,17 @@ from eureka.agent.planner import CALENDAR_ZONE
 from eureka.integrations.dingtalk.todo import serialize_todo_request
 
 
-def draft_message_todo(result):
+def draft_message_todo(result, *, subject=None, due_time=None):
     if result.status != "ok" or not result.group_ref or len(result.hits) != 1:
         return None
     hit, = result.hits
     if not _usable_hit(hit, result.group_ref):
         return None
-    return _draft_todo(result.keyword, hit.conversation_title, hit.occurred_at, hit.sender, hit.snippet)
+    return _draft_todo(result.keyword, hit.conversation_title, hit.occurred_at, hit.sender, hit.snippet,
+                       subject=subject, due_time=due_time)
 
 
-def draft_history_todo(result, *, group_ref, message_id):
+def draft_history_todo(result, *, group_ref, message_id, subject=None, due_time=None):
     if result.status != "ok":
         return None
     matching = tuple(item for item in result.messages
@@ -25,15 +26,20 @@ def draft_history_todo(result, *, group_ref, message_id):
     item, = matching
     if item.occurred_at is None or not _text_message(item.snippet):
         return None
-    return _draft_todo(result.group_name, result.group_name, item.occurred_at, item.title or "成员", item.snippet)
+    return _draft_todo(result.group_name, result.group_name, item.occurred_at, item.title or "成员", item.snippet,
+                       subject=subject, due_time=due_time)
 
 
-def _draft_todo(topic, group, occurred_at, sender, snippet):
+def _draft_todo(topic, group, occurred_at, sender, snippet, *, subject=None, due_time=None):
     timestamp = occurred_at.astimezone(CALENDAR_ZONE).strftime("%Y-%m-%d %H:%M:%S")
-    return serialize_todo_request({
-        "subject": f"跟进群消息：{topic}",
+    final_subject = subject.strip() if isinstance(subject, str) and subject.strip() else f"跟进群消息：{topic}"
+    payload = {
+        "subject": final_subject,
         "description": f"出处：{group} · {timestamp}（北京时间）· {sender}\n原文摘录：{snippet}",
-    })
+    }
+    if due_time is not None:
+        payload["due_time"] = due_time
+    return serialize_todo_request(payload)
 
 
 def todo_message_candidates(result):

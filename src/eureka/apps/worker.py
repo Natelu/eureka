@@ -131,6 +131,7 @@ def main():
                         ai_card_sender=sender if ai_card_enabled else None,
                         ai_card_template_id=ai_card_template_id,
                         ai_card_content_key=ai_card_content_key,
+                        auto_authorize=bool(oauth),
                     )
                     group_task = group_enabled and process_group_interaction(
                         conn, tenant, installation, question_cipher, group_summarizer,

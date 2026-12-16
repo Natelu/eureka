@@ -434,3 +434,48 @@ def test_resume_question_instructs_enable_tools_when_no_domains_unlocked(monkeyp
     assert "enable_tools" in seen["instruction"] and "enable_tools" in seen["tools"]
 
 
+def test_multi_question_compact_letter_selection_binds_exact_labels():
+    two = ask(
+        {"question": "群待办的主题是否需要更明确的表述？", "options": ["吃疯狂星期四", "明天晚上6点吃疯狂星期四"]},
+        {"question": "截止时间按明天晚上6点设置吗？", "options": ["2026-12-17 18:00", "其他时间"]},
+    )
+    for reply in ("AA", "aa", "A A", "A,A", "A，A", "1A 2A", "1.A 2.A", "第1题A 第2题A"):
+        sel = two.selection(reply)
+        assert sel is not None and len(sel) == 2, f"failed on {reply!r}"
+        assert [s["label"] for s in sel] == ["吃疯狂星期四", "2026-12-17 18:00"]
+        assert [s["choice"] for s in sel] == ["A", "A"]
+    sel_ba = two.selection("BA")
+    assert [s["label"] for s in sel_ba] == ["明天晚上6点吃疯狂星期四", "2026-12-17 18:00"]
+    for bad in ("A", "AAA", "AC", "1A 1B", "吃疯狂星期四"):
+        assert two.selection(bad) is None, f"unexpectedly matched {bad!r}"
+
+
+def test_message_todo_tool_supports_optional_subject_and_due_time():
+    from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
+    from eureka.integrations.dingtalk.todo import parse_todo_request
+    from eureka.tasks.message_todo import draft_message_todo
+    from eureka.tools.context_tools import MESSAGE_TODO
+    from eureka.tools.gateway import MessageSearchOutcome
+
+    p = MESSAGE_TODO.parse_arguments({
+        "position": 1,
+        "subject": "吃疯狂星期四",
+        "due_time": "2026-12-17T18:00:00+08:00",
+    })
+    assert p.previous_message == 1
+    assert p.previous_message_subject == "吃疯狂星期四"
+    assert isinstance(p.previous_message_due_time, int)
+
+    hit = MessageSearchHit(
+        open_message_id="m-1", open_conversation_id="cid-1", conversation_title="测试群",
+        single_chat=False, sender="熊关越", occurred_at=NOW, snippet="明天晚上6点吃疯狂星期四",
+    )
+    outcome = MessageSearchOutcome("ok", keyword="疯狂星期四", group_name="测试群", group_ref="cid-1", hits=(hit,))
+    raw_req = draft_message_todo(outcome, subject=p.previous_message_subject, due_time=p.previous_message_due_time)
+    parsed = parse_todo_request(raw_req)
+    assert parsed["subject"] == "吃疯狂星期四"
+    assert parsed["due_time"] == p.previous_message_due_time
+    assert "出处：测试群" in parsed["description"] and "明天晚上6点吃疯狂星期四" in parsed["description"]
+
+
+

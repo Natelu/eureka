@@ -1,10 +1,12 @@
 """Read-only and evidence-bound controls available in an interactive private turn."""
+from eureka.integrations.dingtalk.todo import _validate_due_time, validate_todo_subject
 from eureka.tools.proposals import ModelTool, ToolProposal
 from eureka.tools.todo_tools import TODO_PROPOSE_TOOL
 
 PROGRESS = "agent.read_write_progress"
 COMMANDS = {"calendar": ("calendar_write", "calendar_batch"), "todo": ("todo_write",)}
 COMMANDS["latest"] = COMMANDS["calendar"] + COMMANDS["todo"]
+_MESSAGE_TODO_KEYS = frozenset({"position", "subject", "due_time"})
 
 
 def _progress(args):
@@ -14,12 +16,28 @@ def _progress(args):
 
 
 def _reference(args):
-    if not isinstance(args, dict) or args.keys() != {"position"}:
+    if not isinstance(args, dict) or "position" not in args or not args.keys() <= _MESSAGE_TODO_KEYS:
         raise ValueError("invalid message reference")
     index = args["position"]
     if type(index) is not int or not 0 <= index <= 100:
         raise ValueError("invalid message position")
-    return ToolProposal(TODO_PROPOSE_TOOL, previous_message=index)
+    subject = None
+    if args.get("subject") not in (None, ""):
+        raw_subject = args["subject"]
+        if not isinstance(raw_subject, str):
+            raise ValueError("invalid message todo subject")
+        subject = raw_subject.strip()
+        validate_todo_subject(subject)
+    due_time = None
+    if args.get("due_time") not in (None, ""):
+        raw_due = args["due_time"]
+        due_time = _validate_due_time(raw_due.strip() if isinstance(raw_due, str) else raw_due)
+    return ToolProposal(
+        TODO_PROPOSE_TOOL,
+        previous_message=index,
+        previous_message_subject=subject,
+        previous_message_due_time=due_time,
+    )
 
 
 READ_PROGRESS = ModelTool(
@@ -33,9 +51,31 @@ READ_PROGRESS = ModelTool(
 MESSAGE_TODO = ModelTool(
     "propose_todo_from_previous_message", "agent.previous_message_todo",
     "Only for a reference to a previously displayed message. Re-check the original group and message before "
-    "drafting a personal todo. Position is one-based, 0 only for a unique implicit reference.",
-    {"type": "object", "properties": {"position": {"type": "integer", "minimum": 0, "maximum": 100}},
-     "required": ["position"], "additionalProperties": False}, parse_arguments=_reference,
+    "drafting a personal todo. Position is one-based, 0 only for a unique implicit reference. "
+    "Extract concise `subject` and `due_time` (resolved against the message's Beijing timestamp) whenever "
+    "the referenced message or user mentions a specific task or deadline.",
+    {
+        "type": "object",
+        "properties": {
+            "position": {"type": "integer", "minimum": 0, "maximum": 100},
+            "subject": {
+                "type": "string",
+                "description": "OPTIONAL. Concise single-line todo title (1-120 chars) derived from the message/request.",
+            },
+            "due_time": {
+                "type": "string",
+                "description": (
+                    "OPTIONAL. Fill when the referenced message or user mentions a date/time/deadline: "
+                    "ISO 8601 datetime with +08:00 offset, e.g. 2026-12-17T18:00:00+08:00 "
+                    "(resolve relative dates like '明天晚上6点' against the message's send timestamp)."
+                ),
+            },
+        },
+        "required": ["position"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_reference,
 )
 
 

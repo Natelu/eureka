@@ -659,6 +659,37 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
     assert conn.execute("SELECT count(*) FROM eureka_secrets.session_turns").fetchone() == (1,)
 
 
+def test_auto_authorize_queues_private_invite_on_missing_grant(conn, database):
+    from functools import partial
+    from types import SimpleNamespace
+    from eureka.integrations.dingtalk.oauth import send_invitation
+    from eureka.identity.authorization import issue_next_authorization
+
+    cipher, questions = _cipher(b"9"), _cipher(b"a")
+    oauth = _oauth(database, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
+
+    # Employee A has NO personal grant yet -> private model_query with auto_authorize=True queues /authorize link
+    t1 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                 question="我今天有什么日程？", cipher=questions)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, questions, oauth=oauth, auto_authorize=True,
+    ) == t1
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t1,)).fetchone() == ("FAILED",)
+    # Zero redundant profile_denied_v1 on parent task
+    assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (t1,)).fetchone() == (0,)
+    # Child authorize task is queued and immediately issuable into a clickable 5-min OAuth invite
+    assert issue_next_authorization(conn, "T", "I", REDIRECT, cipher.seal_state) is True
+    sent = []
+    sender = SimpleNamespace(
+        send_authorization=lambda emp, url: (sent.append((emp, url)) or ("ACCEPTED", "auth-rcpt")),
+    )
+    invite = partial(send_invitation, settings=oauth, sender=sender)
+    assert deliver_one(conn, "T", "I", sender, invite=invite) is True
+    assert len(sent) == 1 and sent[0][0] == "A" and "oauth2/auth" in sent[0][1]
+
+
+
 
 def test_interrupted_model_retry_and_cancel(conn, database, monkeypatch):
     import requests

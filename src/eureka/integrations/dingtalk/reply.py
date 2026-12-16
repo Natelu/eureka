@@ -84,9 +84,13 @@ class RobotReplies:
 
     def send_help(self, kind, destination):
         if kind != "private":
-            lines = ["Eureka 当前可用功能", "/help  查看帮助"]
+            lines = [
+                "Eureka 当前可用功能",
+                "• 在群内 @Eureka 可查询或总结本群讨论，或引用消息发起私聊约会与待办",
+                "/help  查看帮助",
+            ]
             if kind == "group":
-                lines.append("请在群里 @Eureka 并发送文本命令。")
+                lines.append("请在群里 @Eureka 并发送文本消息或命令。")
             return self._send_text(kind, destination, "\n".join(lines))
 
         nl_ready = self.authorization_enabled and self.profile_enabled and self.model_enabled
@@ -117,27 +121,29 @@ class RobotReplies:
                 can_manage = destination in self.contact_search_actors
                 if can_manage and self.form_card_enabled:
                     capabilities.append(
-                        "• 建待办/管待办：创建、标记完成、修改、删除及批量操作（如「周五前提交周报」「把周报待办标记完成」）"
+                        "• 建待办/管待办：创建、指派同事、标记完成、修改、删除及批量操作（如「周五前提交周报」「给李明建个待办：周五前交方案」）"
                     )
                 elif can_manage:
                     capabilities.append(
-                        "• 建待办/管待办：创建、标记完成、修改或删除本人待办（如「周五前提交周报」「把周报待办标记完成」）"
+                        "• 建待办/管待办：创建、指派同事、标记完成、修改或删除待办（如「周五前提交周报」「把周报待办标记完成」）"
                     )
                 else:
                     capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
             if destination in self.contact_search_actors:
                 capabilities.append("• 找同事：如「帮我找李明」「查一下王芳在哪个部门」")
             if destination in self.group_search_actors:
-                capabilities.append("• 找群：如「帮我找项目评审群」")
+                capabilities.append("• 找群与成员：如「帮我找项目评审群」「查看测试群有哪些人」")
             if destination in self.group_messages_actors:
-                capabilities.append("• 搜消息：如「找一下项目群上周关于评审的消息」「查张三昨天发的部署记录」")
-                capabilities.append("• 查 @ 我的消息与未读会话：如「今天谁@了我」「我有哪些未读会话」")
+                capabilities.append("• 搜消息与总结讨论：如「找项目群上周关于评审的消息」「总结项目群今天的讨论」")
+                capabilities.append("• 查 @ 我的消息与未读会话：如「今天谁@了我」「总结一下未读群聊」")
             if destination in self.doc_search_actors:
-                capabilities.append("• 找/读文档：如「帮我找一下周报文档」「读一下《项目方案》的内容」")
+                capabilities.append(
+                    "• 找/读文档与文件：支持在线文档、PDF/Word/PPT/Excel、链接直读及指定文件夹检索（如「帮我找周报文档」「在 测试1 文件夹里找概念漂移」）"
+                )
 
         commands = ["/help  查看帮助"]
         if self.authorization_enabled:
-            commands = ["/authorize  开启个人授权", "/revoke  撤销个人授权"]
+            commands = ["/authorize  开启个人授权（缺少或失效时也会自动发送授权链接）", "/revoke  撤销个人授权"]
             if self.profile_enabled:
                 commands.append("/whoami  验证本人钉钉身份")
             if self.model_enabled:
@@ -153,7 +159,15 @@ class RobotReplies:
             lines = ["Eureka 个人办公助手", "", "【直接说话就能办】", *capabilities]
             if has_write:
                 lines.append("（所有新增、修改或取消均会先弹确认卡片再执行）")
-            lines.extend(("", "【常用命令】", *commands))
+            lines.extend((
+                "",
+                "【多轮对话与联动】",
+                "• 支持接着上轮结果追问或联动（如「读第一份」「根据刚才那条消息建待办」「约发消息的人明天开会」）",
+                "• 追问中可随时插话查其他信息再继续原任务，回复「取消」可结束当前草稿；群内也可 @Eureka 问讨论或引用消息转私聊约会/待办",
+                "",
+                "【常用命令】",
+                *commands,
+            ))
         else:
             lines = ["Eureka 当前可用功能", *commands]
             if nl_ready:

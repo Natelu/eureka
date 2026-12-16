@@ -108,7 +108,10 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
         dates = tuple(day.isoformat() for day in result.outcome.date_range or ())
         groups = (result.outcome.group_name,) if result.outcome.group_name else ()
         excerpts = [
-            f"{ev.title}: {ev.snippet}" if ev.title else ev.snippet
+            " ".join(part for part in (
+                ev.occurred_at.astimezone(CALENDAR_ZONE).strftime("%Y-%m-%d %H:%M") if ev.occurred_at else "",
+                f"{ev.title}: {ev.snippet}" if ev.title else ev.snippet,
+            ) if part)
             for ev in result.outcome.messages[-5:]
             if ev.snippet
         ]
@@ -124,7 +127,11 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
         dates = tuple(day.isoformat() for day in result.outcome.date_range or ())
         groups = (result.outcome.group_name,) if result.outcome.group_name else ()
         excerpts = [
-            f"[{hit.conversation_title}] {hit.sender}: {hit.snippet}".strip()
+            " ".join(part for part in (
+                f"[{hit.conversation_title}]" if hit.conversation_title else "",
+                hit.occurred_at.astimezone(CALENDAR_ZONE).strftime("%Y-%m-%d %H:%M") if hit.occurred_at else "",
+                f"{hit.sender}: {hit.snippet}".strip(),
+            ) if part)
             for hit in result.outcome.hits[:5]
             if hit.snippet
         ]
@@ -194,13 +201,41 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
                         todo_mcp=None, dws_mcp=None, form_card_enabled=False,
                         ai_card_sender=None, ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False, conditional_todo_mode=None):
+                        ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False,
+                        conditional_todo_mode=None, auto_authorize=False):
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     ai_card_sender=ai_card_sender, ai_card_template_id=ai_card_template_id,
-                    ai_card_content_key=ai_card_content_key)
+                    ai_card_content_key=ai_card_content_key, auto_authorize=auto_authorize)
+
+
+def _stage_auto_authorize(conn, lease) -> bool:
+    """Queue a private /authorize child task when a private query lacks a personal OAuth grant."""
+    actor, conversation, kind, cmd = _require_owner(conn, lease)
+    if kind != "private" or cmd != "model_query":
+        return False
+    event_key = f"auto-auth:{lease.task_id}"
+    inserted = conn.execute("""
+        INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
+                                 conversation_kind, command)
+        VALUES (%s,%s,%s,%s,%s,'private','authorize')
+        ON CONFLICT DO NOTHING RETURNING event_key
+    """, (lease.tenant, lease.installation, event_key, actor, conversation)).fetchone()
+    if inserted is not None:
+        child_task_id = uuid4()
+        conn.execute("""
+            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
+            VALUES (%s,%s,%s,%s,'QUEUED',%s)
+        """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
+        conn.execute("""
+            INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+        """, (lease.tenant, lease.installation, child_task_id))
+    conn.execute("UPDATE tasks SET status='FAILED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                 lease.key)
+    conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    return True
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -481,7 +516,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
              dws_mcp=None, form_card_enabled=False, ai_card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, auto_authorize=False):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
         if lease is None:
@@ -642,6 +677,10 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 """, lease.key)
             if status == "OK":
                 finish_with_reply(conn, lease, template="profile_ok_v1")
+            elif (status == "CredentialRevoked" and command == "model_query"
+                  and auto_authorize and getattr(oauth, "redirect_uri", None)
+                  and _stage_auto_authorize(conn, lease)):
+                pass
             elif status in {"PermissionDenied", "CredentialRevoked"}:
                 finish_with_reply(conn, lease, template="profile_denied_v1", status="FAILED")
             elif command == "model_query" and status == "Unsupported":
@@ -707,7 +746,8 @@ def _resolved_selection_outcome(principal, memory, credential_ref, caps, *, expl
 
 
 def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
-                      question_cipher, todo_pilot, step, prior=None, *, read_only=False, source_group=None):
+                      question_cipher, todo_pilot, step, prior=None, *, read_only=False, source_group=None,
+                      subject=None, due_time=None):
     """Resolve the model-selected position against accepted evidence and re-read by trusted scope."""
     context = read_message_context(conn, lease, execution, cipher, position=position,
                                    source_task=prior.task if prior else None)
@@ -732,7 +772,8 @@ def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
             outcome = read_group_history(conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
                                          question_cipher=question_cipher, expected_group_ref=ref, group_id=ref,
                                          step_no=step, step_limit=MAX_UNIFIED_LOOP_STEPS)
-            payload = draft_history_todo(outcome, group_ref=ref, message_id=mid)
+            payload = draft_history_todo(outcome, group_ref=ref, message_id=mid,
+                                         subject=subject, due_time=due_time)
         else:
             proposal = MESSAGE_SEARCH.parse_arguments(context["arguments"])
             outcome = observe_scoped_message_search(conn, oauth, lease, execution, proposal,
@@ -741,7 +782,7 @@ def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
             hits = tuple(h for h in outcome.hits if h.open_message_id == mid
                          and h.open_conversation_id == ref and not h.single_chat)
             if outcome.status == "ok" and outcome.group_ref == ref and len(hits) == 1:
-                payload = draft_message_todo(replace(outcome, hits=hits))
+                payload = draft_message_todo(replace(outcome, hits=hits), subject=subject, due_time=due_time)
     if not payload:
         return OfficeNoticeOutcome("未能核实上一条消息，请重新搜索。", execution.credential_ref,
                                    ok=False, template=PRIVATE_NOTICE), None
@@ -850,7 +891,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         raise PlanningFailed("conflicting message position")
                     return _previous_message(conn, lease, execution, cipher, proposal.previous_message,
                                                   oauth, dws_mcp, question_cipher, todo_pilot, message_step or step_offset + 1, prior,
-                                                  source_group=request_ctx.source_group_id)
+                                                  source_group=request_ctx.source_group_id,
+                                                  subject=proposal.previous_message_subject,
+                                                  due_time=proposal.previous_message_due_time)
                 if proposal.previous_calendar:
                     context = read_calendar_context(conn, lease, principal, credential_ref, cipher)
                     if not context or not caps.calendar_write_enabled or not proposal.calendar_modify:

@@ -81,15 +81,68 @@ def _match_option_index(part: str, options: list[str], refs: list[str]) -> int |
     return None
 
 
+_NUMBERED_LETTER_RE = re.compile(r"^(?:第\s*)?([1-6])(?:\s*题|[\.．:：、\-\s])?\s*([A-Ha-h])$")
+
+
+def _match_multi_question_selection(questions: list[dict], reply: str) -> list[dict] | None:
+    """Bind unambiguous compact multi-question letter replies such as 'AA', 'A B', 'A,B', '1A 2B'."""
+    count = len(questions)
+    if count < 2:
+        return None
+    cleaned = reply.strip()
+    if not cleaned:
+        return None
+    letters: list[str] = []
+    if re.fullmatch(r"[A-Ha-h]{2,6}", cleaned) and len(cleaned) == count:
+        letters = [ch.upper() for ch in cleaned]
+    else:
+        tokens = [tok for tok in re.split(r"[\s,，、;；]+", cleaned) if tok]
+        if len(tokens) != count:
+            return None
+        numbered: dict[int, str] = {}
+        plain: list[str] = []
+        for tok in tokens:
+            if len(tok) == 1 and tok.upper() in "ABCDEFGH":
+                plain.append(tok.upper())
+            else:
+                m = _NUMBERED_LETTER_RE.fullmatch(tok)
+                if not m:
+                    return None
+                q_num = int(m.group(1))
+                if not 1 <= q_num <= count or q_num in numbered:
+                    return None
+                numbered[q_num] = m.group(2).upper()
+        if numbered and plain:
+            return None
+        letters = [numbered[i] for i in range(1, count + 1)] if numbered else plain
+    selected: list[dict] = []
+    for i, (item, ch) in enumerate(zip(questions, letters), start=1):
+        options = item["options"]
+        idx = ord(ch) - 65
+        if not options or idx < 0 or idx >= len(options):
+            return None
+        refs = item["candidate_refs"]
+        selected.append({
+            "question_index": i,
+            "question": item["question"],
+            "choice": ch,
+            "label": options[idx],
+            "ref": refs[idx] if refs else None,
+        })
+    return selected
+
+
 @dataclass(frozen=True)
 class UserQuestions:
     known: dict[str, str] = field(repr=False)
     questions: list[dict] = field(repr=False)
 
     def selection(self, reply):
-        """Bind unambiguous single-question choices. Other replies remain free text."""
-        if len(self.questions) != 1 or not isinstance(reply, str) or not reply.strip():
+        """Bind unambiguous single- or multi-question choices. Other replies remain free text."""
+        if not self.questions or not isinstance(reply, str) or not reply.strip():
             return None
+        if len(self.questions) > 1:
+            return _match_multi_question_selection(self.questions, reply)
         item = self.questions[0]
         options = item["options"]
         refs = item["candidate_refs"]
