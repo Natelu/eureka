@@ -106,7 +106,7 @@ class UserQuestions:
 
     def render(self):
         if not self.questions:
-            return "暂时无法继续，已保留当前任务。请回复“继续”重试，或回复“取消”。"
+            raise ValueError("empty clarification")
         lines = [f"• {key}：{value}" for key, value in self.known.items()]
         for index, item in enumerate(self.questions, 1):
             lines.append(f"{index}. {item['question']}" + ("（可多选）" if item["multi_select"] else ""))

@@ -13,6 +13,7 @@ from eureka.tools.ask_user_question import ASK, UserQuestions
 
 logger = logging.getLogger(__name__)
 _PREFIX = "eureka-pending-question-v1\n"
+_INTERRUPTED_PREFIX = "eureka-interrupted-task-v1\n"
 _ZONE = ZoneInfo("Asia/Shanghai")
 PENDING_QUESTION_TTL = timedelta(minutes=30)
 
@@ -28,13 +29,14 @@ class PendingQuestion:
     requested_at: str
     expires_at: datetime
     call_id: str
-    asked: UserQuestions
+    asked: UserQuestions | None
     history: tuple = ()
     loop_state: dict | None = None
     source_group: str | None = None
     quote: str | None = None
     quoted_at: str | None = None
     task_choices: dict | None = None
+    interruption: dict | None = None
 
     @classmethod
     def start(cls, goal, received, task, asked, quote=None, *, business_tool):
@@ -45,6 +47,9 @@ class PendingQuestion:
                    quoted_at=_time(quote.quoted_at) if quote and quote.quoted_at else None)
 
     def answer(self, reply, now):
+        if self.interruption:
+            return {"kind": "resume_interrupted", "answer": reply, "answered_at": _time(now),
+                    "interruption": self.interruption}
         return {"kind": "answer_to_pending_question", "tool": ASK, "call_id": self.call_id,
                 **asdict(self.asked), "answer": reply, "selected": self.asked.selection(reply), "answered_at": _time(now)}
 
@@ -54,12 +59,18 @@ class PendingQuestion:
                 "history": self.history, "current": self.answer(reply, now)}
 
     def advance(self, reply, now, task, asked):
-        return replace(self, call_id=str(task), asked=asked, history=(*self.history, self.answer(reply, now)))
+        history = self.history
+        if not self.interruption or reply.strip() != "继续":
+            history = (*history, self.answer(reply, now))
+        return replace(self, call_id=str(task), asked=asked, history=history, interruption=None)
 
     def encode(self):
         data = asdict(self)
         del data["expires_at"]
-        return _PREFIX + json.dumps(data, ensure_ascii=False, sort_keys=True)
+        if not self.interruption:
+            del data["interruption"]
+        prefix = _INTERRUPTED_PREFIX if self.interruption else _PREFIX
+        return prefix + json.dumps(data, ensure_ascii=False, sort_keys=True)
 
     @property
     def evidence_key(self):
@@ -116,12 +127,18 @@ def load_pending(conn, lease, execution, cipher):
     tasks, picker = [], None
     for task_id, sealed, expires_at, seq in rows:
         payload = cipher.open_meeting_clarification(principal, task_id, sealed)
-        if not payload.startswith(_PREFIX):
+        prefix = _INTERRUPTED_PREFIX if payload.startswith(_INTERRUPTED_PREFIX) else _PREFIX
+        if not payload.startswith(prefix):
             continue
-        saved = json.loads(payload.removeprefix(_PREFIX))
+        saved = json.loads(payload.removeprefix(prefix))
         if saved["call_id"] != str(task_id):
             raise PermissionError("question binding mismatch")
-        saved["asked"] = UserQuestions(**saved["asked"])
+        if saved.get("asked") and saved["asked"].get("questions"):
+            saved["asked"] = UserQuestions(**saved["asked"])
+        else:
+            # Legacy workers encoded a failed planning step as an empty clarification.
+            saved["asked"] = None
+            saved["interruption"] = saved.get("interruption") or {"phase": "unified_agent_step", "reason": "legacy"}
         saved["history"] = tuple(saved["history"])
         pending = PendingQuestion(**saved, expires_at=expires_at)
         if pending.task_choices:

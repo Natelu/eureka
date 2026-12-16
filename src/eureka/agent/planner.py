@@ -137,6 +137,18 @@ class PlanningFailed(Exception):
     """The model could not produce a validated tool proposal."""
 
 
+class InvalidToolProposal(PlanningFailed):
+    """Only a malformed model action can be repaired with a constrained tool request."""
+
+
+class ModelCallFailed(PlanningFailed):
+    def __init__(self, outcome, phase, elapsed_ms=0):
+        super().__init__("model tool selection unavailable")
+        self.outcome = outcome
+        self.phase = phase
+        self.elapsed_ms = elapsed_ms
+
+
 class PastMeetingTimeError(PlanningFailed):
     """A proposed meeting start time is already in the past."""
 
@@ -717,6 +729,11 @@ class ChatPlanner:
                 "capability domains (e.g. ['docs'], ['calendar'], ['messages']) instead of replying in plain text."
             )
 
+        if pending.interruption:
+            rules += (" This task was interrupted during model planning. There is no unanswered question. "
+                      "On a retry use the saved request, answers, observations and unlocked tools to continue "
+                      "from the interrupted step. Never interpret retry as approval. Ask only for genuinely "
+                      "missing details. Respect corrections, CANCEL or NEW_REQUEST as appropriate.")
         if alternatives:
             rules += (" If the user refers to another task in task_choices, return exactly SWITCH Qn "
                       "(replace Qn by its key) without tools. Never mix task arguments. If ambiguous ask one "
@@ -724,7 +741,8 @@ class ChatPlanner:
                       "Never treat a choice of task as approval or a candidate selection within that task.")
 
         def dispatch():
-            return self._request_selection(payload, rules, tools, phase="resume_question")
+            return self._request_selection(payload, rules, tools,
+                                           phase="resume_interrupted" if pending.interruption else "resume_question")
 
         def parse(body):
             proposal = parse_tool_proposal(body, admitted_tools(*tools), require_exact_tool=pending.business_tool != "agent")
@@ -751,7 +769,7 @@ class ChatPlanner:
                     if (selected_verified and all(r in memory.contacts for r in selected_verified)
                             and set(memory.unlocked_domains) <= {"contacts"}):
                         return ModelDecision("FINISH", reason="DONE")
-                raise PlanningFailed("invalid question continuation")
+                raise InvalidToolProposal("invalid question continuation")
             if proposal.tool_id == ASK:
                 return ModelDecision("CLARIFY", proposal=proposal)
             if proposal.tool_id != CALENDAR_PROPOSE_TOOL:
@@ -787,9 +805,13 @@ class ChatPlanner:
                 if request["start"] <= ctx.received_at:
                     raise PastMeetingTimeError("meeting already started")
                 # A literal clock or selected clock is an exact constraint, never reinterpret it.
-                selected = pending.asked.selection(ctx.question)
-                answer = selected[0]["label"] if selected and len(selected) == 1 else ctx.question.strip()
-                parameter = pending.asked.questions[0]["parameter"] if len(pending.asked.questions) == 1 else None
+                answered = pending.answer(ctx.question, ctx.received_at)
+                if pending.interruption and pending.history and ctx.question.strip() == "继续":
+                    answered = pending.history[-1]
+                selected = answered.get("selected")
+                answer = selected[0]["label"] if selected and len(selected) == 1 else answered["answer"].strip()
+                questions = answered.get("questions", [])
+                parameter = questions[0]["parameter"] if len(questions) == 1 else None
                 if parameter in ("start_at", "end_at") and len(answer) == 5 and answer[2] == ":":
                     try:
                         clock = time.fromisoformat(answer)
@@ -1058,7 +1080,7 @@ class ChatPlanner:
         elapsed_ms = int((monotonic() - started) * 1000)
         logger.info("agent_model phase=%s outcome=%s elapsed_ms=%d", phase, outcome, elapsed_ms,
                     extra=_model_log_fields(phase, outcome, elapsed_ms=elapsed_ms))
-        raise PlanningFailed("model tool selection unavailable")
+        raise ModelCallFailed(outcome, phase, elapsed_ms)
 
     @staticmethod
     def _read_response(response, deadline):
@@ -1152,7 +1174,7 @@ def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False, d
                 **({"error_detail": detail} if detail else {}),
             ),
         )
-        raise PlanningFailed("invalid model tool proposal") from None
+        raise InvalidToolProposal("invalid model tool proposal") from None
 
 
 def parse_tool_choice(body, allowed_tools=None):

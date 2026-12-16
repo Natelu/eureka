@@ -20,7 +20,7 @@ from time import monotonic
 
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.loop_memory import LoopMemory
-from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, PlanningFailed
+from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, InvalidToolProposal, ModelCallFailed, PlanningFailed
 from eureka.agent.runtime import (
     AgentState,
     ModelDecision,
@@ -59,9 +59,9 @@ from eureka.tasks.group_read_reply import format_group_reply
 from eureka.tasks.model_read_outcomes import ReadOutcome, group_detail_outcome
 from eureka.tasks.request_context import RequestContext
 from eureka.tasks.todo_read_reply import format_todo_reply
-from eureka.tools.ask_user_question import ASK, UserQuestions
+from eureka.tools.ask_user_question import ASK
 from eureka.tools.context_tools import PROGRESS
-from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, admitted_domains
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, admitted_domains, loaded_tool_status
 from eureka.tools.proposals import ToolProposal
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
@@ -722,6 +722,12 @@ def execute_unified_agent_loop(
         )
         if step_checkpoint is None:
             return ModelDecision("FINISH")
+        if stream is not None:
+            stage = "选择工具" if not has_business_obs else "核对查询结果并规划下一步"
+            loaded = loaded_tool_status(memory.unlocked_domains)
+            if loaded and not has_business_obs:
+                stage = f"{loaded}，正在选择工具"
+            stream.start_step(f"第 {next_step} 步 · {stage}")
         try:
             decision = planner.decide(
                 request_ctx,
@@ -734,13 +740,19 @@ def execute_unified_agent_loop(
                 phase=phase,
                 now=now_local,
             )
-        except PlanningFailed as exc:
+        except ModelCallFailed:
+            memory.remaining = state.remaining_steps
+            raise
+        except InvalidToolProposal as exc:
+            memory.remaining = state.remaining_steps
             logger.warning("unified_loop_planning_failed", extra=log_fields(
                 "agent_tool_decision", step_id=next_step, outcome="planning_failed",
                 error_type=type(exc).__name__,
             ))
             # Retry planning once, constrained to clarification. The same checkpoint enforces
             # lease and delegation checks and persists only a successfully validated response.
+            if stream is not None:
+                stream.start_step(f"第 {next_step} 步 · 校正工具参数")
             try:
                 retry = planner.decide(
                     request_ctx, state, caps=caps, tools=[t for t in followup_tools if t.tool_id == ASK],
@@ -750,10 +762,9 @@ def execute_unified_agent_loop(
                 )
                 if retry.kind == "CLARIFY" and retry.tool_id == ASK:
                     return retry
-            except PlanningFailed:
+            except InvalidToolProposal:
                 logger.warning("agent_clarification_retry_failed")
-            # No invented business question. Preserve the task for an explicit user retry.
-            return ModelDecision("CLARIFY", proposal=ToolProposal(ASK, user_questions=UserQuestions({}, [])))
+            raise ModelCallFailed("invalid_proposal", "repair_question")
         if decision.kind != "FINISH":
             logger.info("unified_loop_decision", extra=log_fields(
                 "agent_tool_decision", tool_id=decision.tool_id, step_id=next_step, decision_source="model",

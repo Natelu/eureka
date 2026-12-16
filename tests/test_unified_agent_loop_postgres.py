@@ -658,3 +658,65 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
     # Verified contact turn is persisted to unified short-term memory
     assert conn.execute("SELECT count(*) FROM eureka_secrets.session_turns").fetchone() == (1,)
 
+
+
+def test_interrupted_model_retry_and_cancel(conn, database, monkeypatch):
+    import requests
+
+    cipher, questions = _cipher(b"7"), _cipher(b"8")
+    oauth = _oauth(database, cipher)
+    ref = _grant(conn, Principal("T", "I", "A"), cipher)
+    _grant(conn, Principal("T", "I", "B"), cipher, access="token-B")
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}),
+                         group_search_enabled=False, group_messages_enabled=False)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
+    cards = Mock()
+    cards.start_ai_card.return_value = cards.stream_ai_card.return_value = cards.finish_ai_card.return_value = "ACCEPTED"
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+
+    def response(name, args):
+        body = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}]}
+        return _json_resp(body)
+
+    post = Mock(side_effect=[
+        response("enable_tools", {"domains": ["contacts"]}), requests.Timeout(),
+        requests.ConnectionError(),
+        response("ask_user_question", {"questions": [{"question": "请提供部门名称？"}]}),
+        requests.Timeout(), requests.Timeout(), requests.Timeout(),
+    ])
+    monkeypatch.setattr("eureka.agent.planner.requests.post", post)
+
+    def turn(text, actor="A", progress=None):
+        sender.reset_mock()
+        task = receive(conn, InboundEvent("T", "I", str(uuid4()), actor, "dm-" + actor, "private", "model_query"),
+                       question=text, cipher=questions)
+        assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
+                                   ai_card_sender=progress) == task
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+        return sender.send_calendar_read_result.call_args.args[1]
+
+    goal = "帮我查找同事甲"
+    first = turn(goal, progress=cards)
+    assert "理解请求" in cards.start_ai_card.call_args.kwargs["initial_content"]
+    assert "选择工具" in cards.stream_ai_card.call_args.kwargs["content"]
+    assert "任务中断" in cards.finish_ai_card.call_args.kwargs["content"]
+    assert "已加载通讯录工具" in first
+    assert "选择工具" in first and "超时" in first and "耗时" in first and post.call_count == 2
+    retry = turn("继续")
+    assert "连接失败" in retry and "A / B" not in retry and post.call_count == 3
+    assert "请提供部门名称" in turn("继续")
+    assert "search_org_contacts" in [t["function"]["name"] for t in post.call_args.kwargs["json"]["tools"]]
+    assert "超时" in turn("测试部")
+    assert "超时" in turn("继续")
+    context = json.loads(post.call_args.kwargs["json"]["messages"][-1]["content"])
+    assert context["request"] == goal and context["current"]["kind"] == "resume_interrupted"
+    assert [h["answer"] for h in context["history"]] == ["测试部"]
+    assert "理解请求" in turn("继续", actor="B")
+    assert goal not in json.dumps(post.call_args.kwargs["json"], ensure_ascii=False)
+    assert "已取消" in turn("取消") and post.call_count == 7
+    assert conn.execute(
+        "SELECT count(*) FROM eureka_secrets.meeting_clarifications WHERE resumed_by IS NULL AND credential_ref=%s", (ref,)
+    ).fetchone() == (0,)

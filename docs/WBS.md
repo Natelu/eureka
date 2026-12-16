@@ -1371,3 +1371,9 @@ $testFiles = @(
 - 更新 Agent Loop、追问校验、文档引用、消息回复和会议及待办网关。失败后仅由模型重试生成问题，保留原任务、已选候选和剩余读取次数。设计记录见 ADR 同日条目。
 - 本地 `pytest tests/test_unified_agent_loop_postgres.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_meeting_invite.py -k "candidate or contact or loop_memory or retries_dynamic or agent_resume or verified_option or never_expand or test_unified_loop_unread or correct_name or group_meeting_resolves_extras"` 通过 22 项。使用本地 PostgreSQL、模拟模型及钉钉接口。覆盖更正姓名、二次追问校验失败后恢复、消息时间范围、会议参会人、待办执行人、候选顺序变化及失效拒绝。无外部写入。
 - 尚未部署或真机验收。消息仍按姓名过滤。无需迁移，回滚可恢复前一镜像并等待旧追问到期。提交见当前分支 Git 记录。
+
+### 2026-12-16 · E-005 / C01 / C03 私聊模型中断恢复与进度 IN_PROGRESS
+
+- 本地修改 planner、agent_execution、model_query、pending_question、ai_card_stream、ask_user_question 和 domain_tools。中断不再生成空追问，阶段卡和中断提示区分工具加载、规划与写入。提交见本节所在 Git 提交。
+- 本地运行 `pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_ai_card_stream.py -k "interrupted or retries_dynamic_question or reporter or correct_name or deferred_tools_end" --maxfail=2`，9 通过，17 未选。PostgreSQL 实测，模型、钉钉及卡片使用模拟响应。覆盖超时不追加修正、断连续跑、保留答案、跨员工隔离、取消和卡片收尾。
+- 未部署，待验证测试 Worker 与钉钉客户端实际延迟、恢复和写入确认。单次模型调用仍可能超时。无迁移，回滚可恢复上一镜像，旧版本忽略新格式中断记录。

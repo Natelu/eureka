@@ -18,6 +18,13 @@ DOMAIN_ORDER: tuple[str, ...] = (
     "write_progress",
 )
 
+def loaded_tool_status(domains):
+    labels = {"calendar": "日程", "todo": "待办", "messages": "消息", "docs": "文档",
+              "contacts": "通讯录", "write_progress": "写入进度"}
+    names = "、".join(labels[key] for key in domains if key in labels)
+    return f"已加载{names}工具" if names else ""
+
+
 DOMAIN_DESCRIPTIONS: dict[str, str] = {
     "calendar": "查询、新建、约会议、修改或取消本人的钉钉日程",
     "todo": "查询、新建、指派、修改、完成或删除本人的钉钉待办",

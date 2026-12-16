@@ -1,19 +1,21 @@
 """Run an admitted model query and hand off verified replies and write proposals."""
 from dataclasses import dataclass, field, replace
 from functools import partial
+from time import monotonic
 import logging
 import json
 from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
     CALENDAR_PROPOSE_TOOL, CALENDAR_ZONE, TODO_PROPOSE_TOOL, PastMeetingTimeError, PlanningFailed,
+    ModelCallFailed, InvalidToolProposal,
 )
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.session import ReadTurn
 from eureka.agent.conversation import ConversationContext
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
-from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, loaded_tool_status
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
@@ -506,6 +508,16 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                 form_card_enabled=form_card_enabled, stream=progress,
             )
+        if progress.started and (stream is None or isinstance(result, (WriteHandoff, BatchHandoff))):
+            if isinstance(result, (WriteHandoff, BatchHandoff)):
+                progress.finish_with_result("已生成提议", "尚未执行写入，请查看后续确认消息。")
+            elif isinstance(result, OfficeNoticeOutcome) and result.pending_question:
+                if result.pending_question.interruption:
+                    progress.finish_with_result("任务中断", "本轮未执行写入，请查看后续恢复提示。", failed=True)
+                else:
+                    progress.finish_with_result("等待补充", "请在私聊中回答接下来的问题。")
+            else:
+                progress.finish_with_result("本轮结束", "请查看后续回复。")
         if stream is not None and stream.started:
             with conn.transaction():
                 actor = profile_subject(conn, lease)
@@ -752,6 +764,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
         credential_ref = execution.credential_ref
         question, checkpoint = execution.question, execution.checkpoint
         previous = None
+        started = monotonic()
         try:
             caps = ToolCapabilities.for_request(
                 principal, oauth, calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
@@ -870,10 +883,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                   source_group, question_cipher, recent_node_id=node, selected_staff=selected_staff)
                 return execute_tool(ctx, proposal)
 
-            def ask(proposal):
-                asked = proposal.user_questions
-                if not asked:
-                    raise PlanningFailed("invalid question")
+            def pause(asked=None, *, interruption=None, notice=None):
                 if previous:
                     pending = previous.advance(question, execution.received_at, lease.task_id, asked)
                 else:
@@ -883,11 +893,19 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                     business_tool=binding)
                 if pending.business_tool == "agent":
                     pending = replace(pending, loop_state=memory.snapshot())
+                if interruption:
+                    pending = replace(pending, interruption=interruption)
                 if len(pending.history) >= 8 or len(pending.encode().encode()) > 18000:
-                    return OfficeNoticeOutcome("本次请求已达到对话上限，请重新发起。", credential_ref, ok=False, template=PRIVATE_NOTICE), None
-                if stream and stream.started:
-                    stream.finish_with_result("等待补充", "请在私聊中回答接下来的问题。", failed=False)
-                return OfficeNoticeOutcome(asked.render(), credential_ref, template=PRIVATE_NOTICE, pending_question=pending), None
+                    return OfficeNoticeOutcome("本次请求已达到对话上限，请重新发起。", credential_ref,
+                                               ok=False, template=PRIVATE_NOTICE), None
+                return OfficeNoticeOutcome(notice or asked.render(), credential_ref, ok=not interruption,
+                                           template=PRIVATE_NOTICE, pending_question=pending), None
+
+            def ask(proposal):
+                asked = proposal.user_questions
+                if not asked or not asked.questions:
+                    raise InvalidToolProposal("invalid question")
+                return pause(asked)
 
             if quote and quote.kind == "clarify":
                 if quote.group_facts:
@@ -906,7 +924,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if previous:
                 for attempt in range(2):
                     memory = LoopMemory.restore(previous.loop_state, caps)
-                    memory.select(previous.asked, question)
+                    if previous.interruption and question.strip() == "取消":
+                        claimed = claim_pending(conn, lease, execution, cipher, previous)
+                        return OfficeNoticeOutcome("已取消本次请求。" if claimed else "该任务已处理或不可用。",
+                                                   credential_ref, ok=claimed, template=PRIVATE_NOTICE), None
+                    if previous.asked:
+                        memory.select(previous.asked, question)
+                    if stream is not None:
+                        stream.start_step("恢复中断任务" if previous.interruption else "处理补充信息")
                     decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
                                               pending_question=previous, loop_memory=memory)
                     if not decision.reason.startswith("SWITCH "):
@@ -963,6 +988,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if conversation and session.turns:
                     checkpoint = partial(checkpoint, observation_key=conversation.evidence_key)
                 if callable(getattr(type(planner), "decide", None)):
+                    if stream is not None:
+                        stream.start_step(f"第 {1 + step_offset} 步 · 理解请求")
                     decision = planner.decide(
                         request_ctx, caps=caps, now=execution.received_at, checkpoint=checkpoint,
                         session=conversation if session and session.turns else None,
@@ -997,12 +1024,35 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             return ReadResult(ProfileCheck("CredentialRevoked")), stream
         except PermissionError:
             return ReadResult(ProfileCheck("PermissionDenied")), None
+        except (ModelCallFailed, InvalidToolProposal) as exc:
+            if previous and not claim_pending(conn, lease, execution, cipher, previous):
+                return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
+                                           ok=False, template=PRIVATE_NOTICE), None
+            phase = getattr(exc, "phase", "resume_question" if previous else "initial")
+            reason = getattr(exc, "outcome", "invalid_proposal")
+            has_results = any(k.startswith("step_") for k in memory.facts)
+            stage = {
+                "initial": "理解请求", "resume_question": "处理补充信息",
+                "resume_interrupted": "恢复任务", "repair_question": "校正工具参数",
+            }.get(phase, "核对查询结果" if has_results else "选择工具")
+            detail = {
+                "timeout": "模型响应超时", "response_deadline_exceeded": "模型响应超时",
+                "transport_error": "模型连接失败", "rate_limited": "模型服务限流",
+                "access_denied": "模型服务拒绝访问", "invalid_proposal": "工具参数未通过校验",
+                "invalid_json": "模型返回格式异常",
+            }.get(reason, "模型服务暂时不可用")
+            elapsed = monotonic() - started
+            loaded = loaded_tool_status(memory.unlocked_domains)
+            progress_text = f"{loaded}。" if loaded else ""
+            notice = (f"{progress_text}在“{stage}”阶段中断，本轮耗时 {elapsed:.1f} 秒，{detail}。尚未执行写入。"
+                      "已保存进度。回复“继续”重试，或回复“取消”结束任务。")
+            return pause(interruption={"phase": phase, "reason": reason}, notice=notice)
         except PastMeetingTimeError:
             if previous is not None and claim_pending(conn, lease, execution, cipher, previous):
                 current_hm = execution.received_at.astimezone(CALENDAR_ZONE).strftime("%H:%M")
                 notice = (
                     f"所选会议时间已过（当前北京时间 {current_hm}），请提供未来的日期和时间：\n\n"
-                    + previous.asked.render()
+                    + (previous.asked.render() if previous.asked else "")
                 )
                 return OfficeNoticeOutcome(notice, credential_ref, ok=False, template=PRIVATE_NOTICE,
                                            pending_question=replace(previous, call_id=str(lease.task_id))), None
@@ -1017,8 +1067,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         extra=log_fields("resume_planning_failed", **({"error_detail": detail} if detail else {})),
                     )
                 # Reissue the same validated questions without changing their original expiry.
-                hint = "请直接回复选项字母（如 A / B）或具体信息，也可回复“取消”结束当前问题：\n\n"
-                return OfficeNoticeOutcome(hint + previous.asked.render(), credential_ref, ok=False, template=PRIVATE_NOTICE,
+                hint = "请补充具体信息，也可回复“取消”结束当前问题：\n\n"
+                if previous.asked is None:
+                    hint = "未能恢复任务。请补充具体信息，或回复“取消”结束任务。"
+                return OfficeNoticeOutcome(hint + (previous.asked.render() if previous.asked else ""), credential_ref, ok=False, template=PRIVATE_NOTICE,
                                            pending_question=replace(previous, call_id=str(lease.task_id))), None
             return ReadResult(ProfileCheck("Transient")), None
         profile_res = invoke(conn, lease, tool, {}, version=1,

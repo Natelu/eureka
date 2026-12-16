@@ -477,6 +477,8 @@ def test_unified_loop_retries_dynamic_question_or_pauses(monkeypatch, recover):
         lambda *a, **kw: (lambda dispatch, parse: parse(dispatch())),
     )
 
+    from eureka.agent.planner import InvalidToolProposal, ModelCallFailed
+
     class FailingPlanner:
         def decide(self, *a, **kw):
             if kw["phase"] == "repair_question" and recover:
@@ -486,7 +488,7 @@ def test_unified_loop_retries_dynamic_question_or_pauses(monkeypatch, recover):
                 return ModelDecision("CLARIFY", proposal=only.parse_arguments({
                     "questions": [{"question": "Which team sent the update?", "candidate_refs": ["C1", "C2"]}],
                 }))
-            raise PlanningFailed("invalid model tool proposal")
+            raise InvalidToolProposal("invalid model tool proposal")
 
     asked_proposals = []
 
@@ -499,18 +501,23 @@ def test_unified_loop_retries_dynamic_question_or_pauses(monkeypatch, recover):
         principal=ctx.principal, credential_ref=ref, received_at=ctx.received_at,
         checkpoint=object(),
     )
-    res, _ = execute_unified_agent_loop(
-        None, None, execution, ctx, ToolProposal(CONTACT_SEARCH_TOOL, contact_query="同事甲"),
-        caps=_caps(), oauth=None, dws_mcp=None, calendar_actor=None, calendar_pilot=None,
-        todo_pilot=None, todo_mcp=None, question_cipher=None, planner=FailingPlanner(),
-        stream=None, dispatch=lambda *a, **kw: (None, None), ask=ask,
-        message_search_outcome_factory=lambda *a, **kw: None,
-    )
+    def run():
+        return execute_unified_agent_loop(
+            None, None, execution, ctx, ToolProposal(CONTACT_SEARCH_TOOL, contact_query="同事甲"),
+            caps=_caps(), oauth=None, dws_mcp=None, calendar_actor=None, calendar_pilot=None,
+            todo_pilot=None, todo_mcp=None, question_cipher=None, planner=FailingPlanner(),
+            stream=None, dispatch=lambda *a, **kw: (None, None), ask=ask,
+            message_search_outcome_factory=lambda *a, **kw: None,
+        )
+
+    if not recover:
+        with pytest.raises(ModelCallFailed) as error:
+            run()
+        assert error.value.outcome == "invalid_proposal" and not asked_proposals
+        return
+    res, _ = run()
     assert res == "asked" and len(asked_proposals) == 1
     q = asked_proposals[0].user_questions
-    if not recover:
-        assert not q.questions and "继续" in q.render()
-        return
     assert "Which team sent the update?" in q.render()
     assert q.questions[0]["candidate_refs"] == ["C1", "C2"]
     assert "测试部" in q.render() and "人事部" in q.render()

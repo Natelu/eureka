@@ -129,7 +129,8 @@ class AICardStreamReporter:
             return
         if self._before_step is not None:
             self._before_step(first=not self._started)
-        content = render_loading_markdown(label)
+        elapsed = format_duration(max(0.0, self._clock() - self._origin))
+        content = render_loading_markdown(f"{label} · 已用 {elapsed}")
         try:
             if not self._started:
                 self._attempted = True

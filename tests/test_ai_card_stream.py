@@ -20,7 +20,7 @@ def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_resul
     sender.stream_ai_card = lambda **kw: events.append(("stream", kw)) or "ACCEPTED"
     sender.finish_ai_card = lambda **kw: events.append(("finish", kw)) or "ACCEPTED"
 
-    ticks = iter([11.4])
+    ticks = iter([10.5, 11.4])
     tid = uuid4()
     rep = AICardStreamReporter(sender, "emp-1", tid, started_at=10.0, clock=lambda: next(ticks))
 
@@ -38,7 +38,7 @@ def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_resul
     assert events[0][2]["out_track_id"] == f"ai-{tid}"
     assert events[0][2]["template_id"] == DEFAULT_AI_CARD_TEMPLATE_ID
     assert events[0][2]["content_key"] == DEFAULT_AI_CARD_CONTENT_KEY
-    assert "- ● 查询本人主日历（2026-12-08）…" in events[0][2]["initial_content"]
+    assert "- ● 查询本人主日历（2026-12-08） · 已用 0.5s…" in events[0][2]["initial_content"]
 
     assert events[1][0] == "finish"
     assert events[1][1]["failed"] is False
