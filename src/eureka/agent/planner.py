@@ -210,7 +210,7 @@ def _decode_tool_call(calls, allowed_names) -> tuple[str, object]:
 
 
 class ChatPlanner:
-    def __init__(self, url, model, key, *, deferred_tools: bool = False):
+    def __init__(self, url, model, key, *, deferred_tools: bool = False, disable_thinking: bool = False):
         address = urlsplit(url)
         if (address.scheme != "https" or not address.hostname or address.username is not None
                 or address.password is not None or address.query or address.fragment
@@ -222,6 +222,7 @@ class ChatPlanner:
         self._model = model
         self._key = key
         self.deferred_tools = bool(deferred_tools)
+        self.disable_thinking = bool(disable_thinking)
         self._session = requests.Session()
         self._session.headers["Authorization"] = f"Bearer {key}"
 
@@ -232,6 +233,7 @@ class ChatPlanner:
             os.environ["MODEL_NAME"],
             os.environ["MODEL_API_KEY"],
             deferred_tools=os.getenv("EUREKA_DEFERRED_TOOLS_ENABLED", "1") == "1",
+            disable_thinking=os.getenv("EUREKA_MODEL_DISABLE_THINKING", "0") == "1",
         )
 
     def _post_chat_completions(self, messages, tools, *, tool_choice, profile, operation):
@@ -239,6 +241,8 @@ class ChatPlanner:
             "model": self._model, "messages": messages, "tools": tools, "tool_choice": tool_choice,
             "parallel_tool_calls": False, "max_completion_tokens": profile.max_tokens, "store": False,
         }
+        if self.disable_thinking:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         if profile.temperature is not None:
             body["temperature"] = profile.temperature
         started = monotonic()
@@ -1006,6 +1010,8 @@ class ChatPlanner:
             "tool_choice": "auto", "parallel_tool_calls": False,
             "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
         }
+        if self.disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         if session:
             # Preserve the current request, schemas and output reservation. Remove
             # whole old turns before sacrificing any part of the current question.

@@ -514,3 +514,65 @@ def test_unified_loop_retries_dynamic_question_or_pauses(monkeypatch, recover):
     assert "Which team sent the update?" in q.render()
     assert q.questions[0]["candidate_refs"] == ["C1", "C2"]
     assert "测试部" in q.render() and "人事部" in q.render()
+
+
+def test_unified_loop_doc_read_projects_keyword_matches_for_model(monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from eureka.agent.loop_memory import LoopMemory
+    from eureka.integrations.dingtalk.dws_docs import DocKeywordMatch, DwsDocItem
+    from eureka.tasks.agent_execution import execute_unified_agent_loop
+    from eureka.tasks.model_read_outcomes import doc_read_outcome
+    from eureka.tasks.model_tool_executors import ToolCapabilities
+    from eureka.tasks.request_context import RequestContext
+    from eureka.tools.doc_tools import DOC_READ
+    from eureka.tools.gateway_documents import DocReadOutcome
+
+    caps = ToolCapabilities(
+        calendar_enabled=False, calendar_write_enabled=False, todo_read_enabled=False,
+        todo_write_enabled=False, todo_manage_enabled=False, todo_mcp_enabled=False,
+        dws_mcp_enabled=True, contact_search_enabled=False, group_search_enabled=False,
+        group_messages_enabled=False, doc_search_enabled=True, meeting_invite_enabled=False,
+        form_card_enabled=False,
+    )
+    cred_ref = uuid4()
+    raw = DocReadOutcome(
+        status="ok",
+        query="抗概念漂移系统.pdf",
+        doc=DwsDocItem(node_id="n-pdf", name="抗概念漂移系统.pdf", extension="pdf"),
+        content="封面 摘要 引言",
+        content_keyword="概念漂移",
+        keyword_matches=(DocKeywordMatch("…提出抗概念漂移的自适应检测框架…", page_number=12),),
+    )
+    seen_obs = {}
+
+    class _FinishPlanner:
+        deferred_tools = False
+
+        def decide(self, ctx, state=None, *, observations=None, **kwargs):
+            seen_obs.update(observations or {})
+            return ModelDecision("FINISH")
+
+    monkeypatch.setattr("eureka.tasks.agent_execution.take_followup", lambda *a, **kw: (lambda d, p: p(d())))
+    lease = SimpleNamespace(tenant="T", installation="I", task_id=uuid4(), kind="private", actor="A", conversation="dm-A", bot_user_ref=None)
+    execution = SimpleNamespace(
+        principal=Principal("T", "I", "A"), credential_ref=cred_ref,
+        received_at=datetime(2026, 12, 16, 16, 0, tzinfo=SHANGHAI), checkpoint=object(),
+    )
+    ctx = RequestContext.from_private(lease, execution.principal, "在抗概念漂移系统.pdf里找概念漂移")
+    proposal = DOC_READ.parse_arguments({"query": "抗概念漂移系统.pdf", "keyword": "概念漂移"})
+    outcome, _ = execute_unified_agent_loop(
+        None, lease, execution, ctx, proposal,
+        caps=caps, oauth=None, dws_mcp=None, calendar_actor=None, calendar_pilot=None,
+        todo_pilot=None, todo_mcp=None, question_cipher=None, planner=_FinishPlanner(),
+        stream=None, dispatch=lambda p, **kw: (doc_read_outcome(raw, cred_ref), None),
+        ask=lambda p: None, message_search_outcome_factory=lambda *a: None,
+        memory=LoopMemory(),
+    )
+    assert outcome.raw is raw
+    assert seen_obs["step_1_doc_title"] == "抗概念漂移系统.pdf"
+    assert seen_obs["step_1_doc_content_keyword"] == "概念漂移"
+    assert seen_obs["step_1_doc_match_count"] == 1
+    assert "抗概念漂移的自适应检测框架" in seen_obs["step_1_doc_matches"]
+

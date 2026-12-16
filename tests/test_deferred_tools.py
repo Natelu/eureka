@@ -223,3 +223,39 @@ def test_resume_question_preserves_unlocked_domains_and_legacy_loop_memory(monke
     dec2 = planner.decide(_dm_ctx("取消"), caps=caps, pending_question=pending, loop_memory=legacy)
     assert dec2.reason == "CANCEL"
     assert seen_tools == [ENABLE_TOOLS_FUNCTION, "ask_user_question"]
+
+
+def test_chat_planner_disable_thinking_env_and_request_payload(monkeypatch):
+    from unittest.mock import Mock
+    import json as _json
+
+    monkeypatch.setenv("MODEL_CHAT_COMPLETIONS_URL", "https://model.invalid/v1/chat/completions")
+    monkeypatch.setenv("MODEL_NAME", "DeepSeek-V4.1-Flash-1017")
+    monkeypatch.setenv("MODEL_API_KEY", "fixture-key")
+    monkeypatch.delenv("EUREKA_MODEL_DISABLE_THINKING", raising=False)
+    assert ChatPlanner.from_env().disable_thinking is False
+
+    monkeypatch.setenv("EUREKA_MODEL_DISABLE_THINKING", "1")
+    planner = ChatPlanner.from_env()
+    assert planner.disable_thinking is True
+
+    captured = []
+    body = _json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}).encode("utf-8")
+
+    def fake_post(url, *, json, **kwargs):
+        captured.append(json)
+        return Mock(
+            status_code=200,
+            headers={"Content-Length": str(len(body))},
+            iter_content=Mock(return_value=iter([body])),
+            close=Mock(),
+        )
+
+    monkeypatch.setattr("eureka.agent.planner.requests.post", fake_post)
+    planner._request_selection("你好", "system", [])
+    assert captured[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    planner_default = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "k", disable_thinking=False)
+    planner_default._request_selection("你好", "system", [])
+    assert "chat_template_kwargs" not in captured[-1]
+

@@ -542,11 +542,26 @@ def execute_unified_agent_loop(
             ]
             if verified_docs:
                 status = "ok"
-        if raw is not None and getattr(raw, "content", None):
-            projected_steps[f"step_{prior_steps + step}_doc_title"] = (
-                getattr(raw.doc, "title", "") or getattr(raw.doc, "name", "")
-            )
-            projected_steps[f"step_{prior_steps + step}_doc_preview"] = _trim(raw.content, limit=600)
+        if raw is not None and (getattr(raw, "content", None) or getattr(raw, "content_keyword", "")):
+            if getattr(raw, "doc", None) is not None:
+                projected_steps[f"step_{prior_steps + step}_doc_title"] = (
+                    getattr(raw.doc, "title", "") or getattr(raw.doc, "name", "")
+                )
+            content_kw = getattr(raw, "content_keyword", "") or ""
+            kw_matches = getattr(raw, "keyword_matches", ()) or ()
+            if content_kw:
+                projected_steps[f"step_{prior_steps + step}_doc_content_keyword"] = content_kw
+                projected_steps[f"step_{prior_steps + step}_doc_match_count"] = len(kw_matches)
+                if kw_matches:
+                    projected_steps[f"step_{prior_steps + step}_doc_matches"] = " | ".join(
+                        _trim(m.snippet, limit=180) for m in kw_matches[:3]
+                    )
+                else:
+                    projected_steps[f"step_{prior_steps + step}_doc_matches"] = (
+                        "已扫描范围未找到匹配片段" if getattr(raw, "search_truncated", False) else "文档正文中未找到匹配片段"
+                    )
+            if getattr(raw, "content", None):
+                projected_steps[f"step_{prior_steps + step}_doc_preview"] = _trim(raw.content, limit=600)
         return Observation(status, status in {"ok", "no_match"}, (DOC_READ_TOOL, outcome))
 
     def handle_calendar_read(decision, state: AgentState):

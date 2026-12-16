@@ -163,6 +163,10 @@ spec:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
             {{- end }}
+            {{- if $.Values.model.disableThinking }}
+            - name: EUREKA_MODEL_DISABLE_THINKING
+              value: "1"
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- range $kind := list "calendar" "todo" }}

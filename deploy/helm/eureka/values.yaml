@@ -33,6 +33,7 @@ migration:
   secretName: ""
 model:
   askEnabled: false
+  disableThinking: false
   questionSecretName: ""
   providerSecretName: ""
 calendarPilot:
