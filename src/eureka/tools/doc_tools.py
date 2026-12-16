@@ -7,14 +7,13 @@ from eureka.integrations.dingtalk.dws_docs import (
     VALID_RECENT_MODES,
     is_dingtalk_doc_url,
 )
-from eureka.integrations.dingtalk.dws_spaces import SPACE_LABELS, validate_space
 from eureka.tools.gateway_documents import DOC_READ_TOOL, DOC_SEARCH_TOOL
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 DOC_SEARCH_FUNCTION = "search_my_docs"
 DOC_READ_FUNCTION = "read_my_doc_content"
 
-_ALLOWED_DOC_SEARCH_KEYS = frozenset({"keyword", "extensions", "recent_mode", "folder", "space_type", "space_name"})
+_ALLOWED_DOC_SEARCH_KEYS = frozenset({"keyword", "extensions", "recent_mode", "folder"})
 _ALLOWED_DOC_READ_KEYS = frozenset({"query", "keyword"})
 _EXT_PATTERN = re.compile(r"[a-zA-Z0-9]{1,12}")
 _MAX_EXTENSIONS = 5
@@ -69,14 +68,8 @@ def _parse_doc_search_args(arguments) -> ToolProposal:
             raise ValueError("invalid folder scope")
         folder = folder.strip()
 
-    kind, name = arguments.get("space_type"), arguments.get("space_name")
-    validate_space(kind, name, recent_mode)
-    if "space_type" in arguments and kind is None:
-        raise ValueError("missing document space type")
     return ToolProposal(
         DOC_SEARCH_TOOL,
-        doc_space_type=kind,
-        doc_space_name=name.strip() if name else None,
         doc_folder=folder,
         doc_query=keyword,
         doc_extensions=tuple(extensions),
@@ -119,21 +112,10 @@ DOC_SEARCH = ModelTool(
     "Omit `keyword` when the user asks to list recently visited or recently edited documents without a specific topic "
     "(set `recent_mode='edited'` for recently edited, or `'visited'` for recently viewed). "
     "Use this when the user wants to FIND or LIST documents; if the user explicitly asks to READ or VIEW "
-    "a specific document without a space or folder restriction, call read_my_doc_content instead.",
+    "the content of a specific document (by title OR pasted alidocs.dingtalk.com URL), call read_my_doc_content instead.",
     {
         "type": "object",
         "properties": {
-            "space_type": {
-                "type": "string", "enum": list(SPACE_LABELS),
-                "description": "Use when specified: 团队文件/企业钉盘=orgSpace, 钉盘我的文件=mySpace, "
-                               "我的文档=myWikiSpace, 组织知识库=orgWikiSpace. Omit for general search. "
-                               "For ambiguous 钉盘 ask which scope. Incompatible with recent_mode.",
-            },
-            "space_name": {
-                "type": "string",
-                "description": "Exact space or knowledge base name within space_type, never an ID. "
-                               "Pass a folder inside a space as folder, separate from space_name.",
-            },
             "folder": {
                 "type": "string",
                 "description": "Exact folder name or DingTalk folder link supplied by the user. No recent_mode.",

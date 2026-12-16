@@ -488,22 +488,18 @@ def execute_unified_agent_loop(
             tool_call_id=f"{lease.task_id}:{step}", outcome=status,
             item_count=len(items),
             has_extensions=bool(decision.action.doc_extensions),
-            space_type=decision.action.doc_space_type or "",
             folder_scoped=bool(decision.action.doc_folder), unchecked_count=getattr(raw, "unchecked", 0),
             recent_mode=decision.action.doc_recent_mode or "",
             elapsed_ms=int((monotonic() - started) * 1000),
         ))
         projected_steps[f"step_{prior_steps + step}_tool"] = "search_my_docs"
         projected_steps[f"step_{prior_steps + step}_status"] = status
-        if decision.action.doc_folder or decision.action.doc_space_type:
+        if decision.action.doc_folder:
             projected_steps["folder_search"] = {
                 "scope": "direct children only; names and supported contents checked when keyword supplied",
                 "issue": raw.folder_issue if raw else "unavailable",
-                "space_type": decision.action.doc_space_type,
-                "scope_label": raw.folder if raw else "",
-                "space_candidates": raw.space_names if raw else (),
                 "unchecked": raw.unchecked if raw else 0,
-                "instruction": "Finish with these results. Never widen the scope. For ambiguous spaces ask for a space name. For ambiguous folders request a folder link.",
+                "instruction": "Finish with these results. Never widen the scope. For ambiguous folders ask for a folder link.",
             }
         if status in {"ok", "partial"} and raw is not None:
             verified_docs.clear()

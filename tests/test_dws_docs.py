@@ -1146,4 +1146,26 @@ def test_search_my_docs_relaxes_adoc_filter_and_falls_back_to_recent_pdf(monkeyp
     )
     assert res_miss.status == "no_match" and res_miss.items == ()
 
+    # 5. Team folder (extension='cofolder', nodeType='file') is recognized as a folder in folder-scoped search
+    post_cofolder = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "documents": [
+            {"nodeId": "n-team-1", "name": "测试1", "extension": "cofolder", "nodeType": "file",
+             "docUrl": "https://alidocs.dingtalk.com/i/nodes/n-team-1"},
+        ], "hasMore": False}),
+        _profile_resp("T", "A"),
+        _mcp_resp(2, {"success": True, "nodes": [
+            {"nodeId": "n-pdf-drift", "name": "抗概念漂移系统.pdf", "extension": "pdf", "nodeType": "file",
+             "docUrl": "https://alidocs.dingtalk.com/i/nodes/n-pdf-drift"},
+            {"nodeId": "n-csv", "name": "dataset.csv", "extension": "csv", "nodeType": "file"},
+        ], "hasMore": False}),
+    ])
+    monkeypatch.setattr("requests.post", post_cofolder)
+    res_folder = gateway_documents.search_my_docs(
+        conn, oauth, lease, "概念漂移", folder="测试1", dws_mcp=s, credential_ref="cred-1",
+    )
+    assert res_folder.status == "partial" and res_folder.unchecked == 1 and res_folder.folder == "测试1"
+    assert [i.node_id for i in res_folder.items] == ["n-pdf-drift"]
+
+
 

@@ -65,6 +65,7 @@ DOC_TYPE_LABELS = {
     "amind": "脑图",
     "aboard": "白板",
     "folder": "文件夹",
+    "cofolder": "团队文件夹",
     "pdf": "PDF",
     "docx": "Word",
     "doc": "Word",
@@ -191,8 +192,12 @@ class DwsDocItem:
         return ext.upper() if ext else "文档"
 
     @property
+    def is_folder(self) -> bool:
+        return self.node_type == "folder" or (self.extension or "").lower() in {"folder", "cofolder"}
+
+    @property
     def is_readable_markdown(self) -> bool:
-        return self.node_type != "folder" and (self.extension or "").lower() in READABLE_DOC_EXTENSIONS
+        return not self.is_folder and (self.extension or "").lower() in READABLE_DOC_EXTENSIONS
 
 
 @dataclass(frozen=True)

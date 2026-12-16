@@ -1,11 +1,5 @@
 # 研发 WBS 与验收清单
 
-## 2026-12-16 · E-005 / E-008 · C09 / C10 四类空间检索 · IN_PROGRESS
-
-- 新增 `integrations/dingtalk/dws_spaces.py`，调整 DWS 服务注册、规划与工具参数、文档网关、观察和回复。明确区分团队文件、钉盘我的文件、我的文档和组织知识库。详见同日 ADR。
-- 定向验证 `.venv/Scripts/python.exe -m pytest tests/test_dws_docs_postgres.py -k "folder_scoped or explicit_space or space_contract" -q`，7 项通过。临时 PostgreSQL 和模拟模型、模拟钉钉覆盖四类同名目录、空间参数、类型冲突、撤权、分页与原文件夹回归。未全量回归。
-- 真实四类空间的权限、返回字段及团队文件夹入口仍待联调，尤其是快捷方式和同名目录。当前只检索空间根目录或根目录下指定文件夹的直接子项。无新依赖或迁移，未推送部署。获准后更新 Worker，回滚恢复前镜像。提交见 `feat: 区分钉盘和文档的四类空间并限定目录检索`。
-
 ## 2026-12-16 · E-005 / E-008 · C03 / C09 / C10 文件夹检索与卡片失败提示 · IN_PROGRESS
 
 - 测试环境曾出现搜索命中一项、读取返回 `unavailable`、卡片记录 `ACCEPTED` 但客户端空白。历史日志无法确认上游失败阶段或客户端实际渲染原因。

@@ -101,7 +101,7 @@ def unread_chats_outcome(result, credential_ref):
 def doc_search_outcome(result, credential_ref):
     label = "已检索文件夹" if result.folder else "已搜索文档"
     if result.folder_issue:
-        label = "未能定位空间" if result.folder_issue.startswith("space_") else "未能定位文件夹"
+        label = "未能定位文件夹"
     return _formatted(result.status, credential_ref, GROUP_REPLY, _QUERY_OK,
                       partial(format_doc_search_reply, result), (label, "文档搜索未完成"), group_kind="documents",
                       turn=ReadTurn("documents", nodes=tuple(item.node_id for item in result.items[:MAX_DISPLAYED_DOCS])),
