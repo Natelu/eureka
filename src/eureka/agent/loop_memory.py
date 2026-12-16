@@ -16,6 +16,7 @@ class LoopMemory:
     selected_people: list = field(default_factory=list)
     last_ref: dict = field(default_factory=dict)
     contacts: dict = field(default_factory=dict)
+    unlocked_domains: list = field(default_factory=list)
     remaining: int = MAX_UNIFIED_LOOP_STEPS
     permissions: tuple = ()
 
@@ -65,6 +66,11 @@ class LoopMemory:
             ref, name, _ = self.contacts[key]
             result.setdefault(name, []).append(ref)
         return result
+
+    def unlock_domains(self, domains):
+        for domain in domains:
+            if domain not in self.unlocked_domains:
+                self.unlocked_domains.append(domain)
 
     def snapshot(self):
         return asdict(self)

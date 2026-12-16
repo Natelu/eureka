@@ -11,6 +11,7 @@ from eureka.agent.planner import (
 from eureka.agent.session import ReadTurn
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.tasks.session_memory import load_session, resolve_document, store_turn
 from eureka.identity.admission import actor_admitted
@@ -47,7 +48,7 @@ from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
-from eureka.tasks.batch_selection import stage_batch_selection
+from eureka.tasks.batch_selection import CALENDAR_BATCH_KINDS, TODO_BATCH_KINDS, stage_batch_selection
 from eureka.tasks.calendar_context import read_calendar_context, store_calendar_context
 from eureka.tasks.calendar_read_reply import (
     PRIVATE_NOTICE, format_calendar_reply, stage_calendar_notice,
@@ -114,6 +115,32 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
         ]
         summary = _short_text(" | ".join(excerpts)) if excerpts else ""
         turn = ReadTurn("messages", dates=dates, groups=groups, summary=summary)
+    elif isinstance(result, ContactReadOutcome) and result.result.status in {"resolved", "clarify"}:
+        template = GROUP_READ_REPLY
+        turn = ReadTurn("contacts", summary=_short_text(result.query_name, limit=48))
+    elif isinstance(result, GroupReadOutcome) and result.enabled and result.result.status in {"resolved", "clarify"}:
+        template = GROUP_READ_REPLY
+        groups = tuple(c.label for c in result.result.candidates[:5] if c.label)
+        turn = ReadTurn("messages", groups=groups)
+    elif isinstance(result, WriteHandoff):
+        if not actor_admitted(principal.actor, result.pilot.actor):
+            return
+        template = f"{result.kind}_handoff"
+        turn = ReadTurn(f"{result.kind}_write", summary="已提议确认卡")
+        store_turn(conn, lease, principal, cipher, result.credential_ref, turn, template, card=True)
+        return
+    elif isinstance(result, BatchHandoff):
+        kind = getattr(result.spec, "kind", "")
+        if kind in CALENDAR_BATCH_KINDS:
+            domain = "calendar"
+        elif kind in TODO_BATCH_KINDS:
+            domain = "todo"
+        else:
+            return
+        template = f"{domain}_batch_handoff"
+        turn = ReadTurn(f"{domain}_write", summary="已提议批量确认卡")
+        store_turn(conn, lease, principal, cipher, result.credential_ref, turn, template, card=True)
+        return
     elif isinstance(result, OfficeNoticeOutcome) and result.ok and result.pending_question is None and result.message:
         template = result.template
         turn = ReadTurn("messages", summary=_short_text(result.message))
@@ -314,6 +341,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
+            remember_card(authorized)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
@@ -327,6 +355,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
+            remember_card(authorized)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
@@ -764,6 +793,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     if session.turns:
                         checkpoint = partial(checkpoint, observation_key=session.evidence_key)
                         latest_turn = session.turns[0][1]
+                        memory.facts["recent_read_topic"] = latest_turn.topic
+                        if latest_turn.dates:
+                            memory.facts["recent_read_dates"] = list(latest_turn.dates)
                         if latest_turn.summary and latest_turn.topic != "documents":
                             memory.facts["recent_read_summary"] = latest_turn.summary
                         if latest_turn.groups and latest_turn.topic != "documents":
@@ -784,7 +816,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return ReadResult(ProfileCheck("Unsupported")), None
             if proposal.tool_id == ASK:
                 return ask(proposal)
-            if proposal.tool_id in UNIFIED_READ_TOOL_IDS:
+            if proposal.tool_id in UNIFIED_READ_TOOL_IDS or proposal.tool_id == ENABLE_TOOLS_TOOL:
                 return execute_unified_agent_loop(
                     conn, lease, execution, request_ctx, proposal,
                     caps=caps, oauth=oauth, dws_mcp=dws_mcp,
@@ -794,6 +826,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     stream=stream, dispatch=dispatch, ask=ask,
                     message_search_outcome_factory=_MessageSearchOutcome,
                     memory=memory, step_offset=step_offset,
+                    session_doc_count=session.document_count if session else 0,
                 )
             if proposal.tool_id != SELF_PROFILE_TOOL:
                 return dispatch(proposal)

@@ -396,3 +396,16 @@ E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，�
 - 单个问题的候选必须属于同一类型。有服务端候选时，仅接受可核验引用、唯一匹配的显示文案或可校验的时间、日期、分钟数。其他偏好可用自由文本回答。文档编号随任务保存，缩小候选范围后仍按原编号读取。
 - 同名联系人选择保存在加密任务状态中。会议和待办草稿生成前，网关在原组织、安装和当前个人委托下复查姓名及员工标识。候选缺失、结果不完整或身份不一致时拒绝替换。写入继续使用确认卡和操作账本。
 - 当前消息搜索只按发送人姓名过滤。已选同名联系人时在结果中说明限制，不宣称已精确定位到个人。未增加依赖或迁移。
+
+### 2026-12-16 · E-005 / E-008 应用层按领域延迟加载工具（`enable_tools`，借鉴 DSH `deferLoading`）
+
+- 借鉴 DeepSeek Harness 的 `deferLoading` + 渐进式披露思想，在应用层（不依赖上游 API 协议字段）为私聊多领域场景落地全领域按需解锁：新增 `src/eureka/tools/domain_tools.py`（`enable_tools` 元工具与 6 个能力领域目录 `calendar` / `todo` / `messages` / `docs` / `contacts` / `write_progress`），领域 `enum` 严格由 `ToolCapabilities` 动态裁剪。
+- 多领域员工在私聊 Step 0 仅暴露 `enable_tools` 与 `ask_user_question`（单领域员工跳过该步直接暴露本领域工具）；模型调用 `enable_tools(domains=[...])`（单次 1～2 个领域）为纯服务端内存操作，不调钉钉 API、不触发 AI 进度卡，在 `LoopMemory.unlocked_domains` 记录已解锁领域，并在后续步由 `disclose_loop_followup_tools` + `domain_guidance` 仅披露已解锁领域的工具与规则，同时保留剩余锁定领域的 `enable_tools` 以支持跨领域组合与自纠错。
+- `ChatPlanner.from_env()` 默认开启（`EUREKA_DEFERRED_TOOLS_ENABLED=1`，设 `0` 可即时回退），`MAX_UNIFIED_LOOP_STEPS` 提升至 `8` 以容纳本地解锁步，`PendingQuestion` 跨追问恢复自动保留 `unlocked_domains` 并向后兼容旧版 `LoopMemory` 快照。无数据库迁移、无新增第三方依赖；真机端到端待部署 `alpha-eureka-v2` 复测。
+
+### 2026-12-16 · E-005 私聊双区工作记忆（近区 6 轮 + 远区确定性滚动压缩 + 60 分钟窗口）
+
+- 针对原 `session_turns` 4 轮硬截断、5 分钟过短及中间非只读轮次触发 `break` 丢历史的问题，参考 DeepSeek Harness 的 `deriveMessages` + `compaction` 分层投影模型升级私聊工作记忆：
+  - 新增迁移 `0057_session_turns_ttl_and_index`，将 `eureka_secrets.session_turns.expires_at` 默认值延长至 60 分钟，并补充 `(tenant_id, installation_id, expires_at)` 清理索引以支撑多人并发场景；
+  - `SessionView` 升级为双区投影：最近 6 轮（`WINDOW = 6`）保留结构化明细，第 7～20 轮（`MAX_LOOKBACK = 20`）经 `ReadTurn.compact_line()` 确定性压缩为有界单行滚动摘要（`MAX_COMPACTION_BYTES = 900`，总预算 `MAX_HISTORY_BYTES = 2400`，仍绝不暴露文档标题/节点 ID/原始企业正文）；
+  - 写入提案（`WriteHandoff` / `BatchHandoff`）、通讯录与群目录查询同步记入轻量轨迹；`load_session` 仅在撤权/换授权、过期、未知状态或密文篡改时立即终止回溯，中间闲聊/追问轮次不再清空更早记录；文档 `position` 仍通过 `latest_is_contiguous` 严格锁定紧邻成功文档轮次。无新增第三方依赖。

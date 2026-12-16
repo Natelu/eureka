@@ -1,14 +1,14 @@
-"""Project short-lived, authorized private read receipts into a bounded session view."""
+"""Project short-lived, authorized private working memory into a bounded two-zone session view."""
 from dataclasses import asdict
 import json
 
-from eureka.agent.session import ReadTurn, SessionView, WINDOW
+from eureka.agent.session import MAX_LOOKBACK, ReadTurn, SessionView
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.leases import _require_owner
 
 
 def store_turn(conn, lease, principal, cipher, credential_ref, turn, template, *, card=False):
-    """Called in the same transaction as text staging or final card completion."""
+    """Called in the same transaction as text staging, write handoff, or final card completion."""
     actor, chat, kind, command = _require_owner(conn, lease)
     if (actor != principal.actor or principal.scope[:2] != lease.key[:2]
             or kind != "private" or command != "model_query"):
@@ -25,8 +25,15 @@ def store_turn(conn, lease, principal, cipher, credential_ref, turn, template, *
 
 def load_session(conn, lease, execution, cipher, caps):
     principal, ref = execution.principal, execution.credential_ref
-    allowed = {"calendar": caps.calendar_enabled, "todos": caps.todo_read_enabled,
-               "messages": caps.group_messages_enabled, "documents": caps.doc_search_enabled}
+    allowed = {
+        "calendar": caps.calendar_enabled,
+        "todos": caps.todo_read_enabled,
+        "messages": caps.group_messages_enabled or caps.group_search_enabled,
+        "documents": caps.doc_search_enabled,
+        "contacts": caps.contact_search_enabled,
+        "calendar_write": caps.calendar_write_enabled,
+        "todo_write": caps.todo_write_enabled,
+    }
     with conn.transaction():
         actor, chat, kind, command = _require_owner(conn, lease)
         if (principal.scope != (lease.tenant, lease.installation, actor)
@@ -34,8 +41,10 @@ def load_session(conn, lease, execution, cipher, caps):
             raise PermissionError("private session owner required")
         if not cipher.credential_is_current(conn, principal, ref):
             raise DelegationChanged("session requires current delegation")
-        # Select consecutive inbox entries BEFORE filtering their receipts. Never
-        # silently fall back to an older list across a missing/failed newer turn.
+        # Inspect up to MAX_LOOKBACK recent inbox entries in order. Fail closed on
+        # delegation change, expiry, unknown state, or tampering; skip intermediate
+        # non-memorized turns (e.g. clarifications/greetings) without dropping earlier
+        # context, while strictly gating document `position` on `latest_is_contiguous`.
         rows = conn.execute("""
             WITH recent AS (
                 SELECT t.tenant_id,t.installation_id,t.task_id,t.status,e.received_at
@@ -44,27 +53,47 @@ def load_session(conn, lease, execution, cipher, caps):
                   AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
                 ORDER BY e.received_at DESC,t.task_id DESC LIMIT %s
             )
-            SELECT r.task_id,s.ciphertext,s.card_accepted_at,o.template,o.accepted_at
+            SELECT r.task_id, r.status, s.ciphertext, s.credential_ref,
+                   s.expires_at > clock_timestamp(), s.card_accepted_at, o.template, o.accepted_at
             FROM recent r
             LEFT JOIN eureka_secrets.session_turns s
               ON (s.tenant_id,s.installation_id,s.task_id)=(r.tenant_id,r.installation_id,r.task_id)
-              AND r.status='SUCCEEDED' AND s.credential_ref=%s AND s.expires_at>clock_timestamp()
             LEFT JOIN reply_outbox o
               ON (o.tenant_id,o.installation_id,o.task_id)=(s.tenant_id,s.installation_id,s.task_id)
               AND s.card_accepted_at IS NULL AND o.destination_ref=%s AND o.conversation_kind='private'
               AND o.delivery_status IN ('ACCEPTED','DELIVERED')
             ORDER BY r.received_at DESC,r.task_id DESC
-        """, (*principal.scope, chat, execution.received_at, WINDOW, ref, actor)).fetchall()
+        """, (*principal.scope, chat, execution.received_at, MAX_LOOKBACK, actor)).fetchall()
     turns = []
-    for task, sealed, card_at, template, text_at in rows:
-        accepted = card_at or text_at
-        if not sealed or not accepted or accepted >= execution.received_at:
+    latest_is_contiguous = True
+    for idx, (task, task_status, sealed, stored_ref, not_expired, card_at, template, text_at) in enumerate(rows):
+        if stored_ref is not None and stored_ref != ref:
+            if idx == 0:
+                latest_is_contiguous = False
             break
+        if sealed is not None and not not_expired:
+            if idx == 0:
+                latest_is_contiguous = False
+            break
+        if task_status == "UNKNOWN":
+            if idx == 0:
+                latest_is_contiguous = False
+            break
+        accepted = card_at or text_at
+        if task_status != "SUCCEEDED" or not sealed or not accepted or accepted >= execution.received_at:
+            if idx == 0:
+                latest_is_contiguous = False
+            continue
         try:
             conversation, grant, expected, data = json.loads(cipher.open_session_turn(principal, task, sealed))
-            if (conversation != chat or grant != str(ref) or (not card_at and expected != template)
-                    or not allowed.get(data["topic"])):
+            if conversation != chat or grant != str(ref) or (not card_at and expected != template):
+                if idx == 0:
+                    latest_is_contiguous = False
                 break
+            if not allowed.get(data["topic"]):
+                if idx == 0:
+                    latest_is_contiguous = False
+                continue
             turn = ReadTurn(
                 data["topic"],
                 tuple(data.get("dates") or ()),
@@ -74,15 +103,18 @@ def load_session(conn, lease, execution, cipher, caps):
                 data.get("summary") or "",
             )
         except (PermissionError, ValueError, KeyError, TypeError):
-            # An unauthenticated snapshot cannot supply even a topic hint.
+            # An unauthenticated or tampered snapshot stops lookback immediately.
+            if idx == 0:
+                latest_is_contiguous = False
             break
         turns.append((task, turn))
-    return SessionView(tuple(turns))
+    return SessionView(tuple(turns), latest_is_contiguous=latest_is_contiguous)
 
 
 def resolve_document(conn, lease, execution, cipher, caps, session, position):
     """Revalidate after model latency. Never use a model-supplied resource ID."""
     current = load_session(conn, lease, execution, cipher, caps)
-    if current != session or type(position) is not int or not 1 <= position <= current.document_count:
+    if (current != session or not current.latest_is_contiguous
+            or type(position) is not int or not 1 <= position <= current.document_count):
         return None
     return current.turns[0][1].nodes[position - 1]

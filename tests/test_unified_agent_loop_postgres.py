@@ -342,3 +342,133 @@ def test_correct_name_retry_invalid_question_and_resume_original_goal(conn, data
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
         assert "无法区分同名同事" in sender.send_group_read_result.call_args.args[1]
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
+def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, database, monkeypatch):
+    """Verify Option A deferred loading in PostgreSQL:
+    1) Step 0 exposes ONLY enable_tools + ask_user_question.
+    2) Model unlocks ['messages'] -> reads unread -> reads group messages -> unlocks ['todo'] mid-loop -> proposes todo.
+    3) Model unlocks ['write_progress'] -> dispatches read_write_progress cleanly.
+    """
+    cipher, question_cipher = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(
+        StreamBinding("T", "I", "bot"), frozenset({"A"}),
+        group_search_enabled=True, group_messages_enabled=True,
+    )
+    todo_pilot = WritePilot("A", cipher)
+    _grant(conn, ACTOR_A, cipher, access="token-A")
+    planner = ChatPlanner(
+        "https://model.invalid/v1/chat/completions", "fixture-model", "fixture", deferred_tools=True,
+    )
+    today_str = datetime.now(SHANGHAI).date().isoformat()
+    turns = []
+
+    def fake_get(url, **kwargs):
+        assert url == DEFAULT_ADMISSION_URL
+        return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+
+    mode = {"case": "cross_domain"}
+
+    def fake_post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            turns.append(json)
+            names = [t["function"]["name"] for t in json["tools"]]
+            if mode["case"] == "write_progress":
+                if len(turns) == 1:
+                    assert names == ["enable_tools", "ask_user_question"]
+                    return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                        "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["write_progress"]}'},
+                    }]}}]})
+                assert "read_write_progress" in names and "propose_my_todo" not in names
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "read_write_progress", "arguments": '{"scope":"todo"}'},
+                }]}}]})
+
+            if len(turns) == 1:
+                assert names == ["enable_tools", "ask_user_question"]
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["messages"]}'},
+                }]}}]})
+            if len(turns) == 2:
+                assert CHAT_INBOX.name in names and TODO_PROPOSE.name not in names and "read_write_progress" not in names
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": CHAT_INBOX.name, "arguments": '{"kind":"unread"}'},
+                }]}}]})
+            if len(turns) == 3:
+                assert GROUP_MESSAGES.name in names and TODO_PROPOSE.name not in names
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {
+                        "name": GROUP_MESSAGES.name,
+                        "arguments": __import__("json").dumps({
+                            "start_date": today_str, "end_date": today_str, "summarize": False,
+                        }),
+                    },
+                }]}}]})
+            if len(turns) == 4:
+                # Mid-loop cross-domain unlock: messages already read -> unlock todo!
+                assert "enable_tools" in names and TODO_PROPOSE.name not in names
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["todo"]}'},
+                }]}}]})
+            assert TODO_PROPOSE.name in names
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {
+                    "name": TODO_PROPOSE.name,
+                    "arguments": __import__("json").dumps({
+                        "subject": "提交鉴权文档",
+                        "due_time": f"{today_str}T18:00:00+08:00",
+                        "executor_scope": "self",
+                    }, ensure_ascii=False),
+                },
+            }]}}]})
+
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        if url == IM_MESSAGES_MCP_URL:
+            tool = json["params"]["name"]
+            if tool == "unread_message_conversation_list":
+                return _mcp_resp(json["id"], {"success": True, "result": {
+                    "conversations": [{
+                        "openConversationId": "cid-def-1", "title": "测试群", "singleChat": False, "unreadCount": 1,
+                    }],
+                }})
+            if tool == "list_conversation_message_v2":
+                return _mcp_resp(json["id"], {"success": True, "result": {
+                    "hasMore": False,
+                    "messages": [{
+                        "openMessageId": "m-def-1", "openConversationId": "cid-def-1",
+                        "createTime": f"{today_str} 14:10:00", "sender": "熊关越",
+                        "content": "结论：今晚6点前提交鉴权文档。",
+                    }],
+                }})
+        raise AssertionError(f"unexpected URL {url}")
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("requests.post", fake_post)
+
+    # 1. Cross-domain: enable_tools(messages) -> unread -> group_messages -> enable_tools(todo) -> propose_my_todo
+    t1 = receive(conn, InboundEvent("T", "I", "def-cross-1", "A", "dm-A", "private", "model_query"),
+                 question="看看未读群里有没有要办的事，帮我建个待办", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
+    ) == t1
+    assert len(turns) == 5
+    child_id, ct = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchone()
+    assert "提交鉴权文档" in cipher.open_todo_request(ACTOR_A, child_id, ct)
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+    # 2. Explicit progress check: enable_tools(write_progress) -> read_write_progress
+    mode["case"] = "write_progress"
+    turns.clear()
+    t2 = receive(conn, InboundEvent("T", "I", "def-prog-1", "A", "dm-A", "private", "model_query"),
+                 question="刚才那个待办提交成功了吗", cipher=question_cipher)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher,
+        oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
+    ) == t2
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+    assert "待办创建" in sender.send_calendar_read_result.call_args.args[1]

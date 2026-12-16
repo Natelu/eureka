@@ -13,11 +13,13 @@ import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES, model_usage_count
 from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
-from eureka.tools.context_tools import MESSAGE_TODO, READ_PROGRESS, context_tools
+from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, context_tools
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
 from eureka.agent.loop_memory import LoopMemory
 from eureka.agent.telemetry import log_fields
 from eureka.agent.tool_availability import (
     WRITE_TOOL_IDS,
+    disclose_deferred_step0_tools,
     disclose_group_chat_tools,
     disclose_loop_followup_tools,
     disclose_private_tools,
@@ -208,7 +210,7 @@ def _decode_tool_call(calls, allowed_names) -> tuple[str, object]:
 
 
 class ChatPlanner:
-    def __init__(self, url, model, key):
+    def __init__(self, url, model, key, *, deferred_tools: bool = False):
         address = urlsplit(url)
         if (address.scheme != "https" or not address.hostname or address.username is not None
                 or address.password is not None or address.query or address.fragment
@@ -219,13 +221,18 @@ class ChatPlanner:
         self._url = url
         self._model = model
         self._key = key
+        self.deferred_tools = bool(deferred_tools)
         self._session = requests.Session()
         self._session.headers["Authorization"] = f"Bearer {key}"
 
     @classmethod
     def from_env(cls):
-        return cls(os.environ["MODEL_CHAT_COMPLETIONS_URL"], os.environ["MODEL_NAME"],
-                   os.environ["MODEL_API_KEY"])
+        return cls(
+            os.environ["MODEL_CHAT_COMPLETIONS_URL"],
+            os.environ["MODEL_NAME"],
+            os.environ["MODEL_API_KEY"],
+            deferred_tools=os.getenv("EUREKA_DEFERRED_TOOLS_ENABLED", "1") == "1",
+        )
 
     def _post_chat_completions(self, messages, tools, *, tool_choice, profile, operation):
         body = {
@@ -324,7 +331,8 @@ class ChatPlanner:
             if not followup_tools:
                 return ModelDecision("FINISH")
             allow_actions = any(
-                tool.tool_id in WRITE_TOOL_IDS or tool.tool_id == ASK for tool in followup_tools
+                tool.tool_id in WRITE_TOOL_IDS or tool.tool_id in (ASK, PROGRESS, ENABLE_TOOLS_TOOL)
+                for tool in followup_tools
             )
             proposal = self.select_read_tool(
                 DecisionContext(ctx.question, observations or {}),
@@ -341,8 +349,26 @@ class ChatPlanner:
                 return ModelDecision("FINISH")
             if proposal.tool_id == ASK:
                 return ModelDecision("CLARIFY", proposal=proposal)
-            kind = "PROPOSE_WRITE" if proposal.tool_id in WRITE_TOOL_IDS else "CALL_TOOL"
+            kind = "PROPOSE_WRITE" if proposal.tool_id in WRITE_TOOL_IDS or proposal.tool_id == PROGRESS else "CALL_TOOL"
             return ModelDecision(kind, proposal=proposal)
+
+        if (self.deferred_tools and caps is not None
+                and calendar_context_dates is None and not conditional_calendar):
+            deferred = disclose_deferred_step0_tools(caps)
+            if deferred is not None:
+                proposal = self.plan_deferred_domains(
+                    ctx.question,
+                    deferred,
+                    today=today,
+                    now=now or ctx.received_at,
+                    checkpoint=checkpoint,
+                    session=session,
+                )
+                if proposal is None:
+                    return ModelDecision("FINISH")
+                if proposal.tool_id == ASK:
+                    return ModelDecision("CLARIFY", proposal=proposal)
+                return ModelDecision("CALL_TOOL", proposal=proposal)
 
         planner_kwargs = caps.to_planner_kwargs() if caps is not None else {}
         proposal = self.plan_tool(
@@ -360,8 +386,44 @@ class ChatPlanner:
             return ModelDecision("FINISH")
         if proposal.tool_id == ASK:
             return ModelDecision("CLARIFY", proposal=proposal)
-        kind = "PROPOSE_WRITE" if proposal.tool_id in WRITE_TOOL_IDS else "CALL_TOOL"
+        kind = "PROPOSE_WRITE" if proposal.tool_id in WRITE_TOOL_IDS or proposal.tool_id == PROGRESS else "CALL_TOOL"
         return ModelDecision(kind, proposal=proposal)
+
+    def plan_deferred_domains(
+        self,
+        question: str,
+        tools,
+        *,
+        today: date | None = None,
+        now: datetime | None = None,
+        checkpoint=None,
+        session=None,
+    ) -> ToolProposal | None:
+        """Step-0 lightweight domain activation before disclosing full domain tool schemas."""
+        time_note = _format_time_note(today, now)
+        allowed_tools = admitted_tools(*tools)
+        system_prompt = (
+            f"{time_note}. "
+            "You are Eureka, a DingTalk workplace assistant using on-demand tool loading. "
+            "First call enable_tools to unlock the 1-2 capability domains needed for the user's request "
+            "(pick 2 domains for cross-domain requests, e.g. ['messages','calendar'] to search chat then schedule a meeting). "
+            "Choose write_progress ONLY when the user explicitly asks about the progress or confirmation status of a "
+            "previously submitted write or confirmation card. "
+            "If the user's message is an ambiguous reply fragment without context (e.g. a bare option letter, time, or "
+            "topic whose prior prompt may have expired), call ask_user_question to ask what task they want to perform "
+            "instead of enabling write_progress. "
+            "For greetings, thanks, or unsupported requests, call NO tool."
+        )
+
+        def parse(body):
+            return parse_tool_proposal(body, allowed_tools)
+
+        def dispatch():
+            return self._request_selection(
+                question, system_prompt, tools, phase="initial", **({"session": session} if session else {}),
+            )
+
+        return checkpoint(dispatch, parse) if checkpoint is not None else parse(dispatch())
 
     def select_tool(self, question, *, calendar_enabled=False):
         proposal = self.plan_tool(question, calendar_enabled=calendar_enabled)
@@ -569,14 +631,26 @@ class ChatPlanner:
         # Binding is selected by the server when the task is suspended, never by tool arguments.
         if pending.business_tool == "agent":
             memory = memory or LoopMemory.restore(pending.loop_state, caps)
-            tools = memory.bind(disclose_loop_followup_tools(
-                caps,
-                verified_group_count=len(memory.groups),
-                verified_doc_count=len(memory.docs),
-                source_group_bound=bool(pending.source_group),
-            ))
-            if caps.group_messages_enabled and caps.todo_write_enabled:
-                tools.append(MESSAGE_TODO)
+            if self.deferred_tools and not memory.unlocked_domains:
+                deferred = disclose_deferred_step0_tools(caps)
+                base_tools = deferred if deferred is not None else disclose_loop_followup_tools(
+                    caps,
+                    verified_group_count=len(memory.groups),
+                    verified_doc_count=len(memory.docs),
+                    source_group_bound=bool(pending.source_group),
+                )
+            else:
+                base_tools = disclose_loop_followup_tools(
+                    caps,
+                    verified_group_count=len(memory.groups),
+                    verified_doc_count=len(memory.docs),
+                    source_group_bound=bool(pending.source_group),
+                    unlocked_domains=memory.unlocked_domains if self.deferred_tools else None,
+                    allow_enable_tools=self.deferred_tools,
+                )
+                if not self.deferred_tools and caps.group_messages_enabled and caps.todo_write_enabled:
+                    base_tools.append(MESSAGE_TODO)
+            tools = memory.bind(base_tools)
         elif pending.business_tool == CALENDAR_PROPOSE_TOOL and caps.calendar_write_enabled:
             business = (quoted_calendar_tool(meeting_invite_enabled=caps.meeting_invite_enabled)
                         if pending.source_group or pending.quote else

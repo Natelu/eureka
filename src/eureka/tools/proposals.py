@@ -45,6 +45,7 @@ class ToolProposal:
     previous_calendar: bool = False
     user_questions: object | None = field(default=None, repr=False)
     message_labels: tuple[tuple[int, str], ...] = ()
+    enabled_domains: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

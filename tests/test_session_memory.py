@@ -63,16 +63,26 @@ def test_backoff_and_locked_head_never_allow_overtaking(conn, database):
 
 
 def test_projection_is_bounded_and_never_exposes_identifiers():
-    turns = [(uuid4(), ReadTurn("documents", nodes=("hidden", "secret"))),
-             (uuid4(), ReadTurn("todos", done=False)),
-             (uuid4(), ReadTurn("calendar", dates=("2026-12-15", "2026-12-16"))),
-             (uuid4(), ReadTurn("calendar")), (uuid4(), ReadTurn("messages"))]
+    turns = [
+        (uuid4(), ReadTurn("documents", nodes=("hidden", "secret"))),
+        (uuid4(), ReadTurn("todos", done=False)),
+        (uuid4(), ReadTurn("calendar", dates=("2026-12-15", "2026-12-16"))),
+        (uuid4(), ReadTurn("contacts", summary="熊关越")),
+        (uuid4(), ReadTurn("todo_write", summary="已提议确认卡")),
+        (uuid4(), ReadTurn("calendar")),
+        # Older turns beyond WINDOW=6 enter the compacted summary (not dropped on turn 5!)
+        (uuid4(), ReadTurn("messages", groups=("测试群",), summary="青柠项目灰度评审")),
+        (uuid4(), ReadTurn("documents", nodes=("older-secret-node",))),
+    ]
     view = SessionView(tuple(turns))
     prompt = view.prompt()
-    assert prompt.index("2026-12-15") < prompt.index("todos") < prompt.index("documents")
-    assert "messages" not in prompt and "hidden" not in prompt and "secret" not in repr(view)
+    assert "Earlier session summary" in prompt
+    assert "青柠项目灰度评审" in prompt and "documents(1份)" in prompt
+    assert prompt.index("青柠项目灰度评审") < prompt.index("2026-12-15") < prompt.index("todos") < prompt.index('"topic":"documents"')
+    assert "hidden" not in prompt and "older-secret-node" not in prompt and "secret" not in repr(view)
     assert str(turns[0][0]) not in prompt
     assert view.document_count == 2
+    assert SessionView(tuple(turns), latest_is_contiguous=False).document_count == 0
     assert view.prompt(10) == ""
     only_latest = SessionView((turns[0],)).prompt()
     assert view.prompt(len(json.dumps(only_latest)) - 2) == only_latest
@@ -242,3 +252,49 @@ def test_calendar_then_document_topic_changes_without_carrying_ids(conn, scenari
     assert position_available(after_docs)
     assert not position_available(scenario.run(enqueue(conn, question="第二份呢"), position=2))
     assert not scenario.reads
+
+
+def test_two_zone_compaction_survives_more_than_four_turns_and_intermediate_non_reads(conn, database, scenario, monkeypatch):
+    """Turn 1 survives beyond 6 turns via deterministic compaction and across intermediate non-read/write turns."""
+    from eureka.integrations.dingtalk.calendar import CalendarResult
+
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_today_calendar",
+                        lambda *args, **kwargs: CalendarResult("no_match"))
+    # Verify 60-minute TTL default and expiry cleanup index from migration 0057.
+    idx_exists = conn.execute("""
+        SELECT 1 FROM pg_indexes
+        WHERE schemaname='eureka_secrets' AND tablename='session_turns' AND indexname='session_turns_expires_idx'
+    """).fetchone()
+    assert idx_exists == (1,)
+
+    # Turn 1: document search (2 docs)
+    t1 = enqueue(conn, question="找项目文档")
+    scenario.run(t1)
+    ttl_seconds, = conn.execute("""
+        SELECT EXTRACT(EPOCH FROM (expires_at - clock_timestamp()))
+        FROM eureka_secrets.session_turns WHERE task_id=%s
+    """, (t1,)).fetchone()
+    assert 3500 <= ttl_seconds <= 3700
+
+    # Turn 2: intermediate unsupported/greeting turn (no session_turns row) -> must NOT wipe Turn 1!
+    t2 = enqueue(conn, question="谢谢")
+    with psycopg.connect(database, autocommit=True) as worker:
+        planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test", "key")
+        assert process_model_query(worker, "T", "I", scenario.cipher, planner, _cipher(b"2"),
+                                   oauth=_oauth(database, scenario.cipher),
+                                   dws_mcp=DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), doc_search_enabled=True),
+                                   calendar_actor="A") == t2
+    help_sender = SimpleNamespace(send_help=lambda kind, dest: ("ACCEPTED", "help-receipt"))
+    assert deliver_one(conn, "T", "I", help_sender)
+
+    # Turns 3..8: 6 calendar reads -> pushes Turn 1 out of recent WINDOW=6 into compacted summary!
+    for i in range(6):
+        scenario.run(enqueue(conn, question=f"今天日程 {i}"), today=True)
+
+    # Turn 9: Turn 1 (`documents(2份)`) is STILL preserved in Earlier session summary!
+    req9 = scenario.run(enqueue(conn, question="回顾第1轮找过的文档"), today=True)
+    system_prompt = req9["messages"][0]["content"]
+    assert "Earlier session summary" in system_prompt
+    assert "documents(2份)" in system_prompt
+    # Stale doc position is still blocked because Turn 8 was calendar, not documents!
+    assert not position_available(req9)

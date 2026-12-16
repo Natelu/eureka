@@ -17,6 +17,8 @@ from eureka.tasks.group_intent import (
 )
 from eureka.tasks.quoted_write import QUOTE_WRITE_ACTIONS
 from eureka.tools.ask_user_question import ASK_USER_QUESTION
+from eureka.tools.context_tools import MESSAGE_TODO, READ_PROGRESS
+from eureka.tools.domain_tools import admitted_domains, enable_tools_tool
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE_TOOL,
     CALENDAR_CANCEL_TOOL,
@@ -205,6 +207,46 @@ def disclose_group_followup_tools(*, group_messages_enabled: bool) -> list[Model
     return [BOUND_GROUP_MESSAGES, BOUND_GROUP_DETAIL, BOUND_MESSAGE_SEARCH]
 
 
+def disclose_deferred_step0_tools(caps) -> list[ModelTool] | None:
+    """Return Step-0 deferred-loading tools (`enable_tools` + `ask_user_question`) when 2+ domains are admitted.
+
+    Returns None when the requester has 0 or 1 admitted domain so single-domain users skip the extra hop.
+    """
+    domains = admitted_domains(caps)
+    if len(domains) < 2:
+        return None
+    return [enable_tools_tool(domains), ASK_USER_QUESTION]
+
+
+def domain_guidance(domains, caps) -> str:
+    """Return compact domain-specific instructions ONLY for currently unlocked domains."""
+    active = set(domains)
+    parts: list[str] = []
+    if "calendar" in active and getattr(caps, "calendar_write_enabled", False):
+        if getattr(caps, "meeting_invite_enabled", False):
+            parts.append("Calendar writes require confirmation; pass attendee_names directly to propose_my_calendar_event, use manage_my_calendar_events directly for changes.")
+        else:
+            parts.append("Calendar writes require confirmation; do not invite other people.")
+    if "todo" in active and getattr(caps, "todo_write_enabled", False):
+        if getattr(caps, "contact_search_enabled", False):
+            parts.append("Todo writes require confirmation; use propose_my_todo with executor_scope='named' for named colleagues and manage_my_todos for changes.")
+        else:
+            parts.append("Todo writes require confirmation; do not assign todos to other people.")
+    if "contacts" in active:
+        parts.append("Use search_org_contacts for colleague lookups; never read another person's calendar/todo/profile.")
+    if "messages" in active:
+        parts.append(
+            "Use search_visible_groups before reading a named group history without keywords; "
+            "use check_my_chat_inbox for @me (kind='mentions') or unread (kind='unread'); "
+            "use search_group_messages directly for keyword/topic search (requires non-empty keyword)."
+        )
+    if "docs" in active:
+        parts.append("Use search_my_docs to find/list docs; use read_my_doc_content directly for a doc title, URL, or in-doc keyword.")
+    if "write_progress" in active:
+        parts.append("Call read_write_progress ONLY for explicit status/progress inquiries on a submitted write or confirmation card.")
+    return " ".join(parts)
+
+
 def disclose_loop_followup_tools(
     caps,
     *,
@@ -213,16 +255,21 @@ def disclose_loop_followup_tools(
     allow_writes: bool = True,
     allow_clarify: bool = True,
     source_group_bound: bool = False,
+    unlocked_domains=None,
+    allow_enable_tools: bool = False,
 ) -> list[ModelTool]:
-    """Disclose ALL admitted next-step tools for the unified Agent Loop (no hardcoded pairwise rules).
+    """Disclose admitted next-step tools for the unified Agent Loop (no hardcoded pairwise rules).
 
-    Progressively unlocks group history/detail tools once one or more visible groups have been
-    verified by a prior read step (e.g. `search_visible_groups`, `list_unread_chats`, `list_my_mentions`),
-    and exposes admitted write-proposal tools (`PROPOSE_WRITE`) plus `ask_user_question` (`CLARIFY`)
-    so the model can freely chain reads -> reads or reads -> write confirmation / clarification.
+    When `unlocked_domains` is provided (application-layer deferred loading), only tools in those
+    unlocked domains are exposed, alongside `enable_tools` for any remaining locked admitted domains
+    so the model can freely pivot or compose across domains mid-loop.
     """
     tools: list[ModelTool] = []
     seen_names: set[str] = set()
+    active_domains = None if unlocked_domains is None else set(unlocked_domains)
+
+    def domain_open(name: str) -> bool:
+        return active_domains is None or name in active_domains
 
     def add(tool: ModelTool):
         if tool.name not in seen_names:
@@ -230,33 +277,34 @@ def disclose_loop_followup_tools(
             tools.append(tool)
 
     # 1. Group/message tools progressively unlocked by verified group state.
-    if caps.group_messages_enabled:
-        if verified_group_count == 1:
-            for tool in (BOUND_GROUP_MESSAGES, BOUND_GROUP_DETAIL, BOUND_MESSAGE_SEARCH):
-                add(tool)
-        elif verified_group_count > 1:
-            for tool in (GROUP_MESSAGES, GROUP_DETAIL, MESSAGE_SEARCH):
-                add(tool)
-        else:
-            add(MESSAGE_SEARCH)
-        add(CHAT_INBOX)
+    if domain_open("messages"):
+        if caps.group_messages_enabled:
+            if verified_group_count == 1:
+                for tool in (BOUND_GROUP_MESSAGES, BOUND_GROUP_DETAIL, BOUND_MESSAGE_SEARCH):
+                    add(tool)
+            elif verified_group_count > 1:
+                for tool in (GROUP_MESSAGES, GROUP_DETAIL, MESSAGE_SEARCH):
+                    add(tool)
+            else:
+                add(MESSAGE_SEARCH)
+            add(CHAT_INBOX)
+        if caps.group_search_enabled and verified_group_count != 1:
+            add(GROUP_SEARCH)
 
-    # 2. All other admitted read tools remain freely composable.
-    if caps.group_search_enabled and verified_group_count != 1:
-        add(GROUP_SEARCH)
-    if caps.contact_search_enabled:
+    # 2. Other admitted read domains.
+    if domain_open("contacts") and caps.contact_search_enabled:
         add(CONTACT_SEARCH)
-    if caps.doc_search_enabled:
+    if domain_open("docs") and caps.doc_search_enabled:
         add(DOC_SEARCH)
         add(with_recent_documents(verified_doc_count) if verified_doc_count > 0 else DOC_READ)
-    if caps.calendar_enabled:
+    if domain_open("calendar") and caps.calendar_enabled:
         add(CALENDAR_RANGE)
-    if caps.todo_read_enabled:
+    if domain_open("todo") and caps.todo_read_enabled:
         add(TODO_LIST)
 
     # 3. Admitted write-proposal tools (calling any exits loop immediately for confirmation card).
     if allow_writes:
-        if caps.calendar_write_enabled:
+        if domain_open("calendar") and caps.calendar_write_enabled:
             if source_group_bound:
                 add(quoted_calendar_tool(meeting_invite_enabled=caps.meeting_invite_enabled))
             elif caps.meeting_invite_enabled:
@@ -264,7 +312,7 @@ def disclose_loop_followup_tools(
             else:
                 add(CALENDAR_PROPOSE_WITH_BATCH if caps.form_card_enabled else CALENDAR_PROPOSE)
             add(CALENDAR_MANAGE)
-        if caps.todo_write_enabled:
+        if domain_open("todo") and caps.todo_write_enabled:
             if source_group_bound:
                 add(todo_assignment_tool(group_bound=True, form_card_enabled=caps.form_card_enabled))
             elif caps.contact_search_enabled:
@@ -273,10 +321,25 @@ def disclose_loop_followup_tools(
                 add(TODO_PROPOSE_WITH_BATCH if caps.form_card_enabled else TODO_PROPOSE)
             if caps.todo_manage_enabled:
                 add(TODO_MANAGE)
+            if active_domains is not None and caps.group_messages_enabled:
+                add(MESSAGE_TODO)
 
-    # 4. Interactive clarification tool (calling exits loop to ask the user).
+    # 4. Write-progress lookup (only when explicitly unlocked in deferred mode).
+    if active_domains is not None and "write_progress" in active_domains and (
+        caps.calendar_write_enabled or caps.todo_write_enabled
+    ):
+        add(READ_PROGRESS)
+
+    # 5. Interactive clarification tool (calling exits loop to ask the user).
     if allow_clarify:
         add(ASK_USER_QUESTION)
+
+    # 6. Incremental domain activation for any still-locked admitted domains.
+    if allow_enable_tools and active_domains is not None:
+        remaining = tuple(d for d in admitted_domains(caps) if d not in active_domains)
+        if remaining:
+            add(enable_tools_tool(remaining))
+
     return tools
 
 
