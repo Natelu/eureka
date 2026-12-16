@@ -1377,3 +1377,10 @@ $testFiles = @(
 - 本地修改 planner、agent_execution、model_query、pending_question、ai_card_stream、ask_user_question 和 domain_tools。中断不再生成空追问，阶段卡和中断提示区分工具加载、规划与写入。提交见本节所在 Git 提交。
 - 本地运行 `pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_ai_card_stream.py -k "interrupted or retries_dynamic_question or reporter or correct_name or deferred_tools_end" --maxfail=2`，9 通过，17 未选。PostgreSQL 实测，模型、钉钉及卡片使用模拟响应。覆盖超时不追加修正、断连续跑、保留答案、跨员工隔离、取消和卡片收尾。
 - 未部署，待验证测试 Worker 与钉钉客户端实际延迟、恢复和写入确认。单次模型调用仍可能超时。无迁移，回滚可恢复上一镜像，旧版本忽略新格式中断记录。
+
+### 2026-12-16 · E-005 / E-008 / E-011 由已展示消息给来源群创建共享待办 IN_PROGRESS
+
+- 修改 conversation、agent_execution、group_tools、context_tools、model_query、model_read_outcomes、group_messages_reply、ask_user_question。区分本轮群候选和历史引用，纠正群名字段里的有效历史引用，拒绝失效、冲突和跨范围引用。完整多条命中给出编号引用提示。追问拒绝重复片段和空列表指引。
+- 既有消息待办工具支持明确选择来源群全员。回查原群、原消息后通过现有 Tool Gateway 核验完整成员和身份，生成一张私聊确认卡。成员核验失败不创建个人草稿。Git 记录见本节所在提交。
+- 本地运行 `pytest tests/test_dws_messages_postgres.py tests/test_ask_user_question.py tests/test_session_memory.py tests/test_p2_p3_agent_loop.py -k "previous_message_to_todo and (group_all or group_denied or different_message or reauthorized or text) or reject_repeated or message_todo_tool or reference_scope_is_narrowed or retries_dynamic_question" --maxfail=2`，11 通过。PostgreSQL 实测，模型和钉钉使用合成响应，核实私聊确认卡入队。未调用真实写入。
+- 无数据库迁移，未部署。测试环境仍需核验模型选参和客户端确认卡。回滚可恢复旧版镜像，旧版无法解析新增的执行范围字段。

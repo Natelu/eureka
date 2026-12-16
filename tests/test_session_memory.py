@@ -82,6 +82,14 @@ def test_reference_scope_is_narrowed_by_each_admitted_contract():
     assert set(keys(search)) == set("GCM") and set(keys(bound)) == {"C"}
     assert set(keys(events)) == {"E"} and set(keys(todos)) == {"T"}
     assert "hidden-" not in ctx.prompt() and all(key in ctx.prompt() for key in ctx.references())
+    from eureka.tools.group_tools import GROUP_DETAIL, GROUP_SEARCH
+    detail, = ctx.bind([GROUP_DETAIL])
+    group = keys(search)["G"]
+    assert detail.parse_arguments({"context_ref": group}).context_ref == group
+    with pytest.raises(ValueError):
+        detail.parse_arguments({"context_ref": "G-0000000000"})
+    with pytest.raises(ValueError):
+        GROUP_SEARCH.parse_arguments({"name": group})
     message = keys(search)["M"]
     assert draft.parse_arguments({"context_ref": message}).previous_message == 1
     with pytest.raises(ValueError):

@@ -15,6 +15,7 @@ from eureka.agent.session import ReadTurn
 from eureka.agent.conversation import ConversationContext
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
+from eureka.tools.proposals import ToolProposal
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, loaded_tool_status
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
@@ -350,11 +351,12 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             authorized = result.is_authorized(conn, principal, cipher)
         summary, body = result.render(authorized)
-        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=not authorized):
+        completed = authorized and result.status != "group_not_found"
+        if not _dispatch_final_card(conn, lease, stream, summary, body, failed=not completed):
             return False
         with conn.transaction():
-            remember_card(authorized)
-            _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
+            remember_card(completed)
+            _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if completed else "FAILED", command=command)
         return True
 
     if isinstance(result, OfficeNoticeOutcome):
@@ -747,7 +749,7 @@ def _resolved_selection_outcome(principal, memory, credential_ref, caps, *, expl
 
 def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
                       question_cipher, todo_pilot, step, prior=None, *, read_only=False, source_group=None,
-                      subject=None, due_time=None):
+                      subject=None, due_time=None, assignment_ctx=None):
     """Resolve the model-selected position against accepted evidence and re-read by trusted scope."""
     context = read_message_context(conn, lease, execution, cipher, position=position,
                                    source_task=prior.task if prior else None)
@@ -786,6 +788,13 @@ def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
     if not payload:
         return OfficeNoticeOutcome("未能核实上一条消息，请重新搜索。", execution.credential_ref,
                                    ok=False, template=PRIVATE_NOTICE), None
+    if assignment_ctx is not None:
+        # Bind the roster only after the exact message and its original group were re-read.
+        require_tool_dispatch(conn, lease, execution, cipher)
+        assignment_ctx.stream.start_step("核验原消息所在群的全体成员")
+        return execute_tool(replace(assignment_ctx, source_group=ref), ToolProposal(
+            TODO_PROPOSE_TOOL, todo_subject=payload, todo_assign_source_group=True,
+        ))
     return WriteHandoff("todo", payload, execution.credential_ref, todo_pilot), None
 
 
@@ -858,6 +867,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     raise PlanningFailed("no conversation reference")
                 return resolve_reference(conn, lease, execution, cipher, caps, conversation, key)
 
+            def tool_context():
+                return ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
+                                   calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
+                                   previous.source_group if previous else request_ctx.source_group_id, question_cipher)
+
             def dispatch(proposal, *, recent_node_id=None, message_step=None):
                 require_tool_dispatch(conn, lease, execution, cipher)
                 prior = lookup(proposal.context_ref) if proposal.context_ref else None
@@ -887,13 +901,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if proposal.previous_message is not None:
                     if not (caps.group_messages_enabled and caps.todo_write_enabled and checkpoint):
                         return ReadResult(ProfileCheck("PermissionDenied")), None
-                    if prior and prior.position != proposal.previous_message:
+                    if prior and (prior.kind != "M" or prior.position != proposal.previous_message):
                         raise PlanningFailed("conflicting message position")
                     return _previous_message(conn, lease, execution, cipher, proposal.previous_message,
                                                   oauth, dws_mcp, question_cipher, todo_pilot, message_step or step_offset + 1, prior,
                                                   source_group=request_ctx.source_group_id,
                                                   subject=proposal.previous_message_subject,
-                                                  due_time=proposal.previous_message_due_time)
+                                                  due_time=proposal.previous_message_due_time,
+                                                  assignment_ctx=tool_context() if proposal.todo_assign_source_group else None)
                 if proposal.previous_calendar:
                     context = read_calendar_context(conn, lease, principal, credential_ref, cipher)
                     if not context or not caps.calendar_write_enabled or not proposal.calendar_modify:
@@ -908,7 +923,6 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     node = resolve_document(conn, lease, execution, cipher, caps, session, proposal.recent_doc_position)
                     if not node:
                         return OfficeNoticeOutcome("文档引用已失效，请重新搜索后选择。", credential_ref), None
-                source_group = previous.source_group if previous else request_ctx.source_group_id
                 selected_staff = memory.contact_bindings()
                 if prior and prior.kind == "C":
                     names = proposal.calendar_attendee_names or proposal.todo_executor_names
@@ -921,9 +935,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         calendar_attendee_names=tuple(memory.contact_name(n) for n in proposal.calendar_attendee_names),
                         todo_executor_names=tuple(memory.contact_name(n) for n in proposal.todo_executor_names),
                     )
-                ctx = ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
-                                  calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
-                                  source_group, question_cipher, recent_node_id=node, selected_staff=selected_staff)
+                ctx = replace(tool_context(), recent_node_id=node, selected_staff=selected_staff)
                 return execute_tool(ctx, proposal)
 
             def pause(asked=None, *, interruption=None, notice=None):

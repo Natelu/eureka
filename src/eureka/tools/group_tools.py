@@ -51,12 +51,18 @@ GROUP_MESSAGE_LABELS = ModelTool(
 )
 
 
+def is_group_reference(value: str) -> bool:
+    return len(value) == 12 and value.startswith("G-") and all(c in "0123456789abcdef" for c in value[2:])
+
+
 def _parse_group_search_args(arguments) -> ToolProposal:
     if not isinstance(arguments, dict) or not set(arguments.keys()).issubset({"name", "include_details"}) or "name" not in arguments:
         raise ValueError("unexpected group search arguments")
     name = arguments["name"]
     if not isinstance(name, str) or not name.isprintable() or not 1 <= len(name.strip()) <= MAX_GROUP_NAME:
         raise ValueError("invalid group search name")
+    if is_group_reference(name.strip()):
+        raise ValueError("use a verified group context_ref instead of a directory search")
     include_details = arguments.get("include_details", False)
     if include_details is None:
         include_details = False

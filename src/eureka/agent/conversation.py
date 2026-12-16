@@ -132,6 +132,10 @@ def _with_reference(tool, positions):
     exact = tool.name == "search_group_messages" and any(k.startswith("M-") for k in keys)
     doc = tool.name == "read_my_doc_content"
     todo = tool.name == "propose_todo_from_previous_message"
+    group = any(key.startswith("G-") for key in keys)
+    if group:
+        description += " Use G- references in context_ref only. Omit group_name for a referenced group."
+        params["required"] = [k for k in params.get("required", []) if k != "group_name"]
     if exact or doc or todo:
         params["required"] = []
     if doc or todo:
@@ -151,6 +155,8 @@ def _with_reference(tool, positions):
                 raise ValueError("cannot override the referenced message scope")
             return ToolProposal(tool.tool_id, context_ref=key)
         rest = {k: v for k, v in args.items() if k != "context_ref"}
+        if key.startswith("G-"):
+            rest.setdefault("group_name", key)
         if doc and "position" not in rest:
             rest.setdefault("query", f"第{positions[key]}份文档")
         if todo:

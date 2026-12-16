@@ -76,7 +76,7 @@ def group_outcome(result, credential_ref, *, enabled=True):
 def group_detail_outcome(result, credential_ref):
     return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_DETAIL_OK,
                       partial(format_group_detail_reply, result),
-                      ("已查询群详情与成员", "群详情查询未完成"), group_kind="directory", raw=result)
+                      ("未找到目标群" if result.status == "group_not_found" else "已查询群详情与成员", "群详情查询未完成"), group_kind="directory", raw=result)
 
 
 def group_messages_outcome(result, credential_ref):

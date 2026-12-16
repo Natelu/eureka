@@ -1688,7 +1688,7 @@ def test_single_message_search_resumes_without_reissuing_provider_call(conn, dat
 
 
 @pytest.mark.parametrize("case", [
-    "card", "text", "pending", "late", "different_chat", "different_message", "reauthorized",
+    "card", "text", "group_all", "group_denied", "pending", "late", "different_chat", "different_message", "reauthorized",
     "numbered_summary", "numbered_followup", "unknown_number", "ambiguous_reference",
     "todo_choice_card", "todo_choice_text", "todo_choice_pending", "ordinary_search_choice",
 ])
@@ -1703,7 +1703,7 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     cipher = _cipher(b"3")
     question_cipher = _cipher(b"4")
     oauth = _oauth(database, cipher)
-    _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
+    grant = _grant_employee(conn, ACTOR_A, cipher, access="synthetic-A")
     dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), group_messages_enabled=True)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
     # The unified loop asks the model to finish the read, then plans the new inbound turn.
@@ -1764,6 +1764,32 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         conn, "T", "I", cipher, planner, question_cipher, ai_card_sender=cards,
         message_search_followup="fixed" if case == "numbered_followup" else False, **options,
     ) == first
+    group_scope = case in {"group_all", "group_denied"}
+    if group_scope:
+        from hashlib import sha256
+        from types import SimpleNamespace
+
+        key = "M-" + sha256(f"{first}:M:1:m-1".encode()).hexdigest()[:10]
+        from eureka.integrations.dingtalk.dws_group_details import GroupInfo
+        from eureka.tools.gateway_groups import GroupDetailOutcome
+
+        planner.deferred_tools = True
+        group_key = "G-" + sha256(f"{first}:G:1:cid".encode()).hexdigest()[:10]
+        detail = Mock(return_value=GroupDetailOutcome("ok", "试点群", GroupInfo("cid", "T", "试点群")))
+        monkeypatch.setattr("eureka.tasks.agent_execution.read_group_detail", detail)
+        responses[-1:] = [tool_call("enable_tools", {"domains": ["todo", "messages"]})]
+        if case == "group_all":
+            # Reproduce the misplaced group reference from the original second turn.
+            responses.append(tool_call("read_group_detail", {"group_name": group_key}))
+        responses.append(tool_call("propose_todo_from_previous_message",
+                                   {"context_ref": key, "executor_scope": "current_group"}))
+        roster = Mock(return_value=SimpleNamespace(
+            status="ok" if case == "group_all" else "membership_unverified",
+            resolved_staff=({"staff_id": "B", "name": "同事乙"},),
+        ))
+        monkeypatch.setattr("eureka.tools.gateway_todo.resolve_group_member_staff_mcp", roster)
+        monkeypatch.setattr("eureka.tools.gateway.resolve_staff_union_ids",
+                            lambda *args: {"A": "union-A", "B": "union-B"})
     sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.message_context WHERE task_id=%s", (first,)).fetchone()
     assert "原文压测证据".encode() not in sealed
     sender = Mock()
@@ -1785,7 +1811,7 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         "numbered_summary": "把第 二 条消息转成我的待办",
         "numbered_followup": "把第1条消息转成我的待办",
         "unknown_number": "把第3条消息转成我的待办",
-    }.get(case, "选第 2 条" if is_todo_choice or case == "ordinary_search_choice" else "把刚才那条消息转成我的待办"),
+    }.get(case, "根据这条消息给群里所有人创建待办" if group_scope else "选第 2 条" if is_todo_choice or case == "ordinary_search_choice" else "把刚才那条消息转成我的待办"),
        cipher=question_cipher)
     if case == "late":
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
@@ -1795,6 +1821,29 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         tool["function"]["name"] for tool in model.call_args.kwargs["json"]["tools"]
     }
     drafts = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchall()
+    if group_scope:
+        assert search.call_count == 2 and search.call_args.kwargs["expected_group_ref"] == "cid"
+        assert roster.call_args.kwargs["conversation_id"] == "cid"
+        if case == "group_denied":
+            assert not drafts
+        else:
+            from eureka.integrations.dingtalk.todo import OwnTodoSource
+            from eureka.tasks.todo_jobs import _parse_queued_request, process_todo_write
+
+            assert detail.call_args.kwargs["conversation_id"] == "cid"
+            assert "group_name" not in detail.call_args.kwargs
+            (child, ciphertext), = drafts
+            payload, bound_ref = _parse_queued_request(cipher.open_todo_request(ACTOR_A, child, ciphertext))
+            assert bound_ref == grant
+            assert {e["union_id"] for e in payload["executors"]} == {"union-A", "union-B"}
+            assert "重查压测证据" in payload["description"]
+            source = OwnTodoSource(ACTOR_A, "union-A", "fixture-token", lambda: True, grant)
+            assert process_todo_write(conn, "T", "I", cipher, lambda _, *, expected_ref=None: source,
+                                      admitted=True, pilot_actor="A") == child
+            assert conn.execute("""
+                SELECT template,conversation_kind FROM reply_outbox WHERE task_id=%s
+            """, (child,)).fetchall() == [("todo_confirmation_v1", "private")]
+        return
     if case == "numbered_followup":
         assert search.call_count == 3
         assert search.call_args.args[3] == "DEC-42"

@@ -266,6 +266,11 @@ def _format_search(outcome, *, authorized, today, todo_selection):
                 source_prefix = f"[{chat_label}] "
             lines.append(f"• 〔{number}〕{ts} {source_prefix}{hit.sender}：{hit.snippet}")
 
+    if (not todo_selection and number > 1 and outcome.status == "ok" and outcome.group_ref
+            and outcome.group_name and outcome.date_range and all(
+                not hit.single_chat and hit.open_conversation_id == outcome.group_ref and hit.open_message_id
+                for hits in sections.values() for hit in hits)):
+        lines.append("如需引用某条消息，请回复「第 1 条」或其他编号选择，并说明要做什么。")
     if outcome.review_unverified:
         lines.append("找到讨论线索，评审结论和异议仍待核实。")
     elif outcome.status == "partial":

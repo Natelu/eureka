@@ -228,6 +228,18 @@ def _match_verified_options(options: list[str], candidates: dict) -> list[str] |
     return resolved
 
 
+def _validate_question_text(text, has_choices):
+    # Bounded to 160 characters. Catch decoding loops even when punctuation varies.
+    compact = "".join(c for c in text.casefold() if c.isalnum())
+    if any(compact.count(compact[i:i + 6]) >= 3 for i in range(len(compact) - 5)):
+        raise ValueError("repeated question fragment")
+    if not has_choices and any(marker in compact for marker in (
+        "以下选项", "下列选项", "以下候选", "候选消息如下", "回复选项字母",
+        "下方选项", "followingoptions", "optionsbelow",
+    )):
+        raise ValueError("question refers to absent choices")
+
+
 def _parse(args, *, candidates, allow_preference_options=False):
     if not isinstance(args, dict) or args.keys() - {"known", "questions"}:
         raise ValueError("unexpected question parameters")
@@ -280,6 +292,7 @@ def _parse(args, *, candidates, allow_preference_options=False):
             options = [_text(candidates[r], 96) for r in refs]
         if len(set(options)) != len(options) or (multi and not options):
             raise ValueError("invalid options")
+        _validate_question_text(question, bool(options))
         questions.append(dict(question=question, options=options, multi_select=multi, candidate_refs=refs,
                               parameter=parameter))
     result = UserQuestions(known, questions)
@@ -293,6 +306,7 @@ def ask_user_question(*, candidates=None, allow_preference_options=False):
     return ModelTool(
         ASK, ASK,
         "Ask only for missing or ambiguous information. Choose questions and optional choices dynamically. "
+        "Ask each question once. Never announce missing options or put choice lists in question text. "
         "List known values. Accept free text. Never request secrets or authorization, confirm writes or claim success."
         + (" For entities use candidate_refs of one type. Omit parameter or use contact, group, document. "
            "Only offer other options for time (HH:MM), date (YYYY-MM-DD) or duration_minutes (digits). "

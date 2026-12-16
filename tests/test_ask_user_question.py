@@ -479,3 +479,12 @@ def test_message_todo_tool_supports_optional_subject_and_due_time():
 
 
 
+
+
+def test_reject_repeated_or_missing_choices_without_blocking_free_text():
+    for text in ("请选择以下选项。", "请提供具体信息。" * 4):
+        with pytest.raises(ValueError):
+            ASK_USER_QUESTION.parse_arguments({"questions": [{"question": text}]})
+    for item in ({"question": "请补充具体内容？"},
+                 {"question": "请选择以下选项。", "options": ["今天", "明天"]}):
+        assert ASK_USER_QUESTION.parse_arguments({"questions": [item]}).user_questions
