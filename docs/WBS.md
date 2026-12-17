@@ -1032,3 +1032,17 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 | b4ae6e95 | 用已有测试指令词搜索 | workplace.messages.search ok，命中 1 条，与历史的时间和来源一致，已定位相关消息，2.0 秒 |
 
 运维风险。并行通过 kubectl exec 读取进程时间，Worker tsz7c 比本机慢约 473 秒，6vcfl 和 Bot 与本机相差不到 1 秒。两 Worker 日志时间不可直接混排，需排查节点校时。未修改节点配置。未向群内发消息或执行办公写入。
+
+### 2026-12-15 R2–R4 办公任务架构评审 · IN_PROGRESS
+
+[改造提案](reviews/office-agent-runtime-proposal.md) 对照 MiniMax Code 787f87a，按现有只读对照结果建议先统一群读取约束与工具装配，再试点技能和上下文补证。仅新增提案和本记录，未改变 ADR、能力状态或运行时。基线 3578d5e，执行 `.venv/bin/python -m pytest -q tests/test_agent_runtime.py tests/test_agent_message_search.py tests/test_e005_runtime.py`，19 项通过。未部署，无运行时回滚。真实收益、文档准入、跨版本恢复及新增工具均待验。本地未提交。
+
+### 2026-12-16 K1–K3 研究、写作与规划 · TODO
+
+[设计修订](reviews/office-agent-runtime-proposal.md) 将公开检索、方案撰写和规划纳入需求，取消此前暂缓公网搜索的建议。K1 纯文本成果、K2 可核验公开研究、K3 企业与公开证据组合，分别验收。仅修订提案与本记录，未改业务代码或准入，未部署，未做真机验收，无运行时回滚。基线 3578d5e，本地未提交。
+
+### 2026-12-17 R2-A 办公工具接入与渐进式披露 · IN_PROGRESS
+
+[提案第 3.4–3.7 节](reviews/office-agent-runtime-proposal.md#34-办公工具集成到什么粒度) 对照 MiniMax Code 787f87a，补齐 16 个既有契约的函数、集成边界、新函数接入步骤和按步骤披露的对照验收。建议先做办公查询，K1–K3 留在需求池。基线 3578d5e，PYTHONPATH=src 离线调用 initial_tools 和 function_schema 序列化，模拟首轮全开 12 个定义共 16,815 字节，去掉写提案后 7 个共 5,134 字节。仅为定义字节数，未测线上成本。
+
+执行 `.venv/bin/python -m pytest -q tests/test_agent_runtime.py tests/test_agent_message_search.py tests/test_agent_policy.py tests/test_agent_model_metrics.py tests/test_e005_runtime.py`，现有基线 47 项通过。核对目录覆盖、相对路径和表格列数。仅修订提案与本记录，未提交。新装配、跨版本恢复及单聊验收待实施，未部署，无运行时回滚。未改变 ADR 或能力矩阵状态。
