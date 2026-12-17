@@ -16,6 +16,7 @@ from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
 from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, context_tools
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
 from eureka.agent.loop_memory import LoopMemory
+from eureka.agent.goal_policy import goal_conflict, goal_items
 from eureka.agent.telemetry import log_fields
 from eureka.agent.tool_feedback import repair_instruction, validation_feedback
 from eureka.agent.tool_availability import (
@@ -141,26 +142,10 @@ class IncompleteGoal(PlanningFailed):
     """No grounded completion decision. Retry without storing the rejected answer."""
 
 
-def goal_items(evidence, objectives=(), scopes=None):
-    """Assign stable objective IDs independently of model phrasing or the current turn."""
-    available = dict(evidence)
-    items = {}
-    for pos, kind in enumerate(objectives, 1):
-        step = next((s for s, actual in available.items()
-                     if kind in (actual, (scopes or {}).get(s))), None)
-        items[f"O{pos}"] = {"kind": kind, "step": step}
-        if step is not None:
-            del available[step]
-    for step, kind in available.items():
-        if step.startswith("-") or not objectives:
-            key = "W" + step[1:] if step.startswith("-") else "R" + step
-            items[key] = {"kind": kind, "step": step}
-    return items
-
-
 _REVIEW_RULES = (
     " Check every requested outcome, including actions after a lookup. goal_items maps stable IDs to evidence. "
-    "A null step is still missing. Continue ONLY missing actions or ask for clarification. "
+    "Follow goal_plan in order. Choose the first null step, or its necessary declared prerequisite. "
+    "Do not change the action, audience, named targets, number of items or query scope. "
     "Never repeat a verified operation. A read or proposed confirmation cannot prove a write. "
     "Only when fully satisfied return ONLY JSON without tools, for example "
     '{"completed":["O1","O2"],"remaining":[]}. Copy the actual IDs from goal_items, not the request text. '
@@ -205,6 +190,26 @@ class InvalidToolProposal(PlanningFailed):
         self.tool_name = tool_name
         self.detail = detail
         self.feedback = None
+
+
+def _guard_goal(proposal, facts, today, body):
+    if proposal is None:
+        return
+    if proposal.tool_id == ENABLE_TOOLS_TOOL:
+        if facts.get("objectives") or proposal.goal_plan or proposal.enabled_domains == ("write_progress",):
+            return
+        conflict = {"reason": "missing_plan", "hint": "Declare ordered objectives with kind, write action and creation audience."}
+    else:
+        conflict = goal_conflict(proposal, facts, today)
+    if conflict:
+        # Only parsed calls reach this point, so the function name was already admitted.
+        name = body["choices"][0]["message"]["tool_calls"][0]["function"]["name"]
+        logger.info("goal_tool_rejected", extra=log_fields(
+            "goal_tool_rejected", tool_id=name, outcome=conflict["reason"],
+        ))
+        error = InvalidToolProposal("goal conflict", tool_name=name, detail=conflict["reason"])
+        error.feedback = {"tool": name, "category": "goal_conflict", "errors": [conflict]}
+        raise error
 
 
 class ModelCallFailed(PlanningFailed):
@@ -493,8 +498,12 @@ class ChatPlanner:
             "You are Eureka, a DingTalk workplace assistant using on-demand tool loading. "
             "First call enable_tools to unlock the 1-2 capability domains needed for the user's request "
             "(pick 2 domains for cross-domain requests, e.g. ['messages','calendar'] to search chat then schedule a meeting). "
-            "Declare requested outcomes in objectives. For today's calendar and unfinished todos use "
-            "calendar_today and todos_undone. Do not list domains used only for navigation. "
+            "Declare all outcomes in objectives, in requested order. Use requires for prerequisite reads only. "
+            "For today's calendar and unfinished todos use [{\"kind\":\"calendar_today\"},{\"kind\":\"todos_undone\"}]. "
+            "Include start_date and end_date for other explicit calendar query dates (YYYY-MM-DD). "
+            "For each creation specify action=create, quantity and audience. Use named with exact targets "
+            "for colleagues. Use self only for personal actions. Ask if recipients are ambiguous. "
+            "Example: [{\"kind\":\"todo_write\",\"action\":\"create\",\"audience\":\"named\",\"targets\":[\"张三\"]}]. "
             "Choose write_progress ONLY when the user explicitly asks about the progress or confirmation status of a "
             "previously submitted write or confirmation card. "
             "If the user's message is an ambiguous reply fragment without context (e.g. a bare option letter, time, or "
@@ -504,7 +513,9 @@ class ChatPlanner:
         )
 
         def parse(body):
-            return parse_tool_proposal(body, allowed_tools)
+            proposal = parse_tool_proposal(body, allowed_tools)
+            _guard_goal(proposal, {}, today, body)
+            return proposal
 
         return self._validated_selection(question, system_prompt, tools, parse, checkpoint, session=session)
 
@@ -653,7 +664,9 @@ class ChatPlanner:
                             and feedback["errors"] == error.feedback["errors"])
                 feedback = error.feedback
                 if attempt == 2:
-                    failure = ModelCallFailed("invalid_proposal", "repair_tool")
+                    failure = (ModelCallFailed("goal_conflict", "repair_goal")
+                               if feedback.get("category") == "goal_conflict"
+                               else ModelCallFailed("invalid_proposal", "repair_tool"))
                     failure.feedback = feedback
                     raise failure from None
 
@@ -736,6 +749,8 @@ class ChatPlanner:
                 if content == "SELECT_MESSAGE_FOR_TODO" and context.observations.get("can_select_message"):
                     return ModelDecision("FINISH", reason=content)
                 return validate_completion(content, completion_goal, obs.get("goal_evidence", {}), items)
+            if completion_goal is not None:
+                _guard_goal(proposal, obs, today or (now or datetime.now(CALENDAR_ZONE)).astimezone(CALENDAR_ZONE).date(), body)
             if proposal is not None and validate is not None:
                 validate(proposal)
             return proposal
@@ -895,6 +910,9 @@ class ChatPlanner:
 
         def parse(body):
             proposal = parse_tool_proposal(body, admitted_tools(*tools), require_exact_tool=pending.business_tool != "agent")
+            if memory and pending.business_tool == "agent":
+                _guard_goal(proposal, {**obs, "goal_evidence": memory.evidence()},
+                            (ctx.received_at or datetime.now(CALENDAR_ZONE)).astimezone(CALENDAR_ZONE).date(), body)
             if proposal is None:
                 raw_control = body["choices"][0]["message"].get("content")
                 control = raw_control.strip() if isinstance(raw_control, str) else raw_control
@@ -915,7 +933,8 @@ class ChatPlanner:
                         offered = pending.asked.questions[0]["candidate_refs"]
                         if any(control == f"DONE {key}" for key in offered if key in memory.contacts):
                             return ModelDecision("FINISH", reason=control)
-                    if len(selected) == 1 and selected[0] in verified and not memory.write_keys:
+                    if (len(selected) == 1 and selected[0] in verified and not memory.write_keys
+                            and memory.facts.get("objectives", []) in ([], ["contacts"], ["groups"])):
                         # A directory choice can also be an intermediate step for a meeting or search.
                         if control == f"DONE {selected[0]}":
                             return ModelDecision("FINISH", reason=control)

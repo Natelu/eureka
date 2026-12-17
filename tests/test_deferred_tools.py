@@ -131,7 +131,7 @@ def test_step0_deferred_prompt_slims_schema_dramatically(monkeypatch):
         captured["payload"] = json
         return _streamed({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function",
-            "function": {"name": ENABLE_TOOLS_FUNCTION, "arguments": '{"domains":["messages"]}'},
+            "function": {"name": ENABLE_TOOLS_FUNCTION, "arguments": '{"domains":["messages"],"objectives":[{"kind":"messages"}]}'},
         }]}}]})
 
     monkeypatch.setattr(requests, "post", fake_post)
@@ -258,4 +258,92 @@ def test_chat_planner_disable_thinking_env_and_request_payload(monkeypatch):
     planner_default = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "k", disable_thinking=False)
     planner_default._request_selection("你好", "system", [])
     assert "chat_template_kwargs" not in captured[-1]
+
+
+
+@pytest.mark.parametrize(("goal", "wrong", "reason"), [
+    ({"kind": "todo_write", "action": "create", "audience": "named", "targets": ["张三"]},
+     ("propose_my_todo", {"subject": "周报"}), "wrong_audience"),
+    ({"kind": "todo_write", "action": "create", "audience": "named", "targets": ["张三"]},
+     ("propose_assigned_todo", {"subject": "周报", "executor_names": ["李四"]}), "wrong_recipients"),
+    ({"kind": "calendar_write", "action": "create", "audience": "named", "targets": ["张三"]},
+     ("propose_my_calendar_event", {"summary": "周报", "is_all_day": False,
+      "start_at": "2027-01-01T10:00:00+08:00", "end_at": "2027-01-01T11:00:00+08:00"}), "wrong_audience"),
+    ({"kind": "todo_write", "action": "create", "audience": "self", "quantity": 2},
+     ("propose_my_todo", {"subject": "周报"}), "wrong_quantity"),
+    ({"kind": "todo_write", "action": "delete"},
+     ("propose_my_todo", {"subject": "周报"}), "wrong_action"),
+    ({"kind": "calendar", "start_date": "2026-12-17", "end_date": "2026-12-17"},
+     ("list_my_calendar_events", {"start_date": "2026-12-18", "end_date": "2026-12-18"}), "wrong_date_range"),
+    ({"kind": "document", "requires": ["document_search"]},
+     ("list_my_todos", {"status": "undone"}), "wrong_tool"),
+])
+def test_goal_mismatch_is_repaired_before_checkpoint(monkeypatch, goal, wrong, reason):
+    from eureka.agent.planner import DecisionContext
+    from eureka.tasks.goal_controller import register_plan
+
+    def call(name, args):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}]}
+
+    caps = _caps()
+    memory = LoopMemory()
+    enable = enable_tools_tool(admitted_domains(caps))
+    register_plan(memory, enable.parse_arguments({"domains": ["todo", "calendar"], "objectives": [goal]}))
+    register_plan(memory, enable.parse_arguments({"domains": ["docs"], "objectives": [{"kind": "todos"}]}))
+    assert memory.facts["objectives"] == [goal["kind"]]
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
+    correction = (("propose_assigned_todo", {"subject": "周报", "executor_names": ["张三"]})
+                  if goal.get("targets") and goal["kind"] == "todo_write"
+                  else ("ask_user_question", {"questions": [{"question": "请补充所需信息"}]}))
+    model = Mock(side_effect=[call(*wrong), call(*correction)])
+    monkeypatch.setattr(planner, "_request_selection", model)
+    saved = []
+
+    def checkpoint(dispatch, parse):
+        decision = parse(dispatch())
+        saved.append(decision)
+        return decision
+
+    tools = disclose_loop_followup_tools(caps, verified_group_count=0, allow_writes=True, allow_clarify=True)
+    decision = planner.select_read_tool(DecisionContext("测试", memory.project()), tools,
+                                        checkpoint=checkpoint, completion_goal="测试", allow_actions=True,
+                                        require_exact_tool=False, now=_dm_ctx("测试").received_at)
+    assert saved == [decision] and model.call_count == 2
+    retry = model.call_args_list[1]
+    assert retry.kwargs["phase"] == "repair_tool"
+    report = json.loads(retry.args[1].split("Validation report: ")[-1])
+    assert report["errors"][0]["reason"] == reason
+    assert "张三" not in str(report) and "李四" not in str(report)
+    if correction[0] == "propose_assigned_todo":
+        assert decision.todo_executor_names == ("张三",)
+    else:
+        assert decision.user_questions
+
+
+
+
+def test_prerequisite_read_is_not_evidence_for_post_write_goal():
+    from eureka.agent.goal_policy import goal_conflict, next_objective
+    from eureka.tasks.goal_controller import register_plan
+    from eureka.tools.calendar_tools import CALENDAR_RANGE
+    from eureka.tools.todo_tools import TODO_PROPOSE
+
+    memory = LoopMemory()
+    enable = enable_tools_tool(("todo", "calendar"))
+    first = {"kind": "todo_write", "action": "create", "audience": "self", "requires": ["calendar"]}
+    register_plan(memory, enable.parse_arguments({
+        "domains": ["todo", "calendar"], "objectives": [first, {"kind": "calendar"}],
+    }))
+    read = CALENDAR_RANGE.parse_arguments({"start_date": "2026-12-17", "end_date": "2026-12-17"})
+    assert goal_conflict(read, memory.facts, read.start_date) is None
+    memory.remember_read(2, "calendar", "O1:key", "fixture", "prerequisite")
+    memory.facts["verified_writes"] = [{"kind": "todo_write", "step": -1}]
+    facts = {**memory.project(), "goal_evidence": memory.evidence()}
+    assert next_objective(facts)[0] == "O2"
+    assert goal_conflict(TODO_PROPOSE.parse_arguments({"subject": "测试"}), facts, read.start_date)["reason"] == "wrong_tool"
+    assert goal_conflict(read, facts, read.start_date) is None
+    with pytest.raises(ValueError):
+        enable.parse_arguments({"domains": ["todo"], "objectives": [{**first, "requires": ["calendar_write"]}]})
 

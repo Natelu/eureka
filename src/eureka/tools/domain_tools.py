@@ -1,6 +1,7 @@
 """Application-layer deferred tool loading via domain activation (inspired by DSH deferLoading)."""
 from __future__ import annotations
 
+from datetime import date
 from functools import partial
 
 from eureka.tools.proposals import ModelTool, ToolProposal
@@ -66,6 +67,70 @@ OBJECTIVES = {
 }
 
 
+_SCOPED_READS = {"calendar_today", "todos_all", "todos_done", "todos_undone"}
+
+
+def _objective_schema(kinds):
+    return {
+        "type": "object", "required": ["kind"], "additionalProperties": False,
+        "properties": {
+            "kind": {"type": "string", "enum": kinds},
+            "action": {"type": "string", "enum": ["read", "create", "update", "delete", "complete", "reopen"],
+                       "description": "Required for writes. Use delete for cancellation."},
+            "audience": {"type": "string", "enum": ["self", "named", "named_self", "group"],
+                         "description": "Required for create. named_self includes requester as a todo executor."},
+            "targets": {"type": "array", "maxItems": 20, "items": {"type": "string"},
+                        "description": "Exact requested colleague names or calendar group name. Omit for self."},
+            "quantity": {"type": "integer", "minimum": 1, "maximum": 10,
+                         "description": "Number of items in this creation, not number of people."},
+            "start_date": {"type": "string"}, "end_date": {"type": "string"},
+            "requires": {"type": "array", "maxItems": 6, "items": {"type": "string", "enum": [
+                k for k in kinds if not k.endswith("_write") and k not in _SCOPED_READS
+            ]}, "description": "Only prerequisite read kinds needed to resolve this goal."},
+        },
+    }
+
+
+def _parse_objective(item, allowed):
+    if not isinstance(item, dict) or item.keys() - _objective_schema(allowed)["properties"].keys():
+        raise ValueError("invalid goal fields")
+    kind = item.get("kind")
+    if not isinstance(kind, str) or kind not in allowed:
+        raise ValueError("invalid goal kind")
+    actions = {"calendar_write": ("create", "update", "delete"),
+               "todo_write": ("create", "update", "delete", "complete", "reopen")}
+    action = item.get("action", "read")
+    if action not in actions.get(kind, ("read",)):
+        raise ValueError("invalid goal action")
+    required = item.get("requires", [])
+    if (not isinstance(required, list) or len(required) > 6
+            or any(not isinstance(k, str) or k not in allowed or k.endswith("_write")
+                   or k in _SCOPED_READS for k in required)):
+        raise ValueError("invalid goal prerequisites")
+    if {"start_date", "end_date"} & item.keys():
+        if kind != "calendar" or not all(isinstance(item.get(k), str) for k in ("start_date", "end_date")):
+            raise ValueError("invalid goal dates")
+        if date.fromisoformat(item["start_date"]) > date.fromisoformat(item["end_date"]):
+            raise ValueError("invalid goal dates")
+    if action == "create":
+        audience = item.get("audience")
+        quantity = item.get("quantity", 1)
+        targets = item.get("targets", [])
+        if (audience not in ("self", "named", "named_self", "group")
+                or audience == "named_self" and kind != "todo_write"
+                or type(quantity) is not int or not 1 <= quantity <= 10
+                or quantity > 1 and audience != "self"
+                or not isinstance(targets, list) or len(targets) > 20
+                or any(not isinstance(n, str) or not n.strip() or len(n) > 80 for n in targets)
+                or audience in ("named", "named_self") and not targets
+                or audience == "self" and targets):
+            raise ValueError("invalid goal audience")
+        return {**item, "quantity": quantity}
+    if {"audience", "targets", "quantity"} & item.keys():
+        raise ValueError("unexpected goal audience")
+    return {**item, "action": action}
+
+
 def _parse_enable_tools(arguments, *, allowed_domains: tuple[str, ...]) -> ToolProposal:
     if not isinstance(arguments, dict) or "domains" not in arguments or set(arguments) - {"domains", "objectives"}:
         raise ValueError("unexpected enable_tools arguments")
@@ -80,16 +145,23 @@ def _parse_enable_tools(arguments, *, allowed_domains: tuple[str, ...]) -> ToolP
         if item not in selected:
             selected.append(item)
     objectives = arguments.get("objectives", [])
-    allowed_items = {item for domain in selected for item in OBJECTIVES[domain]}
-    if (not isinstance(objectives, list) or len(objectives) > 8
-            or any(not isinstance(item, str) or item not in allowed_items for item in objectives)):
+    if not isinstance(objectives, list) or len(objectives) > 8:
         raise ValueError("invalid objectives")
-    return ToolProposal(ENABLE_TOOLS_TOOL, enabled_domains=tuple(selected), objectives=tuple(objectives))
+    allowed_items = {item for domain in allowed_domains for item in OBJECTIVES[domain]}
+    # Additional domains may be unlocked later, but all goals come from the initial plan.
+    plan = tuple(_parse_objective(item, allowed_items) for item in objectives)
+    return ToolProposal(ENABLE_TOOLS_TOOL, enabled_domains=tuple(selected),
+                        objectives=tuple(i["kind"] for i in plan), goal_plan=plan)
 
 
-def enable_tools_tool(available_domains: tuple[str, ...] | list[str]) -> ModelTool:
+def enable_tools_tool(available_domains: tuple[str, ...] | list[str], *, additional=False) -> ModelTool:
     """Build a requester-scoped `enable_tools` contract listing only currently locked admitted domains."""
     domains = tuple(d for d in DOMAIN_ORDER if d in available_domains)
+    kinds = [o for d in domains for o in OBJECTIVES[d]]
+    plan_fields = {} if additional or not kinds else {"objectives": {
+        "type": "array", "maxItems": 8, "items": _objective_schema(kinds),
+        "description": "All outcomes in execution order, including later domains. Use [] only for write progress.",
+    }}
     catalog_lines = "; ".join(f"{name}({DOMAIN_DESCRIPTIONS[name]})" for name in domains)
     return ModelTool(
         ENABLE_TOOLS_FUNCTION,
@@ -101,13 +173,7 @@ def enable_tools_tool(available_domains: tuple[str, ...] | list[str]) -> ModelTo
         {
             "type": "object",
             "properties": {
-                "objectives": {
-                    "type": "array", "maxItems": 8,
-                    "items": {"type": "string", "enum": [o for d in domains for o in OBJECTIVES[d]] or ["none"]},
-                    "description": "List explicit requested outcomes in order, excluding prerequisite lookups. "
-                                   "Use [] for conditional, ambiguous or unsupported plans. For today's agenda and "
-                                   "unfinished tasks use calendar_today and todos_undone.",
-                },
+                **plan_fields,
                 "domains": {
                     "type": "array",
                     "minItems": 1,
@@ -116,7 +182,7 @@ def enable_tools_tool(available_domains: tuple[str, ...] | list[str]) -> ModelTo
                     "description": "1 to 2 capability domain names to unlock for the next step.",
                 },
             },
-            "required": ["domains", "objectives"],
+            "required": ["domains", *plan_fields],
             "additionalProperties": False,
         },
         parse_arguments=partial(_parse_enable_tools, allowed_domains=domains),

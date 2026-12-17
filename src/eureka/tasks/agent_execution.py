@@ -20,8 +20,9 @@ from time import monotonic
 
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.loop_memory import LoopMemory
+from eureka.agent.goal_policy import READ_KINDS as _READ_KINDS, goal_items, next_objective, prerequisite
 from eureka.tools.group_tools import is_group_reference
-from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed, goal_items
+from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed
 from eureka.agent.runtime import (
     AgentState,
     ModelDecision,
@@ -100,14 +101,6 @@ UNIFIED_READ_TOOL_IDS = frozenset({
     DOC_SEARCH_TOOL,
     DOC_READ_TOOL,
 })
-
-_READ_KINDS = {
-    CALENDAR_TODAY_TOOL: "calendar", CALENDAR_RANGE_TOOL: "calendar", TODO_LIST_TOOL: "todos",
-    CONTACT_SEARCH_TOOL: "contacts", GROUP_SEARCH_TOOL: "groups", GROUP_DETAIL_TOOL: "group_detail",
-    GROUP_MESSAGES_TOOL: "messages", MESSAGE_SEARCH_TOOL: "messages", MY_MENTIONS_TOOL: "mentions",
-    UNREAD_CHATS_TOOL: "unread", DOC_SEARCH_TOOL: "document_search", DOC_READ_TOOL: "document",
-}
-
 
 def goal_evidence(observations, offset):
     evidence = {}
@@ -696,8 +689,7 @@ def execute_unified_agent_loop(
         if not requested or any(domain not in allowed for domain in requested):
             return Observation("denied", True, (ENABLE_TOOLS_TOOL, None))
         memory.unlock_domains(requested)
-        if decision.action.objectives and not projected_steps.get("objectives"):
-            projected_steps["objectives"] = list(decision.action.objectives)
+        goal_controller.register_plan(memory, decision.action)
         projected_steps["unlocked_domains"] = list(memory.unlocked_domains)
         return Observation("ok", True, (ENABLE_TOOLS_TOOL, None))
 
@@ -720,6 +712,12 @@ def execute_unified_agent_loop(
     def cached(handler):
         def read(decision, state):
             key, scope = _read_identity(decision.action, today)
+            if memory.facts.get("goal_plan"):
+                evidence = {**memory.evidence(), **goal_evidence(state.observations, prior_steps + step_offset)}
+                current = next_objective({**memory.facts, "goal_evidence": evidence})
+                if current and prerequisite(_READ_KINDS[decision.tool_id], current[1]):
+                    scope = "prerequisite"
+                    key = f"{current[0]}:{key}"
             if restored and any(saved["key"] == key for saved in memory.read_cache.values()):
                 logger.info("agent_read_reused", extra=log_fields(
                     "agent_read_reused", step_id=_step_no(state), tool_id=decision.tool_id,

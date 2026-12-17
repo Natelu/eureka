@@ -5,6 +5,13 @@ from uuid import UUID
 from eureka.tasks.leases import _require_owner
 
 
+def register_plan(memory, proposal):
+    """Bind the first admitted ordered plan to this goal's encrypted continuation state."""
+    if proposal.goal_plan and not memory.facts.get("objectives"):
+        memory.facts["objectives"] = list(proposal.objectives)
+        memory.facts["goal_plan"] = {f"O{i}": item for i, item in enumerate(proposal.goal_plan, 1)}
+
+
 def start_goal(conn, lease, execution, cipher, question, expires_at):
     with conn.transaction():
         actor, _, kind, command = _require_owner(conn, lease)

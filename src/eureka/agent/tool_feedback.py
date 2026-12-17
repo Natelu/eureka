@@ -5,6 +5,9 @@ import json
 
 # Parser messages are not generally safe to echo. Map known cross-field failures to static hints.
 _HINTS = {
+    "invalid goal action": ("objectives", "Declare the operation. Writes require create, update, delete, complete or reopen."),
+    "invalid goal audience": ("objectives", "Creation requires self, named, named_self or group. Include targets for named recipients."),
+    "invalid goal dates": ("objectives", "Use both inclusive calendar dates in YYYY-MM-DD format."),
     "invalid personal todo due_time": ("due_time", "Use ISO 8601 with +08:00, retaining the requested deadline."),
     "invalid todo executor scope": ("executor_scope", "Select the allowed scope matching the requested recipients."),
     "todo executor scope conflicts with the listed names": ("executor_names", "Supply names only for named scope."),

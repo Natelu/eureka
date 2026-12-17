@@ -339,7 +339,7 @@ def disclose_loop_followup_tools(
     if allow_enable_tools and active_domains is not None:
         remaining = tuple(d for d in admitted_domains(caps) if d not in active_domains)
         if remaining:
-            add(enable_tools_tool(remaining))
+            add(enable_tools_tool(remaining, additional=True))
 
     return tools
 

@@ -1789,7 +1789,9 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         group_key = "G-" + sha256(f"{first}:G:1:cid".encode()).hexdigest()[:10]
         detail = Mock(return_value=GroupDetailOutcome("ok", "试点群", GroupInfo("cid", "T", "试点群")))
         monkeypatch.setattr("eureka.tasks.agent_execution.read_group_detail", detail)
-        responses[-1:] = [tool_call("enable_tools", {"domains": ["todo", "messages"]})]
+        responses[-1:] = [tool_call("enable_tools", {"domains": ["todo", "messages"], "objectives": [
+            {"kind": "todo_write", "action": "create", "audience": "group", "requires": ["group_detail"]},
+        ]})]
         if case == "group_all":
             # Reproduce the misplaced group reference from the original second turn.
             responses.append(tool_call("read_group_detail", {"group_name": group_key}))

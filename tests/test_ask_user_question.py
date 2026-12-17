@@ -425,7 +425,7 @@ def test_resume_question_instructs_enable_tools_when_no_domains_unlocked(monkeyp
     def select(payload, instruction, tools, *, phase):
         seen["instruction"] = instruction
         seen["tools"] = [t.name for t in tools]
-        return response("enable_tools", {"domains": ["docs"]})
+        return response("enable_tools", {"domains": ["docs"], "objectives": [{"kind": "document_search"}]})
 
     monkeypatch.setattr(planner, "_request_selection", select)
     ctx = RequestContext(Principal("T", "I", "A"), "dm", "private", "概念偏移", received_at=NOW)

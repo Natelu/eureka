@@ -1,0 +1,129 @@
+"""Match a typed proposal against the next unresolved, server-held goal before checkpointing."""
+
+from eureka.tools.ask_user_question import ASK
+from eureka.tools.calendar_tools import (
+    CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL, CALENDAR_UPDATE_TOOL,
+)
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
+from eureka.tools.gateway import (
+    CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, CONTACT_SEARCH_TOOL, DOC_READ_TOOL, DOC_SEARCH_TOOL,
+    GROUP_DETAIL_TOOL, GROUP_MESSAGES_TOOL, GROUP_SEARCH_TOOL, MESSAGE_SEARCH_TOOL, MY_MENTIONS_TOOL,
+    TODO_LIST_TOOL, UNREAD_CHATS_TOOL,
+)
+from eureka.tools.todo_tools import TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL
+from eureka.workplace.query import name_key
+
+
+READ_KINDS = {
+    CALENDAR_TODAY_TOOL: "calendar", CALENDAR_RANGE_TOOL: "calendar", TODO_LIST_TOOL: "todos",
+    CONTACT_SEARCH_TOOL: "contacts", GROUP_SEARCH_TOOL: "groups", GROUP_DETAIL_TOOL: "group_detail",
+    GROUP_MESSAGES_TOOL: "messages", MESSAGE_SEARCH_TOOL: "messages", MY_MENTIONS_TOOL: "mentions",
+    UNREAD_CHATS_TOOL: "unread", DOC_SEARCH_TOOL: "document_search", DOC_READ_TOOL: "document",
+}
+
+
+def _effect(proposal):
+    tool = proposal.tool_id
+    if tool in READ_KINDS:
+        return READ_KINDS[tool], "read"
+    if tool == TODO_MANAGE_TOOL:
+        return "todo_write", proposal.todo_manage["action"]
+    if tool == TODO_PROPOSE_TOOL:
+        return "todo_write", "create"
+    if tool in (CALENDAR_PROPOSE_TOOL, CALENDAR_BATCH_CREATE_TOOL):
+        return "calendar_write", "create"
+    if tool in (CALENDAR_UPDATE_TOOL, CALENDAR_CANCEL_TOOL):
+        return "calendar_write", proposal.calendar_modify["action"]
+    return "other", "other"
+
+
+def _audience(proposal):
+    names = proposal.todo_executor_names or proposal.calendar_attendee_names
+    if proposal.calendar_attendee_group_name:
+        return "group", (proposal.calendar_attendee_group_name,)
+    if proposal.calendar_invite_source_group or proposal.todo_assign_source_group:
+        return "group", ()
+    if names:
+        return ("named_self" if proposal.todo_include_self else "named"), names
+    return "self", ()
+
+
+def next_objective(facts):
+    plan = facts.get("goal_plan")
+    if not plan:
+        return None
+    items = goal_items(facts.get("goal_evidence", {}), facts["objectives"], facts.get("read_scopes"))
+    return next(((key, plan[key]) for key, item in items.items()
+                 if item["step"] is None and key in plan), None)
+
+
+def prerequisite(kind, expected):
+    return (kind in expected.get("requires", ())
+            and not (kind == "calendar" and expected["kind"] in ("calendar", "calendar_today"))
+            and not (kind == "todos" and expected["kind"].startswith("todos")))
+
+
+def goal_conflict(proposal, facts, today):
+    """Return only a safe mismatch report. The original goal remains in its own data channel."""
+    if proposal is None or proposal.tool_id in (ASK, ENABLE_TOOLS_TOOL) or not facts.get("goal_plan"):
+        return None
+    current = next_objective(facts)
+    if not current:
+        return {"goal": "complete", "reason": "already_satisfied", "hint": "Review the completed goal IDs."}
+    key, expected = current
+    kind, action = _effect(proposal)
+    wanted = expected["kind"]
+
+    def mismatch(reason):
+        return {"goal": key, "reason": reason, "actual": {"kind": kind, "action": action},
+                "expected": {k: v for k, v in expected.items() if k != "targets"},
+                "hint": "Choose a tool for this goal or its declared prerequisite. Preserve all requested recipients."}
+
+    # Only explicit read prerequisites are allowed out of order. They can never authorize writes.
+    if action == "read" and prerequisite(kind, expected):
+        return None
+    if wanted == "calendar_today":
+        if kind != "calendar" or (proposal.tool_id != CALENDAR_TODAY_TOOL and
+                                  not (proposal.start_date == proposal.end_date == today)):
+            return mismatch("wrong_calendar_scope")
+    elif wanted in ("todos_all", "todos_undone", "todos_done"):
+        status = {"todos_all": None, "todos_undone": False, "todos_done": True}[wanted]
+        if kind != "todos" or proposal.todo_is_done is not status:
+            return mismatch("wrong_todo_filter")
+    elif kind != wanted:
+        return mismatch("wrong_tool")
+    if action != expected["action"]:
+        return mismatch("wrong_action")
+    if kind == "calendar" and "start_date" in expected:
+        start, end = ((today, today) if proposal.tool_id == CALENDAR_TODAY_TOOL
+                      else (proposal.start_date, proposal.end_date))
+        if (str(start), str(end)) != (expected["start_date"], expected["end_date"]):
+            return mismatch("wrong_date_range")
+    if action == "create":
+        audience, names = _audience(proposal)
+        if expected["audience"] != audience:
+            return mismatch("wrong_audience")
+        if {name_key(n) for n in names} != {name_key(n) for n in expected.get("targets", ())}:
+            return mismatch("wrong_recipients")
+        count = len(proposal.todo_batch_create or proposal.calendar_batch_create or ()) or 1
+        if count != expected["quantity"]:
+            return mismatch("wrong_quantity")
+    return None
+
+
+def goal_items(evidence, objectives=(), scopes=None):
+    """Assign stable objective IDs independently of model phrasing or the current turn."""
+    # A prerequisite (e.g. checking availability before a write) cannot satisfy a later read.
+    available = {s: kind for s, kind in evidence.items() if (scopes or {}).get(s) != "prerequisite"}
+    items = {}
+    for pos, kind in enumerate(objectives, 1):
+        step = next((s for s, actual in available.items()
+                     if kind in (actual, (scopes or {}).get(s))), None)
+        items[f"O{pos}"] = {"kind": kind, "step": step}
+        if step is not None:
+            del available[step]
+    for step, kind in available.items():
+        if step.startswith("-") or not objectives:
+            key = "W" + step[1:] if step.startswith("-") else "R" + step
+            items[key] = {"kind": kind, "step": step}
+    return items

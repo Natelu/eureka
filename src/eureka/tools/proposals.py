@@ -50,6 +50,7 @@ class ToolProposal:
     message_labels: tuple[tuple[int, str], ...] = ()
     enabled_domains: tuple[str, ...] = ()
     objectives: tuple[str, ...] = ()
+    goal_plan: tuple[dict, ...] = field(default=(), repr=False)
     context_ref: str | None = None
 
 

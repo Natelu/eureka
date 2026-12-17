@@ -1168,10 +1168,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 "goal_review": "核对任务完成情况", "after_write": "继续处理剩余事项",
                 "initial": "理解请求", "resume_question": "处理补充信息",
                 "resume_interrupted": "恢复任务", "repair_question": "校正工具参数",
-                "repair_tool": "校正工具参数",
+                "repair_tool": "校正工具参数", "repair_goal": "核对工具选择",
             }.get(phase, "核对查询结果" if has_results else "选择工具")
             detail = {
                 "incomplete_goal": "尚无足够证据确认全部要求已完成",
+                "goal_conflict": "工具选择与当前目标不一致，已阻止该次调用",
                 "repeated_write": "已拦截重复或超出上限的写入提议",
                 "continuation_limit": "本次请求的上下文已达上限",
                 "timeout": "模型响应超时", "response_deadline_exceeded": "模型响应超时",
