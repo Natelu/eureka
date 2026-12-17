@@ -229,7 +229,9 @@ def domain_guidance(domains, caps) -> str:
             parts.append("Calendar writes require confirmation; do not invite other people.")
     if "todo" in active and getattr(caps, "todo_write_enabled", False):
         if getattr(caps, "contact_search_enabled", False):
-            parts.append("Todo writes require confirmation; use propose_my_todo with executor_scope='named' for named colleagues and manage_my_todos for changes.")
+            parts.append("Todo writes require confirmation; for a single todo via propose_my_todo ALWAYS pass "
+                         "executor_scope='self' for a requester-only todo or executor_scope='named' "
+                         "(with executor_names) for named colleagues; use manage_my_todos for changes.")
         else:
             parts.append("Todo writes require confirmation; do not assign todos to other people.")
     if "contacts" in active:

@@ -188,7 +188,15 @@ def todo_assignment_tool(*, group_bound: bool = False, form_card_enabled: bool =
     scopes = ["self", "named", "current_group"] if group_bound else ["self", "named"]
     fields = {
         **base.parameters["properties"],
-        "executor_scope": {"type": "string", "enum": scopes},
+        "executor_scope": {
+            "type": "string",
+            "enum": scopes,
+            "description": (
+                "REQUIRED for every single todo (omit only when using batch `items`): "
+                "set 'self' for a requester-only todo, 'named' for named colleagues"
+                + (", or 'current_group' for everyone in the source group." if group_bound else ".")
+            ),
+        },
         "executor_names": {
             "type": "array", "minItems": 1, "maxItems": MAX_TODO_EXECUTORS,
             "items": {"type": "string"}, "description": "Required only for named scope. Use colleague names.",

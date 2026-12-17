@@ -612,3 +612,57 @@ def test_goal_review_rejects_partial_forged_or_unfinished_evidence():
             validate_completion(json.dumps(bad), "查日程", evidence)
     with pytest.raises(IncompleteGoal):
         validate_completion('{"completed":["R6"],"remaining":["x"],"remaining":[]}', "查日程", evidence)
+
+
+def test_unified_loop_repairs_invalid_business_tool_proposal_without_forcing_question(monkeypatch):
+    from dataclasses import replace
+    from eureka.agent.planner import InvalidToolProposal
+    from eureka.agent.runtime import ModelDecision
+    from eureka.tasks.agent_execution import execute_unified_agent_loop
+    from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
+    from eureka.tools.proposals import ToolProposal
+    from eureka.tools.todo_tools import TODO_PROPOSE_TOOL
+
+    ref = uuid4()
+    monkeypatch.setattr(
+        "eureka.tasks.agent_execution.take_followup",
+        lambda *a, **kw: (lambda dispatch, parse: parse(dispatch())),
+    )
+
+    seen = []
+
+    class RepairingPlanner:
+        def decide(self, *a, **kw):
+            seen.append((kw["phase"], [t.name for t in kw["tools"]], kw["guidance"]))
+            if kw["phase"] == "repair_tool":
+                assert "propose_my_todo" in [t.name for t in kw["tools"]]
+                assert "invalid todo executor scope" in kw["guidance"]
+                return ModelDecision(
+                    "PROPOSE_WRITE",
+                    proposal=ToolProposal(TODO_PROPOSE_TOOL, todo_subject='{"subject":"联调测试清理"}'),
+                )
+            raise InvalidToolProposal(
+                "invalid model tool proposal",
+                tool_name="propose_my_todo",
+                detail="invalid todo executor scope",
+            )
+
+    dispatched = []
+    asked = []
+    ctx = _dm_ctx("先帮我建一个明天下午5点截止的测试待办联调测试清理")
+    execution = SimpleNamespace(
+        principal=ctx.principal, credential_ref=ref, received_at=ctx.received_at, checkpoint=object(),
+    )
+    caps = replace(_caps(), todo_write_enabled=True, contact_search_enabled=True, form_card_enabled=True)
+    res, _ = execute_unified_agent_loop(
+        None, None, execution, ctx, ToolProposal(ENABLE_TOOLS_TOOL, enabled_domains=("todo",)),
+        caps=caps, oauth=None, dws_mcp=None, calendar_actor=None, calendar_pilot=None,
+        todo_pilot=None, todo_mcp=None, question_cipher=None, planner=RepairingPlanner(),
+        stream=None, dispatch=lambda p, **kw: (dispatched.append(p) or "queued", None),
+        ask=lambda p: (asked.append(p) or "asked", None),
+        message_search_outcome_factory=lambda *a, **kw: None,
+    )
+    assert res == "queued"
+    assert len(dispatched) == 1 and dispatched[0].tool_id == TODO_PROPOSE_TOOL
+    assert not asked
+    assert [phase for phase, _, _ in seen] == ["unified_agent_step", "repair_tool"]

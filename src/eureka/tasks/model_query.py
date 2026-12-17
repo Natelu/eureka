@@ -1165,6 +1165,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 "goal_review": "核对任务完成情况", "after_write": "继续处理剩余事项",
                 "initial": "理解请求", "resume_question": "处理补充信息",
                 "resume_interrupted": "恢复任务", "repair_question": "校正工具参数",
+                "repair_tool": "校正工具参数",
             }.get(phase, "核对查询结果" if has_results else "选择工具")
             detail = {
                 "incomplete_goal": "尚无足够证据确认全部要求已完成",

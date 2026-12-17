@@ -88,6 +88,23 @@ def test_todo_assignment_rejects_unbound_incomplete_or_raw_executors(extra, grou
         tool.parse_arguments({"subject": "核对清单", **extra})
 
 
+def test_todo_assignment_schema_describes_required_executor_scope_and_reports_tool_error():
+    from eureka.agent.planner import InvalidToolProposal, parse_tool_proposal
+    from eureka.tools.registry import admitted_tools
+    from eureka.tools.todo_tools import todo_assignment_tool
+
+    tool = todo_assignment_tool(group_bound=False, form_card_enabled=True)
+    desc = tool.parameters["properties"]["executor_scope"]["description"]
+    assert "REQUIRED" in desc and "'self'" in desc and "'named'" in desc
+    bad_body = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": "propose_my_todo", "arguments": '{"subject": "联调测试清理"}'},
+    }]}}]}
+    with pytest.raises(InvalidToolProposal) as exc:
+        parse_tool_proposal(bad_body, admitted_tools(tool))
+    assert exc.value.tool_name == "propose_my_todo"
+    assert exc.value.detail == "invalid todo executor scope"
+
+
 def test_propose_my_todo_supports_single_and_batch_items(monkeypatch):
     planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
 

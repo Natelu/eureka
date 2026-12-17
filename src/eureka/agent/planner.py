@@ -200,6 +200,11 @@ def validate_completion(content, goal, evidence, items=None):
 class InvalidToolProposal(PlanningFailed):
     """Only a malformed model action can be repaired with a constrained tool request."""
 
+    def __init__(self, message: str, *, tool_name: str | None = None, detail: str | None = None):
+        super().__init__(message)
+        self.tool_name = tool_name
+        self.detail = detail
+
 
 class ModelCallFailed(PlanningFailed):
     def __init__(self, outcome, phase, elapsed_ms=0):
@@ -566,8 +571,8 @@ class ChatPlanner:
                 write_parts.append("Do not invite other people to calendar events.")
             if todo_write_enabled:
                 if contact_search_enabled:
-                    write_parts.append("Use propose_my_todo with executor_scope='named' to assign one todo "
-                                       "to named colleagues. Do not turn an assignment into a self-only todo.")
+                    write_parts.append("For one todo set executor_scope='self' or 'named' in propose_my_todo; "
+                                       "never assign colleagues as self.")
                 else:
                     write_parts.append("Call no tool for todo assignments to other people.")
             rules.append(" ".join(write_parts))
@@ -1303,7 +1308,8 @@ def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False, d
                 **({"error_detail": detail} if detail else {}),
             ),
         )
-        raise InvalidToolProposal("invalid model tool proposal") from None
+        safe_tool = tool_name if isinstance(tool_name, str) and tool_name in allowed_tools else None
+        raise InvalidToolProposal("invalid model tool proposal", tool_name=safe_tool, detail=detail) from None
 
 
 def parse_tool_choice(body, allowed_tools=None):

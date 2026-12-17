@@ -857,17 +857,40 @@ def execute_unified_agent_loop(
                 "agent_tool_decision", step_id=next_step, outcome="planning_failed",
                 error_type=type(exc).__name__,
             ))
-            # Retry planning once, constrained to clarification. The same checkpoint enforces
-            # lease and delegation checks and persists only a successfully validated response.
+            # Retry planning once on the same checkpoint (which enforces lease/delegation and
+            # persists only a validated response). If a business tool failed argument validation,
+            # feed back the sanitized schema error and keep business tools so the model can fix
+            # its arguments instead of hallucinating an unnecessary user question.
             if stream is not None:
                 stream.start_step(f"第 {next_step} 步 · 校正工具参数")
+            if exc.tool_name and exc.tool_name != ASK:
+                reason_hint = f" ({exc.detail})" if exc.detail else ""
+                try:
+                    retry = planner.decide(
+                        request_ctx, state, caps=caps, tools=followup_tools,
+                        observations=facts, checkpoint=step_checkpoint, now=now_local, phase="repair_tool",
+                        guidance=guidance
+                        + f" Your prior {exc.tool_name} call failed argument validation{reason_hint}. "
+                        + "Fix the arguments strictly according to the tool schema and retry the tool call. "
+                        + "ONLY call ask_user_question if a required business detail is genuinely missing from "
+                        + "the user's request; NEVER invent unsupported fields or categories not in the schema.",
+                    )
+                    if retry.kind != "FINISH":
+                        logger.info("unified_loop_decision", extra=log_fields(
+                            "agent_tool_decision", tool_id=retry.tool_id, step_id=next_step, decision_source="model",
+                        ))
+                    return retry
+                except (InvalidToolProposal, IncompleteGoal):
+                    logger.warning("agent_tool_repair_failed")
+                raise ModelCallFailed("invalid_proposal", "repair_tool")
             try:
                 retry = planner.decide(
                     request_ctx, state, caps=caps, tools=[t for t in followup_tools if t.tool_id == ASK],
                     observations=facts, checkpoint=step_checkpoint, now=now_local, phase="repair_question",
                     guidance="The prior proposal failed validation. If a choice is needed, ask using only "
                              "verified references of one type. Omit options and parameter for entity choices. "
-                             "Use one concise question per missing detail. Without verified choices ask for "
+                             "Use one concise question per missing detail. Never invent unsupported fields "
+                             "or categories not present in the tools. Without verified choices ask for "
                              "free text, without mentioning any list or repeating instructions.",
                 )
                 if retry.kind == "CLARIFY" and retry.tool_id == ASK:
