@@ -34,10 +34,22 @@ def validation_feedback(tool, arguments, error):
         if len(issues) >= 5:
             return
         kind = schema.get("type")
-        expected = _TYPES.get(kind) if isinstance(kind, str) else None
-        if expected and type(value) is not expected:
-            issues.append(dict(field=path, reason="wrong_type", expected=constraints(schema, path)))
-        elif "enum" in schema and value not in schema["enum"]:
+        if isinstance(kind, list):
+            allowed_types = tuple(_TYPES[k] for k in kind if k in _TYPES)
+            allows_null = "null" in kind
+            if value is None:
+                if not allows_null:
+                    issues.append(dict(field=path, reason="wrong_type", expected=constraints(schema, path)))
+                return
+            if allowed_types and type(value) not in allowed_types:
+                issues.append(dict(field=path, reason="wrong_type", expected=constraints(schema, path)))
+                return
+        else:
+            expected = _TYPES.get(kind) if isinstance(kind, str) else None
+            if expected and type(value) is not expected:
+                issues.append(dict(field=path, reason="wrong_type", expected=constraints(schema, path)))
+                return
+        if "enum" in schema and value not in schema["enum"]:
             issues.append(dict(field=path, reason="invalid_choice", expected=constraints(schema, path)))
         elif isinstance(value, dict):
             fields = schema.get("properties", {})
@@ -51,7 +63,9 @@ def validation_feedback(tool, arguments, error):
                     if path == "arguments":
                         present.append(key)
                     check(child, value[key], field)
-                elif key in schema.get("required", []):
+                elif key in schema.get("required", []) and not (
+                    isinstance(child.get("type"), list) and "null" in child["type"]
+                ):
                     issues.append(dict(field=field, reason="missing", expected=constraints(child, field)))
         elif isinstance(value, list):
             if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
@@ -68,6 +82,17 @@ def validation_feedback(tool, arguments, error):
 
 
 def repair_instruction(feedback, *, repeated=False):
+    if feedback.get("category") == "goal_conflict" and any(
+        err.get("reason") == "already_satisfied" for err in feedback.get("errors", ())
+    ):
+        return (
+            " No operation was performed by the rejected call. ALL planned objectives in goal_items are ALREADY "
+            "satisfied—do NOT call any tool again. Call NO tool and return ONLY the completion JSON matching "
+            'goal_items (e.g. {"completed":["O1"],"remaining":[]}). If resuming an interrupted turn and the '
+            "user's latest reply requests a NEW action not in goal_plan (such as creating a todo or event from "
+            "the displayed result), return exactly NEW_REQUEST without tools. Validation report: "
+            + json.dumps(feedback, ensure_ascii=True, separators=(",", ":"))
+        )
     action = ("The same error recurred. Rebuild from the original request using only required fields and "
               "explicitly requested details. Do not repeat the rejected call. " if repeated else "")
     return (" No operation was performed by the rejected call. " + action +

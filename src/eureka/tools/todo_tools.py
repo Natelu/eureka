@@ -123,14 +123,21 @@ def _parse_todo_batch(arguments) -> ToolProposal:
 _TODO_ITEM_PROPERTIES = {
     "subject": {"type": "string", "description": "Concise single-line personal todo title (1-120 chars)"},
     "description": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly provides extra notes/details beyond the title; otherwise OMIT."},
-    "due_time": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly mentions a deadline/due date or time: ISO 8601 datetime with +08:00 offset, e.g. 2026-12-03T17:00:00+08:00 (use 23:59:00+08:00 only when a date is given without a specific clock time). Otherwise OMIT."},
+    "due_time": {
+        "type": ["string", "null"],
+        "description": (
+            "ISO 8601 datetime with +08:00 offset (e.g. 2026-12-18T17:00:00+08:00; use 23:59:00+08:00 "
+            "if only a date is given) whenever the user mentions any deadline, due date, or time "
+            "(resolve relative dates like 明天下午5点/周五前 against current Beijing time); otherwise null."
+        ),
+    },
     "priority": {"type": "integer", "enum": sorted(ALLOWED_PRIORITIES), "description": "OPTIONAL. Fill ONLY if user explicitly mentions priority/urgency: 10 (low/较低), 20 (normal/普通), 30 (high/urgent/较高/紧急), 40 (very urgent/非常紧急). Otherwise OMIT."},
 }
 
 _TODO_ITEM_SCHEMA = {
     "type": "object",
     "properties": _TODO_ITEM_PROPERTIES,
-    "required": ["subject"],
+    "required": ["subject", "due_time"],
     "additionalProperties": False,
 }
 
@@ -140,9 +147,9 @@ TODO_PROPOSE = ModelTool(
     "Prepare a confirmation draft to create a personal todo assigned ONLY to the requester "
     "(no other executors or participants). Call ONLY when the user gives a clear task title "
     "and does not ask to assign or involve other people. "
-    "STRICT NO-GUESSING RULE: OMIT optional fields (description, due_time, priority) unless the user "
-    "EXPLICITLY mentions them. Never copy or paraphrase subject into description, never invent a due_time, "
-    "and never set priority unless the user explicitly states a priority/urgency level.",
+    "ALWAYS fill `due_time` when the user states any deadline/date/time (resolve relative dates against "
+    "current Beijing time), or set `due_time` to null when no deadline is mentioned. "
+    "OMIT `description` and `priority` unless explicitly stated; never copy subject into description or invent unmentioned values.",
     _TODO_ITEM_SCHEMA,
     strict=False,
     parse_arguments=_parse_todo_proposal,
@@ -193,7 +200,7 @@ def todo_assignment_tool(*, group_bound: bool = False) -> ModelTool:
             base, name="propose_assigned_todo", parse_arguments=parse,
             description="Draft one todo assigned to named colleagues. Provide executor_names. "
                         "Use include_self only when the requester also participates. Never substitute self.",
-            parameters={**base.parameters, "properties": fields, "required": ["subject", "executor_names"]},
+            parameters={**base.parameters, "properties": fields, "required": ["subject", "due_time", "executor_names"]},
         )
     fields["executor_scope"] = {
         "type": "string", "enum": scopes,
@@ -201,7 +208,7 @@ def todo_assignment_tool(*, group_bound: bool = False) -> ModelTool:
     }
     description = ("Draft one todo. Use self for requester, named with executor_names for colleagues, "
                    "current_group only for everyone in the source group. Never guess recipients.")
-    parameters = {**base.parameters, "properties": fields, "required": ["subject", "executor_scope"]}
+    parameters = {**base.parameters, "properties": fields, "required": ["subject", "due_time", "executor_scope"]}
     return replace(base, description=description, parse_arguments=parse, parameters=parameters)
 
 

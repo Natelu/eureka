@@ -95,7 +95,13 @@ def test_todo_tools_split_assignment_and_batch_without_widening_admission():
     assert todo_creation_tools(False, False) == [personal]
     assert todo_creation_tools(True, False) == [personal, assigned]
     assert todo_creation_tools(False, True) == [personal, batch]
-    assert todo_assignment_tool(group_bound=True).parameters["required"] == ["subject", "executor_scope"]
+    assert todo_assignment_tool(group_bound=True).parameters["required"] == ["subject", "due_time", "executor_scope"]
+    assert personal.parameters["required"] == ["subject", "due_time"]
+    assert personal.parameters["properties"]["due_time"]["type"] == ["string", "null"]
+    assert personal.parse_arguments({"subject": "核对", "due_time": None}).todo_subject == "核对"
+    assert '"due_time":' in personal.parse_arguments({
+        "subject": "核对", "due_time": "2026-12-18T17:00:00+08:00",
+    }).todo_subject
     assert assigned.parse_arguments({"subject": "核对", "executor_names": ["同事甲"]}).todo_executor_names == ("同事甲",)
     for tool, args in (
         (personal, {"subject": "核对", "executor_names": ["同事甲"]}),
@@ -131,6 +137,19 @@ def test_initial_tool_repair_reports_schema_and_hides_untrusted_arguments(monkey
                                    "expected": {"type": "integer", "enum": [10, 20, 30, 40]}}
     for value in ("private-fixture", "bad-priority", "untrusted-field"):
         assert value not in instruction and value not in caplog.text
+
+
+def test_already_satisfied_repair_instruction_stops_tool_calls():
+    from eureka.agent.tool_feedback import repair_instruction
+
+    instr = repair_instruction({
+        "tool": "search_group_messages",
+        "category": "goal_conflict",
+        "errors": [{"goal": "complete", "reason": "already_satisfied", "hint": "Review the completed goal IDs."}],
+    })
+    assert "do NOT call any tool again" in instr
+    assert "NEW_REQUEST" in instr
+    assert '"completed"' in instr
 
 
 def test_propose_my_todo_supports_single_and_batch_items(monkeypatch):

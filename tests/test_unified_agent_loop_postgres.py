@@ -1004,9 +1004,9 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     before = {"semantic": 3, "live_shape": 2, "repair": 3, "resume_repair": 6, "deferred": 2}.get(case, 1)
     if scenario:
         tools = {t.name: t for t in model.call_args_list[1].args[2]}
-        assert tools["propose_my_todo"].parameters["required"] == ["subject"]
+        assert tools["propose_my_todo"].parameters["required"] == ["subject", "due_time"]
         assert "executor_scope" not in tools["propose_my_todo"].parameters["properties"]
-        assert tools["propose_assigned_todo"].parameters["required"] == ["subject", "executor_names"]
+        assert tools["propose_assigned_todo"].parameters["required"] == ["subject", "due_time", "executor_names"]
         assert tools["propose_my_todo_batch"].parameters["required"] == ["items"]
         if case == "semantic":
             assert "wrong_tool" in model.call_args_list[2].args[1]

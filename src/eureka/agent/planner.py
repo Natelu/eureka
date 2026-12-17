@@ -896,7 +896,10 @@ class ChatPlanner:
             rules += (" This task was interrupted during model planning. There is no unanswered question. "
                       "On a retry use the saved request, answers, observations and unlocked tools to continue "
                       "from the interrupted step. Never interpret retry as approval. Ask only for genuinely "
-                      "missing details. Respect corrections, CANCEL or NEW_REQUEST as appropriate.")
+                      "missing details. If all goal_items already have non-null steps and the user's latest reply "
+                      "asks for a new follow-up action (e.g. creating a todo or event from the shown result), "
+                      "return exactly NEW_REQUEST without tools; if they only asked to continue, return ONLY "
+                      "the completion JSON without tools. Respect corrections, CANCEL or NEW_REQUEST as appropriate.")
         if alternatives:
             rules += (" If the user refers to another task in task_choices, return exactly SWITCH Qn "
                       "(replace Qn by its key) without tools. Never mix task arguments. If ambiguous ask one "

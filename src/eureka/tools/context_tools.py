@@ -70,15 +70,15 @@ MESSAGE_TODO = ModelTool(
                 "description": "OPTIONAL. Concise single-line todo title (1-120 chars) derived from the message/request.",
             },
             "due_time": {
-                "type": "string",
+                "type": ["string", "null"],
                 "description": (
-                    "OPTIONAL. Fill when the referenced message or user mentions a date/time/deadline: "
-                    "ISO 8601 datetime with +08:00 offset, e.g. 2026-12-17T18:00:00+08:00 "
-                    "(resolve relative dates like '明天晚上6点' against the message's send timestamp)."
+                    "ISO 8601 datetime with +08:00 offset (e.g. 2026-12-17T18:00:00+08:00, resolving "
+                    "relative dates like '明天晚上6点' against the message's Beijing send timestamp) "
+                    "when the referenced message or user mentions a date/time/deadline; otherwise null."
                 ),
             },
         },
-        "required": ["position"],
+        "required": ["position", "due_time"],
         "additionalProperties": False,
     },
     strict=False,
