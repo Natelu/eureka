@@ -2219,3 +2219,17 @@ def test_scene_reads_in_private_worker(conn, database, monkeypatch):
     monkeypatch.setattr("eureka.tasks.office_queries.read_event_detail", detail)
     assert "测试地点" in ask("第一场会议详情")
     assert detail.call_args.args[3] == "ev1"
+
+    video = CalendarEvent("v1", now, now + timedelta(hours=1), "合成视频会", video_meeting=True)
+    calendar = Mock(return_value=CalendarResult("ok", (event, video)))
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", calendar)
+    body = ask("昨天有哪些视频会议？")
+    assert "合成视频会" in body and "合成会议" not in body and "入会信息" in body
+    detail.return_value = {"status": "ok", "time": "10:00", "join": {"conference_id": "fixture", "url": ""}}
+    body = ask("第一场视频会议的入会信息")
+    assert "fixture" in body and "未取得可核验" in body
+    assert detail.call_args.args[3] == "v1" and detail.call_args.kwargs["include_join"]
+    calendar.return_value = CalendarResult("partial", (video,))
+    assert "不完整" in ask("本周视频会议")
+    assert "没有对应" in ask("第一场会议的入会链接")
+    assert detail.call_count == 2

@@ -18,6 +18,7 @@ from eureka.tools.group_tools import (
 from eureka.tools.office_queries import CALENDAR_DETAIL, MESSAGE_CONTEXT
 from eureka.tools.profile_tools import CONTACT_SEARCH, CONTACT_VERIFY_FROM_EVIDENCE, SELF_PROFILE
 from eureka.tools.proposals import ModelTool
+from eureka.tools.video_meetings import VIDEO_JOIN, VIDEO_LIST
 from eureka.tools.todo_tools import FILTERED_TODOS, TODO_LIST, TODO_PROPOSE
 
 
@@ -44,6 +45,7 @@ _SCENES = {
         "documents": (DOCUMENT_SEARCH, DOCUMENT_CONTENT),
         "calendar": (CALENDAR_RANGE, CALENDAR_DETAIL, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE,
                      CALENDAR_UPDATE, CALENDAR_CANCEL),
+        "video_meetings": (VIDEO_LIST, VIDEO_JOIN),
         "todos": (TODO_LIST, TODO_PROPOSE),
         "evidence": (GROUP_MESSAGE_LABELS, REPORT_EXCERPT_CONFLICT),
     }.items()
@@ -59,6 +61,8 @@ _SPECS = (
     ToolSpec(CONTACT_VERIFY_FROM_EVIDENCE, ("read_decision",), variant="verified"),
     ToolSpec(GROUP_SEARCH, ("initial",)),
     ToolSpec(MESSAGE_CONTEXT, ("fixed",)),
+    ToolSpec(VIDEO_LIST, ("fixed",)),
+    ToolSpec(VIDEO_JOIN, ("fixed",)),
     ToolSpec(CALENDAR_DETAIL, ("fixed",)),
     ToolSpec(GROUP_MESSAGES, ("fixed",)),
     ToolSpec(MESSAGE_SEARCH, ("initial", "fixed")),

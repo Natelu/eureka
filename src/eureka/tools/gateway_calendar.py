@@ -501,7 +501,7 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     return "proposal", built[0]
 
 
-def read_event_detail(conn, oauth, lease, event_ref, *, pilot_actor, expected_ref):
+def read_event_detail(conn, oauth, lease, event_ref, *, pilot_actor, expected_ref, include_join=False):
     """Project only the verified owner's visible fields, without mutation privileges."""
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
@@ -523,6 +523,12 @@ def read_event_detail(conn, oauth, lease, event_ref, *, pilot_actor, expected_re
     def clean(value):
         return " ".join(value.split())[:100] if isinstance(value, str) else ""
 
+    if include_join:
+        from eureka.tools.video_meetings import join_information
+
+        return {"status": "ok", "title": clean(event.summary),
+                "time": _format_event_window(event, ZoneInfo("Asia/Shanghai")),
+                "join": join_information(body)}
     location = body.get("location")
     attendees = body.get("attendees")
     names = [clean(row.get("displayName")) for row in attendees[:10] if isinstance(row, dict)] if isinstance(attendees, list) else []

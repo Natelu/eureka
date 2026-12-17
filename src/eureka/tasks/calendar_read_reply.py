@@ -31,6 +31,23 @@ def format_calendar_reply(result, *, authorized: bool,
                           date_range: tuple[date, date] | None = None, today: date | None = None) -> str:
     label, multi_day = _range_label(date_range, today)
     subject = f"{label}" if label == "今天" else f"{label} "
+    if authorized and getattr(result, "video_only", False):
+        ordered = sorted(result.events, key=_event_sort_key) if multi_day else result.events
+        lines = [f"{subject}主日历中标记为钉钉视频会议的日程（北京时间）"]
+        for i, event in enumerate(ordered[:10], 1):
+            if isinstance(event.start, datetime):
+                when = event.start.astimezone(ZONE).strftime("%m-%d %H:%M")
+            else:
+                when = event.start.strftime("%m-%d 全天")
+            title = " ".join(event.summary.split())[:100] or "未命名会议"
+            lines.append(f"〔{i}〕{when} {title}")
+        if result.status == "partial" or len(ordered) > 10:
+            lines.append("结果不完整，请缩小查询日期范围后再查看入会信息。")
+        elif not ordered:
+            lines.append("未找到带有钉钉视频会议标记的日程。")
+        else:
+            lines.append("可继续问“第一场视频会议的入会信息”。")
+        return "\n".join(lines)
     if authorized:
         if result.status == "partial" and not result.events:
             lines = [f"{subject}主日历查询不完整，暂未查到可展示的日程，无法确认是否空闲。"]

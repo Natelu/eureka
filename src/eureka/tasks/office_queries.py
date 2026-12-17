@@ -11,16 +11,20 @@ from eureka.tasks.agent_runtime import checkpoint_fixed_tool
 from eureka.tasks.calendar_context import read_calendar_context
 from eureka.tasks.group_history_summary import GroupHistoryOutcome, read_group_history
 from eureka.tasks.message_context import read_message_context
+from eureka.tasks.video_meetings import format_join, video_dates
 from eureka.tools.calendar_tools import CALENDAR_RANGE
 from eureka.tools.gateway_calendar import read_event_detail
 from eureka.tools.gateway_messages import GroupMessagesOutcome
 from eureka.tools.group_tools import GROUP_MESSAGES
 from eureka.tools.office_queries import CALENDAR_DETAIL, MESSAGE_CONTEXT
+from eureka.tools.video_meetings import VIDEO_JOIN, VIDEO_LIST
 
 _PREFIX = r"(?:请)?(?:帮我)?(?:查一下|查看|看看|查询|看一下|找一下|找出|找)?(?:刚才的?|上一条的?)?"
 _INDEX = r"第([1-9]|1[0-5]|[一二三四五六七八九十])"
 _CONTEXT = re.compile(_PREFIX + _INDEX + r"条(?:消息)?的?(?:上下文|前后(?:的)?消息|前后说了什么)")
-_EVENT = re.compile(_PREFIX + _INDEX + r"(?:场|个|条)(?:会议|会|日程)的?(?:详情|参会人(?:员)?|地点|在哪里|谁参加|有哪些人参加)")
+_JOIN = re.compile(_PREFIX + _INDEX + r"(?:场|个|条)(?:钉钉)?(?:视频会议|线上会议|在线会议|会议|日程|会)?"
+                   r"的?(?:入会信息|入会链接|参会链接|会议链接|会议号|会议ID|怎么加入|怎么入会)")
+_EVENT = re.compile(_PREFIX + _INDEX + r"(?:场|个|条)(?:视频会议|线上会议|在线会议|会议|会|日程)的?(?:详情|参会人(?:员)?|地点|在哪里|谁参加|有哪些人参加)")
 _SLOT = re.compile(_PREFIX + r"(今天|明天|后天)(上午|下午|晚上)?(?:我)?(?:帮我找|有(?:没有|哪些|什么)?|的|哪段时间有)?"
                    r"(?:一个|一段)?(半小时|一小时|两小时|\d{1,3}分钟)?的?(?:空闲时间|空档|空闲|空|时间段)(?:吗)?")
 
@@ -87,34 +91,50 @@ def office_query(conn, lease, execution, *, oauth, cipher, question_cipher, dws_
                                     question_cipher=question_cipher, expected_group_ref=ctx["group_ref"])
         return GroupHistoryOutcome(neighbors(result, ctx["message_id"]), ref), stream
 
-    event = _EVENT.fullmatch(text)
+    now = execution.received_at.astimezone(CALENDAR_ZONE)
+    try:
+        dates = video_dates(text, now.date())
+    except ValueError:
+        return OfficeNoticeOutcome("请提供有效的视频会议日期。", ref, ok=False), None
+    join = _JOIN.fullmatch(text)
+    event = join or _EVENT.fullmatch(text)
     slot = _SLOT.fullmatch(text)
-    if not event and not slot:
+    if not event and not slot and not dates:
         return None
     if not calendar_enabled:
         return OfficeNoticeOutcome("当前无法读取本人日历。", ref, ok=False), None
+    if dates:
+        start, end = dates
+        proposal = checkpoint_fixed_tool(execution.checkpoint, VIDEO_LIST,
+                                         {"start_date": start.isoformat(), "end_date": end.isoformat()})
+        return _read_calendar(conn, lease, execution, proposal, oauth=oauth, reader=calendar_actor,
+                              stream=stream, question_cipher=question_cipher)
     if event:
         pos = _position(event)
-        context = read_calendar_context(conn, lease, execution.principal, ref, cipher)
+        context = read_calendar_context(conn, lease, execution.principal, ref, cipher, for_display=True)
         refs = context.get("displayed_refs", ()) if context else ()
         if pos > len(refs) or pos > 10:
             return OfficeNoticeOutcome("没有对应的日程编号，请先查询日程。", ref, ok=False), None
-        checkpoint_fixed_tool(execution.checkpoint, CALENDAR_DETAIL, {"position": pos})
+        checkpoint_fixed_tool(execution.checkpoint, VIDEO_JOIN if join else CALENDAR_DETAIL, {"position": pos})
         detail = checkpoint_observation(
             conn, lease, execution.principal, question_cipher, ref, 1,
-            lambda: read_event_detail(conn, oauth, lease, refs[pos - 1], pilot_actor=calendar_actor, expected_ref=ref),
-            encode=lambda data: {"event": refs[pos - 1], "detail": data},
-            decode=lambda saved: saved["detail"] if saved.get("event") == refs[pos - 1] else {"status": "unavailable"},
+            lambda: read_event_detail(conn, oauth, lease, refs[pos - 1], pilot_actor=calendar_actor, expected_ref=ref,
+                                      include_join=bool(join)),
+            encode=lambda data: {"event": refs[pos - 1], "detail": data, "join": bool(join)},
+            decode=lambda saved: saved["detail"] if (
+                saved.get("event") == refs[pos - 1] and saved.get("join", False) == bool(join)
+            ) else {"status": "unavailable"},
             failed=lambda status: {"status": status},
         )
         if detail["status"] != "ok":
             return OfficeNoticeOutcome("未能核实该场日程，请刷新日历或检查授权。", ref, ok=False), None
+        if join:
+            return OfficeNoticeOutcome(format_join(detail), ref), None
         names = "、".join(detail["names"]) or "未取得姓名"
         return OfficeNoticeOutcome(
             f"{detail['title']}（{detail['time']}）\n地点：{detail['location'] or '未取得'}"
             f"\n可见参会人（最多十条，可能不完整）：{names}", ref), None
 
-    now = execution.received_at.astimezone(CALENDAR_ZONE)
     day = now.date() + timedelta(days=("今天", "明天", "后天").index(slot[1]))
     hours = {None: (9, 18), "上午": (9, 12), "下午": (12, 18), "晚上": (18, 22)}[slot[2]]
     minutes = {"半小时": 30, "一小时": 60, "两小时": 120, None: 30}.get(slot[3])

@@ -22,7 +22,12 @@ def store_calendar_context(conn, lease, principal, result, credential_ref, ciphe
     # An empty snapshot prevents a newer empty or incomplete result from reviving older candidates.
     refs = [event.ref for event in result.events] if result.status == "ok" and len(result.events) <= 10 else []
     ordered = sorted(result.events, key=_event_sort_key) if date_range[0] != date_range[1] else result.events
-    payload = json.dumps({"refs": refs, "displayed_refs": [ev.ref for ev in ordered] if refs else [], "dates": [day.isoformat() for day in date_range]})
+    # A filtered list may be referenced for details, never for calendar mutations.
+    payload = json.dumps({
+        "refs": [] if result.video_only else refs,
+        "displayed_refs": [ev.ref for ev in ordered] if refs else [],
+        "dates": [day.isoformat() for day in date_range],
+    })
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_context
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
@@ -33,7 +38,7 @@ def store_calendar_context(conn, lease, principal, result, credential_ref, ciphe
     """, (*lease.key, credential_ref, cipher.seal_calendar_context(principal, lease.task_id, payload)))
 
 
-def read_calendar_context(conn, lease, principal, credential_ref, cipher):
+def read_calendar_context(conn, lease, principal, credential_ref, cipher, *, for_display=False):
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
         if actor != principal.actor or kind != "private" or command != "model_query":
@@ -69,7 +74,7 @@ def read_calendar_context(conn, lease, principal, credential_ref, cipher):
         if not current or available_at_request is not True:
             return None
         context = json.loads(cipher.open_calendar_context(principal, task_id, ciphertext))
-        if not context["refs"]:
+        if not context["refs"] and not (for_display and context.get("displayed_refs")):
             return None
         conn.execute("""
             UPDATE eureka_secrets.agent_model_steps SET calendar_context_task_id=%s

@@ -14,6 +14,7 @@ from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, Write
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL, CALENDAR_UPDATE_TOOL,
 )
+from eureka.tools.video_meetings import VIDEO_LIST_ID
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, ReadResult, build_calendar_batch_create_spec,
     read_calendar_range, read_today_calendar, resolve_calendar_modification, resolve_meeting_proposal,
@@ -42,6 +43,7 @@ def _log(lease, tool_id, started, outcome):
 
 
 def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, question_cipher):
+    video_only = proposal.tool_id == VIDEO_LIST_ID
     today_only = proposal.tool_id == CALENDAR_TODAY_TOOL
     if today_only:
         day = execution.received_at.astimezone(CALENDAR_ZONE).date()
@@ -54,7 +56,8 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
     span = "今天" if today_only else start.isoformat()
     if start != end:
         span += f" 至 {end.isoformat()}"
-    stream.start_step(f"查询本人主日历（{span}）")
+    subject = "本人主日历中的视频会议" if video_only else "本人主日历"
+    stream.start_step(f"查询{subject}（{span}）")
     dates = [start.isoformat(), end.isoformat()]
 
     def observe():
@@ -63,12 +66,16 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
             result = read_today_calendar(conn, oauth, lease, pilot_actor=reader, day=start, expected_ref=ref)
         else:
             result = read_calendar_range(conn, oauth, lease, start, end, pilot_actor=reader, expected_ref=ref)
+        if video_only and result.status in {"ok", "partial", "no_match"}:
+            matches = tuple(item for item in result.events if item.video_meeting)
+            status = "partial" if result.status == "partial" else "ok" if matches else "no_match"
+            result = CalendarResult(status, matches, video_only=True)
         _log(lease, proposal.tool_id, started, result.status)
         return result
 
     def encode(result):
         return {
-            "kind": "calendar_read", "dates": dates, "status": result.status,
+            "kind": "video_list" if video_only else "calendar_read", "dates": dates, "status": result.status,
             "events": [
                 [item.ref, item.start.isoformat(), item.end.isoformat(), item.summary[:100],
                  not isinstance(item.start, datetime)] for item in result.events
@@ -76,13 +83,13 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
         }
 
     def decode(saved):
-        if saved.get("kind") != "calendar_read" or saved.get("dates") != dates:
+        if saved.get("kind") != ("video_list" if video_only else "calendar_read") or saved.get("dates") != dates:
             return CalendarResult("unavailable")
         events = []
         for event_id, start_text, end_text, title, all_day in saved["events"]:
             parse_time = date.fromisoformat if all_day else datetime.fromisoformat
-            events.append(CalendarEvent(event_id, parse_time(start_text), parse_time(end_text), title))
-        return CalendarResult(saved["status"], tuple(events))
+            events.append(CalendarEvent(event_id, parse_time(start_text), parse_time(end_text), title, video_only))
+        return CalendarResult(saved["status"], tuple(events), video_only=video_only)
 
     if execution.checkpoint is None:
         result = observe()
