@@ -31,3 +31,40 @@
   tests/test_dws_messages.py::test_group_messages_tool_parser_and_planner_gating \
   tests/test_tool_registry.py::test_shadow_matches_read_only_request_and_preserves_legacy_alias --tb=short
 ```
+
+## 2026-12-17 Eureka 单聊真机验收
+
+范围为获准员工在 Eureka 机器人单聊内的只读请求。客户端逐条核对聊天标题、发出的问题与回复，使用本地文字识别，只记录脱敏结论。服务端按收件时间关联 Worker 日志中的 trace 前缀与安装内只读 SQL 任务状态。未向群里发消息，未创建或修改业务数据。
+
+### 首次发布
+
+agent-loop 本地提交 `314e6da`。执行 `make test lint`（761 passed），`make build push`、`make deploy APPLY=1`、`make smoke`。kubernetes-admin@kubernetes / eureka-dev / eureka-v2 revision 34，镜像 20261217-314e，摘要 `sha256:1830aeb77423bcc405350b8c120f763d154ea44642cbe9bd99bb932164e1584d`。服务端预演、实际升级、live 和 ready 通过。API、Bot 各 1/1、Worker 2/2，核对镜像一致。Worker 开启模型，配置引用 Secret，两个运行进程均有模型参数。初始预检有效委托数为 0，后续本人日历请求实际成功。
+
+| 北京时间 | Trace 前缀 | 请求和执行证据 | 客户端观察 |
+| --- | --- | --- | --- |
+| 16:31:41 | 01232a47 | 今天日程，模型选择 workplace.calendar.list_events，ok | 主日历卡片显示日程。后查出两场均已取消 |
+| 16:32:17 | 10c1e64f | 第一场会议详情，workplace.calendar.get_event，FAILED，Outbox ACCEPTED | 提示未能核实。核对上游详情 HTTP 200，ID 一致，状态 cancelled |
+| 16:32:41 | 968a4708 | 明天下午有哪些空档，workplace.calendar.list_events，no_match | 展示北京时间下午空档和最多三段提示 |
+| 16:32:52 | d621c26f | 今天有哪些待办到期，workplace.todo.list_tasks，ok | 返回筛选后未查到的提示 |
+| 16:33:04 | 6d46f539 | 查询逾期的高优先级待办，workplace.todo.list_tasks，ok | 显示已逾期的未完成待办 |
+| 16:33:26 | ccb7cf1e | 按本人显示名查机器人测试群最近 14 天发言，workplace.groups.read_messages，ok | 有带日期的消息和显示名匹配提示 |
+| 16:34:34 | a174d656 | 第一条消息的上下文，workplace.messages.read_context，原群回查 workplace.groups.read_messages，ok | 出现相邻消息和原消息标识 |
+
+除首次详情外，上表任务均 SUCCEEDED，卡片 ACCEPTED。按人查询和上下文均结束于 goal_satisfied。仅首条是模型选工具，其余为固定路径。群消息按显示名匹配，未证明同名人员区分或跨午夜关联。消息来自测试群历史，未验证真实业务讨论总结。
+
+### 修复与最终验收
+
+在原授权范围内经 Gateway 检查当日日历列表，两个实例均有 `status=cancelled`。此前列表忽略该字段，详情拒绝展示已取消的实例。提交 `f01dfa5` 修改 src/eureka/integrations/dingtalk/calendar.py，在分页解析时排除明确取消的条目，保留其他条目及分页游标。tests/test_dingtalk_calendar.py 覆盖全取消和后续页有有效日程两种情况。
+
+执行 `make release APPLY=1 KUBE_CONTEXT=kubernetes-admin@kubernetes NAMESPACE=eureka-dev RELEASE_NAME=eureka-v2`，762 passed，Helm 检查、服务端预演、升级和 API live/ready 均成功。revision 35，20261217-f01d，摘要 `sha256:429945467b24cd4b4b93d8dbf9878355d7e18d4c0a2523adbef3ee6f7304bb28`，API 1/1、Bot 1/1、Worker 2/2 均核对同一摘要。无新增迁移。未执行回滚，回退至 revision 34 会恢复取消实例误展示问题。
+
+| 北京时间 | Trace 前缀 | 服务端 | Eureka 单聊 |
+| --- | --- | --- | --- |
+| 16:37:41 | 63543b22 | 模型选择 workplace.calendar.list_events，no_match | 今天没有日程，已取消的两场会议不再出现 |
+| 16:38:04 | d5b90af8 | 模型选择 workplace.calendar.list_events，ok | 另一日期返回两场有效日程 |
+| 16:38:20 | 9d5a69c7 | 固定 workplace.calendar.get_event，观察已发起，任务成功，Outbox ACCEPTED | 第一场会议详情的标题、开始时间与列表第一条一致，与第二条不同。显示参会人栏，地点显示未取得 |
+| 16:39:04 | 82b176de | 固定 workplace.calendar.list_events，no_match | 今天下午空档为 16:40–18:00，起点为收件时间向上取整至分钟 |
+
+四条任务均 SUCCEEDED，三条日历列表或空档卡片均 ACCEPTED。详情未单独记录 agent_tool_result，以上依据决策、派发、任务状态及客户端交叉确认。另经同一员工的 DWS 待办 Gateway 只读回查，按前述两条消息收件时间独立计数，今天到期未完成 0 条、逾期且高优先级未完成 1 条，与卡片相符。回查是稍后读取，非原查询快照。
+
+验收结论为六个新增场景在单员工单聊下通过。会议地点有值时的展示、参会人完整性、同名消歧、跨员工隔离、关键词搜索命中后跨接口定位均未在本次证明。未扩大整体能力矩阵状态。

@@ -1066,3 +1066,9 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 基于 fc2c84a 及工作树 R2-A/B，在 tools/registry.py、tools/office_queries.py、tools/todo_tools.py、agent/skills.py 和 planner.py 增加场景分类、固定查询契约与仓内技能准入。tasks/profile_check.py、tasks/office_queries.py、群历史、待办、日历上下文与回复模块复用现有 Gateway 和委托授权。新能力与用例见[场景工具记录](evidence/E-005/scene-tools.md)，设计见 [ADR](adr/DECISIONS.md)。
 
 tests/test_office_queries.py、tests/test_dws_messages_postgres.py 等定向验证 10 项通过，命令见上述记录。真实单聊及跨接口引用待验。能力矩阵只关联证据，状态不变。无新增依赖或迁移，未提交、未部署。若后续发布需回退，先待在途新契约任务结束再恢复旧镜像，未演练。
+
+### 2026-12-17 R2 场景工具六项单聊验收 · DONE（限定本次只读用例）
+
+[真机记录与命令](evidence/E-005/scene-tools.md) 关联 C07、C11、C14。Eureka 单聊验证按人和时间查群消息、群历史追问上下文、今日到期待办、逾期高优先级待办、本人空档、第一场会议详情。C08 关键词跨接口定位仍待专项验证。按收件时间核对 Worker 日志、任务状态和客户端。未做业务写入。
+
+本地提交 314e6da，761 项通过后发布 eureka-dev revision 34。真机发现日历列表包含取消实例，f01dfa5 修改日历适配器及测试，762 项通过后发布 revision 35，健康检查通过。修复后核对当天已取消实例不再展示、空档计算及有效会议详情。无新迁移，未回滚。详情样本未取得地点，未确认参会人完整性。证据更新 docs/evidence/E-005/scene-tools.md、docs/capability-matrix.csv 及本记录。
