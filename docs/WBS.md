@@ -1384,3 +1384,9 @@ $testFiles = @(
 - 既有消息待办工具支持明确选择来源群全员。回查原群、原消息后通过现有 Tool Gateway 核验完整成员和身份，生成一张私聊确认卡。成员核验失败不创建个人草稿。Git 记录见本节所在提交。
 - 本地运行 `pytest tests/test_dws_messages_postgres.py tests/test_ask_user_question.py tests/test_session_memory.py tests/test_p2_p3_agent_loop.py -k "previous_message_to_todo and (group_all or group_denied or different_message or reauthorized or text) or reject_repeated or message_todo_tool or reference_scope_is_narrowed or retries_dynamic_question" --maxfail=2`，11 通过。PostgreSQL 实测，模型和钉钉使用合成响应，核实私聊确认卡入队。未调用真实写入。
 - 无数据库迁移，未部署。测试环境仍需核验模型选参和客户端确认卡。回滚可恢复旧版镜像，旧版无法解析新增的执行范围字段。
+
+### 2026-12-17 · E-005 / C01 私聊 Goal Controller IN_PROGRESS
+
+- 本地实现见同日 ADR 和本节所在 Git 提交。新增 tasks/goal_controller.py、0059_agent_goals 迁移，更新 vault、grant_runtime、e005-preflight、model_query、pending_question、agent_outcomes、batch_selection、request_cancellation。支持原始目标加密持久化、跨轮认领、暂停恢复、取消、交接子任务及过期清理。进度卡收尾前重新校验租约，避免撤回后显示普通结束。
+- 本地使用独立临时目录运行 pytest tests/test_unified_agent_loop_postgres.py，11 通过。运行 pytest tests/test_dws_messages_postgres.py tests/test_inbox_postgres.py -k "cancellation_closes_progress or running_request_pauses or batch_selection_form_card_end_to_end or cancel_latest_agent_request or paused_request_stays"，13 通过，253 未选。测试对齐统一循环的首轮与观察后两次决策，区分进度和终态卡。真实临时 PostgreSQL 升降级，模型及钉钉均模拟。覆盖多目标切换、跨员工密文隔离、重启恢复、原期限、查询待判定、提议关联及受限角色批量流程。
+- 未部署，未调用真实钉钉。上线前迁移、重跑 grant_runtime、检查测试 Worker 和私聊，回滚前按 ADR 排空新格式追问。目标期限内仍需接入完成判断、确认后回查和多事项续跑。尚不能阻止模型提前结束本轮。

@@ -42,3 +42,4 @@ class OfficeNoticeOutcome:
     ok: bool = True
     template: str = CALENDAR_READ_REPLY
     pending_question: PendingQuestion | None = field(default=None, repr=False)
+    cancelled: bool = False

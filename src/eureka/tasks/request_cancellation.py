@@ -38,11 +38,20 @@ def park_at_checkpoint(conn, lease):
         RETURNING task_id
     """, lease.key).fetchone()
     if paused is not None:
+        _sync_goal(conn, lease.key, "PAUSED")
         conn.execute("""
             UPDATE jobs SET lease_token=NULL, lease_until=NULL
             WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
         """, lease.key)
     return paused is not None
+
+
+def _sync_goal(conn, key, state):
+    # The caller already locked the private task. Never move an unrelated suspended goal.
+    conn.execute("""
+        UPDATE eureka_secrets.agent_goals SET state=%s
+        WHERE (tenant_id,installation_id,current_task)=(%s,%s,%s) AND state IN ('ACTIVE','PAUSED')
+    """, (state, *key))
 
 
 def control_pending_request(conn, event, control_task_id):
@@ -86,6 +95,8 @@ def control_pending_request(conn, event, control_task_id):
             UPDATE tasks SET status=%s, pause_requested=%s
             WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
         """, (status, running and command == PAUSE, *key))
+        if not running:
+            _sync_goal(conn, key, "ACTIVE" if status == "QUEUED" else status)
         if command == CANCEL:
             cancelled_request_id = latest[0]
             conn.execute("DELETE FROM jobs WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)", key)
@@ -120,6 +131,10 @@ def expire_paused_requests(conn, tenant, installation):
             UPDATE tasks t SET status='EXPIRED' FROM paused p
             WHERE (t.tenant_id,t.installation_id,t.task_id)=(p.tenant_id,p.installation_id,p.task_id)
             RETURNING t.tenant_id,t.installation_id,t.task_id
+        ), blocked AS (
+            UPDATE eureka_secrets.agent_goals g SET state='BLOCKED' FROM expired e
+            WHERE (g.tenant_id,g.installation_id,g.current_task)=(e.tenant_id,e.installation_id,e.task_id)
+              AND g.state='PAUSED'
         )
         DELETE FROM jobs j USING expired e
         WHERE (j.tenant_id,j.installation_id,j.task_id)=(e.tenant_id,e.installation_id,e.task_id)

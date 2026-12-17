@@ -1525,12 +1525,13 @@ def test_cancellation_closes_progress_without_publishing_the_read_result(
     if worker_interrupted:
         with pytest.raises(RuntimeError, match="synthetic worker interruption"):
             process_model_query(conn, "T", "I", cipher, planner, question_cipher, **options)
-        assert not cards.updates
+        assert all(not final for _, _, final in cards.updates)
     else:
         assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, **options) is None
-        assert cards.updates == [(f"ai-{task}", CANCELLED_CARD_TEXT, True)]
+        assert [u for u in cards.updates if u[2]] == [(f"ai-{task}", CANCELLED_CARD_TEXT, True)]
     model.assert_called_once()
     search.assert_called_once()
+    assert conn.execute("SELECT state FROM eureka_secrets.agent_goals WHERE goal_id=%s", (task,)).fetchone() == ("CANCELLED",)
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == ("CANCELLED",)
     assert conn.execute("SELECT 1 FROM jobs WHERE task_id=%s", (task,)).fetchone() is None
     assert conn.execute("SELECT 1 FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() is None
@@ -1566,6 +1567,8 @@ def test_running_request_pauses_at_a_saved_checkpoint_and_resumes_once(conn, dat
             return receive(inbox, InboundEvent("T", "I", key, "A", "dm-A", "private", command))
 
     def choose(*_args, **_kwargs):
+        if search.called:
+            return _json_resp({"choices": [{"finish_reason": "stop", "message": {}}]})
         if phase == "model":
             control("pause", "pause_model_query")
         return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -1606,22 +1609,26 @@ def test_running_request_pauses_at_a_saved_checkpoint_and_resumes_once(conn, dat
             FROM eureka_secrets.agent_model_steps WHERE task_id=%s
         """, (task,)).fetchone() == (True, phase == "observation")
         assert search.call_count == int(phase == "observation")
-        assert cards.updates == ([(f"ai-{task}", PAUSED_CARD_TEXT, True)] if phase == "observation" else [])
+        assert [u for u in cards.updates if u[2]] == [(f"ai-{task}", PAUSED_CARD_TEXT, True)]
+        assert conn.execute("SELECT state FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                            (task,)).fetchone() == ("PAUSED",)
         assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, **options) is None
         control("resume", "resume_model_query")
         with psycopg.connect(database, autocommit=True) as replacement:
             assert process_model_query(replacement, "T", "I", cipher, planner, question_cipher, **options) == task
-        if phase == "observation":
-            sender = Mock()
-            sender.send_request_cancellation.return_value = ("ACCEPTED", None)
-            sender.send_group_read_result.return_value = ("ACCEPTED", None)
-            while deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"}):
-                pass
-            assert "没有找到" in sender.send_group_read_result.call_args.args[1]
-            assert len(cards.created) == 1
-        else:
-            assert "没有找到" in cards.updates[-1][1]
-    model.assert_called_once()
+        assert conn.execute("SELECT state FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                            (task,)).fetchone() == ("REVIEW_REQUIRED",)
+        sender = Mock()
+        sender.send_request_cancellation.return_value = ("ACCEPTED", None)
+        sender.send_group_read_result.return_value = ("ACCEPTED", None)
+        while deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"}):
+            pass
+        assert "没有找到" in sender.send_group_read_result.call_args.args[1]
+        assert len(cards.created) == 1
+    # One initial plan and one post-search decision. Neither may be replayed on resume.
+    assert model.call_count == 2
+    initial, followup = [call.kwargs["json"]["messages"] for call in model.call_args_list]
+    assert initial != followup
     search.assert_called_once()
 
 

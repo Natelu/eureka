@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from eureka.agent.telemetry import log_fields
 from eureka.tasks.calendar_read_reply import TEMPLATE, PRIVATE_NOTICE
+from eureka.tasks import goal_controller
 from eureka.tasks.leases import _require_owner
 from eureka.tools.ask_user_question import ASK, UserQuestions
 
@@ -37,6 +38,7 @@ class PendingQuestion:
     quoted_at: str | None = None
     task_choices: dict | None = None
     interruption: dict | None = None
+    goal_id: str | None = None
 
     @classmethod
     def start(cls, goal, received, task, asked, quote=None, *, business_tool):
@@ -67,6 +69,8 @@ class PendingQuestion:
     def encode(self):
         data = asdict(self)
         del data["expires_at"]
+        if not self.goal_id:
+            del data["goal_id"]
         if not self.interruption:
             del data["interruption"]
         prefix = _INTERRUPTED_PREFIX if self.interruption else _PREFIX
@@ -83,6 +87,10 @@ def store_pending_question(conn, lease, principal, credential_ref, cipher, pendi
         raise PermissionError("pending question requires the original private requester")
     if not cipher.credential_is_current(conn, principal, credential_ref):
         return
+    if not pending.task_choices:
+        state = "INTERRUPTED" if pending.interruption else "WAITING_INPUT"
+        goal_id = goal_controller.transition(conn, lease, state)
+        pending = replace(pending, goal_id=goal_id)
     payload = pending.encode()
     sealed = cipher.seal_meeting_clarification(principal, lease.task_id, payload)
     conn.execute("""
@@ -113,9 +121,13 @@ def load_pending(conn, lease, execution, cipher):
                   AND e.command='model_query' AND e.conversation_kind='private'
                   AND e.received_at<%s AND e.received_at >= %s
             )
-            SELECT c.task_id,c.ciphertext,c.expires_at,r.seq
+            SELECT c.task_id,c.ciphertext,c.expires_at,r.seq,g.goal_id,g.ciphertext
             FROM recent r JOIN eureka_secrets.meeting_clarifications c USING (tenant_id,installation_id,task_id)
             JOIN reply_outbox o USING (tenant_id,installation_id,task_id)
+            LEFT JOIN eureka_secrets.agent_goals g
+              ON (g.tenant_id,g.installation_id,g.current_task,g.credential_ref)=
+                 (c.tenant_id,c.installation_id,COALESCE(c.resumed_by,c.task_id),c.credential_ref)
+             AND g.expires_at=c.expires_at AND g.state IN ('WAITING_INPUT','INTERRUPTED','ACTIVE')
             WHERE c.credential_ref=%s AND c.expires_at>%s
               AND (c.resumed_by IS NULL OR c.resumed_by=%s)
               AND o.template IN (%s,%s) AND o.destination_ref=%s AND o.conversation_kind='private'
@@ -125,7 +137,7 @@ def load_pending(conn, lease, execution, cipher):
               execution.credential_ref,
               execution.received_at, lease.task_id, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchall()
     tasks, picker = [], None
-    for task_id, sealed, expires_at, seq in rows:
+    for task_id, sealed, expires_at, seq, goal_id, objective in rows:
         payload = cipher.open_meeting_clarification(principal, task_id, sealed)
         prefix = _INTERRUPTED_PREFIX if payload.startswith(_INTERRUPTED_PREFIX) else _PREFIX
         if not payload.startswith(prefix):
@@ -133,6 +145,12 @@ def load_pending(conn, lease, execution, cipher):
         saved = json.loads(payload.removeprefix(prefix))
         if saved["call_id"] != str(task_id):
             raise PermissionError("question binding mismatch")
+        if saved.get("goal_id"):
+            if not goal_id or str(goal_id) != saved["goal_id"]:
+                continue
+            original = cipher.open_goal(principal, goal_id, objective)
+            if original != saved["goal"]:
+                raise PermissionError("goal binding mismatch")
         if saved.get("asked") and saved["asked"].get("questions"):
             saved["asked"] = UserQuestions(**saved["asked"])
         else:
@@ -165,6 +183,8 @@ def claim_pending(conn, lease, execution, cipher, pending):
             RETURNING task_id
         """, (lease.task_id, *lease.key[:2], pending.call_id, execution.credential_ref,
               execution.received_at, lease.task_id)).fetchone()
+        if row:
+            goal_controller.resume_goal(conn, lease, execution, cipher, pending)
     if row:
         logger.info("meeting_clarification_loaded", extra=log_fields(
             "meeting_clarification_loaded", source_task_id=pending.call_id,

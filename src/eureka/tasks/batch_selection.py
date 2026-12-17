@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 import requests
 from psycopg.pq import TransactionStatus
 
+from eureka.tasks import goal_controller
 from eureka.identity.admission import actor_admitted, actor_list
 from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.calendar_write import (
@@ -280,6 +281,7 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
     """, (lease.tenant, lease.installation, event_key, actor, conversation, COMMAND)).fetchone()
     if inserted is not None:
         child_task_id = uuid4()
+        goal_controller.transition(conn, lease, "WAITING_SELECTION", child=child_task_id)
         batch_id = uuid4()
         conn.execute("""
             INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)

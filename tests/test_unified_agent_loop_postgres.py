@@ -242,6 +242,9 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
     ) == task1
+    assert conn.execute(
+        "SELECT state FROM eureka_secrets.agent_goals WHERE goal_id=%s", (task1,)
+    ).fetchone() == ("REVIEW_REQUIRED",)
     assert c06_calls == []
     sender = Mock()
     sender.send_group_read_result.return_value = ("ACCEPTED", None)
@@ -281,6 +284,9 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
     child_row = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchone()
     assert child_row is not None
     child_id, ct = child_row
+    assert conn.execute("""
+        SELECT current_task,state,child_task FROM eureka_secrets.agent_goals WHERE goal_id=%s
+    """, (task2,)).fetchone() == (answer, "PROPOSAL_QUEUED", child_id)
     assert "提交鉴权文档" in cipher.open_todo_request(ACTOR_A, child_id, ct)
     # Write was NEVER auto-executed; it is queued for private confirmation!
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
@@ -580,6 +586,9 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
 
     turn(first)
     turn(second)
+    states = conn.execute("SELECT state FROM eureka_secrets.agent_goals ORDER BY state").fetchall()
+    other = "REVIEW_REQUIRED" if case == "interruption" else "WAITING_INPUT"
+    assert states == [(other,), ("WAITING_INPUT",)]
     if case == "interruption":
         turn("那就明天下午四点", deliver=False)
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (1,)
@@ -731,6 +740,15 @@ def test_interrupted_model_retry_and_cancel(conn, database, monkeypatch):
 
     goal = "帮我查找同事甲"
     first = turn(goal, progress=cards)
+    root, sealed, expiry, state = conn.execute("""
+        SELECT goal_id,ciphertext,expires_at,state FROM eureka_secrets.agent_goals
+    """).fetchone()
+    assert state == "INTERRUPTED" and goal.encode() not in sealed
+    assert cipher.open_goal(ACTOR_A, root, sealed) == goal
+    with pytest.raises(PermissionError):
+        cipher.open_goal(Principal("T", "I", "B"), root, sealed)
+    with pytest.raises(PermissionError):
+        cipher.open_goal(ACTOR_A, uuid4(), sealed)
     assert "理解请求" in cards.start_ai_card.call_args.kwargs["initial_content"]
     assert "选择工具" in cards.stream_ai_card.call_args.kwargs["content"]
     assert "任务中断" in cards.finish_ai_card.call_args.kwargs["content"]
@@ -751,3 +769,10 @@ def test_interrupted_model_retry_and_cancel(conn, database, monkeypatch):
     assert conn.execute(
         "SELECT count(*) FROM eureka_secrets.meeting_clarifications WHERE resumed_by IS NULL AND credential_ref=%s", (ref,)
     ).fetchone() == (0,)
+    assert conn.execute("""
+        SELECT goal_id,expires_at,state FROM eureka_secrets.agent_goals WHERE credential_ref=%s
+    """, (ref,)).fetchall() == [(root, expiry, "CANCELLED")]
+    from eureka.tasks.model_query import discard_expired_questions
+    conn.execute("UPDATE eureka_secrets.agent_goals SET expires_at=now() WHERE goal_id=%s", (root,))
+    discard_expired_questions(conn, "T", "I")
+    assert conn.execute("SELECT state FROM eureka_secrets.agent_goals").fetchall() == [("INTERRUPTED",)]

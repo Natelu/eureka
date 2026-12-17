@@ -47,7 +47,9 @@ from eureka.tasks.agent_todo import TodoReadOutcome
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
 from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
 from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
+from eureka.tasks import goal_controller
 from eureka.tasks.pending_question import (
+    PENDING_QUESTION_TTL,
     PendingQuestion, discard_expired_pending_questions, load_pending, claim_pending, store_pending_question,
 )
 from eureka.tasks.message_todo import draft_history_todo, draft_message_todo
@@ -277,6 +279,7 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
                 INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)
             """, (lease.tenant, lease.installation, child_task_id, sealed))
+        goal_controller.transition(conn, lease, "PROPOSAL_QUEUED", child=child_task_id)
         with task_log_context(lease):
             logging.getLogger(__name__).info("agent_write_handoff_staged", extra=log_fields(
                 "agent_write_handoff_staged", child_task_id=str(child_task_id), command=target_command,
@@ -302,6 +305,7 @@ def _finish_task_without_outbox(conn, lease, stream, *, status: str, command: st
     """, (status, accepted_read_card, *lease.key))
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
     if command == "model_query":
+        goal_controller.transition(conn, lease, "REVIEW_REQUIRED" if status == "SUCCEEDED" else "BLOCKED")
         conn.execute("""
             DELETE FROM eureka_secrets.model_questions
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -546,6 +550,9 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 form_card_enabled=form_card_enabled, stream=progress,
             )
         if progress.started and (stream is None or isinstance(result, (WriteHandoff, BatchHandoff))):
+            # A cancellation during tool execution may have revoked the lease.
+            with conn.transaction():
+                _require_owner(conn, lease)
             if isinstance(result, (WriteHandoff, BatchHandoff)):
                 progress.finish_with_result("已生成提议", "尚未执行写入，请查看后续确认消息。")
             elif isinstance(result, OfficeNoticeOutcome) and result.pending_question:
@@ -565,7 +572,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                         "reply_card_finished", outcome="UNKNOWN" if stream.final_delivery_unknown else "ACCEPTED",
                     ))
                 return lease.task_id
-        with conn.transaction():
+        with goal_controller.finish_turn(conn, lease, command):
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
             if command == "model_query":
@@ -584,6 +591,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, OfficeNoticeOutcome):
+                if result.cancelled:
+                    goal_controller.transition(conn, lease, "CANCELLED")
                 if result.pending_question is not None:
                     store_pending_question(conn, lease, principal, result.credential_ref, cipher,
                                                 result.pending_question)
@@ -962,6 +971,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     raise InvalidToolProposal("invalid question")
                 return pause(asked)
 
+            def start_goal():
+                goal_controller.start_goal(conn, lease, execution, cipher, question,
+                                           execution.received_at + PENDING_QUESTION_TTL)
+
+            if not previous:
+                start_goal()
             if quote and quote.kind == "clarify":
                 if quote.group_facts:
                     memory.facts.update(quote.group_facts)
@@ -982,7 +997,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     if previous.interruption and question.strip() == "取消":
                         claimed = claim_pending(conn, lease, execution, cipher, previous)
                         return OfficeNoticeOutcome("已取消本次请求。" if claimed else "该任务已处理或不可用。",
-                                                   credential_ref, ok=claimed, template=PRIVATE_NOTICE), None
+                                                   credential_ref, ok=claimed, cancelled=claimed, template=PRIVATE_NOTICE), None
                     if previous.asked:
                         memory.select(previous.asked, question)
                     if stream is not None:
@@ -1002,6 +1017,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         raise PlanningFailed("missing switch checkpoint")
                 if decision.reason == "NEW_REQUEST":
                     previous = decision = None
+                    start_goal()
                     memory = LoopMemory.restore(None, caps)
                     conversation = ConversationContext(session)
                     request_ctx = replace(request_ctx, conversation=conversation)
@@ -1035,7 +1051,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
                                                    ok=False, template=PRIVATE_NOTICE), None
                     if decision.reason == "CANCEL":
-                        return OfficeNoticeOutcome("已取消本次请求。", credential_ref, template=PRIVATE_NOTICE), None
+                        return OfficeNoticeOutcome("已取消本次请求。", credential_ref, template=PRIVATE_NOTICE, cancelled=True), None
                     request_ctx = replace(request_ctx, question=json.dumps(
                         previous.context(question, execution.received_at), ensure_ascii=False,
                     ), source_group_id=previous.source_group)
@@ -1151,6 +1167,10 @@ def discard_expired_questions(conn, tenant, installation):
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
         """, (tenant, installation))
         discard_expired_pending_questions(conn, tenant, installation)
+        conn.execute("""
+            DELETE FROM eureka_secrets.agent_goals
+            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+        """, (tenant, installation))
 
         conn.execute("""
             DELETE FROM eureka_secrets.model_questions
