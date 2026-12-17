@@ -73,7 +73,7 @@ def record_review(conn, lease, step):
 def publish_result(conn, lease):
     conn.execute("""
         UPDATE eureka_secrets.agent_goals g
-        SET state=CASE WHEN t.status<>'SUCCEEDED' OR g.expires_at<=clock_timestamp() THEN 'BLOCKED'
+        SET continuation=NULL, state=CASE WHEN t.status<>'SUCCEEDED' OR g.expires_at<=clock_timestamp() THEN 'BLOCKED'
                        WHEN g.review_step IS NOT NULL THEN 'COMPLETED' ELSE 'REVIEW_REQUIRED' END
         FROM tasks t WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
           AND (g.tenant_id,g.installation_id,g.current_task)=(t.tenant_id,t.installation_id,t.task_id)
@@ -81,13 +81,13 @@ def publish_result(conn, lease):
     """, lease.key)
 
 
-def transition(conn, lease, state, *, child=None):
+def transition(conn, lease, state, *, child=None, continuation=None):
     """Only the active turn can publish a boundary, in its existing result transaction."""
     row = conn.execute("""
-        UPDATE eureka_secrets.agent_goals SET state=%s, child_task=%s, review_step=NULL
+        UPDATE eureka_secrets.agent_goals SET state=%s, child_task=%s, review_step=NULL, continuation=%s
         WHERE (tenant_id,installation_id,current_task)=(%s,%s,%s) AND state='ACTIVE'
         RETURNING goal_id
-    """, (state, child, *lease.key)).fetchone()
+    """, (state, child, continuation, *lease.key)).fetchone()
     return str(row[0]) if row else None
 
 

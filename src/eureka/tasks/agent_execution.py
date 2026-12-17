@@ -723,7 +723,7 @@ def execute_unified_agent_loop(
             "You have only unlocked tool schemas so far and have NOT executed any business read or write yet. "
             "Call the single most appropriate unlocked tool to fulfill the user's request "
             "(or ask_user_question if required details are missing). "
-            if not has_business_obs else ""
+            if not has_business_obs and not memory.write_keys else ""
         )
         guidance = (
             unlock_prefix
@@ -747,7 +747,8 @@ def execute_unified_agent_loop(
             return ModelDecision("FINISH")
 
         facts = conversation.project(memory) if conversation else memory.project()
-        facts = dict(facts, goal_evidence=goal_evidence(state.observations, prior_steps + step_offset))
+        current_reads = goal_evidence(state.observations, prior_steps + step_offset)
+        facts = dict(facts, goal_evidence={**memory.evidence(), **current_reads})
         last_tool, last_result = state.observations[-1].payload
         search = getattr(last_result, "outcome", None)
         if (last_tool == MESSAGE_SEARCH_TOOL and caps.todo_write_enabled and search
@@ -843,6 +844,10 @@ def execute_unified_agent_loop(
     if outcome.terminal_decision is not None:
         if outcome.terminal_decision.kind == "PROPOSE_WRITE" and outcome.terminal_decision.proposal is not None:
             action = outcome.terminal_decision.proposal
+            memory.remaining = outcome.state.remaining_steps
+            memory.facts.setdefault("prior_reads", {}).update(
+                goal_evidence(outcome.state.observations, prior_steps + step_offset)
+            )
             if action.previous_message is not None:
                 return dispatch(action, message_step=_step_no(outcome.state))
             return dispatch(action)

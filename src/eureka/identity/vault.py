@@ -77,6 +77,12 @@ class CredentialCipher:
     def open_document_context(self, principal, task_id, ciphertext, *, workspace):
         return self._open(f"document-context:{workspace}", principal, task_id, ciphertext)
 
+    def seal_goal_continuation(self, principal, child, text):
+        return self._seal("goal-continuation", principal, child, text)
+
+    def open_goal_continuation(self, principal, child, ciphertext):
+        return self._open("goal-continuation", principal, child, ciphertext)
+
     def seal_goal(self, principal, goal_id, text):
         return self._seal("private-goal", principal, goal_id, text)
 

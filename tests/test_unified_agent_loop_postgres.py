@@ -854,3 +854,204 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
     assert "尚无足够证据" in sender.send_calendar_read_result.call_args.args[1]
+
+
+@pytest.mark.parametrize("case", [
+    "meeting", "another_todo", "duplicate", "unknown", "revoked", "read", "clarify",
+    "deferred", "cancel", "expired", "interrupted", "readback_retry",
+])
+def test_verified_write_continues_original_goal(conn, database, monkeypatch, case):
+    import requests
+    from eureka.identity.authorization import revoke
+    from eureka.integrations.dingtalk.calendar import OwnCalendarSource, CalendarResult
+    from eureka.integrations.dingtalk.todo import OwnTodoSource
+    from eureka.tasks.calendar_confirmation import accept_calendar_confirmation
+    from eureka.tasks.calendar_jobs import process_calendar_write
+    from eureka.tasks.goal_continuation import enqueue_verified
+    from eureka.tasks.todo_confirmation import accept_todo_confirmation
+    from eureka.tasks.todo_jobs import process_todo_write
+
+    cipher, questions, pilot_cipher = _cipher(), _cipher(b"q"), _cipher(b"p")
+    oauth = _oauth(database, cipher)
+    ref = _grant(conn, ACTOR_A, cipher)
+    todo = OwnTodoSource(ACTOR_A, "user-A", "token-A", lambda: True, ref)
+    calendar = OwnCalendarSource(ACTOR_A, "user-A", "primary", "token-A", lambda: True, ref)
+    pilot = WritePilot("A", pilot_cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
+    day = datetime.now(SHANGHAI).date() + timedelta(days=1)
+    start = f"{day}T15:00:00+08:00"
+    end = f"{day}T16:00:00+08:00"
+    first = "创建提交材料待办，"
+    second = {"another_todo": "再创建复核待办", "read": "再查明天日程", "clarify": "再约评审会"}.get(
+        case, "再安排明天15到16点评审会")
+    if case == "interrupted":
+        first, second = first.rstrip("，"), ""
+    goal = first + second
+
+    def call(name, args):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}]}
+
+    def create(subject):
+        return call("propose_my_todo", {"subject": subject})
+
+    meeting = call("propose_my_calendar_event", {
+        "summary": "评审会", "is_all_day": False, "start_at": start, "end_at": end,
+    })
+    choices = [create("提交材料")]
+    if case == "deferred":
+        planner.deferred_tools = True
+        choices.insert(0, call("enable_tools", {"domains": ["todo"]}))
+        choices.extend([call("enable_tools", {"domains": ["calendar"]}), meeting])
+    elif case == "interrupted":
+        from eureka.agent.planner import ModelCallFailed
+        choices.extend([ModelCallFailed("timeout", "after_write"), _review(goal, "todo_write", -1)])
+    elif case == "read":
+        choices.append(call("list_my_calendar_events", {"start_date": str(day), "end_date": str(day)}))
+        monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", Mock(return_value=CalendarResult("no_match")))
+    elif case == "clarify":
+        choices.extend([call("ask_user_question", {"questions": [{"question": "会议时间？"}]}), meeting])
+    elif case in ("duplicate", "another_todo"):
+        choices.append(create("提交材料" if case == "duplicate" else "复核"))
+    else:
+        choices.append(meeting)
+    reads = [{"part": first, "step": -1, "kind": "todo_write"},
+             {"part": second, "step": 1 if case == "read" else -2,
+              "kind": "calendar" if case == "read" else "calendar_write"}]
+    choices.append({"choices": [{"finish_reason": "stop", "message": {
+        "content": json.dumps({"reads": reads, "remaining": []}, ensure_ascii=False),
+    }}]})
+    model = Mock(side_effect=choices)
+    monkeypatch.setattr(planner, "_request_selection", model)
+    root = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                   question=goal, cipher=questions)
+
+    def step():
+        with psycopg.connect(database, autocommit=True) as worker:
+            return process_model_query(worker, "T", "I", cipher, planner, questions, oauth=oauth,
+                                       calendar_actor="A", todo_pilot=pilot, calendar_pilot=pilot)
+
+    def state():
+        return conn.execute("SELECT state,child_task FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                            (root,)).fetchone()
+
+    assert step() == root
+    before = 2 if case == "deferred" else 1
+    status, child = state()
+    assert status == "PROPOSAL_QUEUED"
+    sealed, = conn.execute("SELECT continuation FROM eureka_secrets.agent_goals").fetchone()
+    assert goal.encode() not in sealed
+    def run_todo():
+        return process_todo_write(conn, "T", "I", pilot_cipher, Mock(return_value=todo),
+                                  admitted=True, pilot_actor="A")
+
+    assert run_todo() == child
+    assert step() is None and model.call_count == before
+    sender = Mock()
+    sender.send_todo_confirmation.return_value = ("ACCEPTED", "fixture")
+    sender.send_calendar_confirmation.return_value = ("ACCEPTED", "fixture")
+    sender.send_todo_verified.return_value = ("ACCEPTED", "fixture")
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", "fixture")
+    def deliver():
+        return deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=pilot_cipher, todo_pilot_actor="A",
+                           calendar_confirmation_cipher=pilot_cipher, calendar_pilot_actor="A", oauth=oauth)
+    assert deliver()
+    confirm, = [s for s in sender.send_todo_confirmation.call_args.args[1].splitlines() if s.startswith("/confirm-todo ")]
+    if case == "cancel":
+        from uuid import UUID
+        from eureka.tasks.write_operations import cancel_write, WriteConfirmation
+        _, operation, nonce = confirm.split()
+        with conn.transaction():
+            assert cancel_write(conn, ACTOR_A, "dm-A", WriteConfirmation(UUID(operation), nonce))
+        assert step() is None and state()[0] == "CANCELLED" and model.call_count == before
+        return
+    assert accept_todo_confirmation(conn, ACTOR_A, "other", confirm, pilot_cipher) is None
+    assert accept_todo_confirmation(conn, ACTOR_A, "dm-A", confirm, pilot_cipher) == child
+    assert accept_todo_confirmation(conn, ACTOR_A, "dm-A", confirm, pilot_cipher) is None
+    assert step() is None and model.call_count == before
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"taskId": "created-id"}))
+    if case == "unknown":
+        post.side_effect = requests.Timeout
+    get = Mock(return_value=Mock(status_code=200, json=lambda: {
+        "id": "created-id", "subject": "提交材料", "creatorId": "user-A",
+        "executorIds": ["user-A"], "participantIds": [], "done": False,
+    }))
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(requests, "get", get)
+    if case == "readback_retry":
+        get.side_effect = [Mock(status_code=503), get.return_value]
+        assert run_todo() == child
+        assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFYING",)
+        assert step() is None and model.call_count == before
+        conn.execute("UPDATE jobs SET available_at=now() WHERE task_id=%s", (child,))
+    assert run_todo() == child
+    if case == "unknown":
+        assert step() is None and state()[0] == "BLOCKED" and model.call_count == before
+        return
+    assert conn.execute("SELECT status FROM write_operations").fetchone() == ("VERIFIED",)
+    if case == "expired":
+        conn.execute("UPDATE eureka_secrets.agent_goals SET expires_at=now()")
+        assert step() is None and model.call_count == before
+        return
+    expiry, = conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone()
+    queued = enqueue_verified(conn, "T", "I", cipher, questions)
+    assert conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone() == (expiry,)
+    assert queued and enqueue_verified(conn, "T", "I", cipher, questions) is None
+    if case == "revoked":
+        revoke(conn, ACTOR_A)
+        _grant(conn, ACTOR_A, cipher)
+        assert step() == queued and model.call_count == before
+        assert not conn.execute("SELECT 1 FROM eureka_secrets.calendar_requests").fetchone()
+        return
+    assert step() == queued
+    post.assert_called_once()
+    data = json.loads(model.call_args_list[before].args[0])
+    assert data["request"] == goal and data["observations"]["goal_evidence"] == {"-1": "todo_write"}
+    assert "user-A" not in model.call_args_list[before].args[0] and "created-id" not in model.call_args_list[before].args[0]
+    if case == "read":
+        assert state()[0] == "COMPLETED" and model.call_count == 3
+        return
+    if case == "duplicate":
+        assert state()[0] == "INTERRUPTED"
+        assert not conn.execute("SELECT 1 FROM eureka_secrets.todo_requests").fetchone()
+        return
+    assert deliver()
+    if case == "interrupted":
+        assert state()[0] == "INTERRUPTED" and deliver()
+        answer = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                         question="继续", cipher=questions)
+        assert step() == answer and state()[0] == "COMPLETED"
+        post.assert_called_once()
+        return
+    if case == "clarify":
+        assert state()[0] == "WAITING_INPUT" and deliver()
+        answer = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                         question="明天下午3点到4点", cipher=questions)
+        assert step() == answer
+    status, next_child = state()
+    assert status == "PROPOSAL_QUEUED" and next_child != child
+    if case == "another_todo":
+        assert run_todo() == next_child
+        assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (next_child,)).fetchone() == ("WAITING",)
+        return
+    resolver = Mock(return_value=calendar)
+    assert process_calendar_write(conn, "T", "I", pilot_cipher, resolver, pilot_actor="A") == next_child
+    assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (next_child,)).fetchone() == ("WAITING",)
+    assert step() is None and deliver()
+    post.assert_called_once()
+    approve, = [s for s in sender.send_calendar_confirmation.call_args.args[1].splitlines()
+                if s.startswith("/confirm-calendar ")]
+    assert accept_calendar_confirmation(conn, ACTOR_A, "dm-A", approve, pilot_cipher) == next_child
+    post.return_value = Mock(status_code=200, json=lambda: {"id": "evt"})
+    get.side_effect = None
+    get.return_value = Mock(status_code=200, json=lambda: {
+        "id": "evt", "summary": "评审会", "isAllDay": False, "attendees": [],
+        "start": {"dateTime": start, "timeZone": "Asia/Shanghai"},
+        "end": {"dateTime": end, "timeZone": "Asia/Shanghai"},
+    })
+    assert process_calendar_write(conn, "T", "I", pilot_cipher, resolver, pilot_actor="A") == next_child
+    assert conn.execute("SELECT count(*) FROM write_operations WHERE status='VERIFIED'").fetchone() == (2,)
+    assert step() and state()[0] == "COMPLETED"
+    assert step() is None and post.call_count == 2
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.agent_goals").fetchone() == (1,)

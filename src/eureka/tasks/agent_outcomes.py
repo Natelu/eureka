@@ -12,11 +12,17 @@ type WriteDomain = Literal["calendar", "todo"]
 
 
 @dataclass(frozen=True)
+class VerifiedGoal:
+    credential_ref: UUID = field(repr=False)
+
+
+@dataclass(frozen=True)
 class WriteHandoff:
     kind: WriteDomain
     payload: str = field(repr=False)
     credential_ref: UUID = field(repr=False)
     pilot: object = field(repr=False)
+    continuation: dict | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

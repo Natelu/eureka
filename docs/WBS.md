@@ -1396,3 +1396,9 @@ $testFiles = @(
 - 本地实现及决策见同日 ADR、本节所在 Git 提交。修改 agent/planner、runtime、tasks/agent_execution、agent_model_steps、goal_controller、model_query、grant_runtime、e005-preflight，新增迁移 0060。工具中间成功、空停止、无效证据、重复调用和预算耗尽均不能直接标记完成。
 - 使用本地虚拟环境和独立临时目录运行 pytest tests/test_unified_agent_loop_postgres.py tests/test_dws_messages_postgres.py tests/test_p2_p3_agent_loop.py tests/test_inbox_postgres.py tests/test_dws_docs_postgres.py tests/test_session_memory.py -k "batch_selection_form_card_end_to_end or folder_scoped_search_through_agent_loop or cross_worker_doc_reference or calendar_then_document or (previous_message_to_todo and (todo_choice or text or group_all or group_denied or different_message or reauthorized)) or unified_agent_loop_postgres or running_request_pauses or test_p2_p3_agent_loop"，44 通过，278 未选。另运行 pytest tests/test_p2_p3_agent_loop.py -k goal_review，新增校验测试 1 通过。测试用临时 PostgreSQL 升降级，模型、钉钉均模拟。
 - 日程后漏查待办得到纠正，两项均有证据后完成。连续无效结束可中断恢复，读消息后继续提议待办，多条待选保持等待。未进行真实写入，未部署，仍需按 ADR 迁移并验证测试 Worker、真实模型的拆分和长请求输出、钉钉客户端。写入后回查与剩余目标自动续跑单独验收。
+
+### 2026-12-17 · E-005 / E-011 / C01 / C13 / C15 多事项执行和确认后续跑 IN_PROGRESS
+
+- 本地变更见同日 ADR 及本节所在 Git 提交。新增 0061_goal_continuation、tasks/goal_continuation，更新 goal_controller、model_query、agent_execution、agent_outcomes、agent/loop_memory、planner、vault、grant_runtime、e005-preflight、test_unified_agent_loop_postgres 和能力矩阵。现有 Worker 轮询复用原任务队列，单项写入经账本核实后按同一目标继续决策。
+- 在独立临时目录使用本地虚拟环境执行 pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_inbox_postgres.py -k "unified_agent_loop_postgres or test_p2_p3_agent_loop or batch_selection_form_card_end_to_end or todo_private_confirmation_is_scoped"。42 通过，182 未选。临时 PostgreSQL 真实升降级，模拟模型、钉钉和私聊确认。包含 12 个新场景，验证双确认双回查、按需加载工具、同类待办、写后读、追问、中断恢复、重复提议、回查重试、授权重建隔离、取消、过期和未知结果。续跑换用独立连接，重复调度无新增任务，内部入队不刷新个人空闲期限。
+- 未构建镜像、未部署、未真实写入。测试环境需验证 0061、运行账号授权、模型按原目标选择后续工具和钉钉回执次序。旧提议不补跑，批量表单独立流程不触发本次续跑。模型误判、参数变体及长请求上限仍需实测。部署与回滚见 ADR。

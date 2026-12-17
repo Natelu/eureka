@@ -17,6 +17,7 @@ class LoopMemory:
     last_ref: dict = field(default_factory=dict)
     contacts: dict = field(default_factory=dict)
     unlocked_domains: list = field(default_factory=list)
+    write_keys: list = field(default_factory=list)
     remaining: int = MAX_UNIFIED_LOOP_STEPS
     permissions: tuple = ()
 
@@ -101,6 +102,10 @@ class LoopMemory:
                 label = " ".join((row[1] + hint).split())[:84]
                 result[ref] = f"{ref} · {label}"
         return result
+
+    def evidence(self):
+        return {**self.facts.get("prior_reads", {}),
+                **{str(w["step"]): w["kind"] for w in self.facts.get("verified_writes", [])}}
 
     def project(self):
         result = dict(self.facts)

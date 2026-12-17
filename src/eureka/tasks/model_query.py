@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
     CALENDAR_PROPOSE_TOOL, CALENDAR_ZONE, TODO_PROPOSE_TOOL, PastMeetingTimeError, PlanningFailed,
-    ModelCallFailed, InvalidToolProposal,
+    ChatPlanner, ModelCallFailed, InvalidToolProposal,
 )
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.session import ReadTurn
@@ -38,7 +38,7 @@ from eureka.tasks.profile_check import finish_profile_reply, record_profile_chec
 from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
-from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff
+from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
 from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop
 from eureka.tasks.agent_message_search import observe_scoped_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged, take_followup
@@ -47,7 +47,7 @@ from eureka.tasks.agent_todo import TodoReadOutcome
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
 from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
 from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
-from eureka.tasks import goal_controller
+from eureka.tasks import goal_controller, goal_continuation
 from eureka.tasks.pending_question import (
     PENDING_QUESTION_TTL,
     PendingQuestion, discard_expired_pending_questions, load_pending, claim_pending, store_pending_question,
@@ -206,6 +206,8 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                         ai_card_sender=None, ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
                         ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False,
                         conditional_todo_mode=None, auto_authorize=False):
+    if isinstance(planner, ChatPlanner):
+        goal_continuation.enqueue_verified(conn, tenant, installation, cipher, question_cipher)
     return _process(conn, tenant, installation, cipher, command="model_query",
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
@@ -279,7 +281,12 @@ def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
                 INSERT INTO eureka_secrets.todo_requests (tenant_id, installation_id, task_id, ciphertext)
                 VALUES (%s,%s,%s,%s)
             """, (lease.tenant, lease.installation, child_task_id, sealed))
-        goal_controller.transition(conn, lease, "PROPOSAL_QUEUED", child=child_task_id)
+        continuation = None
+        if handoff.continuation is not None:
+            continuation = cipher.seal_goal_continuation(
+                principal, child_task_id, json.dumps(handoff.continuation, ensure_ascii=False),
+            )
+        goal_controller.transition(conn, lease, "PROPOSAL_QUEUED", child=child_task_id, continuation=continuation)
         with task_log_context(lease):
             logging.getLogger(__name__).info("agent_write_handoff_staged", extra=log_fields(
                 "agent_write_handoff_staged", child_task_id=str(child_task_id), command=target_command,
@@ -577,6 +584,12 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         with goal_controller.finish_turn(conn, lease, command):
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
+            if isinstance(result, VerifiedGoal):
+                # The write worker has already staged the verified receipt in the private outbox.
+                ok = cipher.credential_is_current(conn, principal, result.credential_ref)
+                _finish_task_without_outbox(conn, lease, None, status="SUCCEEDED" if ok else "FAILED",
+                                            command=command)
+                return lease.task_id
             if command == "model_query":
                 _remember_read(conn, lease, principal, cipher, result)
             if isinstance(result, ReadOutcome):
@@ -826,7 +839,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
         actor = principal.actor
         credential_ref = execution.credential_ref
         question, checkpoint = execution.question, execution.checkpoint
-        previous = None
+        previous = resumed = None
         started = monotonic()
         try:
             caps = ToolCapabilities.for_request(
@@ -837,6 +850,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 question, quote = decode_question(question)
             except ValueError:
                 return ReadResult(ProfileCheck("InvalidArgument")), None
+            resumed = goal_continuation.load_verified(conn, lease, execution, cipher)
+            if resumed:
+                question = resumed.goal
             request_ctx = RequestContext.from_private(
                 lease, principal, question,
                 received_at=execution.received_at, quoted_write=quote,
@@ -850,7 +866,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return ReadResult(ProfileCheck("CredentialRevoked")), None
                 if quote.kind != "clarify" and not (caps.calendar_write_enabled if quote.kind == "calendar" else caps.todo_write_enabled):
                     return ReadResult(ProfileCheck("PermissionDenied")), None
-            elif checkpoint:
+            elif checkpoint and not resumed:
                 session = load_session(conn, lease, execution, cipher, caps)
                 tasks, picker = load_pending(conn, lease, execution, cipher)
                 enabled = {k for k, v in caps.to_planner_kwargs().items() if v}
@@ -873,7 +889,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         request_ctx = replace(request_ctx, question=question)
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
-            memory = LoopMemory.restore(None, caps)
+            memory = LoopMemory.restore(resumed.loop_state if resumed else None, caps)
+            if resumed:
+                request_ctx = replace(request_ctx, source_group_id=resumed.source_group)
 
             def lookup(key):
                 if not conversation:
@@ -886,6 +904,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                    previous.source_group if previous else request_ctx.source_group_id, question_cipher)
 
             def dispatch(proposal, *, recent_node_id=None, message_step=None):
+                result, reporter = run_tool(proposal, recent_node_id=recent_node_id, message_step=message_step)
+                if checkpoint and isinstance(result, WriteHandoff):
+                    saved = goal_continuation.snapshot(continuation_context(None), memory, result)
+                    result = replace(result, continuation=saved)
+                return result, reporter
+
+            def run_tool(proposal, *, recent_node_id=None, message_step=None):
                 require_tool_dispatch(conn, lease, execution, cipher)
                 prior = lookup(proposal.context_ref) if proposal.context_ref else None
                 if prior and prior.kind == "D":
@@ -951,7 +976,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 ctx = replace(tool_context(), recent_node_id=node, selected_staff=selected_staff)
                 return execute_tool(ctx, proposal)
 
-            def pause(asked=None, *, interruption=None, notice=None):
+            def continuation_context(asked):
+                if resumed:
+                    return replace(resumed, asked=asked)
                 if previous:
                     pending = previous.advance(question, execution.received_at, lease.task_id, asked)
                 else:
@@ -959,6 +986,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                CALENDAR_PROPOSE_TOOL if quote.kind == "calendar" else TODO_PROPOSE_TOOL)
                     pending = PendingQuestion.start(question, execution.received_at, lease.task_id, asked, quote,
                                                     business_tool=binding)
+                return pending
+
+            def pause(asked=None, *, interruption=None, notice=None):
+                pending = continuation_context(asked)
                 if pending.business_tool == "agent":
                     pending = replace(pending, loop_state=memory.snapshot())
                 if interruption:
@@ -979,7 +1010,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 goal_controller.start_goal(conn, lease, execution, cipher, question,
                                            execution.received_at + PENDING_QUESTION_TTL)
 
-            if not previous:
+            if not previous and not resumed:
                 start_goal()
             if quote and quote.kind == "clarify":
                 if quote.group_facts:
@@ -995,6 +1026,19 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     raise PlanningFailed("invalid group clarification") from None
                 return ask(initial_question)
             decision = None
+            if resumed:
+                if not checkpoint:
+                    raise PlanningFailed("goal continuation needs a checkpoint")
+                decision = planner.after_write(request_ctx, resumed, memory, caps,
+                                               partial(checkpoint, observation_key=resumed.evidence_key))
+                if decision.review:
+                    goal_controller.record_review(conn, lease, 1)
+                    return VerifiedGoal(credential_ref), None
+                # Follow-up calls (including deferred tool disclosure) need the same time anchors and answers.
+                request_ctx = replace(request_ctx, question=json.dumps({
+                    "request": resumed.goal, "requested_at": resumed.requested_at, "history": resumed.history,
+                    "quoted_message": resumed.quote, "quoted_at": resumed.quoted_at,
+                }, ensure_ascii=False))
             if previous:
                 for attempt in range(2):
                     memory = LoopMemory.restore(previous.loop_state, caps)
@@ -1042,6 +1086,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                            business_tool="task_choice")
                             return OfficeNoticeOutcome(asked.render(), credential_ref, template=PRIVATE_NOTICE,
                                                        pending_question=replace(picker, task_choices=choices)), None
+                    if decision.review:
+                        if not claim_pending(conn, lease, execution, cipher, previous):
+                            return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
+                                                       ok=False, template=PRIVATE_NOTICE), None
+                        goal_controller.record_review(conn, lease, step_offset + 1)
+                        return OfficeNoticeOutcome("已核对之前的写入结果，原请求已完成。", credential_ref,
+                                                   template=PRIVATE_NOTICE), None
                     if decision.reason == "DONE" or decision.reason.startswith("DONE "):
                         explicit = decision.reason.split(None, 1)[1].strip() if " " in decision.reason else None
                         resolved = _resolved_selection_outcome(principal, memory, credential_ref, caps, explicit_ref=explicit)
@@ -1109,12 +1160,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             reason = getattr(exc, "outcome", "invalid_proposal")
             has_results = any(k.startswith("step_") for k in memory.facts)
             stage = {
-                "goal_review": "核对任务完成情况",
+                "goal_review": "核对任务完成情况", "after_write": "继续处理剩余事项",
                 "initial": "理解请求", "resume_question": "处理补充信息",
                 "resume_interrupted": "恢复任务", "repair_question": "校正工具参数",
             }.get(phase, "核对查询结果" if has_results else "选择工具")
             detail = {
                 "incomplete_goal": "尚无足够证据确认全部要求已完成",
+                "repeated_write": "已拦截重复或超出上限的写入提议",
+                "continuation_limit": "本次请求的上下文已达上限",
                 "timeout": "模型响应超时", "response_deadline_exceeded": "模型响应超时",
                 "transport_error": "模型连接失败", "rate_limited": "模型服务限流",
                 "access_denied": "模型服务拒绝访问", "invalid_proposal": "工具参数未通过校验",
@@ -1123,7 +1176,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             elapsed = monotonic() - started
             loaded = loaded_tool_status(memory.unlocked_domains)
             progress_text = f"{loaded}。" if loaded else ""
-            notice = (f"{progress_text}在“{stage}”阶段中断，本轮耗时 {elapsed:.1f} 秒，{detail}。尚未执行写入。"
+            if memory.write_keys:
+                progress_text += f"此前已有 {len(memory.write_keys)} 项写入回查成功。"
+            notice = (f"{progress_text}在“{stage}”阶段中断，本轮耗时 {elapsed:.1f} 秒，{detail}。本轮未执行写入。"
                       "已保存进度。回复“继续”重试，或回复“取消”结束任务。")
             return pause(interruption={"phase": phase, "reason": reason}, notice=notice)
         except PastMeetingTimeError:
