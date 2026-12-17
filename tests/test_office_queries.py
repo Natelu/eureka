@@ -122,3 +122,17 @@ def test_video_gateway_projects_links_only_on_explicit_request(monkeypatch):
     assert gw.read_event_detail(*args, **kwargs, include_join=True)["join"]["url"] == body["onlineMeetingInfo"]["url"]
     body["status"] = "cancelled"
     assert gw.read_event_detail(*args, **kwargs, include_join=True)["status"] == "unavailable"
+
+
+def test_native_calendar_join_requires_exact_action_and_conference():
+    from eureka.tools.video_meetings import join_information
+
+    link = ("dingtalk://dingtalkclient/page/videoConfFromCalendar?confId=fixture-1"
+            "&appendCalendarId=1&calendarId=123")
+    info = {"type": "dingtalk", "conferenceId": "fixture-1", "url": link}
+    assert join_information({"onlineMeetingInfo": info})["url"] == link
+    for bad in (link.replace("fixture-1", "other"), link.replace("videoConfFromCalendar", "other"),
+                link + "&confId=other", link + "#redirect", link + "%26", link + "\n",
+                link.replace("dingtalkclient/", "dingtalkclient.invalid/")):
+        info["url"] = bad
+        assert not join_information({"onlineMeetingInfo": info})["url"]

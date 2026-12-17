@@ -31,9 +31,20 @@ def join_information(body):
         return None
     code = info.get("conferenceId")
     url = info.get("url")
-    return {
-        "conference_id": code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", code) else "",
-        "url": url if isinstance(url, str) and re.fullmatch(
-            r"https://meeting\.dingtalk\.com/j/[A-Za-z0-9_-]{1,128}", url
-        ) else "",
-    }
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", code):
+        code = ""
+    return {"conference_id": code, "url": _verified_join_url(url, code)}
+
+
+def _verified_join_url(url, code):
+    if not isinstance(url, str):
+        return ""
+    if re.fullmatch(r"https://meeting\.dingtalk\.com/j/[A-Za-z0-9_-]{1,128}", url):
+        return url
+    # Calendar detail also returns a native DingTalk route. Pass through only
+    # this exact action and parameter set, bound to the same conference.
+    native = re.fullmatch(
+        r"dingtalk://dingtalkclient/page/videoConfFromCalendar\?confId=([A-Za-z0-9_-]{1,80})"
+        r"&appendCalendarId=[01]&calendarId=[0-9]{1,20}", url,
+    )
+    return url if native and native[1] == code else ""
