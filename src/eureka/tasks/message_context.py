@@ -2,7 +2,7 @@
 
 import json
 
-from eureka.tasks.group_messages_reply import SHANGHAI, displayed_history_sections, displayed_message_sections
+from eureka.tasks.group_messages_reply import MAX_DISPLAYED_MESSAGES, SHANGHAI, displayed_history_sections, displayed_message_sections
 from eureka.tasks.group_read_reply import TEMPLATE
 from eureka.tasks.leases import _require_owner
 
@@ -23,6 +23,7 @@ def store_message_context(conn, lease, principal, outcome, credential_ref, ciphe
     _store_context(conn, lease, principal, credential_ref, cipher, {
         "arguments": arguments, "group_ref": outcome.group_ref,
         "message_ids": [hit.open_message_id for hit in hits],
+        "hit_dates": [hit.occurred_at.astimezone(SHANGHAI).date().isoformat() for hit in hits],
         "implicit_allowed": not todo_selection and len(outcome.hits) == 1,
         "todo_selection": todo_selection,
         "followup_keyword": outcome.followup_keyword,
@@ -31,10 +32,13 @@ def store_message_context(conn, lease, principal, outcome, credential_ref, ciphe
     }, card_accepted=card_accepted)
 
 
-def store_history_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False):
+def store_history_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False, summarize=True):
     if outcome.status != "ok" or not outcome.group_name or not outcome.messages:
         return
-    displayed = tuple(item for section in displayed_history_sections(outcome).values() for item in section)
+    displayed = (tuple(item for section in displayed_history_sections(outcome).values() for item in section)
+                 if summarize else outcome.messages[-MAX_DISPLAYED_MESSAGES:])
+    if not displayed:
+        return
     scope = displayed[0].scope
     if (scope.kind != "message" or (scope.tenant, scope.installation) != principal.scope[:2]
             or any(item.scope != scope or item.occurred_at is None for item in displayed)):
@@ -43,6 +47,7 @@ def store_history_context(conn, lease, principal, outcome, credential_ref, ciphe
         "arguments": {"group_name": outcome.group_name},
         "group_ref": scope.container_ref,
         "message_ids": [item.resource_ref for item in displayed],
+        "neighbors_only": not summarize,
         "history_dates": [item.occurred_at.astimezone(SHANGHAI).date().isoformat() for item in displayed],
         "implicit_allowed": len(outcome.messages) == 1,
     }, card_accepted=card_accepted)
@@ -62,7 +67,7 @@ def _store_context(conn, lease, principal, credential_ref, cipher, context, *, c
     """, (*lease.key, credential_ref, sealed, card_accepted))
 
 
-def read_message_context(conn, lease, execution, cipher, *, position, require_todo_selection=False):
+def read_message_context(conn, lease, execution, cipher, *, position, require_todo_selection=False, for_neighbors=False):
     principal = execution.principal
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
@@ -91,6 +96,8 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
             return None
         task_id, encrypted = row
         context = json.loads(cipher.open_message_context(principal, task_id, encrypted))
+        if context.get("neighbors_only") and not for_neighbors:
+            return None
         if require_todo_selection and not context.get("todo_selection"):
             return None
         if "message_id" in context:
@@ -110,4 +117,7 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
             }
         if message_id in context.get("followup_message_ids", ()) and context.get("followup_keyword"):
             arguments = {**arguments, "keyword": context["followup_keyword"]}
-        return {"arguments": arguments, "group_ref": context["group_ref"], "message_id": message_id}
+        result = {"arguments": arguments, "group_ref": context["group_ref"], "message_id": message_id}
+    if "hit_dates" in context:
+        result["hit_day"] = context["hit_dates"][index]
+    return result

@@ -499,3 +499,33 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
         return "notice", (f"日程「{match.summary}」无法执行本次操作。多人会议须由本人组织、"
                           "核实其他参与人且为非重复日程，支持改期或取消。")
     return "proposal", built[0]
+
+
+def read_event_detail(conn, oauth, lease, event_ref, *, pilot_actor, expected_ref):
+    """Project only the verified owner's visible fields, without mutation privileges."""
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, profile_subject(conn, lease))
+    if (principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor) or not expected_ref):
+        return {"status": "denied"}
+    source = resolve_own_calendar(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
+                                  admitted=True, expected_ref=expected_ref)
+    if source is None or source.credential_ref != expected_ref:
+        return {"status": "unavailable"}
+    try:
+        body = fetch_calendar_event_detail(source, event_ref)
+        if not body or body.get("status") == "cancelled":
+            return {"status": "unavailable"}
+        event = _event(body)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return {"status": "unavailable"}
+
+    def clean(value):
+        return " ".join(value.split())[:100] if isinstance(value, str) else ""
+
+    location = body.get("location")
+    attendees = body.get("attendees")
+    names = [clean(row.get("displayName")) for row in attendees[:10] if isinstance(row, dict)] if isinstance(attendees, list) else []
+    return {"status": "ok", "title": clean(event.summary), "time": _format_event_window(event, ZoneInfo("Asia/Shanghai")),
+            "location": clean(location.get("displayName")) if isinstance(location, dict) else "",
+            "names": [name for name in names if name]}

@@ -26,6 +26,9 @@ class ToolProposal:
     document_node: str | None = None
     conflicting_excerpts: tuple[str, str] | None = None
     message_labels: tuple[tuple[int, str], ...] = ()
+    todo_due: str | None = None
+    todo_priority: str | None = None
+    position: int | None = None
 
 
 @dataclass(frozen=True)

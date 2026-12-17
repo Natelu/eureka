@@ -14,7 +14,7 @@ from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.agent_model_steps import DelegationChanged, has_dispatch_time, take_model_input
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway import resolve_active_delegated_token
-from eureka.tools.registry import admitted_tools
+from eureka.tools.registry import snapshot
 
 
 logger = logging.getLogger(__name__)
@@ -35,10 +35,13 @@ class AgentContext:
 
 def checkpoint_fixed_tool(checkpoint, tool, arguments):
     """Use the same validated checkpoint for a deterministic workflow decision."""
+    step = snapshot("fixed", (tool,))
     expected = tool.parse_arguments(arguments)
+    if expected.tool_id != tool.tool_id:
+        raise PlanningFailed("fixed workflow tool changed")
 
     def parse_legacy(body):
-        selected = parse_tool_proposal(body, admitted_tools(tool))
+        selected = parse_tool_proposal(body, step.allowed, require_exact_tool=True)
         if selected != expected:
             raise PlanningFailed("fixed workflow tool or scope changed")
         return selected

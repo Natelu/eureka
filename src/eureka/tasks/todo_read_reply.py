@@ -18,8 +18,8 @@ def _status_label(is_done: bool | None) -> str:
     return "全部"
 
 
-def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False) -> str:
-    label = _status_label(is_done)
+def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False, filter_label="") -> str:
+    label = filter_label + _status_label(is_done)
     coverage = getattr(result, "coverage", "org_only")
     personal_org = coverage in {"personal_org", "personal_org_delegated"}
     if authorized:
@@ -75,9 +75,9 @@ def todo_result_is_authorized(conn, principal, result, credential_ref, cipher):
     return True
 
 
-def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False):
+def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False, filter_label=""):
     authorized = todo_result_is_authorized(conn, principal, result, credential_ref, cipher)
-    message = format_todo_reply(result, authorized=authorized, is_done=is_done)
+    message = format_todo_reply(result, authorized=authorized, is_done=is_done, filter_label=filter_label)
     template = TEMPLATE
     if authorized and result.coverage == "personal_org":
         template = MCP_TEMPLATE

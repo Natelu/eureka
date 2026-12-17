@@ -10,7 +10,7 @@ from eureka.agent.planner import CALENDAR_ZONE
 from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.dws_messages import DEFAULT_SEARCH_DAYS, MAX_SEARCH_KEYWORD
 from eureka.tasks.agent_model_steps import checkpoint_observation
-from eureka.tasks.agent_runtime import checkpoint_fixed_tool
+from eureka.tasks.group_read import run_group_read
 from eureka.tasks.group_messages_reply import unclassified_messages
 from eureka.tasks.group_summary_model import MAX_CLASSIFIED_MESSAGES, classify_message_excerpts
 from eureka.tools.gateway_messages import GroupMessagesOutcome, read_group_messages
@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 class GroupHistoryRequest:
     arguments: dict[str, str] = field(repr=False)
     summarize: bool
+    sender: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,9 +71,22 @@ def explicit_group_search(question, received_at):
     return arguments
 
 
+_SENDER_HISTORY = re.compile(
+    rf"(?:请)?(?:帮我)?(?:查一下|查询|看看|查|看)?(?P<sender>[\w·]{{2,20}}?){_PERIOD}"
+    rf"在{_GROUP}(?:里|中)?(?:说了什么|发了什么|发了哪些消息|的发言)[。！!？?]?"
+)
+
+
 def group_history_request(question, received_at):
     """Recognize explicit group histories while leaving topic requests to search."""
     text = question.strip()
+    sender = _SENDER_HISTORY.fullmatch(text)
+    if sender:
+        start, end = _date_range(sender["period"], received_at.astimezone(CALENDAR_ZONE).date())
+        args = {"group_name": sender["quoted"] or sender["plain"],
+                "start_date": start.isoformat(), "end_date": end.isoformat()}
+        GROUP_MESSAGES.parse_arguments(args)
+        return GroupHistoryRequest(args, False, sender["sender"])
     summary = _SUMMARY.fullmatch(text) or _QUESTION.fullmatch(text)
     match = summary or _READ.fullmatch(text)
     if match is None:
@@ -137,9 +151,10 @@ def _decode(saved):
 
 def execute_group_history(conn, lease, execution, arguments, *, oauth, dws_mcp, question_cipher,
                           expected_group_ref=None):
-    proposal = checkpoint_fixed_tool(execution.checkpoint, GROUP_MESSAGES, arguments)
+    proposal = GROUP_MESSAGES.parse_arguments(arguments)
     return read_group_history(conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
-                              question_cipher=question_cipher, expected_group_ref=expected_group_ref)
+                              question_cipher=question_cipher, expected_group_ref=expected_group_ref,
+                              fixed_arguments=arguments)
 
 
 def classify_group_history(conn, lease, execution, outcome, *, planner, question_cipher):
@@ -155,7 +170,26 @@ def classify_group_history(conn, lease, execution, outcome, *, planner, question
     return replace(outcome, summary_labels=labels)
 
 
-def read_group_history(conn, lease, execution, proposal, *, oauth, dws_mcp, question_cipher, expected_group_ref=None):
+def read_group_history(conn, lease, execution, proposal, *, oauth, dws_mcp, question_cipher,
+                       expected_group_ref=None, fixed_arguments=None):
+    def read(selected, group_ref):
+        result = _observe_history(conn, lease, execution, selected, oauth, dws_mcp, question_cipher, group_ref)
+        if result.status not in {"ok", "no_match", "partial"}:
+            return result
+        if result.date_range != (selected.start_date, selected.end_date):
+            return GroupMessagesOutcome("unavailable")
+        if result.messages:
+            ref = group_ref or result.messages[0].scope.container_ref
+            scope = SearchScope(execution.principal.tenant, execution.principal.installation, "message", ref)
+            if any(item.scope != scope for item in result.messages):
+                return GroupMessagesOutcome("unavailable")
+        return result
+
+    return run_group_read(execution, GROUP_MESSAGES, proposal, read, group_ref=expected_group_ref,
+                          fixed_arguments=fixed_arguments)
+
+
+def _observe_history(conn, lease, execution, proposal, oauth, dws_mcp, question_cipher, expected_group_ref):
     request = [proposal.group_query, proposal.start_date.isoformat(), proposal.end_date.isoformat(), expected_group_ref]
 
     def observe():

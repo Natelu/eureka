@@ -17,11 +17,14 @@ from eureka.tasks.agent_calendar import CALENDAR_READ_TOOL_IDS, CALENDAR_TOOL_ID
 from eureka.tasks.agent_directory import DIRECTORY_TOOL_IDS, ContactReadOutcome, GroupReadOutcome, execute_directory_tool
 from eureka.agent.skills import requested_search_source
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff
-from eureka.tasks.agent_message_search import execute_message_search, observe_scoped_message_search
+from eureka.tasks.agent_message_search import (
+    execute_exact_group_search, execute_message_search, observe_scoped_message_search,
+)
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, checkpoint_fixed_tool, open_agent_context, require_tool_dispatch
 from eureka.tasks.agent_todo import TodoReadOutcome, execute_todo_read
+from eureka.tasks.office_queries import office_query
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
 from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
 from eureka.tasks.meeting_clarification import (
@@ -81,7 +84,7 @@ from eureka.tools.gateway import (
 )
 from eureka.tools.calendar_tools import is_meeting_creation_request
 from eureka.tools.group_tools import is_group_lookup_request
-from eureka.tools.todo_tools import is_todo_status_change_request
+from eureka.tools.todo_tools import FILTERED_TODOS, filtered_todo_request, is_todo_status_change_request
 from eureka.workplace.entities import Resolution
 from eureka.workplace.retrieval import SearchResult
 
@@ -230,7 +233,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             _reserve_final_card(conn, lease)
             authorized = todo_result_is_authorized(conn, principal, result.result, result.credential_ref, cipher)
-        body = escape_card_markdown(format_todo_reply(result.result, authorized=authorized, is_done=result.is_done))
+        body = escape_card_markdown(format_todo_reply(result.result, authorized=authorized, is_done=result.is_done,
+                                                     filter_label=result.filter_label))
         if authorized:
             summary = "待办查询结果不完整" if result.result.status == "partial" else "已查询待办"
         else:
@@ -287,9 +291,9 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
-            if result.summarize and authorized and not stream.final_delivery_unknown:
+            if authorized and not stream.final_delivery_unknown:
                 store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
-                                      card_accepted=True)
+                                      card_accepted=True, summarize=result.summarize)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
 
@@ -440,7 +444,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 return lease.task_id
             if isinstance(result, TodoReadOutcome):
                 stage_todo_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
-                                 is_done=result.is_done)
+                                 is_done=result.is_done, filter_label=result.filter_label)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -463,8 +467,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 """, lease.key)
                 return lease.task_id
             if isinstance(result, GroupHistoryOutcome):
-                if result.summarize:
-                    store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
+                                      summarize=result.summarize)
                 stage_group_messages_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher,
                                            summarize=result.summarize)
                 conn.execute("""
@@ -587,6 +591,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if not document_enabled:
                     return ReadResult(ProfileCheck("PermissionDenied")), None
                 return document_result, None
+            if checkpoint is not None:
+                scoped = office_query(conn, lease, execution, oauth=oauth, cipher=cipher, question_cipher=question_cipher,
+                                      dws_mcp=dws_mcp, group_enabled=group_messages_enabled, calendar_actor=calendar_actor,
+                                      calendar_enabled=calendar_enabled, stream=stream)
+                if scoped is not None:
+                    return scoped
             history = None
             if checkpoint is not None:
                 try:
@@ -601,6 +611,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     conn, lease, execution, history.arguments, oauth=oauth, dws_mcp=dws_mcp,
                     question_cipher=question_cipher,
                 )
+                if history.sender and outcome.status in {"ok", "no_match", "partial"}:
+                    matches = tuple(item for item in outcome.messages if item.title == history.sender)
+                    status = outcome.status if matches or outcome.status == "partial" else "no_match"
+                    outcome = replace(outcome, status=status, messages=matches, sender_filter=history.sender)
                 if history.summarize and dws_mcp.group_summary_model_enabled:
                     try:
                         outcome = classify_group_history(conn, lease, execution, outcome, planner=planner,
@@ -612,18 +626,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 try:
                     search = explicit_group_search(question, execution.received_at)
                     if search:
-                        MESSAGE_SEARCH.parse_arguments(search)
+                        proposal = MESSAGE_SEARCH.parse_arguments(search)
                 except ValueError:
                     return OfficeNoticeOutcome("请核对群名、关键词和消息日期范围。", credential_ref, ok=False), None
                 if search:
                     if not group_messages_enabled:
                         return _MessageSearchOutcome(MessageSearchOutcome("denied"), credential_ref), None
-                    proposal = checkpoint_fixed_tool(checkpoint, MESSAGE_SEARCH, search)
-                    # A literal query must not turn into a synonym or document lookup on zero hits.
-                    outcome = execute_message_search(
-                        conn, lease, execution, proposal, oauth=oauth, dws_mcp=dws_mcp,
-                        cipher=cipher, question_cipher=question_cipher, planner=planner,
-                        policy=ExecutionPolicy(message_search_followup=False), stream=stream,
+                    outcome = execute_exact_group_search(
+                        conn, lease, execution, proposal, search, oauth=oauth, dws_mcp=dws_mcp,
+                        question_cipher=question_cipher, planner=planner, stream=stream,
                     )
                     return _MessageSearchOutcome(outcome, credential_ref), stream
             message_todo = message_todo_request(question)
@@ -740,22 +751,28 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                             return OfficeNoticeOutcome(prompt, credential_ref, pending_meeting=resolved), None
                         meeting_times = resolved
                         question = pending_meeting.question
-            proposal = planner.plan_tool(
-                question, now=execution.received_at, calendar_enabled=calendar_enabled,
-                calendar_write_enabled=calendar_write_enabled,
-                todo_read_enabled=todo_read_enabled,
-                todo_write_enabled=todo_write_enabled,
-                contact_search_enabled=contact_search_enabled,
-                group_search_enabled=group_search_enabled,
-                group_messages_enabled=group_messages_enabled,
-                meeting_invite_enabled=meeting_invite_enabled,
-                form_card_enabled=form_card_enabled,
-                **({"document_search_enabled": True} if document_enabled else {}),
-                **({"checkpoint": checkpoint} if checkpoint is not None else {}),
-                **({"calendar_context_dates": context["dates"]} if context is not None else {}),
-                **({"conditional_calendar": True} if conditional else {}),
-                **({"meeting_times": meeting_times} if meeting_times is not None else {}),
-            )
+            filters = filtered_todo_request(question) if checkpoint and not conditional and meeting_times is None else None
+            if filters:
+                if not todo_read_enabled:
+                    return OfficeNoticeOutcome("当前无法查询本人待办。", credential_ref, ok=False), None
+                proposal = checkpoint_fixed_tool(checkpoint, FILTERED_TODOS, filters)
+            else:
+                proposal = planner.plan_tool(
+                    question, now=execution.received_at, calendar_enabled=calendar_enabled,
+                    calendar_write_enabled=calendar_write_enabled,
+                    todo_read_enabled=todo_read_enabled,
+                    todo_write_enabled=todo_write_enabled,
+                    contact_search_enabled=contact_search_enabled,
+                    group_search_enabled=group_search_enabled,
+                    group_messages_enabled=group_messages_enabled,
+                    meeting_invite_enabled=meeting_invite_enabled,
+                    form_card_enabled=form_card_enabled,
+                    **({"document_search_enabled": True} if document_enabled else {}),
+                    **({"checkpoint": checkpoint} if checkpoint is not None else {}),
+                    **({"calendar_context_dates": context["dates"]} if context is not None else {}),
+                    **({"conditional_calendar": True} if conditional else {}),
+                    **({"meeting_times": meeting_times} if meeting_times is not None else {}),
+                )
             if proposal is None and pending_meeting is not None:
                 raise PlanningFailed("meeting draft was not produced")
             if proposal is None or (context is not None and proposal.tool_id != CALENDAR_UPDATE_TOOL):

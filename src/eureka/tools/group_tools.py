@@ -1,4 +1,5 @@
 """Model-facing tools for C06 group discovery and C07 historical group message reading."""
+from dataclasses import replace
 from datetime import date
 import re
 from typing import Literal
@@ -220,3 +221,59 @@ MESSAGE_SEARCH = ModelTool(
     strict=False,
     parse_arguments=_parse_message_search_args,
 )
+
+
+def _scoped_search(description: str, *, reference=False) -> ModelTool:
+    """Bind the narrow parser to the advertised schema, including on checkpoint replay."""
+    keyword = ({"type": "string", "enum": ["decision-reference"]} if reference else
+               MESSAGE_SEARCH.parameters["properties"]["keyword"])
+
+    def parse(arguments):
+        if not isinstance(arguments, dict) or arguments.keys() != {"keyword"}:
+            raise ValueError("follow-up requires only a keyword")
+        if reference and arguments["keyword"] != "decision-reference":
+            raise ValueError("expected server-held reference")
+        return _parse_message_search_args(arguments)
+
+    return ModelTool(
+        MESSAGE_SEARCH.name, MESSAGE_SEARCH.tool_id, description,
+        {"type": "object", "properties": {"keyword": keyword},
+         "required": ["keyword"], "additionalProperties": False}, parse,
+    )
+
+
+SCOPED_SEARCH = _scoped_search("Search again within the scope already verified by the server.")
+REFERENCE_SEARCH = _scoped_search(SCOPED_SEARCH.description, reference=True)
+COMPOSED_SEARCH = _scoped_search("Try a different keyword in the already verified group, date, and sender scope.")
+
+
+def group_label_contract(count: int) -> ModelTool:
+    """Label indices are limited to the excerpts in this step."""
+    keys = set(range(1, count + 1))
+    labels = ("decision", "dissent", "action")
+
+    def parse_labels(data):
+        if not isinstance(data, dict) or data.keys() != {"labels"} or not isinstance(data["labels"], list):
+            raise ValueError("invalid group message labels")
+        remaining = keys.copy()
+        entries = []
+        for item in data["labels"]:
+            if not isinstance(item, dict) or item.keys() != {"index", "label"}:
+                raise ValueError("invalid group message label")
+            index, label = item["index"], item["label"]
+            if type(index) is not int or index not in remaining or label not in labels:
+                raise ValueError("invalid or repeated group message label")
+            remaining.remove(index)
+            entries.append((index, label))
+        return ToolProposal(GROUP_MESSAGE_LABELS.tool_id, message_labels=tuple(entries))
+
+    return replace(
+        GROUP_MESSAGE_LABELS,
+        parameters={"type": "object", "properties": {"labels": {
+            "type": "array", "items": {"type": "object", "properties": {
+                "index": {"type": "integer", "enum": sorted(keys)},
+                "label": {"type": "string", "enum": list(labels)},
+            }, "required": ["index", "label"], "additionalProperties": False},
+        }}, "required": ["labels"], "additionalProperties": False},
+        parse_arguments=parse_labels,
+    )

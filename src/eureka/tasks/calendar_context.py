@@ -2,6 +2,7 @@
 import json
 import re
 
+from eureka.tasks.calendar_read_reply import _event_sort_key
 from eureka.tasks.leases import _require_owner
 
 _REFERENCE = re.compile(r"(?:刚才|刚刚|上一条)(?:的)?(?:那场|那个|那条|那次)(?:会|会议|日程|安排)")
@@ -20,7 +21,8 @@ def store_calendar_context(conn, lease, principal, result, credential_ref, ciphe
         return
     # An empty snapshot prevents a newer empty or incomplete result from reviving older candidates.
     refs = [event.ref for event in result.events] if result.status == "ok" and len(result.events) <= 10 else []
-    payload = json.dumps({"refs": refs, "dates": [day.isoformat() for day in date_range]})
+    ordered = sorted(result.events, key=_event_sort_key) if date_range[0] != date_range[1] else result.events
+    payload = json.dumps({"refs": refs, "displayed_refs": [ev.ref for ev in ordered] if refs else [], "dates": [day.isoformat() for day in date_range]})
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_context
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)

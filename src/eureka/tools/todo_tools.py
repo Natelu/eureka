@@ -107,3 +107,49 @@ TODO_PROPOSE = ModelTool(
     strict=False,
     parse_arguments=_parse_todo_proposal,
 )
+
+
+def _parse_filtered(arguments):
+    if not isinstance(arguments, dict) or set(arguments) != {"status", "due", "priority"}:
+        raise ValueError("invalid todo filters")
+    due, priority = arguments["due"], arguments["priority"]
+    if due not in ("any", "today", "tomorrow", "week", "overdue", "unknown") or priority not in ("any", "high"):
+        raise ValueError("invalid todo filters")
+    base = _parse_todo_list_args({"status": arguments["status"]})
+    if due == "overdue" and base.todo_is_done is not False:
+        raise ValueError("overdue requires unfinished todos")
+    return ToolProposal(TODO_LIST_TOOL, todo_is_done=base.todo_is_done, todo_due=due, todo_priority=priority)
+
+
+FILTERED_TODOS = ModelTool(
+    TODO_LIST.name, TODO_LIST.tool_id, "Filter visible personal todos by deadline and urgency.",
+    {"type": "object", "properties": {
+        "status": TODO_LIST.parameters["properties"]["status"],
+        "due": {"type": "string", "enum": ["any", "today", "tomorrow", "week", "overdue", "unknown"]},
+        "priority": {"type": "string", "enum": ["any", "high"]},
+    }, "required": ["status", "due", "priority"], "additionalProperties": False}, _parse_filtered,
+)
+
+
+def filtered_todo_request(question):
+    """Only bind standalone filters, leaving creation, conditional and compound goals alone."""
+    text = question.strip().rstrip("。？?")
+    due_first = re.fullmatch(r"(今天|今日|明天|本周|这周)(?:我)?(?:有哪些|有什么|有多少)待办(?:事项)?到期", text)
+    if due_first:
+        text = due_first[1] + "到期的待办"
+    elif re.fullmatch(r"(?:我)?(?:有哪些|哪些)待办(?:事项)?(?:已经|已)?逾期(?:了)?", text):
+        text = "逾期的待办"
+    match = re.fullmatch(
+        r"(?:请)?(?:帮我)?(?:查一下|查询|查看|列出|看看|查|列一下|有哪些)?(?:我(?:的)?)?"
+        r"(?P<due>今天到期|今日到期|明天到期|本周到期|这周到期|已?逾期|已?过期|没有截止时间|未设置截止时间)?的?"
+        r"(?P<priority>高优先级|紧急)?的?(?P<status>未完成|已完成|全部)?的?待办(?:事项|任务)?"
+        r"(?:有哪些|有什么|有多少|列表|吗)?", text,
+    )
+    if not match or not (match["due"] or match["priority"]):
+        return None
+    due = {"今天到期": "today", "今日到期": "today", "明天到期": "tomorrow", "本周到期": "week",
+           "这周到期": "week", "没有截止时间": "unknown", "未设置截止时间": "unknown", None: "any"}.get(match["due"], "overdue")
+    status = {"已完成": "done", "全部": "all"}.get(match["status"], "undone")
+    if due == "overdue" and status != "undone":
+        return None
+    return {"due": due, "status": status, "priority": "high" if match["priority"] else "any"}

@@ -15,6 +15,16 @@ class AgentDecision(Generic[Action]):
 
 
 @dataclass(frozen=True)
+class GoalConstraints(Generic[Action]):
+    """A server-bound read goal. The action includes all scope and query fields."""
+    tool_id: str
+    bound_action: Action = field(repr=False)
+
+    def permits(self, decision: AgentDecision[Action]) -> bool:
+        return decision.tool_id == self.tool_id and decision.action == self.bound_action
+
+
+@dataclass(frozen=True)
 class Observation(Generic[Payload]):
     status: str
     complete: bool
@@ -35,6 +45,7 @@ class AgentState(Generic[Payload]):
     remaining_steps: int
     observations: tuple[Observation[Payload], ...] = ()
     stop_reason: str | None = None
+    constraints: GoalConstraints | None = field(default=None, repr=False)
 
 
 def run_read_loop(
@@ -47,6 +58,8 @@ def run_read_loop(
     decision = initial
     executed: list[AgentDecision[Action]] = []
     while state.remaining_steps > 0:
+        if state.constraints is not None and not state.constraints.permits(decision):
+            return replace(state, stop_reason="goal_mismatch")
         handler = handlers.get(decision.tool_id)
         if handler is None:
             return replace(state, stop_reason="unregistered_tool")
@@ -60,6 +73,10 @@ def run_read_loop(
         )
         if observation.status not in {"ok", "no_match", "partial"}:
             return replace(state, stop_reason=observation.status)
+        if state.constraints is not None and state.remaining_steps == 0:
+            # Report the outcome of a locked single read separately from budget exhaustion.
+            reason = "goal_satisfied" if observation.status == "ok" and observation.complete else observation.status
+            return replace(state, stop_reason=reason)
         if state.remaining_steps == 0:
             break
         next_decision = decide(state)

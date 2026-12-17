@@ -15,10 +15,11 @@ from eureka.tasks.agent_model_steps import checkpoint_observation, take_followup
 from eureka.tasks.agent_policy import ExecutionMode
 from eureka.tasks.agent_runtime import checkpoint_fixed_tool, require_tool_dispatch
 from eureka.tasks.ai_card_stream import escape_card_markdown
+from eureka.tasks.group_read import run_group_read
 from eureka.tasks.group_messages_reply import unclassified_messages
 from eureka.tasks.group_summary_model import classify_message_excerpts
 from eureka.tools.gateway import MessageSearchOutcome, search_messages
-from eureka.tools.group_tools import MESSAGE_SEARCH
+from eureka.tools.group_tools import MESSAGE_SEARCH, REFERENCE_SEARCH, SCOPED_SEARCH
 from eureka.workplace.entities import Candidate
 
 
@@ -107,6 +108,34 @@ def restrict_group_search_outcome(outcome, allowed_group):
     return outcome
 
 
+def execute_exact_group_search(conn, lease, execution, proposal, arguments, *, oauth, dws_mcp,
+                               question_cipher, planner, stream):
+    approved = dws_mcp.composed_group_ref if dws_mcp.composed_read_enabled else None
+
+    def read(selected, group_ref):
+        stream.start_step(escape_card_markdown(
+            f"在群「{selected.group_query}」搜索消息：「{selected.message_keyword}」"
+        ))
+        result = observe_scoped_message_search(
+            conn, oauth, lease, execution, selected, question_cipher, dws_mcp, group_ref=group_ref,
+        )
+        result = restrict_group_search_outcome(result, group_ref)
+        if result.status in {"ok", "no_match", "partial"} and (
+            result.keyword != selected.message_keyword
+            or result.date_range != (selected.start_date, selected.end_date)
+            or result.sender_name != (selected.message_sender or "")
+            or any(hit.single_chat or not result.group_ref or hit.open_conversation_id != result.group_ref
+                   for hit in result.hits)
+        ):
+            return MessageSearchOutcome("unavailable")
+        return result
+
+    result = run_group_read(execution, MESSAGE_SEARCH, proposal, read, group_ref=approved, fixed_arguments=arguments)
+    if _review_reference(execution.question, result) is not None:
+        result = replace(result, status="partial", review_unverified=True)
+    return _finish_search(conn, lease, execution, result, dws_mcp, question_cipher, planner, ExecutionMode.SINGLE_STEP)
+
+
 def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, cipher, question_cipher,
                            planner, policy, stream):
     approved_group = dws_mcp.composed_group_ref if dws_mcp is not None and dws_mcp.composed_read_enabled else None
@@ -153,6 +182,11 @@ def execute_message_search(conn, lease, execution, proposal, *, oauth, dws_mcp, 
         result = state.observations[0].payload
         if _review_reference(execution.question, result) is not None:
             result = replace(result, status="partial", review_unverified=True)
+    return _finish_search(conn, lease, execution, result, dws_mcp, question_cipher, planner, mode)
+
+
+def _finish_search(conn, lease, execution, result, dws_mcp, question_cipher, planner, mode):
+    checkpoint_ready = execution.checkpoint is not None
     if result.group_ref:
         result = replace(result, summary_kind=group_summary_kind(execution.question))
     if (checkpoint_ready and dws_mcp is not None and dws_mcp.group_summary_model_enabled and result.summary_kind
@@ -178,13 +212,7 @@ def _select_scoped_search(planner, state, first, checkpoint, has_reference):
         "The approved search was complete and returned zero results. Try a meaningfully different keyword "
         "in the same group when a plausible term exists. "
     )
-    keyword_schema = ({"type": "string", "enum": ["decision-reference"]} if has_reference else
-                      MESSAGE_SEARCH.parameters["properties"]["keyword"])
-    scoped_search = replace(
-        MESSAGE_SEARCH, description="Search again within the scope already verified by the server.",
-        parameters={"type": "object", "properties": {"keyword": keyword_schema},
-                    "required": ["keyword"], "additionalProperties": False},
-    )
+    scoped_search = REFERENCE_SEARCH if has_reference else SCOPED_SEARCH
 
     def validate(selection):
         if any((selection.group_query, selection.message_sender, selection.start_date, selection.end_date)):

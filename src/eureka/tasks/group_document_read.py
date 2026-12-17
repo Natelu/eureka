@@ -13,7 +13,7 @@ from eureka.tasks.evidence_comparison import compare_evidence
 from eureka.tasks.group_messages_reply import format_message_search_reply
 from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH
 from eureka.tools.gateway import MessageSearchOutcome
-from eureka.tools.group_tools import MESSAGE_SEARCH
+from eureka.tools.group_tools import COMPOSED_SEARCH, MESSAGE_SEARCH
 from eureka.workplace.retrieval import SearchResult
 
 
@@ -55,14 +55,9 @@ def execute_group_document_read(conn, lease, execution, initial, *, oauth, dws_m
             outcome = MessageSearchOutcome("unavailable")
         return _observation(MESSAGE_SEARCH, outcome)
 
-    scoped_search = replace(
-        MESSAGE_SEARCH, description="Try a different keyword in the already verified group, date, and sender scope.",
-        parameters={"type": "object", "properties": {"keyword": MESSAGE_SEARCH.parameters["properties"]["keyword"]},
-                    "required": ["keyword"], "additionalProperties": False},
-    )
     handlers = {
         MESSAGE_SEARCH.tool_id: ReadHandler(
-            scoped_search, group_search, _group_context,
+            COMPOSED_SEARCH, group_search, _group_context,
             lambda state: len(state.observations) == 1 and bool(state.observations[0].payload[1].date_range),
         ),
         **document_read_handlers(conn, lease, execution, oauth=oauth, dws_mcp=dws_mcp, pilot=pilot, cipher=cipher),

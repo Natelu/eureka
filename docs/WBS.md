@@ -1046,3 +1046,23 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 [提案第 3.4–3.7 节](reviews/office-agent-runtime-proposal.md#34-办公工具集成到什么粒度) 对照 MiniMax Code 787f87a，补齐 16 个既有契约的函数、集成边界、新函数接入步骤和按步骤披露的对照验收。建议先做办公查询，K1–K3 留在需求池。基线 3578d5e，PYTHONPATH=src 离线调用 initial_tools 和 function_schema 序列化，模拟首轮全开 12 个定义共 16,815 字节，去掉写提案后 7 个共 5,134 字节。仅为定义字节数，未测线上成本。
 
 执行 `.venv/bin/python -m pytest -q tests/test_agent_runtime.py tests/test_agent_message_search.py tests/test_agent_policy.py tests/test_agent_model_metrics.py tests/test_e005_runtime.py`，现有基线 47 项通过。核对目录覆盖、相对路径和表格列数。仅修订提案与本记录，未提交。新装配、跨版本恢复及单聊验收待实施，未部署，无运行时回滚。未改变 ADR 或能力矩阵状态。
+
+### 2026-12-17 R2-A 统一注册与渐进式披露 · IN_PROGRESS（本地代码完成）
+
+随 fc2c84a 提案实施第一批改造，工作树未提交。[registry.py](../src/eureka/tools/registry.py) 登记 16 个语义 ID、21 个含变体的静态契约。agent/planner.py 在首轮、续步及分析阶段共用步骤快照，tasks/agent_runtime.py 在固定决策中检查契约。tools/group_tools.py 集中限定续搜解析和分类索引，tasks/agent_message_search.py、tasks/group_document_read.py 复用静态变体。兼容旧今日日程别名、预约和邀请变体及单项批量提案转换。设计与取舍见 [ADR](adr/DECISIONS.md)。
+
+实际日志 agent_tool_disclosure 统计发送前候选数和体积。通用首轮有提案时用 agent_read_shadow 对照只读集合，记录是否排除已选动作，不重复调用模型。严格续搜解析拒绝额外字段，包含多余的空范围字段。上游业务开关和 Handler 仍负责实际准入，未自动关闭通用首轮写提案。未增加 tool_search。
+
+新增 tests/test_tool_registry.py。集中执行一次 `.venv/bin/python -m pytest -q`，739 passed in 74.37s。未改变数据库、检查点格式或业务能力状态，未部署，无运行时回滚操作。真实漏选率、混跑回退、单聊交付仍待验证。发布时关注窄契约对既往不规范续搜参数的拒绝情况。
+
+### 2026-12-17 R2-B 群历史与精确检索共享读取循环 · IN_PROGRESS（本地代码完成）
+
+在 fc2c84a 和本地 R2-A 上改造。agent/runtime.py 增加 GoalConstraints，tasks/group_read.py 绑定工具、原词、群、发件人、时间及已有群引用。tasks/profile_check.py、tasks/group_history_summary.py、tasks/agent_message_search.py 统一走单步 run_read_loop。原收件日用于重建默认日期，保留旧检查点和开放式续搜策略。设计见 [ADR](adr/DECISIONS.md)。
+
+新增 tests/test_group_read.py 和 tests/test_dws_messages_postgres.py 中的恢复用例。集中执行一次 `.venv/bin/python -m pytest -q`，755 passed in 62.65s，较 R2-A 增加 16 项。合成 Provider 与本地 PostgreSQL 下，两条路径在观察后中断再接手均只读取一次。未改变外部接口或数据库格式，未部署，未做运行时回滚。新旧 Worker 混跑、在途回退、Eureka 单聊真机效果待验，能力矩阵状态不变。本地未提交。
+
+### 2026-12-17 R2 场景工具（C07、C08、C11、C14）· IN_PROGRESS（本地代码完成）
+
+基于 fc2c84a 及工作树 R2-A/B，在 tools/registry.py、tools/office_queries.py、tools/todo_tools.py、agent/skills.py 和 planner.py 增加场景分类、固定查询契约与仓内技能准入。tasks/profile_check.py、tasks/office_queries.py、群历史、待办、日历上下文与回复模块复用现有 Gateway 和委托授权。新能力与用例见[场景工具记录](evidence/E-005/scene-tools.md)，设计见 [ADR](adr/DECISIONS.md)。
+
+tests/test_office_queries.py、tests/test_dws_messages_postgres.py 等定向验证 10 项通过，命令见上述记录。真实单聊及跨接口引用待验。能力矩阵只关联证据，状态不变。无新增依赖或迁移，未提交、未部署。若后续发布需回退，先待在途新契约任务结束再恢复旧镜像，未演练。

@@ -1,6 +1,8 @@
 """Load repository-owned prompt guidance for supported office tasks."""
 
 import re
+from dataclasses import dataclass
+from types import MappingProxyType
 from functools import lru_cache
 from importlib.resources import files
 
@@ -37,7 +39,30 @@ def group_summary_kind(question: str) -> str | None:
     return None
 
 
-@lru_cache(maxsize=1)
+@dataclass(frozen=True)
+class SkillSpec:
+    name: str
+    scene: str
+    required_tools: frozenset[str]
+    version: int = 1
+
+
+SKILLS = MappingProxyType({
+    "group-message-review": SkillSpec("group-message-review", "messages", frozenset({"workplace.messages.search"})),
+})
+
+
+@lru_cache(maxsize=len(SKILLS))
+def _load_registered(spec: SkillSpec) -> str:
+    return files("eureka.agent").joinpath("skills", spec.name, "SKILL.md").read_text(encoding="utf-8").strip()
+
+
+def skill_guidance(name: str, available: set[str]) -> str:
+    spec = SKILLS.get(name)
+    if not spec or not spec.required_tools.issubset(available):
+        return ""
+    return _load_registered(spec)
+
+
 def group_review_guidance() -> str:
-    resource = files("eureka.agent").joinpath("skills", "group-message-review", "SKILL.md")
-    return resource.read_text(encoding="utf-8").strip()
+    return skill_guidance("group-message-review", {"workplace.messages.search"})

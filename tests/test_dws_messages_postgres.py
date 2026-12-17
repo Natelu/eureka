@@ -2112,3 +2112,110 @@ def test_eureka_private_group_regressions(conn, database, monkeypatch, scenario)
         search.assert_called_once()
         assert search.call_args.args[3] == "Eureka"
         assert search.call_args.kwargs["group_name"] == group
+
+
+@pytest.mark.parametrize("history", [True, False])
+def test_locked_group_loop_resumes_saved_observation_once(conn, database, monkeypatch, history):
+    from eureka.tasks import group_read
+    from eureka.tools.gateway_messages import GroupMessagesOutcome, MessageSearchOutcome
+
+    cipher, questions = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    config = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), group_messages_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture")
+    monkeypatch.setattr("requests.post", Mock(side_effect=AssertionError("unexpected model call")))
+    question = "合成群最近三天聊了什么？" if history else "帮我搜索合成群里关于 ExactKey 的消息"
+    task = receive(conn, InboundEvent("T", "I", "locked-group", "A", "dm-A", "private", "model_query"),
+                   question=question, cipher=questions)
+    if history:
+        read = Mock(side_effect=lambda *a, **kw: GroupMessagesOutcome("no_match", "合成群", date_range=a[4:6]))
+        monkeypatch.setattr("eureka.tasks.group_history_summary.read_group_messages", read)
+    else:
+        read = Mock(side_effect=lambda *a, **kw: MessageSearchOutcome(
+            "no_match", a[3], "合成群", date_range=(kw["start_date"], kw["end_date"]), group_ref="fixture",
+        ))
+        monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", read)
+
+    def run(connection):
+        return process_model_query(connection, "T", "I", cipher, planner, questions, oauth=oauth,
+                                   dws_mcp=config, message_search_followup="loop")
+
+    loop = group_read.run_read_loop
+    states = []
+
+    def interrupt(*args):
+        state = loop(*args)
+        states.append(state)
+        if len(states) == 1:
+            raise RuntimeError("interrupt after group observation")
+        return state
+
+    monkeypatch.setattr(group_read, "run_read_loop", interrupt)
+    with pytest.raises(RuntimeError, match="interrupt after group observation"):
+        run(conn)
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
+    with psycopg.connect(database, autocommit=True) as resumed:
+        assert run(resumed) == task
+    assert len(states) == 2 and states[0].constraints == states[1].constraints
+    assert states[1].observations[0].status == "no_match"
+    assert states[1].remaining_steps == 0
+    read.assert_called_once()
+
+
+def test_scene_reads_in_private_worker(conn, database, monkeypatch):
+    from eureka.tools.gateway_messages import GroupMessagesOutcome
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+    from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
+
+    cipher, questions = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), group_messages_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture")
+    monkeypatch.setattr("requests.post", Mock(side_effect=AssertionError("unexpected network")))
+    now = datetime.now(SHANGHAI) - timedelta(days=1)
+    scope = SearchScope("T", "I", "message", "g1")
+    messages = (Evidence(scope, "1", now, "张三", "讨论原文"),
+                Evidence(scope, "2", now + timedelta(seconds=1), "李四", "后续线索"))
+    read = Mock(return_value=GroupMessagesOutcome("ok", "合成群", messages=messages, date_range=(now.date(), now.date())))
+    monkeypatch.setattr("eureka.tasks.group_history_summary.read_group_messages", read)
+
+    def ask(question):
+        task = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                       question=question, cipher=questions)
+        cards = _FakeAICardSender()
+        assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
+                                   calendar_actor="A", ai_card_sender=cards) == task
+        if cards.updates:
+            return cards.updates[-1][1]
+        sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.calendar_read_replies WHERE task_id=%s",
+                               (task,)).fetchone()
+        return cipher.open_calendar_reply(ACTOR_A, task, sealed)
+
+    body = ask("张三昨天在合成群里说了什么？")
+    assert "讨论原文" in body and "后续线索" not in body
+    body = ask("第一条消息的上下文")
+    assert "后续线索" in body and "原消息" in body and read.call_args.kwargs["expected_group_ref"] == "g1"
+
+    due = int(now.timestamp() * 1000)
+    monkeypatch.setattr("eureka.tasks.agent_todo.read_todo_list", Mock(return_value=TodoListResult(
+        "ok", (TodoItem("1", "早到期", False, due), TodoItem("2", "无截止", False)))))
+    body = ask("查询逾期的待办")
+    assert "早到期" in body and "无截止" not in body
+
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", Mock(return_value=CalendarResult("no_match")))
+    assert "12:00" in ask("明天下午有哪些空档？")
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", Mock(return_value=CalendarResult("partial")))
+    assert "无法确认空档" in ask("明天下午帮我找一个一小时的空档")
+    event = CalendarEvent("ev1", now, now + timedelta(hours=1), "合成会议")
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", Mock(return_value=CalendarResult("ok", (event,))))
+    monkeypatch.setattr(planner, "_request_selection", Mock(return_value={"choices": [{
+        "finish_reason": "tool_calls", "message": {"tool_calls": [{"type": "function", "function": {
+            "name": "list_my_calendar_events", "arguments": json.dumps({
+                "start_date": str(now.date()), "end_date": str(now.date())})}}]}}]}))
+    assert "合成会议" in ask("昨天有什么日程？")
+    detail = Mock(return_value={"status": "ok", "title": "合成会议", "time": "10:00", "location": "测试地点", "names": []})
+    monkeypatch.setattr("eureka.tasks.office_queries.read_event_detail", detail)
+    assert "测试地点" in ask("第一场会议详情")
+    assert detail.call_args.args[3] == "ev1"

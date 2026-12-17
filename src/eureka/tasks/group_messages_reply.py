@@ -130,6 +130,10 @@ def format_group_messages_reply(outcome, *, authorized: bool, today: date | None
             lines.append("此处仅显示部分候选群，请补充更准确的群名。")
         return "\n".join(lines)
 
+    if outcome.sender_filter:
+        group_title += f"（按显示名匹配 {outcome.sender_filter}，可能存在重名）"
+        if not outcome.messages and outcome.status == "no_match":
+            return f"在「{group_title}」{label}未找到匹配的发言。"
     if outcome.status == "no_match" or (outcome.status == "ok" and not outcome.messages):
         return f"群「{group_title}」在 {label} 没有查到历史消息（北京时间）。"
 
@@ -140,14 +144,17 @@ def format_group_messages_reply(outcome, *, authorized: bool, today: date | None
     total = len(outcome.messages)
     count_hint = f"共 {total} 条" if outcome.status == "ok" else f"已拉取 {total} 条"
     lines = [f"群「{group_title}」{label} 的历史消息（北京时间，{count_hint}）："]
-    for ev in shown:
+    if outcome.anchor:
+        lines = [f"群「{group_title}」{label} 的相邻消息（北京时间，不代表同一回复链）"]
+    for index, ev in enumerate(shown, 1):
         if isinstance(ev.occurred_at, datetime):
             local = ev.occurred_at.astimezone(SHANGHAI)
             ts = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
         else:
             ts = "--:--"
         sender = ev.title or "成员"
-        lines.append(f"• {ts} {sender}：{ev.snippet}")
+        marker = "【原消息】" if ev.resource_ref == outcome.anchor else ""
+        lines.append(f"• 〔{index}〕{marker}{ts} {sender}：{ev.snippet}")
 
     if outcome.status == "partial":
         lines.append("当前仅显示部分历史消息（超出单次分页上限或上游未返回完整标记），完整记录请查看钉钉群聊。")

@@ -1,6 +1,5 @@
 """Bounded Chat Completions tool selection for the opt-in model pilot."""
 
-from dataclasses import replace
 from datetime import date, datetime
 import json
 import logging
@@ -13,7 +12,7 @@ import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES, model_usage_count
 from eureka.agent.runtime import DecisionContext
-from eureka.agent.skills import group_review_guidance, group_summary_kind, requested_search_source
+from eureka.agent.skills import skill_guidance, group_summary_kind, requested_search_source
 from eureka.agent.telemetry import log_fields
 from eureka.tasks.calendar_request import parse_calendar_request
 
@@ -22,20 +21,13 @@ from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE_TOOL as CALENDAR_BATCH_CREATE_TOOL,
     CALENDAR_CANCEL_FUNCTION as CALENDAR_CANCEL_FUNCTION,
     CALENDAR_CANCEL_TOOL as CALENDAR_CANCEL_TOOL,
-    CALENDAR_FUNCTION,
-    CALENDAR_MEETING_PROPOSE,
-    CALENDAR_PROPOSE,
     CALENDAR_PROPOSE_FUNCTION as CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL as CALENDAR_PROPOSE_TOOL,
     CALENDAR_RANGE_FUNCTION as CALENDAR_RANGE_FUNCTION,
     CALENDAR_UPDATE_FUNCTION as CALENDAR_UPDATE_FUNCTION,
     CALENDAR_UPDATE_TOOL as CALENDAR_UPDATE_TOOL,
 )
-from eureka.tools.document_tools import DOCUMENT_SEARCH
-from eureka.tools.gateway import CALENDAR_TODAY_TOOL
 from eureka.tools.group_tools import (
-    GROUP_MESSAGE_LABELS,
-    MESSAGE_SEARCH,
     GROUP_MESSAGES_FUNCTION as GROUP_MESSAGES_FUNCTION,
     MESSAGE_SEARCH_FUNCTION as MESSAGE_SEARCH_FUNCTION,
     direct_lookup_kind,
@@ -45,7 +37,7 @@ from eureka.tools.profile_tools import (
     SELF_PROFILE,
 )
 from eureka.tools.proposals import ToolProposal as ToolProposal
-from eureka.tools.registry import admitted_tools, initial_tools, resolve_admitted_tool
+from eureka.tools.registry import initial_snapshot, label_snapshot, resolve_admitted_tool, snapshot
 from eureka.tools.todo_tools import (
     TODO_LIST_FUNCTION as TODO_LIST_FUNCTION,
     TODO_PROPOSE_FUNCTION as TODO_PROPOSE_FUNCTION,
@@ -137,7 +129,9 @@ class ChatPlanner:
         )
         scoped_summary = (meeting_times is None and group_messages_enabled and lookup_kind is None and not conditional_calendar
                           and group_summary_kind(question) is not None)
-        tools = initial_tools(
+        source = requested_search_source(question) if not conditional_calendar and meeting_times is None else None
+        step = initial_snapshot(
+            source=source, meeting=meeting_times is not None,
             lookup_kind=lookup_kind, scoped_summary=scoped_summary, conditional_calendar=conditional_calendar,
             calendar_enabled=calendar_enabled, calendar_write_enabled=calendar_write_enabled,
             todo_read_enabled=todo_read_enabled, todo_write_enabled=todo_write_enabled,
@@ -145,25 +139,14 @@ class ChatPlanner:
             group_search_enabled=group_search_enabled, group_messages_enabled=group_messages_enabled,
             form_card_enabled=form_card_enabled, document_search_enabled=document_search_enabled,
         )
-        source = requested_search_source(question) if not conditional_calendar and meeting_times is None else None
-        if source:
-            required = {"documents": DOCUMENT_SEARCH, "messages": MESSAGE_SEARCH}.get(source)
-            tools = [tool for tool in tools if tool == required]
-            if not tools:
-                return None
+        if not step.tools:
+            return None
         meeting_instructions = ""
         if meeting_times is not None:
-            if not calendar_write_enabled:
-                return None
-            tools = [CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE]
             start, end = meeting_times
             meeting_instructions = f"Prepare the draft for the original meeting request using the supplied start {start.isoformat()}. "
             if end is not None:
                 meeting_instructions += f"Use the supplied end {end.isoformat()}. "
-        allowed_tools = admitted_tools(*tools)
-        if not source and calendar_enabled and lookup_kind is None and not scoped_summary and meeting_times is None:
-            # Accept the legacy today tool without advertising a second read schema.
-            allowed_tools[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
         batch_create_hint = (
             "To create 1 event call propose_my_calendar_event; to create 2-10 events in one request call "
             "propose_my_calendar_batch_create. "
@@ -197,7 +180,7 @@ class ChatPlanner:
             else "For requests about another person, do not call any tool. "
         )
         if scoped_summary:
-            group_rule = group_review_guidance() + "\n"
+            group_rule = skill_guidance("group-message-review", step.read_ids) + "\n"
         elif group_messages_enabled and lookup_kind is None:
             search_hint = (
                 "Use search_group_messages DIRECTLY whenever the user wants to find, locate, or search specific chat/group "
@@ -240,7 +223,7 @@ class ChatPlanner:
             "Do not answer with personal information."
         )
         def parse(body):
-            proposal = parse_tool_proposal(body, allowed_tools)
+            proposal = parse_tool_proposal(body, step.allowed)
             if scoped_summary and proposal is not None and not proposal.group_query:
                 raise PlanningFailed("scoped summary search requires a group")
             if meeting_times is not None and proposal is not None:
@@ -248,17 +231,31 @@ class ChatPlanner:
                 start, end = meeting_times
                 if request["start"] != start or (end is not None and request["end"] != end):
                     raise PlanningFailed("meeting draft changed the supplied time")
+            # Compare against a read-only view without changing decisions or replay.
+            if step.read_only != step.tools and logger.isEnabledFor(logging.INFO):
+                logger.info("agent_read_shadow", extra=log_fields(
+                    "agent_read_shadow", candidate_count=len(step.read_only),
+                    schema_bytes=len(json.dumps([t.function_schema() for t in step.read_only], ensure_ascii=True)),
+                    would_exclude=proposal is not None and proposal.tool_id not in step.read_ids,
+                ))
             return proposal
 
         def dispatch():
-            return self._request_selection(question, system_prompt, tools)
+            return self._request_selection(question, system_prompt, step.tools)
 
         return checkpoint(dispatch, parse) if checkpoint is not None else parse(dispatch())
 
     def select_read_tool(self, context: DecisionContext, tools, *, checkpoint, guidance="", phase="read_decision",
                          validate=None):
         """Select from caller-admitted read contracts and checkpoint the validated decision."""
-        allowed = admitted_tools(*tools)
+        if phase not in {"read_decision", "message_followup", "todo_followup", "evidence_comparison"}:
+            raise PlanningFailed("invalid read decision phase")
+        try:
+            step = snapshot(phase, tools)
+        except ValueError as exc:
+            raise PlanningFailed("invalid model tool proposal") from exc
+        if not step.tools:
+            return None
         data = json.dumps({
             "request": context.request, "observations": dict(context.observations),
         }, ensure_ascii=False)
@@ -269,46 +266,19 @@ class ChatPlanner:
         )
 
         def parse(body):
-            proposal = parse_tool_proposal(body, allowed, require_exact_tool=True)
+            proposal = parse_tool_proposal(body, step.allowed, require_exact_tool=True)
             if proposal is not None and validate is not None:
                 validate(proposal)
             return proposal
 
         def dispatch():
-            return self._request_selection(data, instruction, tools, phase=phase)
+            return self._request_selection(data, instruction, step.tools, phase=phase)
 
         return checkpoint(dispatch, parse)
 
     def classify_group_messages(self, snippets, *, checkpoint):
         """Get structured labels for authorized excerpts without exposing executable tools."""
-        keys = set(range(1, len(snippets) + 1))
-        labels = ("decision", "dissent", "action")
-
-        def parse_labels(data):
-            if not isinstance(data, dict) or data.keys() != {"labels"} or not isinstance(data["labels"], list):
-                raise ValueError("invalid group message labels")
-            remaining = keys.copy()
-            entries = []
-            for item in data["labels"]:
-                if not isinstance(item, dict) or item.keys() != {"index", "label"}:
-                    raise ValueError("invalid group message label")
-                index, label = item["index"], item["label"]
-                if type(index) is not int or index not in remaining or label not in labels:
-                    raise ValueError("invalid or repeated group message label")
-                remaining.remove(index)
-                entries.append((index, label))
-            return ToolProposal(GROUP_MESSAGE_LABELS.tool_id, message_labels=tuple(entries))
-
-        report = replace(
-            GROUP_MESSAGE_LABELS,
-            parameters={"type": "object", "properties": {"labels": {
-                "type": "array", "items": {"type": "object", "properties": {
-                    "index": {"type": "integer", "enum": sorted(keys)},
-                    "label": {"type": "string", "enum": list(labels)},
-                }, "required": ["index", "label"], "additionalProperties": False},
-            }}, "required": ["labels"], "additionalProperties": False},
-            parse_arguments=parse_labels,
-        )
+        step = label_snapshot(len(snippets))
         context = json.dumps([{"index": index, "excerpt": text} for index, text in enumerate(snippets, 1)],
                              ensure_ascii=False)
         guidance = (
@@ -320,9 +290,9 @@ class ChatPlanner:
         )
 
         def dispatch():
-            return self._request_selection(context, guidance, [report], phase="group_history_labels")
+            return self._request_selection(context, guidance, step.tools, phase="group_history_labels")
 
-        return checkpoint(dispatch, lambda body: parse_tool_proposal(body, admitted_tools(report)))
+        return checkpoint(dispatch, lambda body: parse_tool_proposal(body, step.allowed, require_exact_tool=True))
 
     def _request_selection(self, question, system_prompt, tools, *, phase="initial"):
         payload = {
@@ -335,10 +305,16 @@ class ChatPlanner:
             "tool_choice": "auto", "parallel_tool_calls": False,
             "max_completion_tokens": MAX_MODEL_COMPLETION_TOKENS, "store": False,
         }
-        if len(json.dumps(payload, ensure_ascii=True)) > MAX_MODEL_REQUEST_BYTES:
+        request_bytes = len(json.dumps(payload, ensure_ascii=True))
+        if request_bytes > MAX_MODEL_REQUEST_BYTES:
             logger.info("agent_model phase=%s outcome=request_too_large", phase,
                         extra=_model_log_fields(phase, "request_too_large"))
             raise PlanningFailed("model request exceeded the input size budget")
+        if logger.isEnabledFor(logging.INFO):
+            logger.info("agent_tool_disclosure", extra=log_fields(
+                "agent_tool_disclosure", phase=phase, candidate_count=len(tools),
+                schema_bytes=len(json.dumps(payload["tools"], ensure_ascii=True)), request_bytes=request_bytes,
+            ))
         started = monotonic()
         deadline = started + MODEL_RESPONSE_BUDGET_SECONDS
         try:

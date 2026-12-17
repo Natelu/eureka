@@ -17,6 +17,7 @@ class TodoReadOutcome:
     result: TodoListResult = field(repr=False)
     credential_ref: UUID = field(repr=False)
     is_done: bool | None = False
+    filter_label: str = ""
 
 
 def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, todo_mcp, dws_mcp, enabled,
@@ -61,4 +62,44 @@ def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, t
     else:
         result = checkpoint_observation(conn, lease, execution.principal, question_cipher, ref, 1,
                                         observe, encode=encode, decode=decode, failed=failed)
-    return TodoReadOutcome(result, ref, is_done), stream
+    label = ""
+    if proposal.todo_due:
+        result, label = filter_todos(result, proposal, execution.received_at)
+    return TodoReadOutcome(result, ref, is_done, label), stream
+
+
+def filter_todos(result, proposal, received_at):
+    """Apply filters to all retrieved rows before the reply's display limit."""
+    from dataclasses import replace
+    from datetime import datetime, timedelta
+    from eureka.agent.planner import CALENDAR_ZONE
+
+    due = proposal.todo_due
+    today = received_at.astimezone(CALENDAR_ZONE).date()
+    label = {"any": "", "today": "今天到期", "tomorrow": "明天到期", "week": "本周到期",
+             "overdue": "已逾期", "unknown": "未取得截止时间"}[due]
+    high = proposal.todo_priority == "high"
+    if high:
+        label += "高优先级"
+
+    def matches(item):
+        if high and item.priority not in (30, 40):
+            return False
+        if due == "any":
+            return True
+        if due == "unknown":
+            return item.due_time is None
+        if item.due_time is None:
+            return False
+        if due == "overdue":
+            return not item.done and item.due_time < int(received_at.timestamp() * 1000)
+        day = datetime.fromtimestamp(item.due_time / 1000, CALENDAR_ZONE).date()
+        if due == "week":
+            return day.isocalendar()[:2] == today.isocalendar()[:2]
+        return day == today + timedelta(days=int(due == "tomorrow"))
+
+    if result.status in {"ok", "partial"}:
+        items = tuple(item for item in result.items if matches(item))
+        status = "partial" if result.status == "partial" else "ok" if items else "no_match"
+        result = replace(result, status=status, items=items)
+    return result, label
