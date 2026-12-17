@@ -583,3 +583,33 @@ def test_unified_loop_doc_read_projects_keyword_matches_for_model(monkeypatch):
     assert seen_obs["step_1_doc_match_count"] == 1
     assert "抗概念漂移的自适应检测框架" in seen_obs["step_1_doc_matches"]
 
+
+
+def test_goal_review_rejects_partial_forged_or_unfinished_evidence():
+    import json
+    from eureka.agent.planner import IncompleteGoal, validate_completion
+    from eureka.agent.runtime import Observation
+    from eureka.tasks.agent_execution import CALENDAR_RANGE_TOOL, TODO_LIST_TOOL, ENABLE_TOOLS_TOOL, goal_evidence
+
+    evidence = goal_evidence((
+        Observation("ok", True, (ENABLE_TOOLS_TOOL, None)),
+        Observation("partial", False, (TODO_LIST_TOOL, object())),
+        Observation("denied", True, (TODO_LIST_TOOL, object())),
+        Observation("no_match", True, (CALENDAR_RANGE_TOOL, object())),
+    ), offset=2)
+    assert evidence == {"6": "calendar"}
+    part = {"part": "查日程", "kind": "calendar", "step": 6}
+    valid = {"reads": [part], "remaining": []}
+    decision = validate_completion(json.dumps(valid), "查日程", evidence)
+    assert decision.kind == "FINISH" and json.loads(decision.review) == valid
+    for bad in [
+        {**valid, "remaining": ["待办"]},
+        {**valid, "reads": []},
+        *[{**valid, "reads": [{**part, "step": step}]} for step in (3, 4, 5, 7, True, "6")],
+        {**valid, "reads": [{**part, "kind": "write"}]},
+        {**valid, "reads": [{**part, "part": "查"}]},
+    ]:
+        with pytest.raises(IncompleteGoal):
+            validate_completion(json.dumps(bad), "查日程", evidence)
+    with pytest.raises(IncompleteGoal):
+        validate_completion('{"reads":[],"remaining":["x"],"remaining":[]}', "查日程", evidence)

@@ -87,6 +87,13 @@ def _grant(conn, principal: Principal, cipher: CredentialCipher, *, access="toke
     return ref
 
 
+def _review(request, kind, step):
+    reads = [{"part": request, "kind": kind, "step": step}]
+    return {"choices": [{"finish_reason": "stop", "message": {
+        "content": json.dumps({"reads": reads, "remaining": []}, ensure_ascii=False),
+    }}]}
+
+
 def _json_resp(payload, *, status=200):
     text = json.dumps(payload, ensure_ascii=False)
     return Mock(
@@ -138,7 +145,7 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
             user_msg = json["messages"][-1]["content"]
             if mode["case"] == "recall":
                 if len(model_turns) > 1:
-                    return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": "", "tool_calls": []}}]})
+                    return _json_resp(_review(__import__("json").loads(user_msg)["request"], "messages", 1))
                 search = next(t["function"] for t in json["tools"] if t["function"]["name"] == "search_group_messages")
                 history = json["messages"][0]["content"]
                 keys = search["parameters"]["properties"]["context_ref"]["enum"]
@@ -161,7 +168,12 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": "ask_user_question", "arguments": args},
                 }]}}]})
-            if len(model_turns) == (2 if mode["case"] == "unread_summary" else 3):
+            if len(model_turns) == 2:
+                # The inbox listing cannot establish that any group messages were read.
+                return _json_resp(_review(__import__("json").loads(user_msg)["request"], "messages", 1))
+            if len(model_turns) == 3:
+                if mode["case"] == "unread_summary":
+                    assert "prior stop lacked evidence" in json["messages"][0]["content"]
                 # Step 2: server verified unread group -> bound read_group_messages dynamically disclosed!
                 assert GROUP_MESSAGES.name in tool_names
                 assert "测试群" in user_msg and "cid-unread-1" not in user_msg
@@ -174,7 +186,10 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
                 }]}}]})
             if mode["case"] == "unread_summary":
                 # Step 3: already summarized -> FINISH!
-                return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": "", "tool_calls": []}}]})
+                return _json_resp(_review(__import__("json").loads(user_msg)["request"], "messages", 2))
+            if len(model_turns) == 4:
+                return _json_resp({"choices": [{"finish_reason": "stop", "message": {}}]})
+            assert "prior stop lacked evidence" in json["messages"][0]["content"]
             # Step 3 for unread_to_todo: model reads projected excerpt and proposes todo (PROPOSE_WRITE)!
             assert "今晚6点前提交鉴权文档" in user_msg
             assert TODO_PROPOSE.name in tool_names
@@ -244,7 +259,7 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
     ) == task1
     assert conn.execute(
         "SELECT state FROM eureka_secrets.agent_goals WHERE goal_id=%s", (task1,)
-    ).fetchone() == ("REVIEW_REQUIRED",)
+    ).fetchone() == ("COMPLETED",)
     assert c06_calls == []
     sender = Mock()
     sender.send_group_read_result.return_value = ("ACCEPTED", None)
@@ -280,7 +295,7 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
                      question="B", cipher=question_cipher)
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher,
                                oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot) == answer
-    assert len(model_turns) == 4 and not c06_calls
+    assert len(model_turns) == 5 and not c06_calls
     child_row = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchone()
     assert child_row is not None
     child_id, ct = child_row
@@ -340,7 +355,7 @@ def test_correct_name_retry_invalid_question_and_resume_original_goal(conn, data
         elif len(phases) == 3:
             name, args = "ask_user_question", {"questions": [{"question": "选择", "options": ["假同事"]}]}
         else:
-            return {"choices": [{"finish_reason": "stop", "message": {}}]}
+            return _review(goal, "messages", 2)
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
         }]}}]}
@@ -539,7 +554,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
             else:
                 name, args = "list_my_calendar_events", {"start_date": str(day), "end_date": str(day)}
         elif phase == "unified_agent_step":
-            return {"choices": [{"finish_reason": "stop", "message": {}}]}
+            return _review(second, "calendar", 2)
         else:
             assert phase == "resume_question"
             data = json.loads(content)
@@ -587,7 +602,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     turn(first)
     turn(second)
     states = conn.execute("SELECT state FROM eureka_secrets.agent_goals ORDER BY state").fetchall()
-    other = "REVIEW_REQUIRED" if case == "interruption" else "WAITING_INPUT"
+    other = "COMPLETED" if case == "interruption" else "WAITING_INPUT"
     assert states == [(other,), ("WAITING_INPUT",)]
     if case == "interruption":
         turn("那就明天下午四点", deliver=False)
@@ -639,6 +654,7 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
         }]}}]},
         # Simulate model replying in prose when user picks "我要查第一位" (previously caused infinite reissue loop)
         {"choices": [{"finish_reason": "stop", "message": {"content": "您要查的第一位是熊关越（2组 · 测试）。"}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"content": "DONE C1"}}]},
     ])
     monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: next(calls))
 
@@ -657,6 +673,8 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
                  question="我要查第一位", cipher=questions)
     assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == t2
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    assert conn.execute("SELECT current_task,state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                        (t1,)).fetchone() == (t2, "COMPLETED", 1)
     final_msg = sender.send_contact_read_result.call_args.args[1]
     assert "找到唯一匹配同事" in final_msg and "熊关越（2组 · 测试）" in final_msg
     assert "人事专员" not in final_msg
@@ -776,3 +794,63 @@ def test_interrupted_model_retry_and_cancel(conn, database, monkeypatch):
     conn.execute("UPDATE eureka_secrets.agent_goals SET expires_at=now() WHERE goal_id=%s", (root,))
     discard_expired_questions(conn, "T", "I")
     assert conn.execute("SELECT state FROM eureka_secrets.agent_goals").fetchall() == [("INTERRUPTED",)]
+
+
+@pytest.mark.parametrize("invalid_stop", ["empty", "missing_clause", "wrong_kind", "repeated", "recover"])
+def test_goal_review_never_completes_after_calendar_prerequisite(conn, database, monkeypatch, invalid_stop):
+    from eureka.integrations.dingtalk.calendar import CalendarResult
+
+    cipher, questions = _cipher(), _cipher(b"q")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
+    read = Mock(return_value=CalendarResult("ok", ()))
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", read)
+    day = datetime.now(SHANGHAI).date().isoformat()
+    goal = "查今天日程，再查我的待办"
+    call = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": "list_my_calendar_events",
+                                        "arguments": json.dumps({"start_date": day, "end_date": day})},
+    }]}}]}
+    bad = {
+        "empty": {"choices": [{"finish_reason": "stop", "message": {}}]},
+        "missing_clause": _review("查今天日程", "calendar", 1),
+        "wrong_kind": _review(goal, "todos", 1),
+        "repeated": call,
+        "recover": _review(goal[:5], "calendar", 1),
+    }[invalid_stop]
+    responses = [call, bad, bad]
+    if invalid_stop == "recover":
+        from eureka.integrations.dingtalk.todo import TodoListResult
+        todos = Mock(return_value=TodoListResult("no_match"))
+        monkeypatch.setattr("eureka.tasks.agent_todo.read_todo_list", todos)
+        responses[2] = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "list_my_todos", "arguments": '{"status":"all"}'},
+        }]}}]}
+        coverage = [{"part": goal[:5], "kind": "calendar", "step": 1},
+                    {"part": goal[5:], "kind": "todos", "step": 2}]
+        responses.append({"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"reads": coverage, "remaining": []}),
+        }}]})
+    model = Mock(side_effect=responses)
+    monkeypatch.setattr(planner, "_request_selection", model)
+    task = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                   question=goal, cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                               calendar_actor="A", todo_pilot=WritePilot("A", cipher)) == task
+    read.assert_called_once()
+    if invalid_stop == "recover":
+        todos.assert_called_once()
+        assert model.call_count == 4
+        assert conn.execute("SELECT state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                            (task,)).fetchone() == ("COMPLETED", 3)
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        return
+    assert model.call_count == (2 if invalid_stop == "repeated" else 3)
+    assert conn.execute("SELECT state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                        (task,)).fetchone() == ("INTERRUPTED", None)
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+    assert "尚无足够证据" in sender.send_calendar_read_result.call_args.args[1]

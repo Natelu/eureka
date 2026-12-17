@@ -7,7 +7,7 @@ asks `planner.decide(...)` to choose the next step from ALL dynamically disclose
 - `CALL_TOOL` (any unlocked read tool): execute and continue loop (up to `MAX_UNIFIED_LOOP_STEPS`).
 - `PROPOSE_WRITE`: immediately stop loop and hand off to Confirmation Card + Write Ledger.
 - `CLARIFY` (`ask_user_question`): immediately stop loop and send interactive clarification.
-- `FINISH`: immediately stop loop and render verified outcome(s).
+- `FINISH`: validate coverage before publishing a completed private goal.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from time import monotonic
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.group_tools import is_group_reference
-from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, InvalidToolProposal, ModelCallFailed, PlanningFailed
+from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed
 from eureka.agent.runtime import (
     AgentState,
     ModelDecision,
@@ -35,6 +35,7 @@ from eureka.agent.tool_availability import (
     domain_guidance,
 )
 from eureka.integrations.dingtalk.profile import ProfileCheck
+from eureka.tasks import goal_controller
 from eureka.tasks.agent_calendar import CalendarReadOutcome, execute_calendar_tool
 from eureka.tasks.agent_directory import ContactReadOutcome, GroupReadOutcome, execute_directory_tool
 from eureka.tasks.agent_message_search import observe_scoped_message_search, restrict_group_search_outcome, merge_scoped_message_evidence
@@ -99,6 +100,25 @@ UNIFIED_READ_TOOL_IDS = frozenset({
     DOC_SEARCH_TOOL,
     DOC_READ_TOOL,
 })
+
+_READ_KINDS = {
+    CALENDAR_TODAY_TOOL: "calendar", CALENDAR_RANGE_TOOL: "calendar", TODO_LIST_TOOL: "todos",
+    CONTACT_SEARCH_TOOL: "contacts", GROUP_SEARCH_TOOL: "groups", GROUP_DETAIL_TOOL: "group_detail",
+    GROUP_MESSAGES_TOOL: "messages", MESSAGE_SEARCH_TOOL: "messages", MY_MENTIONS_TOOL: "mentions",
+    UNREAD_CHATS_TOOL: "unread", DOC_SEARCH_TOOL: "document_search", DOC_READ_TOOL: "document",
+}
+
+
+def goal_evidence(observations, offset):
+    evidence = {}
+    for index, obs in enumerate(observations, offset + 1):
+        tool, result = obs.payload
+        if (tool not in _READ_KINDS or result is None or not obs.complete
+                or obs.status not in {"ok", "no_match"} or isinstance(result, OfficeNoticeOutcome)):
+            continue
+        evidence[str(index)] = _READ_KINDS[tool]
+    return evidence
+
 
 _UNIFIED_FOLLOWUP_GUIDANCE = (
     "Use the verified observations below (never invent IDs or facts). "
@@ -221,6 +241,7 @@ def execute_unified_agent_loop(
     step_offset=0,
     session_doc_count=0,
     lookup=None,
+    original_goal=None,
 ):
     """Run all admitted actions under one bounded read loop."""
     ref = execution.credential_ref
@@ -726,8 +747,19 @@ def execute_unified_agent_loop(
             return ModelDecision("FINISH")
 
         facts = conversation.project(memory) if conversation else memory.project()
+        facts = dict(facts, goal_evidence=goal_evidence(state.observations, prior_steps + step_offset))
+        last_tool, last_result = state.observations[-1].payload
+        search = getattr(last_result, "outcome", None)
+        if (last_tool == MESSAGE_SEARCH_TOOL and caps.todo_write_enabled and search
+                and search.status == "ok" and search.group_ref and search.date_range
+                and len(search.hits) > 1 and all(not h.single_chat and h.open_message_id
+                    and h.open_conversation_id == search.group_ref for h in search.hits)):
+            facts["can_select_message"] = True
+            guidance += (" If the user explicitly requested a todo from one of these messages but the source "
+                         "is ambiguous, return SELECT_MESSAGE_FOR_TODO without tools to show a numbered choice. "
+                         "This leaves the task pending. Never mark that request complete.")
         evidence = [memory.snapshot(), conversation.evidence_key] if conversation else memory.snapshot()
-        evidence_key = sha256(json.dumps(evidence, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        evidence_key = sha256(json.dumps([evidence, facts["goal_evidence"], facts.get("can_select_message")], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         step_checkpoint = take_followup(
             conn, lease, execution.principal, question_cipher, ref,
             observation_key=evidence_key, step_no=next_step, step_limit=step_limit,
@@ -741,18 +773,26 @@ def execute_unified_agent_loop(
             if loaded and not has_business_obs:
                 stage = f"{loaded}，正在选择工具"
             stream.start_step(f"第 {next_step} 步 · {stage}")
-        try:
-            decision = planner.decide(
-                request_ctx,
-                state,
-                caps=caps,
-                tools=followup_tools,
-                observations=facts,
-                checkpoint=step_checkpoint,
-                guidance=guidance,
-                phase=phase,
-                now=now_local,
+
+        def choose(instructions):
+            return planner.decide(
+                request_ctx, state, caps=caps, tools=followup_tools, observations=facts,
+                checkpoint=step_checkpoint, guidance=instructions, phase=phase, now=now_local,
             )
+
+        try:
+            try:
+                decision = choose(guidance)
+            except IncompleteGoal:
+                # Reuse the same reservation: invalid stops were never checkpointed.
+                decision = choose(guidance + " Your prior stop lacked evidence. Recheck every clause. "
+                                  "Continue with the next missing tool, clarify, or submit a valid read review.")
+        except IncompleteGoal:
+            # A scoped partial result has its own typed warning. Preserve it without certifying success.
+            if state.observations[-1].status == "partial" and "folder_search" in projected_steps:
+                return ModelDecision("FINISH", reason="partial")
+            memory.remaining = state.remaining_steps
+            raise ModelCallFailed("incomplete_goal", "goal_review") from None
         except ModelCallFailed:
             memory.remaining = state.remaining_steps
             raise
@@ -787,7 +827,7 @@ def execute_unified_agent_loop(
         return decision
 
     outcome = run_agent_loop(
-        AgentState(request_ctx.question, remaining_steps=max_steps),
+        AgentState(original_goal or request_ctx.question, remaining_steps=max_steps),
         ModelDecision("CALL_TOOL", proposal=initial_proposal),
         read_handlers,
         decide_next,
@@ -810,6 +850,22 @@ def execute_unified_agent_loop(
             memory.remaining = outcome.state.remaining_steps
             return ask(outcome.terminal_decision.proposal)
 
+    reviewed = outcome.terminal_decision and outcome.terminal_decision.review
+    if outcome.terminal_decision and outcome.terminal_decision.reason == "SELECT_MESSAGE_FOR_TODO":
+        return replace(outcome.state.observations[-1].payload[1], todo_selection=True), stream
+    if outcome.terminal_decision and outcome.terminal_decision.reason == "partial":
+        return outcome.state.observations[-1].payload[1], stream
+    if original_goal is not None and not reviewed:
+        memory.remaining = outcome.state.remaining_steps
+        if outcome.state.stop_reason in {"finish", "repeated_action"} and memory.remaining > 0:
+            raise ModelCallFailed("incomplete_goal", "goal_review")
+        if outcome.state.stop_reason == "step_budget":
+            return OfficeNoticeOutcome("本轮已达步骤上限，未能核实全部要求。请拆分请求后重试。",
+                                       ref, ok=False, template=PRIVATE_NOTICE), None
+        # Do not hide a failed last operation behind a successful earlier lookup.
+        if len(outcome.state.observations) > 1:
+            return OfficeNoticeOutcome("后续查询未成功，未能完成全部要求。请检查权限或稍后重试。",
+                                       ref, ok=False, template=PRIVATE_NOTICE), None
     final_outcome = _select_final_outcome(outcome.state.observations, ref)
     if final_outcome is None:
         business_obs = [obs for obs in outcome.state.observations if obs.payload[0] != ENABLE_TOOLS_TOOL]
@@ -828,6 +884,8 @@ def execute_unified_agent_loop(
         labeled = classify_group_history(conn, lease, execution, final_outcome.outcome, planner=planner,
                                          question_cipher=question_cipher, step_no=slot, step_limit=step_limit)
         final_outcome = replace(final_outcome, outcome=labeled)
+    if reviewed:
+        goal_controller.record_review(conn, lease, _step_no(outcome.state))
     return final_outcome, stream
 
 

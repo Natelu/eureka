@@ -1568,7 +1568,9 @@ def test_running_request_pauses_at_a_saved_checkpoint_and_resumes_once(conn, dat
 
     def choose(*_args, **_kwargs):
         if search.called:
-            return _json_resp({"choices": [{"finish_reason": "stop", "message": {}}]})
+            data = json.loads(_kwargs["json"]["messages"][-1]["content"])
+            review = {"reads": [{"part": data["request"], "step": 1, "kind": "messages"}], "remaining": []}
+            return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(review)}}]})
         if phase == "model":
             control("pause", "pause_model_query")
         return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -1617,7 +1619,7 @@ def test_running_request_pauses_at_a_saved_checkpoint_and_resumes_once(conn, dat
         with psycopg.connect(database, autocommit=True) as replacement:
             assert process_model_query(replacement, "T", "I", cipher, planner, question_cipher, **options) == task
         assert conn.execute("SELECT state FROM eureka_secrets.agent_goals WHERE goal_id=%s",
-                            (task,)).fetchone() == ("REVIEW_REQUIRED",)
+                            (task,)).fetchone() == ("COMPLETED",)
         sender = Mock()
         sender.send_request_cancellation.return_value = ("ACCEPTED", None)
         sender.send_group_read_result.return_value = ("ACCEPTED", None)
@@ -1724,7 +1726,14 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     responses = [tool_call(MESSAGE_SEARCH.name, {"group_name": "试点群", "keyword": "压测"})]
     if case == "numbered_followup":
         responses.append(tool_call(MESSAGE_SEARCH.name, {"keyword": "DEC-42"}))
-    finish = _json_resp({"choices": [{"finish_reason": "stop", "message": {"tool_calls": []}}]})
+    is_todo_choice = case.startswith("todo_choice_")
+    first_request = {
+        "numbered_summary": "总结试点群的压测讨论",
+        "numbered_followup": "找试点群的压测评审结论和异议",
+    }.get(case, "把试点群里关于压测的消息加到我的待办" if is_todo_choice else "查试点群的压测消息")
+    review = {"reads": [{"part": first_request, "step": len(responses), "kind": "messages"}], "remaining": []}
+    content = "SELECT_MESSAGE_FOR_TODO" if is_todo_choice else json.dumps(review)
+    finish = _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": content}}]})
     responses.append(finish)
     positions = {"numbered_summary": 2, "numbered_followup": 1, "unknown_number": 3}
     position = 2 if case.startswith("todo_choice_") else positions.get(case, 0)
@@ -1738,7 +1747,6 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
                                   group_ref="cid", hits=(hit,), date_range=(day, day))
     rechecked = replace(hit, snippet="重查压测证据", open_message_id="m-2" if case == "different_message" else "m-1")
     repeated_result = replace(result, hits=(rechecked,))
-    is_todo_choice = case.startswith("todo_choice_")
     if is_todo_choice:
         other = replace(hit, open_message_id="m-2", snippet="另一条压测消息")
         result = replace(result, hits=(other, hit))
@@ -1761,10 +1769,7 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     monkeypatch.setattr("eureka.tasks.agent_message_search.search_messages", search)
     cards = _FakeAICardSender() if case in {"card", "todo_choice_card"} else None
     first = receive(conn, InboundEvent("T", "I", "prior", "A", "dm-A", "private", "model_query"),
-                    question={
-                        "numbered_summary": "总结试点群的压测讨论",
-                        "numbered_followup": "找试点群的压测评审结论和异议",
-                    }.get(case, "把试点群里关于压测的消息加到我的待办" if is_todo_choice else "查试点群的压测消息"),
+                    question=first_request,
                     cipher=question_cipher)
     options = dict(oauth=oauth, dws_mcp=dws, todo_pilot=WritePilot("A", cipher))
     assert process_model_query(
@@ -1803,6 +1808,9 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     sender.send_group_read_result.return_value = ("ACCEPTED", None)
     if case not in {"card", "pending", "late", "todo_choice_card", "todo_choice_pending"}:
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
+    if is_todo_choice:
+        assert conn.execute("SELECT state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                            (first,)).fetchone() == ("WAITING_SELECTION", None)
     if case in {"todo_choice_card", "todo_choice_text"}:
         body = cards.updates[-1][1] if cards else sender.send_group_read_result.call_args.args[1]
         assert "回复「第 1 条」或其他编号选择" in body

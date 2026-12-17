@@ -52,10 +52,39 @@ def _bind(conn, lease, execution, cipher, goal_id, question, expires_at):
         raise PermissionError("goal replay mismatch")
 
 
+def record_review(conn, lease, step):
+    """The model step is encrypted and bound to the exact observation snapshot on replay."""
+    with conn.transaction():
+        _require_owner(conn, lease)
+        row = conn.execute("""
+            UPDATE eureka_secrets.agent_goals g SET review_step=%s
+            WHERE (tenant_id,installation_id,current_task)=(%s,%s,%s) AND state='ACTIVE'
+              AND expires_at>clock_timestamp() AND EXISTS (
+                SELECT 1 FROM eureka_secrets.agent_model_steps s
+                WHERE (s.tenant_id,s.installation_id,s.task_id)=(g.tenant_id,g.installation_id,g.current_task)
+                  AND s.step_no=%s AND s.result_ciphertext IS NOT NULL
+              )
+            RETURNING goal_id
+        """, (step, *lease.key, step)).fetchone()
+        if not row:
+            raise PermissionError("goal review unavailable")
+
+
+def publish_result(conn, lease):
+    conn.execute("""
+        UPDATE eureka_secrets.agent_goals g
+        SET state=CASE WHEN t.status<>'SUCCEEDED' OR g.expires_at<=clock_timestamp() THEN 'BLOCKED'
+                       WHEN g.review_step IS NOT NULL THEN 'COMPLETED' ELSE 'REVIEW_REQUIRED' END
+        FROM tasks t WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
+          AND (g.tenant_id,g.installation_id,g.current_task)=(t.tenant_id,t.installation_id,t.task_id)
+          AND g.state='ACTIVE'
+    """, lease.key)
+
+
 def transition(conn, lease, state, *, child=None):
     """Only the active turn can publish a boundary, in its existing result transaction."""
     row = conn.execute("""
-        UPDATE eureka_secrets.agent_goals SET state=%s, child_task=%s
+        UPDATE eureka_secrets.agent_goals SET state=%s, child_task=%s, review_step=NULL
         WHERE (tenant_id,installation_id,current_task)=(%s,%s,%s) AND state='ACTIVE'
         RETURNING goal_id
     """, (state, child, *lease.key)).fetchone()
@@ -68,10 +97,4 @@ def finish_turn(conn, lease, command):
     with conn.transaction():
         yield
         if command == "model_query":
-            conn.execute("""
-                UPDATE eureka_secrets.agent_goals g
-                SET state=CASE WHEN t.status='SUCCEEDED' THEN 'REVIEW_REQUIRED' ELSE 'BLOCKED' END
-                FROM tasks t WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
-                  AND (g.tenant_id,g.installation_id,g.current_task)=(t.tenant_id,t.installation_id,t.task_id)
-                  AND g.state='ACTIVE'
-            """, lease.key)
+            publish_result(conn, lease)

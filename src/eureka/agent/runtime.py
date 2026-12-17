@@ -19,6 +19,7 @@ class ModelDecision:
     clarify_message: str = field(default="", repr=False)
     handoff_scope: str | None = None
     handoff_reason: str | None = None
+    review: str | None = field(default=None, repr=False)
 
     @property
     def tool_id(self):

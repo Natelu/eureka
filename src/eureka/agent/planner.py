@@ -137,6 +137,36 @@ class PlanningFailed(Exception):
     """The model could not produce a validated tool proposal."""
 
 
+class IncompleteGoal(PlanningFailed):
+    """No grounded completion decision. Retry without storing the rejected answer."""
+
+
+def validate_completion(content, goal, evidence):
+    """Validate a complete partition of the original request against this turn's reads."""
+    try:
+        data = _parse_model_json(content)
+        if not isinstance(data, dict) or set(data) != {"reads", "remaining"} or data["remaining"] != []:
+            raise ValueError
+        reads = data["reads"]
+        if not isinstance(reads, list) or not 1 <= len(reads) <= 16:
+            raise ValueError
+        parts = []
+        for item in reads:
+            if not isinstance(item, dict) or set(item) != {"part", "step", "kind"}:
+                raise ValueError
+            part, step, kind = item["part"], item["step"], item["kind"]
+            if not isinstance(part, str) or not part.strip() or type(step) is not int:
+                raise ValueError
+            if not isinstance(kind, str) or evidence.get(str(step)) != kind:
+                raise ValueError
+            parts.append(part)
+        if "".join(parts) != goal:
+            raise ValueError
+    except (ValueError, TypeError, RecursionError):
+        raise IncompleteGoal("missing or unsupported goal evidence") from None
+    return ModelDecision("FINISH", review=json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
 class InvalidToolProposal(PlanningFailed):
     """Only a malformed model action can be repaired with a constrained tool request."""
 
@@ -356,11 +386,14 @@ class ChatPlanner:
                 checkpoint=checkpoint,
                 guidance=guidance,
                 phase=phase,
+                completion_goal=state.goal if phase == "unified_agent_step" else None,
                 require_exact_tool=not allow_actions,
                 allow_actions=allow_actions,
                 today=today,
                 now=now or ctx.received_at,
             )
+            if isinstance(proposal, ModelDecision):
+                return proposal
             if proposal is None:
                 return ModelDecision("FINISH")
             if proposal.tool_id == ASK:
@@ -565,7 +598,7 @@ class ChatPlanner:
         return checkpoint(dispatch, parse) if checkpoint is not None else parse(dispatch())
 
     def select_read_tool(self, context: DecisionContext, tools, *, checkpoint, guidance="", phase="read_decision",
-                         validate=None, require_exact_tool: bool = True, allow_actions: bool = False,
+                         validate=None, completion_goal=None, require_exact_tool: bool = True, allow_actions: bool = False,
                          today: date | None = None, now: datetime | None = None):
         """Select from caller-admitted contracts and checkpoint the validated decision."""
         allowed = admitted_tools(*tools)
@@ -591,8 +624,26 @@ class ChatPlanner:
                 + guidance
             )
 
+        if completion_goal is not None:
+            instruction += (
+                " Before stopping, check EVERY requested outcome, including actions after a lookup. "
+                "A prerequisite, loading schemas or drafting a write cannot satisfy a write. "
+                "If anything remains, call the next admitted tool or ask for missing information. "
+                "Only for a fully answered read request, call NO tool and return ONLY JSON "
+                '{"reads":[{"part":"exact clause","kind":"calendar","step":1}],"remaining":[]}. '
+                "Split the original request into one part per requested outcome. Concatenate parts to reproduce "
+                "the original request exactly including punctuation (for a resumed request use the inner request). "
+                "Match each part to its required result kind and a numbered step from goal_evidence. "
+                "Never cite session history, candidates for a different operation, or incomplete evidence."
+            )
+
         def parse(body):
             proposal = parse_tool_proposal(body, allowed, require_exact_tool=require_exact_tool)
+            if completion_goal is not None and proposal is None:
+                content = body["choices"][0]["message"].get("content")
+                if content == "SELECT_MESSAGE_FOR_TODO" and context.observations.get("can_select_message"):
+                    return ModelDecision("FINISH", reason=content)
+                return validate_completion(content, completion_goal, context.observations.get("goal_evidence", {}))
             if proposal is not None and validate is not None:
                 validate(proposal)
             return proposal
@@ -756,21 +807,13 @@ class ChatPlanner:
                 if control in ("CANCEL", "NEW_REQUEST"):
                     return ModelDecision("FINISH", reason=control)
                 if pending.business_tool == "agent" and memory:
-                    verified_refs = set(memory.contacts) | set(memory.groups)
-                    if isinstance(control, str) and control.startswith("DONE "):
-                        ref_key = control.split(None, 1)[1].strip()
-                        if ref_key in verified_refs:
-                            return ModelDecision("FINISH", reason=f"DONE {ref_key}")
                     selected = memory.facts.get("selected_candidates") or []
-                    selected_verified = [r for r in selected if r in verified_refs]
-                    if control == "DONE" and selected_verified:
-                        return ModelDecision("FINISH", reason="DONE")
-                    # If the user already unambiguously picked a verified directory candidate
-                    # during a standalone contact lookup and the model replied in prose instead
-                    # of calling a tool, finish deterministically from server-verified memory.
-                    if (selected_verified and all(r in memory.contacts for r in selected_verified)
-                            and set(memory.unlocked_domains) <= {"contacts"}):
-                        return ModelDecision("FINISH", reason="DONE")
+                    verified = set(memory.contacts) | set(memory.groups)
+                    if len(selected) == 1 and selected[0] in verified:
+                        # A directory choice can also be an intermediate step for a meeting or search.
+                        if control == f"DONE {selected[0]}":
+                            return ModelDecision("FINISH", reason=control)
+                        raise IncompleteGoal("directory choice still requires an explicit decision")
                 raise InvalidToolProposal("invalid question continuation")
             if proposal.tool_id == ASK:
                 return ModelDecision("CLARIFY", proposal=proposal)
@@ -824,7 +867,18 @@ class ChatPlanner:
             return ModelDecision("PROPOSE_WRITE", proposal=proposal)
 
         evidence = conversation.evidence_key if conversation else pending.evidence_key
-        return checkpoint(dispatch, parse, observation_key=evidence) if checkpoint else parse(dispatch())
+        def decide_resume():
+            return checkpoint(dispatch, parse, observation_key=evidence) if checkpoint else parse(dispatch())
+
+        try:
+            return decide_resume()
+        except IncompleteGoal:
+            rules += (" Your last reply did not resolve the original request. Call its next tool. "
+                      "Only for a standalone directory lookup return DONE followed by the selected ref.")
+            try:
+                return decide_resume()
+            except IncompleteGoal:
+                raise ModelCallFailed("incomplete_goal", "goal_review") from None
 
     def plan_quoted_write(self, question: str, quote: QuotedWrite, *,
                           meeting_invite_enabled: bool = False, checkpoint=None) -> ToolProposal | None:

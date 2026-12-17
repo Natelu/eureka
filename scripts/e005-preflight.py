@@ -28,7 +28,8 @@ def readiness(conn, scope):
         SELECT to_regclass('eureka_secrets.agent_model_steps') IS NOT NULL
            AND to_regclass('eureka_secrets.calendar_context') IS NOT NULL
            AND to_regclass('eureka_secrets.session_turns') IS NOT NULL
-           AND to_regclass('eureka_secrets.agent_goals') IS NOT NULL
+           AND EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema='eureka_secrets' AND table_name='agent_goals' AND column_name='review_step')
     """).fetchone()
     active, = conn.execute("""
         SELECT EXISTS (

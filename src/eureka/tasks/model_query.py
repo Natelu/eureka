@@ -305,7 +305,7 @@ def _finish_task_without_outbox(conn, lease, stream, *, status: str, command: st
     """, (status, accepted_read_card, *lease.key))
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
     if command == "model_query":
-        goal_controller.transition(conn, lease, "REVIEW_REQUIRED" if status == "SUCCEEDED" else "BLOCKED")
+        goal_controller.publish_result(conn, lease)
         conn.execute("""
             DELETE FROM eureka_secrets.model_questions
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -462,6 +462,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             if authorized and not stream.final_delivery_unknown:
                 store_message_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
                                       card_accepted=True, todo_selection=result.todo_selection)
+                if result.todo_selection:
+                    goal_controller.transition(conn, lease, "WAITING_SELECTION")
             remember_card(authorized)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
@@ -658,6 +660,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                                       todo_selection=result.todo_selection)
                 stage_message_search_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher,
                                            todo_selection=result.todo_selection)
+                if result.todo_selection and cipher.credential_is_current(conn, principal, result.credential_ref):
+                    goal_controller.transition(conn, lease, "WAITING_SELECTION")
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -1046,6 +1050,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         if not claim_pending(conn, lease, execution, cipher, previous):
                             return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
                                                        ok=False, template=PRIVATE_NOTICE), None
+                        goal_controller.record_review(conn, lease, step_offset + 1)
                         return resolved, None
                     if not claim_pending(conn, lease, execution, cipher, previous):
                         return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
@@ -1086,6 +1091,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     stream=stream, dispatch=dispatch, ask=ask,
                     message_search_outcome_factory=_MessageSearchOutcome,
                     memory=memory, step_offset=step_offset,
+                    original_goal=previous.goal if previous else question,
                     session_doc_count=session.document_count if session else 0, lookup=lookup,
                 )
             if proposal.tool_id != SELF_PROFILE_TOOL:
@@ -1103,10 +1109,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             reason = getattr(exc, "outcome", "invalid_proposal")
             has_results = any(k.startswith("step_") for k in memory.facts)
             stage = {
+                "goal_review": "核对任务完成情况",
                 "initial": "理解请求", "resume_question": "处理补充信息",
                 "resume_interrupted": "恢复任务", "repair_question": "校正工具参数",
             }.get(phase, "核对查询结果" if has_results else "选择工具")
             detail = {
+                "incomplete_goal": "尚无足够证据确认全部要求已完成",
                 "timeout": "模型响应超时", "response_deadline_exceeded": "模型响应超时",
                 "transport_error": "模型连接失败", "rate_limited": "模型服务限流",
                 "access_denied": "模型服务拒绝访问", "invalid_proposal": "工具参数未通过校验",

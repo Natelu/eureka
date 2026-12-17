@@ -1390,3 +1390,9 @@ $testFiles = @(
 - 本地实现见同日 ADR 和本节所在 Git 提交。新增 tasks/goal_controller.py、0059_agent_goals 迁移，更新 vault、grant_runtime、e005-preflight、model_query、pending_question、agent_outcomes、batch_selection、request_cancellation。支持原始目标加密持久化、跨轮认领、暂停恢复、取消、交接子任务及过期清理。进度卡收尾前重新校验租约，避免撤回后显示普通结束。
 - 本地使用独立临时目录运行 pytest tests/test_unified_agent_loop_postgres.py，11 通过。运行 pytest tests/test_dws_messages_postgres.py tests/test_inbox_postgres.py -k "cancellation_closes_progress or running_request_pauses or batch_selection_form_card_end_to_end or cancel_latest_agent_request or paused_request_stays"，13 通过，253 未选。测试对齐统一循环的首轮与观察后两次决策，区分进度和终态卡。真实临时 PostgreSQL 升降级，模型及钉钉均模拟。覆盖多目标切换、跨员工密文隔离、重启恢复、原期限、查询待判定、提议关联及受限角色批量流程。
 - 未部署，未调用真实钉钉。上线前迁移、重跑 grant_runtime、检查测试 Worker 和私聊，回滚前按 ADR 排空新格式追问。目标期限内仍需接入完成判断、确认后回查和多事项续跑。尚不能阻止模型提前结束本轮。
+
+### 2026-12-17 · E-005 / C01 私聊目标完成判断 IN_PROGRESS
+
+- 本地实现及决策见同日 ADR、本节所在 Git 提交。修改 agent/planner、runtime、tasks/agent_execution、agent_model_steps、goal_controller、model_query、grant_runtime、e005-preflight，新增迁移 0060。工具中间成功、空停止、无效证据、重复调用和预算耗尽均不能直接标记完成。
+- 使用本地虚拟环境和独立临时目录运行 pytest tests/test_unified_agent_loop_postgres.py tests/test_dws_messages_postgres.py tests/test_p2_p3_agent_loop.py tests/test_inbox_postgres.py tests/test_dws_docs_postgres.py tests/test_session_memory.py -k "batch_selection_form_card_end_to_end or folder_scoped_search_through_agent_loop or cross_worker_doc_reference or calendar_then_document or (previous_message_to_todo and (todo_choice or text or group_all or group_denied or different_message or reauthorized)) or unified_agent_loop_postgres or running_request_pauses or test_p2_p3_agent_loop"，44 通过，278 未选。另运行 pytest tests/test_p2_p3_agent_loop.py -k goal_review，新增校验测试 1 通过。测试用临时 PostgreSQL 升降级，模型、钉钉均模拟。
+- 日程后漏查待办得到纠正，两项均有证据后完成。连续无效结束可中断恢复，读消息后继续提议待办，多条待选保持等待。未进行真实写入，未部署，仍需按 ADR 迁移并验证测试 Worker、真实模型的拆分和长请求输出、钉钉客户端。写入后回查与剩余目标自动续跑单独验收。
