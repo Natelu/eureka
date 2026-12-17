@@ -81,3 +81,36 @@ agent-loop 本地提交 `314e6da`。执行 `make test lint`（761 passed），`m
 | 第一场视频会议详情 | 复用日历详情，普通详情不附带入会链接 |
 
 无标记只说明未找到标记；超十条或读取不完整时提示缩小范围。测试使用合成数据和本地 PostgreSQL，涵盖权限拒绝、取消、链接校验、列表筛选、追问、部分结果、帮助披露及既有预约回查。尚无本次版本的真机证据，需核对钉钉列表与详情的字段和私聊显示。真实预约须使用明确获准资源。
+
+## 2026-12-17 C18 Eureka 单聊真机测试
+
+目标为 kubernetes-admin@kubernetes / eureka-dev / eureka-v2。在钉钉桌面端核实 Eureka 机器人单聊。输入框未录入测试文字，核对收件记录后改用 DWS 员工身份发送，按安装组织匹配唯一当前账号，精确匹配 Eureka。通过桌面端文字识别核对显示，按北京时间对照安装内只读 SQL 与 Worker 日志。只记录脱敏结果，未点击链接、未加入会议、未邀请同事。
+
+### 首次发布与发现
+
+本地 e315b93。执行 `make release APPLY=1 KUBE_CONTEXT=kubernetes-admin@kubernetes NAMESPACE=eureka-dev RELEASE_NAME=eureka-v2`。764 项通过，Helm 预演、实际升级、live/ready 通过。revision 36，20261217-e315，摘要 `sha256:1a0e8f02b75c226486193e87a07ff7a2d2853cf37260a4fa79072d78886a5de2`。API 1/1、Bot 1/1、Worker 2/2 同镜像，Worker 模型开关、Secret 引用及运行配置已核对，预检有效委托 1。
+
+| 时间 | Trace 前缀 | 执行记录与客户端 |
+| --- | --- | --- |
+| 16:58:21 | 45c83cb1 | 真实模型选择 workplace.calendar.list_events，no_match，显示今天没有日程 |
+| 16:58:49 | e2075880 | 本周视频会议，workplace.video_meetings.list，ok，卡片有 4 场，与主日历回查一致。短期上下文中展示引用 4 个，可写引用 0 个 |
+| 16:59:05 | c13363f8 | 第一场视频会议入会信息，workplace.video_meetings.join_info，显示会议 ID 和回到原日程的提示，原生链接被过滤 |
+| 16:59:46 | 4283c14b | 第一场视频会议详情，workplace.calendar.get_event，日期与列表一致，有参会人栏，地点未取得 |
+| 17:00:15 | 90f84850 | 今天的视频会议，workplace.video_meetings.list，no_match，明确未找到带标记的日程 |
+| 17:00:50 | be1fbc1d | 空列表后追问第一场的入会链接，提示没有对应编号，任务 FAILED 符合预期，未再次派发或泄露旧会议 |
+| 17:01:51 | 98fc2f84 | 预约明天 10:00–10:30 的测试视频会议。真实模型选择 workplace.calendar.propose_event，proposal，卡片显示时间、钉钉视频会议、不会邀请其他人。子任务 WAITING_CONFIRMATION，账本 WAITING，无派发租约，未确认 |
+
+前六项中除预期拒绝外任务均 SUCCEEDED，卡片或文本均 ACCEPTED。入会信息首次虽已送达，未满足显示链接的要求。经本人日历授权回查，本周 4 个样本均返回钉钉原生协议链接。修复仅放行指定入会动作、固定参数集和顺序，要求链接会议 ID 与详情一致。其他动作、参数注入和不一致 ID 一律拒绝。
+
+### 原生链接修复与复验
+
+本地 f763b08，修改 tools/video_meetings.py 与 tests/test_office_queries.py，执行相同的 release 命令，765 项通过，Helm 预演、实际升级与 API live/ready 成功。revision 37，20261217-f763，摘要 `sha256:8ff059cf17270bcc0d54edfdbc1409baa213b06a2d08d02dbbf0e843a46abb8a`。API 1/1、Bot 1/1、Worker 2/2 核对为同一镜像。
+
+| 时间 | Trace 前缀 | 执行记录与客户端 |
+| --- | --- | --- |
+| 17:05:02 | cefc0c51 | 指定日期的 workplace.video_meetings.list 返回 ok，SUCCEEDED，卡片 ACCEPTED，3 场及序号追问提示，与此前周列表当日数量一致 |
+| 17:05:20 | 45ad1265 | 第一场视频会议的入会链接，workplace.video_meetings.join_info，观察已派发，SUCCEEDED，Outbox ACCEPTED，桌面单聊显示会议 ID、入会链接标签及钉钉原生地址 |
+
+本次验证了员工本人日历中已预约的会议、空结果、无有效编号时拒绝、详情、原生地址展示及仅本人预约预览。未实际点击入会、创建会议、邀请他人或进行会中控制。真实跨员工隔离及 HTTPS 短链接样本仍未覆盖。无新增迁移，未执行回滚。回退至 revision 36 会重新过滤原生链接。
+
+17:06:57 后复核 98fc2f84 对应的预约子任务与操作账本，均为 EXPIRED，派发租约为空，未执行真实创建。

@@ -1080,3 +1080,7 @@ tests/test_office_queries.py、tests/test_dws_messages_postgres.py 等定向验�
 ```sh
 .venv/bin/python -m pytest -q tests/test_office_queries.py tests/test_dws_messages_postgres.py::test_scene_reads_in_private_worker 'tests/test_inbox_postgres.py::test_natural_language_write_proposals_reuse_confirmation_and_readback_ledgers[calendar_all_day_extras]' 'tests/test_inbox_postgres.py::test_natural_language_write_proposals_reuse_confirmation_and_readback_ledgers[calendar_extras_readback_mismatch]' --tb=short tests/test_robot_replies.py::test_help_lists_admitted_natural_language_capabilities_only_for_admitted_private_actor tests/test_dingtalk_calendar.py::test_planner_and_request_support_tier2_calendar_options_without_guessing
 ```
+
+### 2026-12-17 C18 视频会议单聊真机测试 · DONE（只读与预约预览）
+
+Eureka 单聊测试周列表、指定日期、空列表、旧编号失效、会议详情、入会信息和单人预约确认卡。e315b93 发布 revision 36，764 项通过。首次真机发现原生地址被过滤，f763b08 在 tools/video_meetings.py 中严格匹配原生入会动作、参数及会议 ID，tests/test_office_queries.py 增加拒绝用例，765 项通过后发布 eureka-dev revision 37。复验客户端显示原生地址。两版健康检查通过，未回滚。命令、摘要、逐条脱敏证据与边界见[验收记录](evidence/E-005/scene-tools.md)，同步更新 ADR 及 C18 能力矩阵。真实创建、邀请、点击入会和跨员工撤权仍未验证。
