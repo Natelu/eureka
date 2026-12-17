@@ -11,7 +11,7 @@ asks `planner.decide(...)` to choose the next step from ALL dynamically disclose
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -21,7 +21,7 @@ from time import monotonic
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.group_tools import is_group_reference
-from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed
+from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed, goal_items
 from eureka.agent.runtime import (
     AgentState,
     ModelDecision,
@@ -165,6 +165,30 @@ def _format_step_text(outcome) -> str | None:
     return None
 
 
+def _read_identity(action, today):
+    """Canonicalize equivalent calendar calls without collapsing distinct ranges or todo filters."""
+    if action.tool_id in {CALENDAR_TODAY_TOOL, CALENDAR_RANGE_TOOL}:
+        start, end = (today, today) if action.tool_id == CALENDAR_TODAY_TOOL else (action.start_date, action.end_date)
+        scope = "calendar_today" if start == end == today else "calendar"
+        data = ["calendar", start, end]
+    elif action.tool_id == TODO_LIST_TOOL:
+        scope = {True: "todos_done", False: "todos_undone", None: "todos_all"}[action.todo_is_done]
+        data = [scope]
+    else:
+        scope = None
+        data = asdict(action)
+    return sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest(), scope
+
+
+def saved_reply(memory):
+    # These are already rendered, bounded private results, never model-generated answers.
+    items = goal_items(memory.evidence(), memory.facts.get("objectives", ()), memory.facts.get("read_scopes"))
+    return "\n\n---\n\n".join(
+        row["body"] for item in items.values()
+        if (row := memory.read_cache.get(item["step"])) and row["body"]
+    )
+
+
 def _select_final_outcome(observations: tuple[Observation, ...], credential_ref):
     """Return the richest single typed outcome or a grounded combined multi-step reply."""
     observations = tuple(obs for obs in observations if obs.payload[0] != ENABLE_TOOLS_TOOL)
@@ -285,7 +309,9 @@ def execute_unified_agent_loop(
     verified_docs = memory.docs
     projected_steps = memory.facts
     # Checkpoint indices restart on a new inbound task. Keep observation indices cumulative.
-    prior_steps = MAX_UNIFIED_LOOP_STEPS - memory.remaining
+    prior_steps = max(MAX_UNIFIED_LOOP_STEPS - memory.remaining,
+                      max((int(k) for k in memory.read_cache), default=0))
+    restored = memory.resuming_reads and bool(memory.read_cache)
     projected_steps.update(
         now_beijing=now_local.replace(microsecond=0).isoformat(),
         today_beijing=today.isoformat(),
@@ -670,6 +696,8 @@ def execute_unified_agent_loop(
         if not requested or any(domain not in allowed for domain in requested):
             return Observation("denied", True, (ENABLE_TOOLS_TOOL, None))
         memory.unlock_domains(requested)
+        if decision.action.objectives and not projected_steps.get("objectives"):
+            projected_steps["objectives"] = list(decision.action.objectives)
         projected_steps["unlocked_domains"] = list(memory.unlocked_domains)
         return Observation("ok", True, (ENABLE_TOOLS_TOOL, None))
 
@@ -688,6 +716,32 @@ def execute_unified_agent_loop(
         TODO_LIST_TOOL: handle_todo_list,
         CONTACT_SEARCH_TOOL: handle_contact_search,
     }
+
+    def cached(handler):
+        def read(decision, state):
+            key, scope = _read_identity(decision.action, today)
+            if restored and any(saved["key"] == key for saved in memory.read_cache.values()):
+                logger.info("agent_read_reused", extra=log_fields(
+                    "agent_read_reused", step_id=_step_no(state), tool_id=decision.tool_id,
+                ))
+                # The prior step remains the only evidence for this result.
+                return Observation("ok", False, (decision.tool_id, None))
+            obs = handler(decision, state)
+            index = prior_steps + _step_no(state)
+            kind = goal_evidence((obs,), index - 1).get(str(index))
+            result = obs.payload[1]
+            if kind and original_goal is not None:
+                # A separate MCP grant may expire independently of the private query grant.
+                if isinstance(result, TodoReadOutcome) and result.result.coverage == "personal_org":
+                    memory.facts.setdefault("read_scopes", {})[str(index)] = scope
+                    return obs
+                body = _format_step_text(result) or ""
+                memory.remember_read(index, kind, key, body, scope)
+            return obs
+        return read
+
+    if original_goal is not None:
+        read_handlers = {key: cached(fn) if key in _READ_KINDS else fn for key, fn in read_handlers.items()}
 
     def decide_next(state: AgentState) -> ModelDecision:
         next_step = _step_no(state)
@@ -784,9 +838,9 @@ def execute_unified_agent_loop(
         try:
             try:
                 decision = choose(guidance)
-            except IncompleteGoal:
+            except IncompleteGoal as error:
                 # Reuse the same reservation: invalid stops were never checkpointed.
-                decision = choose(guidance + " Your prior stop lacked evidence. Recheck every clause. "
+                decision = choose(guidance + f" Your prior stop lacked evidence ({error}). Check goal_items for null steps. "
                                   "Continue with the next missing tool, clarify, or submit a valid read review.")
         except IncompleteGoal:
             # A scoped partial result has its own typed warning. Preserve it without certifying success.
@@ -871,6 +925,12 @@ def execute_unified_agent_loop(
         if len(outcome.state.observations) > 1:
             return OfficeNoticeOutcome("后续查询未成功，未能完成全部要求。请检查权限或稍后重试。",
                                        ref, ok=False, template=PRIVATE_NOTICE), None
+    if reviewed and restored and saved_reply(memory) and not any(
+        isinstance(obs.payload[1], TodoReadOutcome) and obs.payload[1].result.coverage == "personal_org"
+        for obs in outcome.state.observations
+    ):
+        goal_controller.record_review(conn, lease, _step_no(outcome.state))
+        return OfficeNoticeOutcome(saved_reply(memory), ref, template=PRIVATE_NOTICE), stream
     final_outcome = _select_final_outcome(outcome.state.observations, ref)
     if final_outcome is None:
         business_obs = [obs for obs in outcome.state.observations if obs.payload[0] != ENABLE_TOOLS_TOOL]

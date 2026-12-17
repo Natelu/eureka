@@ -39,7 +39,7 @@ from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
-from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop
+from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop, saved_reply
 from eureka.tasks.agent_message_search import observe_scoped_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged, take_followup
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
@@ -990,6 +990,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 
             def pause(asked=None, *, interruption=None, notice=None):
                 pending = continuation_context(asked)
+                if interruption and memory.read_cache:
+                    memory.resuming_reads = True
                 if pending.business_tool == "agent":
                     pending = replace(pending, loop_state=memory.snapshot())
                 if interruption:
@@ -1091,7 +1093,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                             return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
                                                        ok=False, template=PRIVATE_NOTICE), None
                         goal_controller.record_review(conn, lease, step_offset + 1)
-                        return OfficeNoticeOutcome("已核对之前的写入结果，原请求已完成。", credential_ref,
+                        return OfficeNoticeOutcome(saved_reply(memory) or "已核对之前的写入结果，原请求已完成。", credential_ref,
                                                    template=PRIVATE_NOTICE), None
                     if decision.reason == "DONE" or decision.reason.startswith("DONE "):
                         explicit = decision.reason.split(None, 1)[1].strip() if " " in decision.reason else None
@@ -1178,6 +1180,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             progress_text = f"{loaded}。" if loaded else ""
             if memory.write_keys:
                 progress_text += f"此前已有 {len(memory.write_keys)} 项写入回查成功。"
+            partial_results = saved_reply(memory)
+            if partial_results:
+                progress_text += "已查到的结果如下，其他要求仍待核对。\n" + partial_results + "\n\n"
             notice = (f"{progress_text}在“{stage}”阶段中断，本轮耗时 {elapsed:.1f} 秒，{detail}。本轮未执行写入。"
                       "已保存进度。回复“继续”重试，或回复“取消”结束任务。")
             return pause(interruption={"phase": phase, "reason": reason}, notice=notice)

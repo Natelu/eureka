@@ -18,6 +18,9 @@ class LoopMemory:
     contacts: dict = field(default_factory=dict)
     unlocked_domains: list = field(default_factory=list)
     write_keys: list = field(default_factory=list)
+    # Only persisted in encrypted continuation state. Never project rendered replies to the planner.
+    read_cache: dict = field(default_factory=dict)
+    resuming_reads: bool = False
     remaining: int = MAX_UNIFIED_LOOP_STEPS
     permissions: tuple = ()
 
@@ -106,6 +109,18 @@ class LoopMemory:
     def evidence(self):
         return {**self.facts.get("prior_reads", {}),
                 **{str(w["step"]): w["kind"] for w in self.facts.get("verified_writes", [])}}
+
+    def remember_read(self, step, kind, key, body, scope):
+        index = str(step)
+        self.facts.setdefault("prior_reads", {})[index] = kind
+        # Leave room for the original goal, observations and history in the encrypted 18 KB state.
+        used = sum(len(row["body"].encode()) for row in self.read_cache.values())
+        limit = max(256, min(2900, 6000 - used))
+        if len(body.encode()) > limit:
+            body = body.encode()[:limit].decode(errors="ignore") + "\n（仅展示部分结果）"
+        self.read_cache[index] = {"key": key, "body": body}
+        if scope:
+            self.facts.setdefault("read_scopes", {})[index] = scope
 
     def project(self):
         result = dict(self.facts)

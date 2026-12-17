@@ -598,18 +598,17 @@ def test_goal_review_rejects_partial_forged_or_unfinished_evidence():
         Observation("no_match", True, (CALENDAR_RANGE_TOOL, object())),
     ), offset=2)
     assert evidence == {"6": "calendar"}
-    part = {"part": "查日程", "kind": "calendar", "step": 6}
-    valid = {"reads": [part], "remaining": []}
+    valid = {"completed": ["R6"], "remaining": []}
     decision = validate_completion(json.dumps(valid), "查日程", evidence)
     assert decision.kind == "FINISH" and json.loads(decision.review) == valid
     for bad in [
         {**valid, "remaining": ["待办"]},
-        {**valid, "reads": []},
-        *[{**valid, "reads": [{**part, "step": step}]} for step in (3, 4, 5, 7, True, "6")],
-        {**valid, "reads": [{**part, "kind": "write"}]},
-        {**valid, "reads": [{**part, "part": "查"}]},
+        {**valid, "completed": []},
+        *[{**valid, "completed": [key]} for key in ("R3", "R4", "R5", "R7", True, 6, "W1")],
+        {**valid, "completed": ["R6", "R6"]},
+        {**valid, "extra": "untrusted"},
     ]:
         with pytest.raises(IncompleteGoal):
             validate_completion(json.dumps(bad), "查日程", evidence)
     with pytest.raises(IncompleteGoal):
-        validate_completion('{"reads":[],"remaining":["x"],"remaining":[]}', "查日程", evidence)
+        validate_completion('{"completed":["R6"],"remaining":["x"],"remaining":[]}', "查日程", evidence)

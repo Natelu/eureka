@@ -1569,7 +1569,7 @@ def test_running_request_pauses_at_a_saved_checkpoint_and_resumes_once(conn, dat
     def choose(*_args, **_kwargs):
         if search.called:
             data = json.loads(_kwargs["json"]["messages"][-1]["content"])
-            review = {"reads": [{"part": data["request"], "step": 1, "kind": "messages"}], "remaining": []}
+            review = {"completed": list(data["observations"]["goal_items"]), "remaining": []}
             return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(review)}}]})
         if phase == "model":
             control("pause", "pause_model_query")
@@ -1731,7 +1731,7 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         "numbered_summary": "总结试点群的压测讨论",
         "numbered_followup": "找试点群的压测评审结论和异议",
     }.get(case, "把试点群里关于压测的消息加到我的待办" if is_todo_choice else "查试点群的压测消息")
-    review = {"reads": [{"part": first_request, "step": len(responses), "kind": "messages"}], "remaining": []}
+    review = {"completed": [f"R{i+1}" for i in range(len(responses))], "remaining": []}
     content = "SELECT_MESSAGE_FOR_TODO" if is_todo_choice else json.dumps(review)
     finish = _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": content}}]})
     responses.append(finish)

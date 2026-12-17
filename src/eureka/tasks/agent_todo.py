@@ -38,7 +38,7 @@ def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, t
         result = read_todo_list(conn, oauth, lease, is_done=is_done, pilot_actor=pilot_actor,
                                 todo_mcp=todo_mcp, dws_mcp=dws_mcp, expected_ref=ref)
         logger.info("todo_tool_finished", extra=log_fields(
-            "agent_tool_result", tool_id=TODO_LIST_TOOL, step_id=1, tool_call_id=f"{lease.task_id}:1",
+            "agent_tool_result", tool_id=TODO_LIST_TOOL, step_id=step_no, tool_call_id=f"{lease.task_id}:{step_no}",
             outcome=result.status, elapsed_ms=int((monotonic() - started) * 1000),
         ))
         return result

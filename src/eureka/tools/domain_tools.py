@@ -55,8 +55,19 @@ def admitted_domains(caps) -> tuple[str, ...]:
     return tuple(enabled)
 
 
+# Optional on legacy checkpoints. Only the model can declare the requested outcomes;
+# unlocking a domain does not by itself imply a task in that domain.
+OBJECTIVES = {
+    "calendar": ("calendar", "calendar_today", "calendar_write"),
+    "todo": ("todos", "todos_undone", "todos_done", "todos_all", "todo_write"),
+    "contacts": ("contacts",), "docs": ("document_search", "document"),
+    "messages": ("groups", "messages", "unread", "mentions", "group_detail"),
+    "write_progress": (),
+}
+
+
 def _parse_enable_tools(arguments, *, allowed_domains: tuple[str, ...]) -> ToolProposal:
-    if not isinstance(arguments, dict) or set(arguments.keys()) != {"domains"}:
+    if not isinstance(arguments, dict) or "domains" not in arguments or set(arguments) - {"domains", "objectives"}:
         raise ValueError("unexpected enable_tools arguments")
     raw = arguments.get("domains")
     if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_DOMAINS_PER_CALL:
@@ -68,7 +79,12 @@ def _parse_enable_tools(arguments, *, allowed_domains: tuple[str, ...]) -> ToolP
             raise ValueError("unadmitted domain")
         if item not in selected:
             selected.append(item)
-    return ToolProposal(ENABLE_TOOLS_TOOL, enabled_domains=tuple(selected))
+    objectives = arguments.get("objectives", [])
+    allowed_items = {item for domain in selected for item in OBJECTIVES[domain]}
+    if (not isinstance(objectives, list) or len(objectives) > 8
+            or any(not isinstance(item, str) or item not in allowed_items for item in objectives)):
+        raise ValueError("invalid objectives")
+    return ToolProposal(ENABLE_TOOLS_TOOL, enabled_domains=tuple(selected), objectives=tuple(objectives))
 
 
 def enable_tools_tool(available_domains: tuple[str, ...] | list[str]) -> ModelTool:
@@ -85,6 +101,13 @@ def enable_tools_tool(available_domains: tuple[str, ...] | list[str]) -> ModelTo
         {
             "type": "object",
             "properties": {
+                "objectives": {
+                    "type": "array", "maxItems": 8,
+                    "items": {"type": "string", "enum": [o for d in domains for o in OBJECTIVES[d]] or ["none"]},
+                    "description": "List explicit requested outcomes in order, excluding prerequisite lookups. "
+                                   "Use [] for conditional, ambiguous or unsupported plans. For today's agenda and "
+                                   "unfinished tasks use calendar_today and todos_undone.",
+                },
                 "domains": {
                     "type": "array",
                     "minItems": 1,
@@ -93,7 +116,7 @@ def enable_tools_tool(available_domains: tuple[str, ...] | list[str]) -> ModelTo
                     "description": "1 to 2 capability domain names to unlock for the next step.",
                 },
             },
-            "required": ["domains"],
+            "required": ["domains", "objectives"],
             "additionalProperties": False,
         },
         parse_arguments=partial(_parse_enable_tools, allowed_domains=domains),

@@ -35,9 +35,9 @@ class CalendarReadOutcome:
     date_range: tuple[date, date] | None
 
 
-def _log(lease, tool_id, started, outcome):
+def _log(lease, tool_id, started, outcome, step_no=1):
     logger.info("calendar_tool_finished", extra=log_fields(
-        "agent_tool_result", tool_id=tool_id, step_id=1, tool_call_id=f"{lease.task_id}:1",
+        "agent_tool_result", tool_id=tool_id, step_id=step_no, tool_call_id=f"{lease.task_id}:{step_no}",
         outcome=outcome, elapsed_ms=int((monotonic() - started) * 1000),
     ))
 
@@ -65,7 +65,7 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
             result = read_today_calendar(conn, oauth, lease, pilot_actor=reader, day=start, expected_ref=ref)
         else:
             result = read_calendar_range(conn, oauth, lease, start, end, pilot_actor=reader, expected_ref=ref)
-        _log(lease, proposal.tool_id, started, result.status)
+        _log(lease, proposal.tool_id, started, result.status, step_no)
         return result
 
     def encode(result):

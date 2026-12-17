@@ -1402,3 +1402,10 @@ $testFiles = @(
 - 本地变更见同日 ADR 及本节所在 Git 提交。新增 0061_goal_continuation、tasks/goal_continuation，更新 goal_controller、model_query、agent_execution、agent_outcomes、agent/loop_memory、planner、vault、grant_runtime、e005-preflight、test_unified_agent_loop_postgres 和能力矩阵。现有 Worker 轮询复用原任务队列，单项写入经账本核实后按同一目标继续决策。
 - 在独立临时目录使用本地虚拟环境执行 pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_inbox_postgres.py -k "unified_agent_loop_postgres or test_p2_p3_agent_loop or batch_selection_form_card_end_to_end or todo_private_confirmation_is_scoped"。42 通过，182 未选。临时 PostgreSQL 真实升降级，模拟模型、钉钉和私聊确认。包含 12 个新场景，验证双确认双回查、按需加载工具、同类待办、写后读、追问、中断恢复、重复提议、回查重试、授权重建隔离、取消、过期和未知结果。续跑换用独立连接，重复调度无新增任务，内部入队不刷新个人空闲期限。
 - 未构建镜像、未部署、未真实写入。测试环境需验证 0061、运行账号授权、模型按原目标选择后续工具和钉钉回执次序。旧提议不补跑，批量表单独立流程不触发本次续跑。模型误判、参数变体及长请求上限仍需实测。部署与回滚见 ADR。
+
+
+### 2026-12-17 · E-005 查询中断恢复去重（IN_PROGRESS）
+
+- 修改 agent/loop_memory、planner、tools/domain_tools、proposals、tasks/agent_execution、agent_calendar、agent_todo、model_query、goal_continuation 及对应测试，提交见本节所在 Git 记录。目标编号校验取代原文拼接。中断提示带已取得的结果，恢复时只补缺项。设计、上限、升级与回滚见同日 ADR。关联 C01、C11、C14。
+- 本地虚拟环境执行 pytest，临时 PostgreSQL，模拟模型和钉钉。统一循环、P2/P3、按需加载及 DWS 和会话相关选例 67 通过。补充筛选变更并调整缓存后，在前三个文件以 -k "resume_calendar_and_undone or verified_write_continues or goal_review or correct_name_retry" 复测 28 通过。独立导出暂存版本运行 pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_deferred_tools.py -k "resume_calendar_and_undone or goal_review or deferred_tools" 共 20 通过。各轮有重叠。
+- test_resume_calendar_and_undone_todos_once 使用原句与合成数据，跨连接验证正常、日程后中断、两项后超时、完成核对失败、改变筛选、重复选日程及撤权重授。相同日程与未完成待办均只查一次，全部待办不能替代未完成筛选。未构建、部署或发起真实请求，待测试环境复验。

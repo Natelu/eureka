@@ -87,10 +87,9 @@ def _grant(conn, principal: Principal, cipher: CredentialCipher, *, access="toke
     return ref
 
 
-def _review(request, kind, step):
-    reads = [{"part": request, "kind": kind, "step": step}]
+def _review(*ids):
     return {"choices": [{"finish_reason": "stop", "message": {
-        "content": json.dumps({"reads": reads, "remaining": []}, ensure_ascii=False),
+        "content": json.dumps({"completed": ids, "remaining": []}),
     }}]}
 
 
@@ -145,7 +144,7 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
             user_msg = json["messages"][-1]["content"]
             if mode["case"] == "recall":
                 if len(model_turns) > 1:
-                    return _json_resp(_review(__import__("json").loads(user_msg)["request"], "messages", 1))
+                    return _json_resp(_review("R1"))
                 search = next(t["function"] for t in json["tools"] if t["function"]["name"] == "search_group_messages")
                 history = json["messages"][0]["content"]
                 keys = search["parameters"]["properties"]["context_ref"]["enum"]
@@ -170,7 +169,7 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
                 }]}}]})
             if len(model_turns) == 2:
                 # The inbox listing cannot establish that any group messages were read.
-                return _json_resp(_review(__import__("json").loads(user_msg)["request"], "messages", 1))
+                return _json_resp(_review("R2"))
             if len(model_turns) == 3:
                 if mode["case"] == "unread_summary":
                     assert "prior stop lacked evidence" in json["messages"][0]["content"]
@@ -186,7 +185,7 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
                 }]}}]})
             if mode["case"] == "unread_summary":
                 # Step 3: already summarized -> FINISH!
-                return _json_resp(_review(__import__("json").loads(user_msg)["request"], "messages", 2))
+                return _json_resp(_review("R1", "R2"))
             if len(model_turns) == 4:
                 return _json_resp({"choices": [{"finish_reason": "stop", "message": {}}]})
             assert "prior stop lacked evidence" in json["messages"][0]["content"]
@@ -355,7 +354,9 @@ def test_correct_name_retry_invalid_question_and_resume_original_goal(conn, data
         elif len(phases) == 3:
             name, args = "ask_user_question", {"questions": [{"question": "选择", "options": ["假同事"]}]}
         else:
-            return _review(goal, "messages", 2)
+            items = json.loads(content)["observations"]["goal_items"]
+            assert any(item["kind"] == "messages" for item in items.values())
+            return _review(*items)
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
         }]}}]}
@@ -554,7 +555,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
             else:
                 name, args = "list_my_calendar_events", {"start_date": str(day), "end_date": str(day)}
         elif phase == "unified_agent_step":
-            return _review(second, "calendar", 2)
+            return _review("R2")
         else:
             assert phase == "resume_question"
             data = json.loads(content)
@@ -814,10 +815,10 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
     }]}}]}
     bad = {
         "empty": {"choices": [{"finish_reason": "stop", "message": {}}]},
-        "missing_clause": _review("查今天日程", "calendar", 1),
-        "wrong_kind": _review(goal, "todos", 1),
+        "missing_clause": _review("O1"),
+        "wrong_kind": _review("O2"),
         "repeated": call,
-        "recover": _review(goal[:5], "calendar", 1),
+        "recover": _review("O1"),
     }[invalid_stop]
     responses = [call, bad, bad]
     if invalid_stop == "recover":
@@ -827,11 +828,13 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
         responses[2] = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": "list_my_todos", "arguments": '{"status":"all"}'},
         }]}}]}
-        coverage = [{"part": goal[:5], "kind": "calendar", "step": 1},
-                    {"part": goal[5:], "kind": "todos", "step": 2}]
-        responses.append({"choices": [{"finish_reason": "stop", "message": {
-            "content": json.dumps({"reads": coverage, "remaining": []}),
-        }}]})
+        responses.append(_review("O1", "O2"))
+    planner.deferred_tools = True
+    responses.insert(0, {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": "enable_tools", "arguments": json.dumps({
+            "domains": ["calendar", "todo"], "objectives": ["calendar_today", "todos_all"],
+        })},
+    }]}}]})
     model = Mock(side_effect=responses)
     monkeypatch.setattr(planner, "_request_selection", model)
     task = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
@@ -841,12 +844,12 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
     read.assert_called_once()
     if invalid_stop == "recover":
         todos.assert_called_once()
-        assert model.call_count == 4
+        assert model.call_count == 5
         assert conn.execute("SELECT state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
-                            (task,)).fetchone() == ("COMPLETED", 3)
+                            (task,)).fetchone() == ("COMPLETED", 4)
         assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
         return
-    assert model.call_count == (2 if invalid_stop == "repeated" else 3)
+    assert model.call_count == (3 if invalid_stop == "repeated" else 4)
     assert conn.execute("SELECT state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
                         (task,)).fetchone() == ("INTERRUPTED", None)
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
@@ -906,7 +909,7 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
         choices.extend([call("enable_tools", {"domains": ["calendar"]}), meeting])
     elif case == "interrupted":
         from eureka.agent.planner import ModelCallFailed
-        choices.extend([ModelCallFailed("timeout", "after_write"), _review(goal, "todo_write", -1)])
+        choices.extend([ModelCallFailed("timeout", "after_write"), _review("W1")])
     elif case == "read":
         choices.append(call("list_my_calendar_events", {"start_date": str(day), "end_date": str(day)}))
         monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", Mock(return_value=CalendarResult("no_match")))
@@ -916,12 +919,7 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
         choices.append(create("提交材料" if case == "duplicate" else "复核"))
     else:
         choices.append(meeting)
-    reads = [{"part": first, "step": -1, "kind": "todo_write"},
-             {"part": second, "step": 1 if case == "read" else -2,
-              "kind": "calendar" if case == "read" else "calendar_write"}]
-    choices.append({"choices": [{"finish_reason": "stop", "message": {
-        "content": json.dumps({"reads": reads, "remaining": []}, ensure_ascii=False),
-    }}]})
+    choices.append(_review("W1", "R1" if case == "read" else "W2"))
     model = Mock(side_effect=choices)
     monkeypatch.setattr(planner, "_request_selection", model)
     root = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
@@ -1055,3 +1053,103 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     assert step() and state()[0] == "COMPLETED"
     assert step() is None and post.call_count == 2
     assert conn.execute("SELECT count(*) FROM eureka_secrets.agent_goals").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("mode", ["normal", "after_calendar", "after_both", "bad_review", "different_filter", "redundant_calendar", "revoked"])
+def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, mode, caplog):
+    from eureka.agent.planner import ModelCallFailed
+    from eureka.identity.authorization import revoke
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+    from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
+
+    goal = "帮我查一下我今天的日程，顺便看看我还有哪些未完成待办"
+    cipher, questions = _cipher(), _cipher(b"q")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
+    now = datetime.now(SHANGHAI).replace(hour=10, minute=0, second=0, microsecond=0)
+    day = now.date().isoformat()
+    calendar = Mock(return_value=CalendarResult("ok", (
+        CalendarEvent("private-event", now, now + timedelta(hours=1), "模拟项目例会"),
+    )))
+    todos = Mock(return_value=TodoListResult("ok", (TodoItem("private-todo", "模拟交周报", False),)))
+    if mode == "different_filter":
+        todos.side_effect = [TodoListResult("ok", (TodoItem("other", "模拟已完成事项", True),)), todos.return_value]
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", calendar)
+    monkeypatch.setattr("eureka.tasks.agent_todo.read_todo_list", todos)
+
+    def call(name, **args):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}]}
+
+    def stop(ids):
+        return {"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"completed": ids, "remaining": []}),
+        }}]}
+
+    query = call("list_my_calendar_events", start_date=day, end_date=day)
+    steps = [call("enable_tools", domains=["calendar", "todo"], objectives=["calendar_today", "todos_undone"]),
+             query]
+    if mode == "after_calendar":
+        steps.extend([stop(["O1"]), stop(["O1"])])
+    if mode == "different_filter":
+        steps.extend([call("list_my_todos", status="all"), stop(["O1", "O2"]), stop(["O1", "O2"])])
+    steps.append(call("list_my_todos", status="undone"))
+    if mode in ("after_both", "redundant_calendar", "revoked"):
+        steps.append(ModelCallFailed("timeout", "unified_agent_step"))
+    if mode == "bad_review":
+        steps.extend([stop(["O1"]), stop(["O1"])])
+    if mode == "redundant_calendar":
+        steps.append(query)
+    steps.append(stop(["O1", "O2"]))
+    model = Mock(side_effect=steps)
+    monkeypatch.setattr(planner, "_request_selection", model)
+    caplog.set_level("INFO")
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", "receipt")
+
+    def turn(text):
+        task = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                       question=text, cipher=questions)
+        with psycopg.connect(database, autocommit=True) as worker:
+            assert process_model_query(worker, "T", "I", cipher, planner, questions,
+                                       oauth=oauth, calendar_actor="A", todo_pilot=WritePilot("A", cipher)) == task
+        return task
+
+    root = turn(goal)
+    if mode != "normal":
+        assert conn.execute("SELECT state FROM eureka_secrets.agent_goals").fetchone() == ("INTERRUPTED",)
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+        body = sender.send_calendar_read_result.call_args.args[1]
+        assert "模拟项目例会" in body and "继续" in body
+        assert ("模拟交周报" in body) == (mode not in {"after_calendar", "different_filter"})
+        if mode == "after_calendar":
+            todos.assert_not_called()
+            assert any(getattr(r, "agent_event", {}).get("outcome") == "missing_evidence" for r in caplog.records)
+        if mode == "revoked":
+            revoke(conn, ACTOR_A)
+            _grant(conn, ACTOR_A, cipher)
+            model.side_effect = [call("ask_user_question", questions=[{"question": "需要查询什么？"}])]
+        sender.reset_mock()
+        turn("继续")
+        resumed = model.call_args_list[5 if mode in {"bad_review", "different_filter"} else 4]
+        if mode == "revoked":
+            assert goal not in resumed.args[0] and "模拟项目例会" not in resumed.args[0]
+            assert resumed.kwargs["phase"] == "initial"
+            return
+        assert resumed.kwargs["phase"] == "resume_interrupted"
+        data = json.loads(resumed.args[0])
+        assert data["request"] == goal
+        assert data["observations"]["goal_items"]["O1"]["step"] == "2"
+        assert "private-event" not in resumed.args[0] and "private-todo" not in resumed.args[0]
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+    body = sender.send_calendar_read_result.call_args.args[1]
+    assert body.count("模拟项目例会") == body.count("模拟交周报") == 1
+    assert "模拟已完成事项" not in body
+    assert conn.execute("SELECT goal_id,state FROM eureka_secrets.agent_goals").fetchall() == [(root, "COMPLETED")]
+    calendar.assert_called_once()
+    assert [c.kwargs["is_done"] for c in todos.call_args_list] == (
+        [None, False] if mode == "different_filter" else [False]
+    )
+    assert goal not in caplog.text and "模拟交周报" not in caplog.text

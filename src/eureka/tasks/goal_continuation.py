@@ -31,7 +31,10 @@ def snapshot(pending, memory, handoff):
     action = {"kind": handoff.kind + "_write", "action": payload.get("action", "create"), **fields}
     data = asdict(pending)
     del data["expires_at"]
-    data.update(business_tool="agent", loop_state=memory.snapshot())
+    # Preserve proof of earlier reads, but never reuse a pre-write response for a post-write lookup.
+    state = memory.snapshot()
+    state.update(read_cache={}, resuming_reads=False)
+    data.update(business_tool="agent", loop_state=state)
     result = {"pending": data, "key": key, "action": action}
     if len(json.dumps(result, ensure_ascii=False).encode()) > 18000:
         raise ModelCallFailed("continuation_limit", "goal_review")

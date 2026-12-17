@@ -146,9 +146,7 @@ def scenario(conn, database, monkeypatch):
         if not reply and "goal_evidence" in json["messages"][-1]["content"]:
             import json as codec
             data = codec.loads(json["messages"][-1]["content"])
-            evidence = data["observations"]["goal_evidence"]
-            step, kind = next(iter(evidence.items()))
-            review = {"reads": [{"part": data["request"], "step": int(step), "kind": kind}], "remaining": []}
+            review = {"completed": list(data["observations"]["goal_items"]), "remaining": []}
             return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": codec.dumps(review)}}]})
         if not reply:
             return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": ""}}]})
