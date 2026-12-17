@@ -307,3 +307,68 @@ def test_multi_executor_readback_accepts_dingtalk_mirrored_participants_only(mon
         expected_executor_ids=["fixture/user", "colleague-b"],
     )
     assert res.status == expected
+
+
+def test_todo_list_supports_beijing_due_date_filtering_and_partial_preservation(monkeypatch):
+    from datetime import date, datetime, timezone
+    from unittest.mock import MagicMock
+    from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
+    from eureka.tasks.todo_read_reply import format_todo_reply
+    from eureka.tools import gateway_todo
+    from eureka.tools.todo_tools import TODO_LIST
+
+    # 1. Schema & argument parsing (single day, range, nulls, invalid inverted range)
+    assert TODO_LIST.parameters["required"] == ["status", "due_after", "due_before"]
+    p_day = TODO_LIST.parse_arguments({"status": "undone", "due_after": "2026-12-18", "due_before": "2026-12-18"})
+    assert p_day.todo_due_after == date(2026, 12, 18) and p_day.todo_due_before == date(2026, 12, 18)
+    p_null = TODO_LIST.parse_arguments({"status": "undone", "due_after": None, "due_before": None})
+    assert p_null.todo_due_after is None and p_null.todo_due_before is None
+    with pytest.raises(ValueError):
+        TODO_LIST.parse_arguments({"status": "undone", "due_after": "2026-12-19", "due_before": "2026-12-18"})
+
+    # 2. Beijing timezone boundary & no-deadline exclusion
+    # 2026-12-17T16:30:00Z == 2026-12-18 00:30 Asia/Shanghai (belongs to 2026-12-18!)
+    ms_dec18_early = int(datetime(2026, 12, 17, 16, 30, tzinfo=timezone.utc).timestamp() * 1000)
+    ms_dec18_1700 = int(datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    ms_dec17_1800 = int(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    raw = TodoListResult(
+        "ok",
+        (
+            TodoItem("t1", "联调测试清理", False, due_time=ms_dec18_1700),
+            TodoItem("t2", "跨日凌晨任务", False, due_time=ms_dec18_early),
+            TodoItem("t3", "今天任务", False, due_time=ms_dec17_1800),
+            TodoItem("t4", "无截止时间任务", False, due_time=None),
+        ),
+        coverage="personal_org_delegated",
+    )
+    monkeypatch.setattr(gateway_todo, "gateway_dep", lambda *_: lambda *_: "employee")
+    monkeypatch.setattr(gateway_todo, "read_todo_pilot", Mock(return_value=raw))
+
+    filtered = gateway_todo.read_todo_list(
+        MagicMock(), None, Mock(), is_done=False,
+        due_after=date(2026, 12, 18), due_before=date(2026, 12, 18),
+    )
+    assert filtered.status == "ok"
+    assert [item.ref for item in filtered.items] == ["t1", "t2"]
+
+    reply = format_todo_reply(filtered, authorized=True, is_done=False,
+                              due_range=(date(2026, 12, 18), date(2026, 12, 18)))
+    assert "你在本组织 2026-12-18 截止的未完成待办：" in reply
+    assert "联调测试清理" in reply and "今天任务" not in reply
+
+    empty = gateway_todo.filter_todos_by_due_date(raw, due_after=date(2026, 12, 20), due_before=date(2026, 12, 20))
+    assert empty.status == "no_match" and empty.items == ()
+    assert "当前未查到你在本组织 2026-12-20 截止的未完成待办。" in format_todo_reply(
+        empty, authorized=True, is_done=False, due_range=(date(2026, 12, 20), date(2026, 12, 20)),
+    )
+
+    # 3. Partial upstream must never downgrade to full no_match
+    partial_raw = TodoListResult("partial", (TodoItem("t3", "今天任务", False, due_time=ms_dec17_1800),),
+                                 coverage="personal_org_delegated")
+    partial_filtered = gateway_todo.filter_todos_by_due_date(
+        partial_raw, due_after=date(2026, 12, 18), due_before=date(2026, 12, 18),
+    )
+    assert partial_filtered.status == "partial" and partial_filtered.items == ()
+    partial_text = format_todo_reply(partial_filtered, authorized=True, is_done=False,
+                                     due_range=(date(2026, 12, 18), date(2026, 12, 18)))
+    assert "2026-12-18 截止的未完成待办查询不完整" in partial_text

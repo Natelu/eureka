@@ -146,7 +146,7 @@ def _format_step_text(outcome) -> str | None:
     if isinstance(outcome, CalendarReadOutcome):
         return format_calendar_reply(outcome.result, authorized=True, date_range=outcome.date_range)
     if isinstance(outcome, TodoReadOutcome):
-        return format_todo_reply(outcome.result, authorized=True, is_done=outcome.is_done)
+        return format_todo_reply(outcome.result, authorized=True, is_done=outcome.is_done, due_range=outcome.due_range)
     if isinstance(outcome, ContactReadOutcome):
         return format_contact_reply(outcome.result, authorized=True, query_name=outcome.query_name)
     if isinstance(outcome, GroupReadOutcome):
@@ -166,7 +166,7 @@ def _read_identity(action, today):
         data = ["calendar", start, end]
     elif action.tool_id == TODO_LIST_TOOL:
         scope = {True: "todos_done", False: "todos_undone", None: "todos_all"}[action.todo_is_done]
-        data = [scope]
+        data = [scope, action.todo_due_after, action.todo_due_before]
     else:
         scope = None
         data = asdict(action)
@@ -657,6 +657,9 @@ def execute_unified_agent_loop(
         status = res.status if res is not None else "denied"
         projected_steps[f"step_{prior_steps + step}_tool"] = "list_my_todos"
         projected_steps[f"step_{prior_steps + step}_status"] = status
+        if isinstance(outcome, TodoReadOutcome) and outcome.due_range is not None:
+            da, db = outcome.due_range
+            projected_steps[f"step_{prior_steps + step}_due_range"] = f"{da or '*'}..{db or '*'}"
         if res is not None and res.status in {"ok", "partial"}:
             items = [f"{idx}. [{'已完成' if t.done else '未完成'}] {_trim(t.subject, 60)}" for idx, t in enumerate(res.items[:10], 1)]
             projected_steps[f"step_{prior_steps + step}_todos"] = " | ".join(items) or "无待办"

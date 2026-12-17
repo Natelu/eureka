@@ -48,35 +48,50 @@ def _strip_quotes(value: str) -> str:
     return unquoted or stripped
 
 
+_ALLOWED_LIST_KEYS = frozenset({"status", "due_after", "due_before"})
+
+
+def _parse_optional_iso_date(raw, label: str) -> date | None:
+    if raw in (None, ""):
+        return None
+    return date.fromisoformat(_parse_iso_date(raw, label))
+
+
 def _parse_todo_list_args(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or set(arguments.keys()) != {"status"}:
+    if not isinstance(arguments, dict) or "status" not in arguments or not set(arguments.keys()) <= _ALLOWED_LIST_KEYS:
         raise ValueError("unexpected todo list arguments")
     status = arguments["status"]
     if not isinstance(status, str) or status not in TODO_STATUS_FILTER:
         raise ValueError("invalid todo list status")
-    return ToolProposal(TODO_LIST_TOOL, todo_is_done=TODO_STATUS_FILTER[status])
+    due_after = _parse_optional_iso_date(arguments.get("due_after"), "due_after")
+    due_before = _parse_optional_iso_date(arguments.get("due_before"), "due_before")
+    if due_after is not None and due_before is not None and due_after > due_before:
+        raise ValueError("invalid todo due date range")
+    return ToolProposal(
+        TODO_LIST_TOOL,
+        todo_is_done=TODO_STATUS_FILTER[status],
+        todo_due_after=due_after,
+        todo_due_before=due_before,
+    )
 
 
 TODO_LIST = ModelTool(
     TODO_LIST_FUNCTION,
     TODO_LIST_TOOL,
-    "Read-only query: list the requester's own DingTalk todo tasks in the current organization. "
-    "Use status='undone' by default when the user asks what todos they have; "
-    "use 'done' for completed todos, or 'all' if they explicitly ask for both done and undone. "
-    "Use ONLY to view/check todos; NEVER call this before completing, updating, or deleting a todo "
-    "(call manage_my_todos directly instead).",
+    "List requester's todos (status='undone' default, 'done', or 'all'). "
+    "For due-date queries, set inclusive Beijing YYYY-MM-DD due_after/due_before (same date for one day); else null. "
+    "Read-only; call manage_my_todos directly for changes.",
     {
         "type": "object",
         "properties": {
-            "status": {
-                "type": "string",
-                "enum": ["undone", "done", "all"],
-                "description": "Completion filter: 'undone', 'done', or 'all'.",
-            },
+            "status": {"type": "string", "enum": ["undone", "done", "all"]},
+            "due_after": {"type": ["string", "null"], "description": "Inclusive Beijing due date start (YYYY-MM-DD), or null."},
+            "due_before": {"type": ["string", "null"], "description": "Inclusive Beijing due date end (YYYY-MM-DD), or null."},
         },
-        "required": ["status"],
+        "required": ["status", "due_after", "due_before"],
         "additionalProperties": False,
     },
+    strict=False,
     parse_arguments=_parse_todo_list_args,
 )
 

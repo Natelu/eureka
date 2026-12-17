@@ -113,11 +113,35 @@ def resolve_todo_assignment(conn, oauth, lease, request: str, *, pilot_actor: st
         return "notice", "待办或执行人名单校验失败，请核对后重试。"
 
 
+def filter_todos_by_due_date(result: TodoListResult, *, due_after=None, due_before=None) -> TodoListResult:
+    """Filter bounded todo items by inclusive Beijing due date without hiding partial coverage."""
+    if (due_after is None and due_before is None) or result.status not in {"ok", "partial"}:
+        return result
+    if due_after is not None and due_before is not None and due_after > due_before:
+        raise ValueError("invalid todo due date range")
+    filtered = []
+    for item in result.items:
+        if item.due_time is None:
+            continue
+        due_date = datetime.fromtimestamp(item.due_time / 1000, tz=timezone.utc).astimezone(BEIJING).date()
+        if due_after is not None and due_date < due_after:
+            continue
+        if due_before is not None and due_date > due_before:
+            continue
+        filtered.append(item)
+    items = tuple(filtered)
+    if result.status == "partial":
+        return replace(result, items=items)
+    return replace(result, status="ok" if items else "no_match", items=items)
+
+
 def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor=None, todo_mcp=None, dws_mcp=None,
-                   expected_ref=None):
+                   expected_ref=None, due_after=None, due_before=None):
     """Use the private task's actor to read bounded todo items (DWS MCP > OAuth 2.1 MCP > OpenAPI org)."""
     if is_done is not None and type(is_done) is not bool:
         raise ValueError("expected a valid todo status filter")
+    if due_after is not None and due_before is not None and due_after > due_before:
+        raise ValueError("invalid todo due date range")
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
@@ -128,10 +152,11 @@ def read_todo_list(conn, oauth, lease, *, is_done=False, pilot_actor=None, todo_
     else:
         result = read_todo_pilot(conn, oauth, principal, is_done=is_done, pilot_actor=pilot_actor,
                                  expected_ref=expected_ref)
-    if is_done is None or result.status not in {"ok", "partial"}:
-        return result
-    filtered = tuple(item for item in result.items if item.done is is_done)
-    return replace(result, status="partial", items=filtered) if len(filtered) != len(result.items) else result
+    if is_done is not None and result.status in {"ok", "partial"}:
+        filtered = tuple(item for item in result.items if item.done is is_done)
+        if len(filtered) != len(result.items):
+            result = replace(result, status="partial", items=filtered)
+    return filter_todos_by_due_date(result, due_after=due_after, due_before=due_before)
 
 
 def read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, *, is_done=False, expected_ref=None):

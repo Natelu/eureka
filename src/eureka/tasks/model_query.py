@@ -103,7 +103,8 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
                         references=tuple(("E", ev.ref, f"{ev.start} {ev.summary}") for ev in result.result.events[:10]))
     elif isinstance(result, TodoReadOutcome) and result.result.status in {"ok", "no_match"}:
         template = TODO_MCP_REPLY if result.result.coverage == "personal_org" else TODO_REPLY
-        turn = ReadTurn("todos", done=result.is_done,
+        todo_dates = tuple(day.isoformat() for day in (result.due_range or ()) if day is not None)
+        turn = ReadTurn("todos", done=result.is_done, dates=todo_dates,
                         references=tuple(("T", item.ref, item.subject) for item in result.result.items[:10])
                         if result.result.mcp_credential_ref is None else ())
     elif isinstance(result, GroupHistoryOutcome) and result.outcome.status in {"ok", "partial"}:
@@ -388,7 +389,9 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             _reserve_final_card(conn, lease)
             authorized = todo_result_is_authorized(conn, principal, result.result, result.credential_ref, cipher)
-        body = escape_card_markdown(format_todo_reply(result.result, authorized=authorized, is_done=result.is_done))
+        body = escape_card_markdown(format_todo_reply(
+            result.result, authorized=authorized, is_done=result.is_done, due_range=result.due_range,
+        ))
         if authorized:
             summary = "待办查询结果不完整" if result.result.status == "partial" else "已查询待办"
         else:
@@ -636,7 +639,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 return lease.task_id
             if isinstance(result, TodoReadOutcome):
                 stage_todo_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
-                                 is_done=result.is_done)
+                                 is_done=result.is_done, due_range=result.due_range)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s

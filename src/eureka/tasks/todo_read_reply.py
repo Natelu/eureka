@@ -18,24 +18,40 @@ def _status_label(is_done: bool | None) -> str:
     return "全部"
 
 
-def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False) -> str:
+def _due_range_label(due_range) -> str:
+    if not due_range or due_range == (None, None):
+        return ""
+    due_after, due_before = due_range
+    if due_after is not None and due_before is not None:
+        if due_after == due_before:
+            return f" {due_after.isoformat()} 截止的"
+        return f" {due_after.isoformat()} 至 {due_before.isoformat()} 截止的"
+    if due_after is not None:
+        return f" {due_after.isoformat()} 及之后截止的"
+    return f" {due_before.isoformat()} 及之前截止的"
+
+
+def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False, due_range=None) -> str:
     label = _status_label(is_done)
+    date_label = _due_range_label(due_range)
     coverage = getattr(result, "coverage", "org_only")
     personal_org = coverage in {"personal_org", "personal_org_delegated"}
     if authorized:
         if result.status == "partial" and not result.items:
-            scope = "你在本组织的" if personal_org else "你的企业"
+            scope = f"你在本组织{date_label}" if date_label and personal_org else ("你在本组织的" if personal_org else f"你的{date_label}企业")
             lines = [f"{scope}{label}待办查询不完整，暂未查到可展示的条目。完整待办请查看钉钉待办。"]
         elif result.status == "no_match":
             if personal_org:
-                lines = [f"当前未查到你在本组织的{label}待办。"]
+                prefix = f"你在本组织{date_label}" if date_label else "你在本组织的"
+                lines = [f"当前未查到{prefix}{label}待办。"]
             else:
-                lines = [f"当前未查到你的{label}企业待办（{SCOPE_NOTE}）。"]
+                lines = [f"当前未查到你的{date_label}{label}企业待办（{SCOPE_NOTE}）。"]
         else:
             if personal_org:
-                lines = [f"你在本组织的{label}待办："]
+                prefix = f"你在本组织{date_label}" if date_label else "你在本组织的"
+                lines = [f"{prefix}{label}待办："]
             else:
-                lines = [f"你的{label}企业待办（{SCOPE_NOTE}）："]
+                lines = [f"你的{date_label}{label}企业待办（{SCOPE_NOTE}）："]
             for item in result.items[:15]:
                 title = "".join(c if c.isprintable() else " " for c in item.subject)[:100].strip() or "未命名待办"
                 state = "已完成" if item.done else "未完成"
@@ -75,9 +91,10 @@ def todo_result_is_authorized(conn, principal, result, credential_ref, cipher):
     return True
 
 
-def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *, is_done: bool | None = False):
+def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *,
+                     is_done: bool | None = False, due_range=None):
     authorized = todo_result_is_authorized(conn, principal, result, credential_ref, cipher)
-    message = format_todo_reply(result, authorized=authorized, is_done=is_done)
+    message = format_todo_reply(result, authorized=authorized, is_done=is_done, due_range=due_range)
     template = TEMPLATE
     if authorized and result.coverage == "personal_org":
         template = MCP_TEMPLATE

@@ -55,9 +55,9 @@ def calendar_outcome(result, credential_ref, date_range):
                       ("已查询日程", "日程查询未完成"))
 
 
-def todo_outcome(result, credential_ref, is_done):
+def todo_outcome(result, credential_ref, is_done, *, due_range=None):
     return _formatted(result.status, credential_ref, TODO_REPLY, _QUERY_OK,
-                      partial(format_todo_reply, result, is_done=is_done),
+                      partial(format_todo_reply, result, is_done=is_done, due_range=due_range),
                       ("已查询待办", "待办查询未完成"))
 
 

@@ -241,16 +241,20 @@ def _exec_calendar_modify(ctx: ToolContext, proposal: ToolProposal) -> ToolExecu
 
 
 def _exec_todo_list(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
+    due_after, due_before = proposal.todo_due_after, proposal.todo_due_before
+    due_range = (due_after, due_before) if (due_after is not None or due_before is not None) else None
     if not ctx.caps.todo_read_enabled:
-        return todo_outcome(TodoListResult("denied"), ctx.credential_ref, proposal.todo_is_done), None
+        return todo_outcome(TodoListResult("denied"), ctx.credential_ref, proposal.todo_is_done, due_range=due_range), None
     ctx.stream.start_step("查询本组织及个人待办")
+    extra = {"due_after": due_after, "due_before": due_before} if due_range is not None else {}
     todo_res = read_todo_list(
         ctx.conn, ctx.oauth, ctx.lease, is_done=proposal.todo_is_done,
         pilot_actor=ctx.todo_pilot.actor if ctx.todo_pilot else None,
         todo_mcp=ctx.todo_mcp if ctx.caps.todo_mcp_enabled else None,
         dws_mcp=ctx.dws_mcp if ctx.caps.dws_mcp_enabled else None,
+        **extra,
     )
-    return todo_outcome(todo_res, ctx.credential_ref, proposal.todo_is_done), ctx.stream
+    return todo_outcome(todo_res, ctx.credential_ref, proposal.todo_is_done, due_range=due_range), ctx.stream
 
 
 def _exec_todo_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
