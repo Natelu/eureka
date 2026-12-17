@@ -75,6 +75,11 @@ spec:
           resources:
             requests: {cpu: 25m, memory: 64Mi}
             limits: {cpu: 250m, memory: 192Mi}
+          # Keep liveness from killing a cold, CPU-limited Python process during imports.
+          startupProbe:
+            httpGet: {path: /health/live, port: http}
+            periodSeconds: 5
+            failureThreshold: 24
           livenessProbe:
             httpGet: {path: /health/live, port: http}
           readinessProbe:

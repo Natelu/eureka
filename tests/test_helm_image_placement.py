@@ -283,3 +283,15 @@ def test_dws_mcp_is_opt_in_and_worker_only():
     assert 'name: "fixture-dws-mcp"' in worker
     assert "key: EUREKA_DWS_MCP_ACTORS" in worker
     assert "key: EUREKA_DWS_MCP_TODO_URL" in worker
+
+
+
+def test_api_cold_start_is_separate_from_liveness_and_readiness():
+    rendered = _run([
+        "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
+        "--show-only", "templates/api.yaml",
+        "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
+    ], text=True, check=True, capture_output=True, timeout=15).stdout
+    startup, runtime = rendered.split("startupProbe:", 1)[1].split("livenessProbe:", 1)
+    assert "/health/live" in startup and "periodSeconds: 5" in startup and "failureThreshold: 24" in startup
+    assert "/health/live" in runtime and "readinessProbe:" in runtime and "/health/ready" in runtime
