@@ -1409,3 +1409,10 @@ $testFiles = @(
 - 修改 agent/loop_memory、planner、tools/domain_tools、proposals、tasks/agent_execution、agent_calendar、agent_todo、model_query、goal_continuation 及对应测试，提交见本节所在 Git 记录。目标编号校验取代原文拼接。中断提示带已取得的结果，恢复时只补缺项。设计、上限、升级与回滚见同日 ADR。关联 C01、C11、C14。
 - 本地虚拟环境执行 pytest，临时 PostgreSQL，模拟模型和钉钉。统一循环、P2/P3、按需加载及 DWS 和会话相关选例 67 通过。补充筛选变更并调整缓存后，在前三个文件以 -k "resume_calendar_and_undone or verified_write_continues or goal_review or correct_name_retry" 复测 28 通过。独立导出暂存版本运行 pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_deferred_tools.py -k "resume_calendar_and_undone or goal_review or deferred_tools" 共 20 通过。各轮有重叠。
 - test_resume_calendar_and_undone_todos_once 使用原句与合成数据，跨连接验证正常、日程后中断、两项后超时、完成核对失败、改变筛选、重复选日程及撤权重授。相同日程与未完成待办均只查一次，全部待办不能替代未完成筛选。未构建、部署或发起真实请求，待测试环境复验。
+
+
+### 2026-12-17 · E-005 / E-011 参数纠错与确认后自动查询（IN_PROGRESS）
+
+- 本节所在提交修改 agent/planner、tool_feedback、tool_availability、conversation、tools/registry、todo_tools、tasks/agent_execution、model_query、batch_selection 及对应测试和文档。三个待办入口分别校验，已准入工具的参数错误以受控报告返回模型。另修复批量子任务外键顺序，核对仅查通讯录时的候选选择恢复。原因、部署及回滚见同日 ADR，关联 C01、C11、C15。
+- 对照测试 Worker 开关启用按需加载、表单、日程和待办试点、DWS 通讯录、群搜索、群消息及文档能力。test_verified_write_continues_original_goal 使用用户原句、临时 PostgreSQL 和模拟网络，实际执行请求序列化、确认、回查和跨连接续跑。live_shape、repair、resume_repair 验证明天 17:00 截止、拒绝跨会话及重复确认、只创建一次、回查后自动查询次日日程一次并交付。真实模型、客户端卡片和钉钉接口未联调，未部署。
+- 本地虚拟环境 pytest -q 运行 test_deferred_tools、test_todo_write_lifecycle、test_p2_p3_agent_loop、test_ask_user_question、test_dingtalk_calendar、test_dingtalk_todo，126 通过。此前 test_unified_agent_loop_postgres 和 test_todo_write_postgres 合计 40 通过。最后在这两个文件与 test_group_interaction_postgres 使用 -k "live_shape or repair or correct_name_retry or assigned_todo_confirms or bound_group_quote_drafts or todo_batch_create or deferred_tools_end_to_end or unread_to_group_summary"，22 通过，49 未选，1 条 Starlette 依赖弃用警告。各轮有重叠。

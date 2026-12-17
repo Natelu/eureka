@@ -88,21 +88,49 @@ def test_todo_assignment_rejects_unbound_incomplete_or_raw_executors(extra, grou
         tool.parse_arguments({"subject": "核对清单", **extra})
 
 
-def test_todo_assignment_schema_describes_required_executor_scope_and_reports_tool_error():
-    from eureka.agent.planner import InvalidToolProposal, parse_tool_proposal
-    from eureka.tools.registry import admitted_tools
-    from eureka.tools.todo_tools import todo_assignment_tool
+def test_todo_tools_split_assignment_and_batch_without_widening_admission():
+    from eureka.tools.todo_tools import todo_creation_tools, todo_assignment_tool
 
-    tool = todo_assignment_tool(group_bound=False, form_card_enabled=True)
-    desc = tool.parameters["properties"]["executor_scope"]["description"]
-    assert "REQUIRED" in desc and "'self'" in desc and "'named'" in desc
-    bad_body = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-        "type": "function", "function": {"name": "propose_my_todo", "arguments": '{"subject": "联调测试清理"}'},
-    }]}}]}
-    with pytest.raises(InvalidToolProposal) as exc:
-        parse_tool_proposal(bad_body, admitted_tools(tool))
-    assert exc.value.tool_name == "propose_my_todo"
-    assert exc.value.detail == "invalid todo executor scope"
+    personal, assigned, batch = todo_creation_tools(True, True)
+    assert todo_creation_tools(False, False) == [personal]
+    assert todo_creation_tools(True, False) == [personal, assigned]
+    assert todo_creation_tools(False, True) == [personal, batch]
+    assert todo_assignment_tool(group_bound=True).parameters["required"] == ["subject", "executor_scope"]
+    assert assigned.parse_arguments({"subject": "核对", "executor_names": ["同事甲"]}).todo_executor_names == ("同事甲",)
+    for tool, args in (
+        (personal, {"subject": "核对", "executor_names": ["同事甲"]}),
+        (personal, {"subject": "核对", "executor_scope": "named"}),
+        (assigned, {"subject": "核对"}),
+        (assigned, {"subject": "核对", "executor_names": []}),
+        (batch, {"items": [{"subject": "核对"}]}),
+        (batch, {"items": [{"subject": "核对", "executor_names": ["同事甲"]}, {"subject": "检查"}]}),
+    ):
+        with pytest.raises(ValueError):
+            tool.parse_arguments(args)
+
+
+def test_initial_tool_repair_reports_schema_and_hides_untrusted_arguments(monkeypatch, caplog):
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
+    post = Mock(side_effect=[
+        _mock_model_call(TODO_PROPOSE_FUNCTION, {
+            "subject": "private-fixture", "priority": "bad-priority", "untrusted-field": "unknown",
+        }),
+        _mock_model_call(TODO_PROPOSE_FUNCTION, {"subject": "测试", "priority": 30}),
+    ])
+    monkeypatch.setattr("requests.post", post)
+    proposal = planner.plan_tool("创建紧急待办测试", todo_write_enabled=True)
+    assert proposal.todo_subject and post.call_count == 2
+    first, retry = (c.kwargs["json"] for c in post.call_args_list)
+    assert retry["tools"] == first["tools"]
+    instruction = retry["messages"][0]["content"]
+    report = json.loads(instruction.split("Validation report: ")[1])
+    assert report["tool"] == "propose_my_todo"
+    assert report["provided_fields"] == ["subject", "priority"]
+    assert report["errors"][0]["reason"] == "unexpected_fields"
+    assert report["errors"][1] == {"field": "priority", "reason": "wrong_type",
+                                   "expected": {"type": "integer", "enum": [10, 20, 30, 40]}}
+    for value in ("private-fixture", "bad-priority", "untrusted-field"):
+        assert value not in instruction and value not in caplog.text
 
 
 def test_propose_my_todo_supports_single_and_batch_items(monkeypatch):
@@ -118,7 +146,7 @@ def test_propose_my_todo_supports_single_and_batch_items(monkeypatch):
 
     # Multiple items via `items` array
     monkeypatch.setattr("requests.post", Mock(return_value=_mock_model_call(
-        TODO_PROPOSE_FUNCTION, {
+        "propose_my_todo_batch", {
             "items": [
                 {"subject": "周五提交周报", "due_time": "2026-12-11T17:00:00+08:00"},
                 {"subject": "下周一准备压测", "priority": 30},
@@ -134,10 +162,11 @@ def test_propose_my_todo_supports_single_and_batch_items(monkeypatch):
     assert "周五提交周报" in spec.items[0].label and "2026-12-11 17:00" in spec.items[0].label
     assert "紧急" in spec.items[1].label
 
-    # Single entry inside `items` collapses cleanly to single todo_subject
-    monkeypatch.setattr("requests.post", Mock(return_value=_mock_model_call(
-        TODO_PROPOSE_FUNCTION, {"items": [{"subject": "仅一条"}]},
-    )))
+    # A one-item batch must be corrected to a single personal tool call.
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _mock_model_call("propose_my_todo_batch", {"items": [{"subject": "仅一条"}]}),
+        _mock_model_call(TODO_PROPOSE_FUNCTION, {"subject": "仅一条"}),
+    ]))
     p3 = planner.plan_tool("建一个待办", todo_write_enabled=True, form_card_enabled=True)
     assert p3.todo_subject == "仅一条" and p3.todo_batch_create is None
 
@@ -412,7 +441,7 @@ def test_dynamic_help_mentions_full_todo_lifecycle(monkeypatch):
     assert "标记完成" in sent["text"] and "批量操作" in sent["text"]
 
 
-def test_full_surface_stays_at_12_tools_with_symmetric_write_paradigm(monkeypatch):
+def test_full_surface_discloses_distinct_todo_proposals(monkeypatch):
     planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
     seen = []
 
@@ -426,7 +455,7 @@ def test_full_surface_stays_at_12_tools_with_symmetric_write_paradigm(monkeypatc
         }))
 
     monkeypatch.setattr("requests.post", fake_post)
-    # 1. All capabilities enabled -> strictly 12 cohesive tools, self-profile hidden
+    # 1. All capabilities enabled -> distinct personal, assigned and batch tools, self-profile hidden
     planner.plan_tool(
         "今天有什么安排",
         calendar_enabled=True, calendar_write_enabled=True, meeting_invite_enabled=True,
@@ -447,6 +476,8 @@ def test_full_surface_stays_at_12_tools_with_symmetric_write_paradigm(monkeypatc
         "manage_my_calendar_events",
         "list_my_todos",
         "propose_my_todo",
+        "propose_assigned_todo",
+        "propose_my_todo_batch",
         "manage_my_todos",
     ]
     assert "propose_*" in full_prompt and "manage_*" in full_prompt and len(full_prompt) < 1100

@@ -13,7 +13,7 @@ _KINDS = {
     "read_my_doc_content": "D", "read_group_messages": "G", "read_group_detail": "G",
     "search_group_messages": "GCM", "propose_todo_from_previous_message": "M",
     "manage_my_calendar_events": "E", "manage_my_todos": "T",
-    "propose_my_calendar_event": "C", "propose_my_todo": "C",
+    "propose_my_calendar_event": "C", "propose_my_todo": "C", "propose_assigned_todo": "C",
 }
 
 

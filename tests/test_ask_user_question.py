@@ -40,7 +40,7 @@ def resume(monkeypatch, result, *, answer="下午两点", caps=CAPS, asked=None)
         assert data["request"] == pending.goal and data["current"]["answer"] == answer
         assert data["current"]["call_id"] == "task" and data["current"]["tool"] == ASK
         assert data["current"]["known"] == {"主题": "评审"}
-        assert phase == "resume_question" and [t.name for t in tools] == [CALENDAR_PROPOSE_FUNCTION, ASK]
+        assert phase in {"resume_question", "repair_tool"} and [t.name for t in tools] == [CALENDAR_PROPOSE_FUNCTION, ASK]
         return result
 
     monkeypatch.setattr(planner, "_request_selection", select)
@@ -364,18 +364,19 @@ def test_resume_contact_disambiguation_finishes_deterministically(monkeypatch):
     pending = PendingQuestion.start("查一下通讯录里的熊关越", NOW, "task-c", asked, business_tool="agent")
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
 
-    # 1. User replies "第一位" -> memory.select binds C1; even if model returns prose, finish deterministically as DONE
+    # 1. A prose stop must be corrected to an explicit decision for the verified candidate.
     mem1 = LoopMemory.restore(memory.snapshot(), caps)
     mem1.select(asked, "我要查第一位")
     assert mem1.facts["selected_candidates"] == ["C1"]
+    responses = iter(["已选中第一位。", "DONE C1"])
     monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: {
-        "choices": [{"finish_reason": "stop", "message": {"content": "您要查的第一位是熊关越（2组 · 测试）。"}}]
+        "choices": [{"finish_reason": "stop", "message": {"content": next(responses)}}]
     })
     ctx1 = RequestContext(Principal("T", "I", "A"), "dm", "private", "我要查第一位", received_at=NOW)
     d1 = planner.decide(ctx1, caps=caps, pending_question=pending, loop_memory=mem1)
-    assert d1.kind == "FINISH" and d1.reason == "DONE"
+    assert d1.kind == "FINISH" and d1.reason == "DONE C1"
 
-    # 2. Non-ordinal reply ("2组那个") + model returns "DONE C1" -> verified ref accepted
+    # 2. A non-ordinal reply must first resolve to a verified choice before accepting DONE.
     mem2 = LoopMemory.restore(memory.snapshot(), caps)
     mem2.select(asked, "2组那个")
     monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: {

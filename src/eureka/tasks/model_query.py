@@ -1158,7 +1158,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if previous and not claim_pending(conn, lease, execution, cipher, previous):
                 return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
                                            ok=False, template=PRIVATE_NOTICE), None
-            phase = getattr(exc, "phase", "resume_question" if previous else "initial")
+            fallback_phase = "resume_interrupted" if previous and previous.interruption else (
+                "resume_question" if previous else "initial"
+            )
+            phase = getattr(exc, "phase", fallback_phase)
             reason = getattr(exc, "outcome", "invalid_proposal")
             has_results = any(k.startswith("step_") for k in memory.facts)
             stage = {
@@ -1186,7 +1189,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 progress_text += "已查到的结果如下，其他要求仍待核对。\n" + partial_results + "\n\n"
             notice = (f"{progress_text}在“{stage}”阶段中断，本轮耗时 {elapsed:.1f} 秒，{detail}。本轮未执行写入。"
                       "已保存进度。回复“继续”重试，或回复“取消”结束任务。")
-            return pause(interruption={"phase": phase, "reason": reason}, notice=notice)
+            interruption = {"phase": phase, "reason": reason}
+            if feedback := getattr(exc, "feedback", None):
+                interruption["feedback"] = feedback
+            return pause(interruption=interruption, notice=notice)
         except PastMeetingTimeError:
             if previous is not None and claim_pending(conn, lease, execution, cipher, previous):
                 current_hm = execution.received_at.astimezone(CALENDAR_ZONE).strftime("%H:%M")

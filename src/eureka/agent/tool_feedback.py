@@ -1,0 +1,74 @@
+"""Build bounded validation feedback using trusted schema names, never model-supplied values."""
+
+import json
+
+
+# Parser messages are not generally safe to echo. Map known cross-field failures to static hints.
+_HINTS = {
+    "invalid personal todo due_time": ("due_time", "Use ISO 8601 with +08:00, retaining the requested deadline."),
+    "invalid todo executor scope": ("executor_scope", "Select the allowed scope matching the requested recipients."),
+    "todo executor scope conflicts with the listed names": ("executor_names", "Supply names only for named scope."),
+    "invalid todo subject": ("subject", "Use a nonempty single-line title up to 120 characters."),
+    "unknown conversation reference": ("context_ref", "Use a verified reference from this conversation."),
+}
+_TYPES = {"string": str, "boolean": bool, "integer": int, "array": list, "object": dict}
+
+
+def validation_feedback(tool, arguments, error):
+    """Use only static schema field names, positions and small enum constraints."""
+    issues = []
+    present = []
+
+    def constraints(schema, path):
+        result = {k: schema[k] for k in ("type", "minItems", "maxItems", "minimum", "maximum")
+                  if k in schema}
+        # History references are dynamic. Do not persist their values in a rejection.
+        if "enum" in schema and len(schema["enum"]) <= 12 and path != "context_ref":
+            result["enum"] = schema["enum"]
+        return result
+
+    def check(schema, value, path="arguments"):
+        if len(issues) >= 5:
+            return
+        kind = schema.get("type")
+        expected = _TYPES.get(kind) if isinstance(kind, str) else None
+        if expected and type(value) is not expected:
+            issues.append(dict(field=path, reason="wrong_type", expected=constraints(schema, path)))
+        elif "enum" in schema and value not in schema["enum"]:
+            issues.append(dict(field=path, reason="invalid_choice", expected=constraints(schema, path)))
+        elif isinstance(value, dict):
+            fields = schema.get("properties", {})
+            if value.keys() - fields.keys() and schema.get("additionalProperties") is False:
+                issues.append(dict(field=path, reason="unexpected_fields", allowed=list(fields)))
+            for key, child in fields.items():
+                if len(issues) >= 5:
+                    break
+                field = f"{path}.{key}" if path != "arguments" else key
+                if key in value:
+                    if path == "arguments":
+                        present.append(key)
+                    check(child, value[key], field)
+                elif key in schema.get("required", []):
+                    issues.append(dict(field=field, reason="missing", expected=constraints(child, field)))
+        elif isinstance(value, list):
+            if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
+                issues.append(dict(field=path, reason="invalid_length", expected=constraints(schema, path)))
+            if isinstance(schema.get("items"), dict):
+                for i, item in enumerate(value[:10]):
+                    check(schema["items"], item, f"{path}[{i}]")
+
+    check(tool.parameters, arguments)
+    if not issues:
+        field, hint = _HINTS.get(str(error), ("arguments", "Check formats, field combinations and verified references."))
+        issues.append(dict(field=field, reason="invalid_arguments", hint=hint))
+    return {"tool": tool.name, "provided_fields": present, "errors": issues}
+
+
+def repair_instruction(feedback, *, repeated=False):
+    action = ("The same error recurred. Rebuild from the original request using only required fields and "
+              "explicitly requested details. Do not repeat the rejected call. " if repeated else "")
+    return (" No operation was performed by the rejected call. " + action +
+            "Correct the call using this validation report and the admitted tool schemas. "
+            "Preserve requested recipients and deadlines. Do not turn an assignment into a personal todo. "
+            "Ask for clarification only for genuinely missing business details. Validation report: "
+            + json.dumps(feedback, ensure_ascii=True, separators=(",", ":")))

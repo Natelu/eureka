@@ -17,6 +17,7 @@ from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, co
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
 from eureka.agent.loop_memory import LoopMemory
 from eureka.agent.telemetry import log_fields
+from eureka.agent.tool_feedback import repair_instruction, validation_feedback
 from eureka.agent.tool_availability import (
     WRITE_TOOL_IDS,
     disclose_deferred_step0_tools,
@@ -101,7 +102,6 @@ from eureka.tools.todo_tools import (
     TODO_PROPOSE,
     TODO_PROPOSE_FUNCTION as TODO_PROPOSE_FUNCTION,
     TODO_PROPOSE_TOOL as TODO_PROPOSE_TOOL,
-    TODO_PROPOSE_WITH_BATCH,
     todo_assignment_tool,
 )
 
@@ -204,6 +204,7 @@ class InvalidToolProposal(PlanningFailed):
         super().__init__(message)
         self.tool_name = tool_name
         self.detail = detail
+        self.feedback = None
 
 
 class ModelCallFailed(PlanningFailed):
@@ -212,6 +213,7 @@ class ModelCallFailed(PlanningFailed):
         self.outcome = outcome
         self.phase = phase
         self.elapsed_ms = elapsed_ms
+        self.feedback = None
 
 
 class PastMeetingTimeError(PlanningFailed):
@@ -504,12 +506,7 @@ class ChatPlanner:
         def parse(body):
             return parse_tool_proposal(body, allowed_tools)
 
-        def dispatch():
-            return self._request_selection(
-                question, system_prompt, tools, phase="initial", **({"session": session} if session else {}),
-            )
-
-        return checkpoint(dispatch, parse) if checkpoint is not None else parse(dispatch())
+        return self._validated_selection(question, system_prompt, tools, parse, checkpoint, session=session)
 
     def select_tool(self, question, *, calendar_enabled=False):
         proposal = self.plan_tool(question, calendar_enabled=calendar_enabled)
@@ -571,7 +568,7 @@ class ChatPlanner:
                 write_parts.append("Do not invite other people to calendar events.")
             if todo_write_enabled:
                 if contact_search_enabled:
-                    write_parts.append("For one todo set executor_scope='self' or 'named' in propose_my_todo; "
+                    write_parts.append("Use propose_my_todo for self, propose_assigned_todo for colleagues; "
                                        "never assign colleagues as self.")
                 else:
                     write_parts.append("Call no tool for todo assignments to other people.")
@@ -629,10 +626,36 @@ class ChatPlanner:
             proposal = parse_tool_proposal(body, allowed_tools)
             return proposal
 
-        def dispatch():
-            return self._request_selection(question, system_prompt, tools, **({"session": session} if session else {}))
+        return self._validated_selection(question, system_prompt, tools, parse, checkpoint, session=session)
 
-        return checkpoint(dispatch, parse) if checkpoint is not None else parse(dispatch())
+    def _validated_selection(self, payload, prompt, tools, parse, checkpoint, *, phase="initial",
+                             session=None, observation_key=None):
+        """Retry rejected arguments on the same reservation. Never retry a dispatched operation."""
+        feedback = None
+        repeated = False
+        for attempt in range(3):
+            def dispatch():
+                instruction = prompt + (repair_instruction(feedback, repeated=repeated) if feedback else "")
+                return self._request_selection(
+                    payload, instruction, tools, phase="repair_tool" if feedback else phase,
+                    **({"session": session} if session else {}),
+                )
+
+            try:
+                if checkpoint is None:
+                    return parse(dispatch())
+                kwargs = {"observation_key": observation_key} if observation_key is not None else {}
+                return checkpoint(dispatch, parse, **kwargs)
+            except InvalidToolProposal as error:
+                if not error.feedback or error.tool_name == ASK:
+                    raise
+                repeated = (feedback is not None and feedback["tool"] == error.feedback["tool"]
+                            and feedback["errors"] == error.feedback["errors"])
+                feedback = error.feedback
+                if attempt == 2:
+                    failure = ModelCallFailed("invalid_proposal", "repair_tool")
+                    failure.feedback = feedback
+                    raise failure from None
 
     def after_write(self, ctx, pending, memory, caps, checkpoint):
         """Re-evaluate the original request with server-verified effects, without a new user action."""
@@ -717,10 +740,7 @@ class ChatPlanner:
                 validate(proposal)
             return proposal
 
-        def dispatch():
-            return self._request_selection(data, instruction, tools, phase=phase)
-
-        return checkpoint(dispatch, parse)
+        return self._validated_selection(data, instruction, tools, parse, checkpoint, phase=phase)
 
     def classify_group_messages(self, snippets, *, checkpoint):
         """Get structured labels for authorized excerpts without exposing executable tools."""
@@ -868,9 +888,10 @@ class ChatPlanner:
                       "question via ask_user_question with candidate_refs of the relevant Q keys only, no parameter. "
                       "Never treat a choice of task as approval or a candidate selection within that task.")
 
-        def dispatch():
-            return self._request_selection(payload, rules, tools,
-                                           phase="resume_interrupted" if pending.interruption else "resume_question")
+        if pending.interruption and pending.interruption.get("feedback"):
+            report = pending.interruption["feedback"]
+            if report.get("tool") in admitted_tools(*tools):
+                rules += repair_instruction(report, repeated=True)
 
         def parse(body):
             proposal = parse_tool_proposal(body, admitted_tools(*tools), require_exact_tool=pending.business_tool != "agent")
@@ -886,6 +907,14 @@ class ChatPlanner:
                         return validate_completion(control, pending.goal, memory.evidence(), obs["goal_items"])
                     selected = memory.facts.get("selected_candidates") or []
                     verified = set(memory.contacts) | set(memory.groups)
+                    if (not selected and not memory.write_keys and memory.unlocked_domains == ["contacts"]
+                            and memory.facts.get("objectives", []) in ([], ["contacts"])
+                            and pending.asked and len(pending.asked.questions) == 1):
+                        # A free-text answer can identify a previously offered candidate. Only accept
+                        # an explicit verified directory decision, never an arbitrary model reference.
+                        offered = pending.asked.questions[0]["candidate_refs"]
+                        if any(control == f"DONE {key}" for key in offered if key in memory.contacts):
+                            return ModelDecision("FINISH", reason=control)
                     if len(selected) == 1 and selected[0] in verified and not memory.write_keys:
                         # A directory choice can also be an intermediate step for a meeting or search.
                         if control == f"DONE {selected[0]}":
@@ -945,7 +974,10 @@ class ChatPlanner:
 
         evidence = conversation.evidence_key if conversation else pending.evidence_key
         def decide_resume():
-            return checkpoint(dispatch, parse, observation_key=evidence) if checkpoint else parse(dispatch())
+            return self._validated_selection(
+                payload, rules, tools, parse, checkpoint, observation_key=evidence,
+                phase="resume_interrupted" if pending.interruption else "resume_question",
+            )
 
         try:
             return decide_resume()
@@ -1260,7 +1292,7 @@ def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False, d
         allowed_tools = {FUNCTION: SELF_PROFILE.tool_id}
     finish_reason = None
     call_count = 0
-    tool_name = None
+    tool = arguments = None
     try:
         choice, = body["choices"]
         finish_reason = choice.get("finish_reason")
@@ -1274,14 +1306,13 @@ def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False, d
             raise ValueError("unexpected finish_reason or tool call type")
         function = call["function"]
         name = function["name"]
-        tool_name = name if isinstance(name, str) else None
         if name not in allowed_tools:
             raise ValueError("tool not admitted")
+        tool = resolve_admitted_tool(name, allowed_tools[name] if definitions is None else definitions[allowed_tools[name]])
         serialized = function["arguments"]
         if not isinstance(serialized, str):
             raise ValueError("arguments must be json string")
         arguments = _parse_model_json(serialized)
-        tool = resolve_admitted_tool(name, allowed_tools[name] if definitions is None else definitions[allowed_tools[name]])
         if tool.parse_arguments is not None:
             proposal = tool.parse_arguments(arguments)
             if require_exact_tool and proposal.tool_id != tool.tool_id:
@@ -1291,11 +1322,14 @@ def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False, d
             raise ValueError("unexpected arguments for zero-arg tool")
         return ToolProposal(tool.tool_id)
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
-        detail = None
-        if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError):
-            msg = str(exc)
-            if msg and len(msg) <= 64 and ":" not in msg and all(ch.isascii() and ch.isprintable() for ch in msg):
-                detail = msg
+        feedback = validation_feedback(tool, arguments, exc) if tool else None
+        if finish_reason not in ("stop", "tool_calls", "length", "content_filter"):
+            finish_reason = "unknown"
+        detail = "invalid_call"
+        if feedback:
+            issue = feedback["errors"][0]
+            detail = f"{issue['field']}:{issue['reason']}"
+        tool_name = tool.name if tool else None
         logger.warning(
             "planner_proposal_rejected finish_reason=%s call_count=%s tool=%s reason=%s detail=%s",
             finish_reason, call_count, tool_name, type(exc).__name__, detail,
@@ -1305,11 +1339,12 @@ def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False, d
                 finish_reason=finish_reason,
                 call_count=call_count,
                 error_type=type(exc).__name__,
-                **({"error_detail": detail} if detail else {}),
+                error_detail=detail,
             ),
         )
-        safe_tool = tool_name if isinstance(tool_name, str) and tool_name in allowed_tools else None
-        raise InvalidToolProposal("invalid model tool proposal", tool_name=safe_tool, detail=detail) from None
+        rejected = InvalidToolProposal("invalid model tool proposal", tool_name=tool_name, detail=detail)
+        rejected.feedback = feedback
+        raise rejected from None
 
 
 def parse_tool_choice(body, allowed_tools=None):

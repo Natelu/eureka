@@ -616,8 +616,6 @@ def test_goal_review_rejects_partial_forged_or_unfinished_evidence():
 
 def test_unified_loop_repairs_invalid_business_tool_proposal_without_forcing_question(monkeypatch):
     from dataclasses import replace
-    from eureka.agent.planner import InvalidToolProposal
-    from eureka.agent.runtime import ModelDecision
     from eureka.tasks.agent_execution import execute_unified_agent_loop
     from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
     from eureka.tools.proposals import ToolProposal
@@ -631,22 +629,21 @@ def test_unified_loop_repairs_invalid_business_tool_proposal_without_forcing_que
 
     seen = []
 
-    class RepairingPlanner:
-        def decide(self, *a, **kw):
-            seen.append((kw["phase"], [t.name for t in kw["tools"]], kw["guidance"]))
-            if kw["phase"] == "repair_tool":
-                assert "propose_my_todo" in [t.name for t in kw["tools"]]
-                assert "invalid todo executor scope" in kw["guidance"]
-                return ModelDecision(
-                    "PROPOSE_WRITE",
-                    proposal=ToolProposal(TODO_PROPOSE_TOOL, todo_subject='{"subject":"联调测试清理"}'),
-                )
-            raise InvalidToolProposal(
-                "invalid model tool proposal",
-                tool_name="propose_my_todo",
-                detail="invalid todo executor scope",
-            )
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
 
+    def choose(payload, prompt, tools, *, phase):
+        seen.append((phase, [t.name for t in tools], prompt))
+        args = {"subject": "联调测试清理", "due_time": "2026-12-18T17:00:00+08:00"}
+        if phase == "repair_tool":
+            assert "propose_my_todo" in seen[-1][1]
+            assert "unexpected_fields" in prompt and "secret_fixture" not in prompt
+        else:
+            args.update(executor_scope="secret_fixture")
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "propose_my_todo", "arguments": json.dumps(args)},
+        }]}}]}
+
+    monkeypatch.setattr(planner, "_request_selection", choose)
     dispatched = []
     asked = []
     ctx = _dm_ctx("先帮我建一个明天下午5点截止的测试待办联调测试清理")
@@ -657,7 +654,7 @@ def test_unified_loop_repairs_invalid_business_tool_proposal_without_forcing_que
     res, _ = execute_unified_agent_loop(
         None, None, execution, ctx, ToolProposal(ENABLE_TOOLS_TOOL, enabled_domains=("todo",)),
         caps=caps, oauth=None, dws_mcp=None, calendar_actor=None, calendar_pilot=None,
-        todo_pilot=None, todo_mcp=None, question_cipher=None, planner=RepairingPlanner(),
+        todo_pilot=None, todo_mcp=None, question_cipher=None, planner=planner,
         stream=None, dispatch=lambda p, **kw: (dispatched.append(p) or "queued", None),
         ask=lambda p: (asked.append(p) or "asked", None),
         message_search_outcome_factory=lambda *a, **kw: None,

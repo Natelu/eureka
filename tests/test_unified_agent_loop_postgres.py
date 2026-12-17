@@ -195,7 +195,6 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
             args = __import__("json").dumps({
                 "subject": "提交鉴权文档",
                 "due_time": f"{today_str}T18:00:00+08:00",
-                "executor_scope": "self",
             }, ensure_ascii=False)
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function", "function": {"name": TODO_PROPOSE.name, "arguments": args},
@@ -341,7 +340,7 @@ def test_correct_name_retry_invalid_question_and_resume_original_goal(conn, data
                         "start_at": f"{tomorrow}T15:00:00+08:00", "end_at": f"{tomorrow}T16:00:00+08:00",
                     }
                 elif operation == "todo":
-                    name, args = "propose_my_todo", {"subject": "核对清单", "executor_scope": "named",
+                    name, args = "propose_assigned_todo", {"subject": "核对清单",
                                                   "executor_names": ["小琳"]}
                 else:
                     today = datetime.now(SHANGHAI).date()
@@ -475,7 +474,6 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
                     "arguments": __import__("json").dumps({
                         "subject": "提交鉴权文档",
                         "due_time": f"{today_str}T18:00:00+08:00",
-                        "executor_scope": "self",
                     }, ensure_ascii=False),
                 },
             }]}}]})
@@ -861,7 +859,7 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
 
 @pytest.mark.parametrize("case", [
     "meeting", "another_todo", "duplicate", "unknown", "revoked", "read", "clarify",
-    "deferred", "cancel", "expired", "interrupted", "readback_retry",
+    "deferred", "cancel", "expired", "interrupted", "readback_retry", "live_shape", "repair", "resume_repair",
 ])
 def test_verified_write_continues_original_goal(conn, database, monkeypatch, case):
     import requests
@@ -890,6 +888,17 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     if case == "interrupted":
         first, second = first.rstrip("，"), ""
     goal = first + second
+    scenario = case in {"live_shape", "repair", "resume_repair"}
+    dws = None
+    subject = "提交材料"
+    if scenario:
+        planner.deferred_tools = True
+        dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}),
+                             group_search_enabled=True, group_messages_enabled=True, doc_search_enabled=True)
+        goal = "先帮我建一个明天下午5点截止的测试待办「联调测试清理」，建完后顺便查一下我明天的日程"
+        subject = "联调测试清理"
+        due = f"{day}T17:00:00+08:00"
+        due_ms = int(datetime.fromisoformat(due).timestamp() * 1000)
 
     def call(name, args):
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -903,7 +912,25 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
         "summary": "评审会", "is_all_day": False, "start_at": start, "end_at": end,
     })
     choices = [create("提交材料")]
-    if case == "deferred":
+    if scenario:
+        from eureka.integrations.dingtalk.calendar import CalendarEvent
+        when = datetime.fromisoformat(start)
+        events = Mock(return_value=CalendarResult("ok", (
+            CalendarEvent("event-fixture", when, when + timedelta(hours=1), "模拟明日例会"),
+        )))
+        monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", events)
+        choices = [call("enable_tools", {"domains": ["todo", "calendar"],
+                                         "objectives": ["todo_write", "calendar"]})]
+        invalid = call("propose_my_todo", {"subject": subject, "due_time": "bad-time"})
+        if case == "repair":
+            choices.append(invalid)
+        if case == "resume_repair":
+            choices.extend([invalid] * 4)
+        choices.append(call("propose_my_todo", {"subject": subject, "due_time": due}))
+        if case == "repair":
+            choices.append(call("list_my_calendar_events", {"start_date": str(day)}))
+        choices.append(call("list_my_calendar_events", {"start_date": str(day), "end_date": str(day)}))
+    elif case == "deferred":
         planner.deferred_tools = True
         choices.insert(0, call("enable_tools", {"domains": ["todo"]}))
         choices.extend([call("enable_tools", {"domains": ["calendar"]}), meeting])
@@ -919,8 +946,20 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
         choices.append(create("提交材料" if case == "duplicate" else "复核"))
     else:
         choices.append(meeting)
-    choices.append(_review("W1", "R1" if case == "read" else "W2"))
-    model = Mock(side_effect=choices)
+    choices.append(_review("O1", "O2") if scenario else _review("W1", "R1" if case == "read" else "W2"))
+    if scenario:
+        # Run actual schema serialization, request size checks and response parsing.
+        replies = iter(choices)
+        model = Mock(wraps=planner._request_selection)
+
+        def transport(url, **kwargs):
+            if url == "https://model.invalid/v1/chat/completions":
+                return _json_resp(next(replies))
+            return post(url, **kwargs)
+
+        monkeypatch.setattr(requests, "post", transport)
+    else:
+        model = Mock(side_effect=choices)
     monkeypatch.setattr(planner, "_request_selection", model)
     root = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
                    question=goal, cipher=questions)
@@ -928,14 +967,38 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     def step():
         with psycopg.connect(database, autocommit=True) as worker:
             return process_model_query(worker, "T", "I", cipher, planner, questions, oauth=oauth,
-                                       calendar_actor="A", todo_pilot=pilot, calendar_pilot=pilot)
+                                       calendar_actor="A", todo_pilot=pilot, calendar_pilot=pilot,
+                                       dws_mcp=dws, form_card_enabled=scenario)
 
     def state():
         return conn.execute("SELECT state,child_task FROM eureka_secrets.agent_goals WHERE goal_id=%s",
                             (root,)).fetchone()
 
     assert step() == root
-    before = 2 if case == "deferred" else 1
+    if case == "resume_repair":
+        assert state()[0] == "INTERRUPTED" and model.call_count == 4
+        assert "same error recurred" in model.call_args_list[3].args[1]
+        assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+        notice = Mock()
+        notice.send_calendar_read_result.return_value = ("ACCEPTED", "fixture")
+        assert deliver_one(conn, "T", "I", notice, oauth=oauth, calendar_read_actor="A")
+        retry = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                        question="继续", cipher=questions)
+        assert step() == retry
+        assert model.call_args_list[4].kwargs["phase"] == "resume_interrupted"
+        assert "due_time" in model.call_args_list[4].args[1]
+    before = {"live_shape": 2, "repair": 3, "resume_repair": 6, "deferred": 2}.get(case, 1)
+    if scenario:
+        tools = {t.name: t for t in model.call_args_list[1].args[2]}
+        assert tools["propose_my_todo"].parameters["required"] == ["subject"]
+        assert "executor_scope" not in tools["propose_my_todo"].parameters["properties"]
+        assert tools["propose_assigned_todo"].parameters["required"] == ["subject", "executor_names"]
+        assert tools["propose_my_todo_batch"].parameters["required"] == ["items"]
+        if case != "live_shape":
+            repair = model.call_args_list[before - 1]
+            assert repair.kwargs["phase"] == "repair_tool"
+            assert '"field":"due_time"' in repair.args[1] and "bad-time" not in repair.args[1]
+        events.assert_not_called()
     status, child = state()
     assert status == "PROPOSAL_QUEUED"
     sealed, = conn.execute("SELECT continuation FROM eureka_secrets.agent_goals").fetchone()
@@ -955,6 +1018,9 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
         return deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=pilot_cipher, todo_pilot_actor="A",
                            calendar_confirmation_cipher=pilot_cipher, calendar_pilot_actor="A", oauth=oauth)
     assert deliver()
+    if scenario:
+        card = sender.send_todo_confirmation.call_args.args[1]
+        assert subject in card and "17:00" in card
     confirm, = [s for s in sender.send_todo_confirmation.call_args.args[1].splitlines() if s.startswith("/confirm-todo ")]
     if case == "cancel":
         from uuid import UUID
@@ -972,10 +1038,12 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     if case == "unknown":
         post.side_effect = requests.Timeout
     get = Mock(return_value=Mock(status_code=200, json=lambda: {
-        "id": "created-id", "subject": "提交材料", "creatorId": "user-A",
+        "id": "created-id", "subject": subject, "creatorId": "user-A",
+        **({"dueTime": due_ms} if scenario else {}),
         "executorIds": ["user-A"], "participantIds": [], "done": False,
     }))
-    monkeypatch.setattr(requests, "post", post)
+    if not scenario:
+        monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests, "get", get)
     if case == "readback_retry":
         get.side_effect = [Mock(status_code=503), get.return_value]
@@ -1002,11 +1070,26 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
         assert step() == queued and model.call_count == before
         assert not conn.execute("SELECT 1 FROM eureka_secrets.calendar_requests").fetchone()
         return
+    if scenario:
+        events.assert_not_called()
     assert step() == queued
     post.assert_called_once()
     data = json.loads(model.call_args_list[before].args[0])
     assert data["request"] == goal and data["observations"]["goal_evidence"] == {"-1": "todo_write"}
     assert "user-A" not in model.call_args_list[before].args[0] and "created-id" not in model.call_args_list[before].args[0]
+    if scenario:
+        assert post.call_args.kwargs["json"]["dueTime"] == due_ms
+        assert state()[0] == "COMPLETED"
+        assert model.call_args_list[before].kwargs["phase"] == "after_write"
+        if case == "repair":
+            assert model.call_args_list[before + 1].kwargs["phase"] == "repair_tool"
+            assert '"field":"end_date"' in model.call_args_list[before + 1].args[1]
+        events.assert_called_once()
+        assert events.call_args.args[3:5] == (day, day)
+        assert deliver() and deliver()
+        assert "模拟明日例会" in sender.send_calendar_read_result.call_args.args[1]
+        assert step() is None
+        return
     if case == "read":
         assert state()[0] == "COMPLETED" and model.call_count == 3
         return

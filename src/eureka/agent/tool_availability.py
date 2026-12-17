@@ -50,9 +50,8 @@ from eureka.tools.todo_tools import (
     TODO_LIST,
     TODO_MANAGE,
     TODO_MANAGE_TOOL,
-    TODO_PROPOSE,
     TODO_PROPOSE_TOOL,
-    TODO_PROPOSE_WITH_BATCH,
+    todo_creation_tools,
     todo_assignment_tool,
 )
 
@@ -191,10 +190,7 @@ def disclose_private_tools(
     if todo_read_enabled:
         tools.append(TODO_LIST)
     if todo_write_enabled:
-        if contact_search_enabled:
-            tools.append(todo_assignment_tool(form_card_enabled=form_card_enabled))
-        else:
-            tools.append(TODO_PROPOSE_WITH_BATCH if form_card_enabled else TODO_PROPOSE)
+        tools.extend(todo_creation_tools(contact_search_enabled, form_card_enabled))
         if todo_manage_enabled:
             tools.append(TODO_MANAGE)
     return tools or [SELF_PROFILE]
@@ -229,9 +225,8 @@ def domain_guidance(domains, caps) -> str:
             parts.append("Calendar writes require confirmation; do not invite other people.")
     if "todo" in active and getattr(caps, "todo_write_enabled", False):
         if getattr(caps, "contact_search_enabled", False):
-            parts.append("Todo writes require confirmation; for a single todo via propose_my_todo ALWAYS pass "
-                         "executor_scope='self' for a requester-only todo or executor_scope='named' "
-                         "(with executor_names) for named colleagues; use manage_my_todos for changes.")
+            parts.append("Use propose_my_todo for self only, propose_assigned_todo for named colleagues, "
+                         "and manage_my_todos for changes. Never substitute self for named recipients.")
         else:
             parts.append("Todo writes require confirmation; do not assign todos to other people.")
     if "contacts" in active:
@@ -321,11 +316,10 @@ def disclose_loop_followup_tools(
             add(CALENDAR_MANAGE)
         if domain_open("todo") and caps.todo_write_enabled:
             if source_group_bound:
-                add(todo_assignment_tool(group_bound=True, form_card_enabled=caps.form_card_enabled))
-            elif caps.contact_search_enabled:
-                add(todo_assignment_tool(form_card_enabled=caps.form_card_enabled))
+                add(todo_assignment_tool(group_bound=True))
             else:
-                add(TODO_PROPOSE_WITH_BATCH if caps.form_card_enabled else TODO_PROPOSE)
+                for tool in todo_creation_tools(caps.contact_search_enabled, caps.form_card_enabled):
+                    add(tool)
             if caps.todo_manage_enabled:
                 add(TODO_MANAGE)
             if active_domains is not None and caps.group_messages_enabled:

@@ -456,12 +456,17 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
             assert operation == ("plan_quoted_write" if quoted else "plan_group_todo" if in_group else "plan_tool")
             if quoted:
                 assert json.loads(messages[1]["content"])["quoted_message"] == "下周前核对清单"
-            function = "propose_my_todo"
+            function = "propose_my_todo" if in_group else "propose_assigned_todo"
             parameters = next(t["function"]["parameters"] for t in tools if t["function"]["name"] == function)
-            assert "executor_scope" in parameters["required"]
-            assert ("current_group" in parameters["properties"]["executor_scope"]["enum"]) == in_group
+            if in_group:
+                assert "executor_scope" in parameters["required"]
+                assert "current_group" in parameters["properties"]["executor_scope"]["enum"]
+            else:
+                assert "executor_names" in parameters["required"] and "executor_scope" not in parameters["properties"]
             assert GROUP not in json.dumps(messages, ensure_ascii=False)
-            arguments = {"subject": "核对清单", "executor_scope": "current_group" if whole_group else "named"}
+            arguments = {"subject": "核对清单"}
+            if in_group:
+                arguments["executor_scope"] = "current_group" if whole_group else "named"
             if not whole_group:
                 arguments["executor_names"] = list(names)
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{

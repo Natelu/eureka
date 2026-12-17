@@ -281,12 +281,12 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
     """, (lease.tenant, lease.installation, event_key, actor, conversation, COMMAND)).fetchone()
     if inserted is not None:
         child_task_id = uuid4()
-        goal_controller.transition(conn, lease, "WAITING_SELECTION", child=child_task_id)
         batch_id = uuid4()
         conn.execute("""
             INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
             VALUES (%s,%s,%s,%s,'WAITING_CONFIRMATION',%s)
         """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
+        goal_controller.transition(conn, lease, "WAITING_SELECTION", child=child_task_id)
         conn.execute("""
             INSERT INTO batch_selections
                 (tenant_id, installation_id, task_id, batch_id, actor_ref, conversation_ref,

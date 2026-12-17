@@ -11,7 +11,7 @@ import psycopg
 import pytest
 from model_http import streamed
 
-from eureka.agent.planner import ChatPlanner, TODO_MANAGE_FUNCTION, TODO_PROPOSE_FUNCTION
+from eureka.agent.planner import ChatPlanner, TODO_MANAGE_FUNCTION
 from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.apps.write_pilot import WritePilot
@@ -262,7 +262,7 @@ def test_todo_batch_create_and_crash_and_revocation_without_calendar_pilot(conn,
                 "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function",
                     "function": {
-                        "name": TODO_PROPOSE_FUNCTION,
+                        "name": "propose_my_todo_batch",
                         "arguments": json.dumps({"items": [{"subject": "整理复盘"}, {"subject": "准备压测"}]}),
                     },
                 }]}}],

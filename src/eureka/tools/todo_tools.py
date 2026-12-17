@@ -108,19 +108,16 @@ def _parse_single_todo_item(arguments) -> str:
 
 
 def _parse_todo_proposal(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict):
-        raise ValueError("unexpected todo proposal arguments")
-    if "items" in arguments and arguments["items"] is not None:
-        if set(arguments.keys()) != {"items"}:
-            raise ValueError("todo batch items cannot be combined with top-level item fields")
-        items = arguments["items"]
-        if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_ITEMS:
-            raise ValueError("todo batch create requires 1 to 10 items")
-        parsed = tuple(_parse_single_todo_item(item) for item in items)
-        if len(parsed) == 1:
-            return ToolProposal(TODO_PROPOSE_TOOL, todo_subject=parsed[0])
-        return ToolProposal(TODO_PROPOSE_TOOL, todo_batch_create=parsed)
     return ToolProposal(TODO_PROPOSE_TOOL, todo_subject=_parse_single_todo_item(arguments))
+
+
+def _parse_todo_batch(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict) or set(arguments) != {"items"}:
+        raise ValueError("expected only todo batch items")
+    items = arguments["items"]
+    if not isinstance(items, list) or not 2 <= len(items) <= MAX_BATCH_ITEMS:
+        raise ValueError("invalid todo batch size")
+    return ToolProposal(TODO_PROPOSE_TOOL, todo_batch_create=tuple(_parse_single_todo_item(i) for i in items))
 
 
 _TODO_ITEM_PROPERTIES = {
@@ -151,52 +148,22 @@ TODO_PROPOSE = ModelTool(
     parse_arguments=_parse_todo_proposal,
 )
 
-TODO_PROPOSE_WITH_BATCH = ModelTool(
-    TODO_PROPOSE_FUNCTION,
-    TODO_PROPOSE_TOOL,
-    "Prepare a confirmation card to create ONE personal todo or a native multi-select card to batch-create "
-    f"2 to {MAX_BATCH_ITEMS} personal todos assigned ONLY to the requester (no other executors or participants). "
-    "For ONE todo: provide `subject` (plus optional `description`, `due_time`, `priority`) and OMIT `items`. "
-    "For MULTIPLE todos in one message (e.g. '帮我建两个待办：周五提交周报、下周一准备压测'): provide ONLY `items` "
-    "and OMIT top-level `subject`. Call ONLY when clear task title(s) are given and no other people are assigned. "
-    "STRICT NO-GUESSING RULE: OMIT optional fields (description, due_time, priority) unless explicitly mentioned.",
-    {
-        "type": "object",
-        "properties": {
-            **_TODO_ITEM_PROPERTIES,
-            "items": {
-                "type": "array",
-                "minItems": 2,
-                "maxItems": MAX_BATCH_ITEMS,
-                "items": _TODO_ITEM_SCHEMA,
-                "description": (
-                    f"OPTIONAL. Use ONLY when creating 2 to {MAX_BATCH_ITEMS} personal todos in one request; "
-                    "do not combine with top-level subject/description/due_time/priority."
-                ),
-            },
-        },
-        "additionalProperties": False,
-    },
-    strict=False,
-    parse_arguments=_parse_todo_proposal,
+TODO_BATCH = ModelTool(
+    "propose_my_todo_batch", TODO_PROPOSE_TOOL,
+    "Draft multiple requester-only todos for a multi-select confirmation. Never assign other people.",
+    {"type": "object", "required": ["items"], "additionalProperties": False, "properties": {
+        "items": {"type": "array", "minItems": 2, "maxItems": MAX_BATCH_ITEMS, "items": _TODO_ITEM_SCHEMA},
+    }},
+    parse_arguments=_parse_todo_batch, strict=False,
 )
 
 
-def todo_assignment_tool(*, group_bound: bool = False, form_card_enabled: bool = False) -> ModelTool:
-    """Extend single-todo creation with an explicitly selected assignment scope."""
-    base = TODO_PROPOSE_WITH_BATCH if form_card_enabled and not group_bound else TODO_PROPOSE
-    scopes = ["self", "named", "current_group"] if group_bound else ["self", "named"]
+def todo_assignment_tool(*, group_bound: bool = False) -> ModelTool:
+    """Only source-bound group flows can choose the original group's audience."""
+    base = TODO_PROPOSE
+    scopes = ["self", "named", "current_group"]
     fields = {
         **base.parameters["properties"],
-        "executor_scope": {
-            "type": "string",
-            "enum": scopes,
-            "description": (
-                "REQUIRED for every single todo (omit only when using batch `items`): "
-                "set 'self' for a requester-only todo, 'named' for named colleagues"
-                + (", or 'current_group' for everyone in the source group." if group_bound else ".")
-            ),
-        },
         "executor_names": {
             "type": "array", "minItems": 1, "maxItems": MAX_TODO_EXECUTORS,
             "items": {"type": "string"}, "description": "Required only for named scope. Use colleague names.",
@@ -209,9 +176,7 @@ def todo_assignment_tool(*, group_bound: bool = False, form_card_enabled: bool =
     def parse(arguments) -> ToolProposal:
         if not isinstance(arguments, dict) or not arguments.keys() <= fields.keys():
             raise ValueError("unexpected todo assignment arguments")
-        if "items" in arguments:
-            return _parse_todo_proposal(arguments)
-        scope = arguments.get("executor_scope")
+        scope = arguments.get("executor_scope") if group_bound else "named"
         if scope not in scopes:
             raise ValueError("invalid todo executor scope")
         names = parse_people_names(arguments.get("executor_names"), max_people=MAX_TODO_EXECUTORS)
@@ -223,21 +188,33 @@ def todo_assignment_tool(*, group_bound: bool = False, form_card_enabled: bool =
         return replace(_parse_todo_proposal(item), todo_executor_names=names, todo_include_self=include_self,
                        todo_assign_source_group=scope == "current_group")
 
-    description = (
-        "Draft one todo with a clear title and the intended executors. Set executor_scope='named' for named "
-        "colleagues, and include_self=true only when the requester should also do the task. Use self for a "
-        "requester-only todo. Always provide executor_scope for a single todo. Keep the title and optional "
-        "notes, deadline and priority faithful to the request. "
-        "If recipients are unclear or unsupported, call no tool. Never replace missing executors with the requester. "
-    )
-    if group_bound:
-        description += "For everyone in the source group, select current_group."
-    if base is TODO_PROPOSE_WITH_BATCH:
-        description += "Use only items for multiple requester-only todos. Assignment fields are for one todo."
-    parameters = {**base.parameters, "properties": fields}
-    if base is TODO_PROPOSE:
-        parameters["required"] = ["subject", "executor_scope"]
+    if not group_bound:
+        return replace(
+            base, name="propose_assigned_todo", parse_arguments=parse,
+            description="Draft one todo assigned to named colleagues. Provide executor_names. "
+                        "Use include_self only when the requester also participates. Never substitute self.",
+            parameters={**base.parameters, "properties": fields, "required": ["subject", "executor_names"]},
+        )
+    fields["executor_scope"] = {
+        "type": "string", "enum": scopes,
+        "description": "Required. Use current_group only for everyone in the source group.",
+    }
+    description = ("Draft one todo. Use self for requester, named with executor_names for colleagues, "
+                   "current_group only for everyone in the source group. Never guess recipients.")
+    parameters = {**base.parameters, "properties": fields, "required": ["subject", "executor_scope"]}
     return replace(base, description=description, parse_arguments=parse, parameters=parameters)
+
+
+TODO_ASSIGNED = todo_assignment_tool()
+
+
+def todo_creation_tools(contact_search_enabled, form_card_enabled):
+    tools = [TODO_PROPOSE]
+    if contact_search_enabled:
+        tools.append(TODO_ASSIGNED)
+    if form_card_enabled:
+        tools.append(TODO_BATCH)
+    return tools
 
 
 def _parse_iso_date(raw, label: str) -> str:

@@ -5,7 +5,7 @@ from eureka.tools.context_tools import READ_PROGRESS, MESSAGE_TODO
 from eureka.tools.domain_tools import ENABLE_TOOLS_CANONICAL
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH
 from eureka.tools.group_tools import CHAT_INBOX, MY_MENTIONS, UNREAD_CHATS, GROUP_DETAIL
-from eureka.tools.todo_tools import TODO_MANAGE, TODO_PROPOSE_WITH_BATCH, todo_assignment_tool
+from eureka.tools.todo_tools import TODO_MANAGE, TODO_ASSIGNED, TODO_BATCH, todo_creation_tools
 from eureka.tools.calendar_tools import (
     CALENDAR_MANAGE, CALENDAR_PROPOSE_WITH_BATCH, CALENDAR_MEETING_PROPOSE_WITH_BATCH,
     CALENDAR_BATCH_CREATE, CALENDAR_CANCEL, CALENDAR_FUNCTION, CALENDAR_MEETING_PROPOSE,
@@ -43,7 +43,10 @@ def admitted_tools(*tools: ModelTool) -> dict[str, ModelTool]:
 
 def resolve_admitted_tool(name: str, admitted: ModelTool | str) -> ModelTool:
     if not isinstance(admitted, str):
+        # Each variant has its own parser and admission policy but uses the same confirmation gateway.
         canonical = _BY_ID.get(admitted.tool_id)
+        if admitted.tool_id == TODO_PROPOSE.tool_id:
+            canonical = {t.name: t for t in (TODO_PROPOSE, TODO_ASSIGNED, TODO_BATCH)}.get(name)
         if canonical is None or name != admitted.name or name != canonical.name:
             raise ValueError("unregistered tool contract")
         return admitted
@@ -87,10 +90,7 @@ def initial_tools(*, lookup_kind=None, scoped_summary=False, conditional_calenda
     if todo_read_enabled:
         tools.append(TODO_LIST)
     if todo_write_enabled:
-        if contact_search_enabled:
-            tools.append(todo_assignment_tool(form_card_enabled=form_card_enabled))
-        else:
-            tools.append(TODO_PROPOSE_WITH_BATCH if form_card_enabled else TODO_PROPOSE)
+        tools.extend(todo_creation_tools(contact_search_enabled, form_card_enabled))
         if todo_manage_enabled:
             tools.append(TODO_MANAGE)
     return tools or [SELF_PROFILE]
