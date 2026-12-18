@@ -75,11 +75,15 @@ def _streamed(payload: dict):
     )
 
 
-def test_from_env_enables_deferred_tools_by_default_and_respects_kill_switch(monkeypatch):
+def test_from_env_defaults_to_runtime_and_preserves_explicit_legacy_modes(monkeypatch):
     monkeypatch.setenv("MODEL_CHAT_COMPLETIONS_URL", "https://model.invalid/v1/chat/completions")
     monkeypatch.setenv("MODEL_NAME", "test-model")
     monkeypatch.setenv("MODEL_API_KEY", "test-key")
     monkeypatch.delenv("EUREKA_DEFERRED_TOOLS_ENABLED", raising=False)
+    assert ChatPlanner.from_env().runtime_turns is True
+    assert ChatPlanner.from_env().deferred_tools is False
+    monkeypatch.setenv("EUREKA_DEFERRED_TOOLS_ENABLED", "1")
+    assert ChatPlanner.from_env().runtime_turns is False
     assert ChatPlanner.from_env().deferred_tools is True
 
     monkeypatch.setenv("EUREKA_DEFERRED_TOOLS_ENABLED", "0")
@@ -370,3 +374,129 @@ def test_prerequisite_read_is_not_evidence_for_post_write_goal():
     with pytest.raises(ValueError):
         enable.parse_arguments({"domains": ["todo"], "objectives": [{**first, "requires": ["calendar_write"]}]})
 
+
+
+def test_runtime_initial_read_uses_exact_admitted_snapshot(monkeypatch):
+    from eureka.agent.planner import InvalidToolProposal
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=True)
+    ctx = _dm_ctx("我今天有什么日程？")
+    captured = []
+
+    def fake_post(url, *, json, **kwargs):
+        captured.append(json)
+        return _streamed({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "list_my_calendar_events",
+                "arguments": '{"start_date":"2026-12-16","end_date":"2026-12-16"}'},
+        }]}}]})
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    decision = planner.decide(ctx, caps=_caps())
+    assert decision.kind == "CALL_TOOL" and len(captured) == 1
+    names = {item["function"]["name"] for item in captured[0]["tools"]}
+    assert {"list_my_calendar_events", "plan_task", "ask_user_question"} <= names
+    assert "enable_tools" not in names and not any(n.startswith(("manage_", "propose_")) for n in names)
+    with pytest.raises(InvalidToolProposal):
+        planner.decide(ctx, caps=_caps(calendar_enabled=False))
+    assert len(captured) == 2
+
+
+def test_runtime_registry_keeps_goal_evidence_and_variant_scoped():
+    from eureka.agent.turn import assemble_turn
+    from eureka.tasks.goal_controller import register_plan
+
+    caps = _caps()
+    first = assemble_turn(caps, {}, initial=True)
+    plan = next(t for t in first.tools if t.name == "plan_task")
+    memory = LoopMemory()
+    register_plan(memory, plan.parse_arguments({"objectives": [
+        {"kind": "calendar_today"},
+        {"kind": "todo_write", "action": "create", "audience": "self",
+         "due_times": [None], "requires": ["messages"]},
+    ]}))
+
+    def names():
+        return {t.name for t in assemble_turn(caps, memory.facts, group_count=1).tools}
+
+    assert names() == {"list_my_calendar_events", "ask_user_question"}
+    memory.facts.update(goal_evidence={"1": "calendar"}, read_scopes={"1": "calendar_today"},
+                        prerequisite_evidence={"O1": ["messages"]})
+    assert "propose_my_todo" not in names()
+    tools = {t.name: t for t in assemble_turn(caps, memory.facts, group_count=1).tools}
+    assert "group_name" not in tools["read_group_messages"].parameters["properties"]
+    memory.facts["prerequisite_evidence"]["O2"] = ["messages"]
+    assert "propose_my_todo" in names() and "manage_my_todos" not in names()
+    memory.facts["goal_evidence"]["-2"] = "todo_write"
+    assert names() == {"ask_user_question"}
+
+
+def test_runtime_rejects_unadmitted_plan_and_scoped_folder_expansion():
+    from eureka.agent.turn import assemble_turn
+    from eureka.tasks.read_registry import bind_read_handlers
+
+    caps = _caps(todo_write_enabled=False, calendar_write_enabled=False)
+    initial = assemble_turn(caps, {}, initial=True)
+    plan = next(t for t in initial.tools if t.name == "plan_task")
+    with pytest.raises(ValueError):
+        plan.parse_arguments({"objectives": [{"kind": "todo_write", "action": "delete"}]})
+    with pytest.raises(ValueError):
+        bind_read_handlers({"external.write": lambda: None})
+    turn = assemble_turn(caps, {"goal_evidence": {"1": "document_search"}}, folder_searched=True)
+    assert [t.name for t in turn.tools] == ["ask_user_question"]
+
+
+def test_runtime_message_summary_distinguishes_no_match_and_partial():
+    from eureka.tasks.group_messages_reply import group_card_summary
+
+    assert group_card_summary("ok", [], "已定位相关消息") == "未找到相关消息"
+    assert group_card_summary("partial", True, "已定位相关消息") == "消息查询结果不完整"
+
+
+def test_runtime_resume_and_after_write_use_first_unfinished_objective(monkeypatch):
+    from eureka.agent.turn import assemble_turn
+    from eureka.tasks.goal_controller import register_plan
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=True)
+    caps = _caps()
+    memory = LoopMemory.restore(None, caps)
+    plan = next(t for t in assemble_turn(caps, {}, initial=True).tools if t.name == "plan_task")
+    register_plan(memory, plan.parse_arguments({"objectives": [
+        {"kind": "todo_write", "action": "create", "audience": "self", "due_times": [None]},
+        {"kind": "calendar_today"},
+    ]}))
+    ctx = _dm_ctx("取消")
+    asked = ASK_USER_QUESTION.parse_arguments({"questions": [{"question": "待办内容？"}]}).user_questions
+    pending = PendingQuestion.start("创建待办，然后看日程", ctx.received_at, "task-1", asked, business_tool="agent")
+    snapshots = []
+
+    def select(payload, rules, tools, *, phase):
+        snapshots.append({t.name for t in tools})
+        if phase == "after_write":
+            return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": "list_my_calendar_events",
+                    "arguments": '{"start_date":"2026-12-16","end_date":"2026-12-16"}'},
+            }]}}]}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": "CANCEL"}}]}
+
+    monkeypatch.setattr(planner, "_request_selection", select)
+    assert planner.decide(ctx, caps=caps, pending_question=pending, loop_memory=memory).reason == "CANCEL"
+    assert "propose_my_todo" in snapshots[0] and "list_my_calendar_events" not in snapshots[0]
+    memory.facts["verified_writes"] = [{"step": -1, "kind": "todo_write"}]
+    assert planner.after_write(ctx, pending, memory, caps, None).kind == "CALL_TOOL"
+    assert snapshots[1] == {"list_my_calendar_events", "ask_user_question"}
+    with pytest.raises(PermissionError):
+        LoopMemory.restore(memory.snapshot(), _caps(todo_write_enabled=False))
+
+
+def test_runtime_preserves_create_deadline_guard(monkeypatch):
+    from eureka.agent.planner import ModelCallFailed
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=True)
+    bad = {"objectives": [{"kind": "todo_write", "action": "create", "audience": "self"}]}
+    request = Mock(return_value={"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": "plan_task", "arguments": json.dumps(bad)},
+    }]}}]})
+    monkeypatch.setattr(planner, "_request_selection", request)
+    with pytest.raises(ModelCallFailed):
+        planner.decide(_dm_ctx("明天交报告"), caps=_caps())
+    assert request.call_count == 3

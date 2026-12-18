@@ -8,3 +8,29 @@ from importlib.resources import files
 def group_review_guidance() -> str:
     resource = files("eureka.agent").joinpath("skills", "group-message-review", "SKILL.md")
     return resource.read_text(encoding="utf-8").strip()
+
+
+SKILL_REGISTRY = {
+    "messages": "Keep explicit search terms, source and date limits. For history or members, "
+                "resolve the named group first. Never substitute chat search for public news "
+                "or a knowledge-base document lookup.",
+    "docs": "Keep folder and keyword separate. Use a verified document reference for follow-up reads.",
+    "contacts": "Do not use directory results to read another person's private data.",
+    "write_progress": "Only check progress for an explicit inquiry about a submitted write.",
+}
+
+
+def turn_guidance(domains, *, planning=False):
+    """Only repository-owned guidance can contribute to a model request."""
+    parts = [body for key, body in SKILL_REGISTRY.items() if key in domains]
+    if planning:
+        parts.append(
+            "Call a read directly for a single lookup. Use plan_task first for writes, multiple outcomes "
+            "or dependent steps. Include all outcomes in order. Use requires for prerequisite reads "
+            "(groups before history or group_detail, contacts for disambiguation). "
+            "For creations give action, audience, exact targets and quantity. For todo creation always "
+            "include due_times, one per item, null only if undated. For a displayed message plan only "
+            "todo_write and resolve deadlines using its Beijing send time. Include explicit calendar "
+            "start_date/end_date. Never expand the requested scope."
+        )
+    return " ".join(parts)

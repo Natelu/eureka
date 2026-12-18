@@ -37,6 +37,7 @@ from eureka.agent.tool_availability import (
 )
 from eureka.integrations.dingtalk.profile import ProfileCheck
 from eureka.tasks import goal_controller
+from eureka.tasks.read_registry import bind_read_handlers
 from eureka.tasks.agent_calendar import CalendarReadOutcome, execute_calendar_tool
 from eureka.tasks.agent_directory import ContactReadOutcome, GroupReadOutcome, execute_directory_tool
 from eureka.tasks.agent_message_search import observe_scoped_message_search, restrict_group_search_outcome, merge_scoped_message_evidence
@@ -65,7 +66,8 @@ from eureka.tasks.request_context import RequestContext
 from eureka.tasks.todo_read_reply import format_todo_reply
 from eureka.tools.ask_user_question import ASK
 from eureka.tools.context_tools import PROGRESS
-from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, admitted_domains, loaded_tool_status
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLAN_TOOL, PLANNING_TOOLS, admitted_domains, loaded_tool_status
+from eureka.agent.turn import assemble_turn
 from eureka.tools.proposals import ToolProposal
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
@@ -88,20 +90,8 @@ from eureka.tools.gateway import (
 
 logger = logging.getLogger(__name__)
 
-UNIFIED_READ_TOOL_IDS = frozenset({
-    CALENDAR_TODAY_TOOL,
-    CALENDAR_RANGE_TOOL,
-    TODO_LIST_TOOL,
-    CONTACT_SEARCH_TOOL,
-    GROUP_SEARCH_TOOL,
-    GROUP_DETAIL_TOOL,
-    GROUP_MESSAGES_TOOL,
-    MESSAGE_SEARCH_TOOL,
-    MY_MENTIONS_TOOL,
-    UNREAD_CHATS_TOOL,
-    DOC_SEARCH_TOOL,
-    DOC_READ_TOOL,
-})
+UNIFIED_READ_TOOL_IDS = frozenset(_READ_KINDS)
+
 
 def goal_evidence(observations, offset):
     evidence = {}
@@ -170,7 +160,7 @@ def saved_reply(memory):
 
 def _select_final_outcome(observations: tuple[Observation, ...], credential_ref):
     """Return the richest single typed outcome or a grounded combined multi-step reply."""
-    observations = tuple(obs for obs in observations if obs.payload[0] != ENABLE_TOOLS_TOOL)
+    observations = tuple(obs for obs in observations if obs.payload[0] not in PLANNING_TOOLS)
     if not observations:
         return None
     if len(observations) == 1:
@@ -683,7 +673,14 @@ def execute_unified_agent_loop(
         projected_steps["unlocked_domains"] = list(memory.unlocked_domains)
         return Observation("ok", True, (ENABLE_TOOLS_TOOL, None))
 
-    read_handlers = {
+    def handle_plan(decision, state: AgentState):
+        if memory.facts.get("goal_plan") or not decision.action.goal_plan:
+            return Observation("denied", True, (PLAN_TOOL, None))
+        goal_controller.register_plan(memory, decision.action)
+        return Observation("ok", True, (PLAN_TOOL, None))
+
+    read_handlers = bind_read_handlers({
+        PLAN_TOOL: handle_plan,
         ENABLE_TOOLS_TOOL: handle_enable_tools,
         GROUP_SEARCH_TOOL: handle_group_search,
         UNREAD_CHATS_TOOL: handle_unread_chats,
@@ -697,7 +694,7 @@ def execute_unified_agent_loop(
         CALENDAR_RANGE_TOOL: handle_calendar_read,
         TODO_LIST_TOOL: handle_todo_list,
         CONTACT_SEARCH_TOOL: handle_contact_search,
-    }
+    })
 
     def cached(handler):
         def read(decision, state):
@@ -719,6 +716,10 @@ def execute_unified_agent_loop(
             kind = goal_evidence((obs,), index - 1).get(str(index))
             result = obs.payload[1]
             if kind and original_goal is not None:
+                if scope == "prerequisite" and getattr(planner, "runtime_turns", False) is True:
+                    verified = memory.facts.setdefault("prerequisite_evidence", {}).setdefault(current[0], [])
+                    if kind not in verified:
+                        verified.append(kind)
                 # A separate MCP grant may expire independently of the private query grant.
                 if isinstance(result, TodoReadOutcome) and result.result.coverage == "personal_org":
                     memory.facts.setdefault("read_scopes", {})[str(index)] = scope
@@ -737,35 +738,49 @@ def execute_unified_agent_loop(
             return ModelDecision("FINISH")
         if execution.checkpoint is None or planner is None or not callable(getattr(type(planner), "decide", None)):
             return ModelDecision("FINISH")
-        deferred_active = bool(
-            getattr(planner, "deferred_tools", False)
-            and (memory.unlocked_domains or any(obs.payload[0] == ENABLE_TOOLS_TOOL for obs in state.observations))
-        )
-        followup_tools = disclose_loop_followup_tools(
-            caps,
-            verified_group_count=len(verified_groups),
-            has_history_groups=bool(conversation and conversation.has_groups),
-            source_group_bound=bool(getattr(request_ctx, "source_group_id", None)),
-            verified_doc_count=len(verified_docs) or session_doc_count,
-            allow_writes=True,
-            allow_clarify=True,
-            unlocked_domains=memory.unlocked_domains if deferred_active else None,
-            allow_enable_tools=deferred_active,
-        )
-        if "folder_search" in projected_steps:
-            # The scoped search already inspected file contents. Do not let a later
-            # global search/read silently expand the requested folder.
-            followup_tools = [t for t in followup_tools if t.tool_id not in (DOC_SEARCH_TOOL, DOC_READ_TOOL)]
-        followup_tools = memory.bind(followup_tools)
-        if conversation:
-            followup_tools = conversation.bind(followup_tools)
-        has_business_obs = any(obs.payload[0] != ENABLE_TOOLS_TOOL for obs in state.observations)
-        domain_hint = domain_guidance(memory.unlocked_domains, caps) if deferred_active else ""
+        facts = conversation.project(memory) if conversation else memory.project()
+        current_reads = goal_evidence(state.observations, prior_steps + step_offset)
+        facts = dict(facts, goal_evidence={**memory.evidence(), **current_reads})
+        runtime_turns = getattr(planner, "runtime_turns", False) is True
+        if runtime_turns:
+            turn = assemble_turn(
+                caps, facts, memory=memory, conversation=conversation,
+                group_count=len(verified_groups), doc_count=len(verified_docs) or session_doc_count,
+                history_groups=bool(conversation and conversation.has_groups),
+                source_group=bool(getattr(request_ctx, "source_group_id", None)),
+                folder_searched="folder_search" in projected_steps,
+            )
+            followup_tools, domain_hint = turn.tools, turn.guidance
+        else:
+            deferred_active = bool(
+                getattr(planner, "deferred_tools", False)
+                and (memory.unlocked_domains or any(obs.payload[0] == ENABLE_TOOLS_TOOL for obs in state.observations))
+            )
+            followup_tools = disclose_loop_followup_tools(
+                caps,
+                verified_group_count=len(verified_groups),
+                has_history_groups=bool(conversation and conversation.has_groups),
+                source_group_bound=bool(getattr(request_ctx, "source_group_id", None)),
+                verified_doc_count=len(verified_docs) or session_doc_count,
+                allow_writes=True,
+                allow_clarify=True,
+                unlocked_domains=memory.unlocked_domains if deferred_active else None,
+                allow_enable_tools=deferred_active,
+            )
+            if "folder_search" in projected_steps:
+                # The scoped search already inspected file contents. Do not let a later
+                # global search/read silently expand the requested folder.
+                followup_tools = [t for t in followup_tools if t.tool_id not in (DOC_SEARCH_TOOL, DOC_READ_TOOL)]
+            followup_tools = memory.bind(followup_tools)
+            if conversation:
+                followup_tools = conversation.bind(followup_tools)
+            domain_hint = domain_guidance(memory.unlocked_domains, caps) if deferred_active else ""
+        has_business_obs = any(obs.payload[0] not in PLANNING_TOOLS for obs in state.observations)
         unlock_prefix = (
             "You have only unlocked tool schemas so far and have NOT executed any business read or write yet. "
             "Call the single most appropriate unlocked tool to fulfill the user's request "
             "(or ask_user_question if required details are missing). "
-            if not has_business_obs and not memory.write_keys else ""
+            if not runtime_turns and not has_business_obs and not memory.write_keys else ""
         )
         guidance = (
             unlock_prefix
@@ -788,9 +803,6 @@ def execute_unified_agent_loop(
         if not followup_tools:
             return ModelDecision("FINISH")
 
-        facts = conversation.project(memory) if conversation else memory.project()
-        current_reads = goal_evidence(state.observations, prior_steps + step_offset)
-        facts = dict(facts, goal_evidence={**memory.evidence(), **current_reads})
         last_tool, last_result = state.observations[-1].payload
         search = getattr(last_result, "outcome", None)
         if (original_goal is not None and last_tool == MESSAGE_SEARCH_TOOL and search and not restored
@@ -926,7 +938,7 @@ def execute_unified_agent_loop(
         return OfficeNoticeOutcome(saved_reply(memory), ref, template=PRIVATE_NOTICE), stream
     final_outcome = _select_final_outcome(outcome.state.observations, ref)
     if final_outcome is None:
-        business_obs = [obs for obs in outcome.state.observations if obs.payload[0] != ENABLE_TOOLS_TOOL]
+        business_obs = [obs for obs in outcome.state.observations if obs.payload[0] not in PLANNING_TOOLS]
         if business_obs:
             final_outcome = business_obs[0].payload[1]
         elif outcome.state.observations and outcome.state.stop_reason in ("finish", "repeated_action"):

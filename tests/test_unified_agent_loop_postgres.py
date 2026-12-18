@@ -400,12 +400,9 @@ def test_correct_name_retry_invalid_question_and_resume_original_goal(conn, data
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
 
 
-def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, database, monkeypatch):
-    """Verify Option A deferred loading in PostgreSQL:
-    1) Step 0 exposes ONLY enable_tools + ask_user_question.
-    2) Model unlocks ['messages'] -> reads unread -> reads group messages -> unlocks ['todo'] mid-loop -> proposes todo.
-    3) Model unlocks ['write_progress'] -> dispatches read_write_progress cleanly.
-    """
+@pytest.mark.parametrize("runtime", [False, True])
+def test_cross_domain_and_write_progress(conn, database, monkeypatch, runtime):
+    """Exercise both the legacy domain loader and the runtime snapshot through confirmation."""
     cipher, question_cipher = _cipher(b"5"), _cipher(b"6")
     oauth = _oauth(database, cipher)
     dws = DwsMcpSettings(
@@ -415,7 +412,7 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
     todo_pilot = WritePilot("A", cipher)
     _grant(conn, ACTOR_A, cipher, access="token-A")
     planner = ChatPlanner(
-        "https://model.invalid/v1/chat/completions", "fixture-model", "fixture", deferred_tools=True,
+        "https://model.invalid/v1/chat/completions", "fixture-model", "fixture", deferred_tools=not runtime, runtime_turns=runtime,
     )
     today_str = datetime.now(SHANGHAI).date().isoformat()
     turns = []
@@ -431,7 +428,7 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
             turns.append(json)
             names = [t["function"]["name"] for t in json["tools"]]
             if mode["case"] == "write_progress":
-                if len(turns) == 1:
+                if len(turns) == 1 and not runtime:
                     assert names == ["enable_tools", "ask_user_question"]
                     return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                         "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["write_progress"]}'},
@@ -441,6 +438,15 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
                     "type": "function", "function": {"name": "read_write_progress", "arguments": '{"scope":"todo"}'},
                 }]}}]})
 
+            if len(turns) == 1 and runtime:
+                assert "plan_task" in names and "enable_tools" not in names and TODO_PROPOSE.name not in names
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "plan_task", "arguments": __import__("json").dumps({
+                        "objectives": [{"kind": "todo_write", "action": "create", "audience": "self",
+                                        "due_times": [today_str + "T18:00:00+08:00"],
+                                        "requires": ["unread", "messages"]}],
+                    })},
+                }]}}]})
             if len(turns) == 1:
                 assert names == ["enable_tools", "ask_user_question"]
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -461,12 +467,14 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
                         }),
                     },
                 }]}}]})
-            if len(turns) == 4:
+            if len(turns) == 4 and not runtime:
                 # Mid-loop cross-domain unlock: messages already read -> unlock todo!
                 assert "enable_tools" in names and TODO_PROPOSE.name not in names
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["todo"]}'},
                 }]}}]})
+            if runtime:
+                assert CHAT_INBOX.name not in names and "enable_tools" not in names
             assert TODO_PROPOSE.name in names
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function", "function": {
@@ -509,7 +517,7 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
     ) == t1
-    assert len(turns) == 5
+    assert len(turns) == (4 if runtime else 5)
     child_id, ct = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchone()
     assert "提交鉴权文档" in cipher.open_todo_request(ACTOR_A, child_id, ct)
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
@@ -523,6 +531,7 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
     ) == t2
+    assert len(turns) == (1 if runtime else 2)
     sender = Mock()
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, oauth=oauth)
@@ -1157,8 +1166,12 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     assert conn.execute("SELECT count(*) FROM eureka_secrets.agent_goals").fetchone() == (1,)
 
 
-@pytest.mark.parametrize("mode", ["normal", "after_calendar", "after_both", "bad_review", "different_filter", "redundant_calendar", "revoked"])
-def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, mode, caplog):
+@pytest.mark.parametrize(("runtime", "mode"), [
+    (runtime, mode)
+    for runtime in (False, True)
+    for mode in ("normal", "after_calendar", "after_both", "bad_review", "different_filter", "revoked")
+] + [(False, "redundant_calendar")])
+def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runtime, mode, caplog):
     from eureka.agent.planner import ModelCallFailed
     from eureka.identity.authorization import revoke
     from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
@@ -1168,7 +1181,7 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, mode
     cipher, questions = _cipher(), _cipher(b"q")
     oauth = _oauth(database, cipher)
     _grant(conn, ACTOR_A, cipher)
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", deferred_tools=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=runtime, deferred_tools=not runtime)
     now = datetime.now(SHANGHAI).replace(hour=10, minute=0, second=0, microsecond=0)
     day = now.date().isoformat()
     calendar = Mock(return_value=CalendarResult("ok", (
@@ -1189,8 +1202,10 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, mode
         }}]}
 
     query = call("list_my_calendar_events", start_date=day, end_date=day)
-    steps = [call("enable_tools", domains=["calendar", "todo"], objectives=[{"kind": "calendar_today"}, {"kind": "todos_undone"}]),
-             query]
+    objectives = [{"kind": "calendar_today"}, {"kind": "todos_undone"}]
+    plan = (call("plan_task", objectives=objectives) if runtime else
+            call("enable_tools", domains=["calendar", "todo"], objectives=objectives))
+    steps = [plan, query]
     if mode == "after_calendar":
         steps.extend([stop(["O1"]), stop(["O1"])])
     if mode == "different_filter":

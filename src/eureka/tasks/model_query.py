@@ -16,7 +16,7 @@ from eureka.agent.conversation import ConversationContext
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
-from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, loaded_tool_status
+from eureka.tools.domain_tools import PLANNING_TOOLS, loaded_tool_status
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
@@ -71,6 +71,7 @@ from eureka.tasks.group_history_summary import GroupHistoryOutcome, read_group_h
 from eureka.tasks.group_messages_reply import (
     displayed_message_sections, displayed_history_sections,
     format_group_messages_reply,
+    group_card_summary,
     format_message_search_reply,
     stage_group_messages_reply,
     stage_message_search_reply,
@@ -465,7 +466,9 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             result.outcome, authorized=authorized, todo_selection=result.todo_selection,
         ))
         summary = "请选择要转为待办的消息" if result.todo_selection else "已定位相关消息"
-        if not authorized:
+        if authorized:
+            summary = group_card_summary(result.outcome.status, result.outcome.hits, summary)
+        else:
             summary = "消息搜索未完成"
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
@@ -1138,7 +1141,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return ReadResult(ProfileCheck("Unsupported")), None
             if proposal.tool_id == ASK:
                 return ask(proposal)
-            if proposal.tool_id in UNIFIED_READ_TOOL_IDS or proposal.tool_id == ENABLE_TOOLS_TOOL:
+            if proposal.tool_id in UNIFIED_READ_TOOL_IDS or proposal.tool_id in PLANNING_TOOLS:
                 return execute_unified_agent_loop(
                     conn, lease, execution, request_ctx, proposal,
                     caps=caps, oauth=oauth, dws_mcp=dws_mcp,

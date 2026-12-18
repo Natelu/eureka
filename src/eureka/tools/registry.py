@@ -1,8 +1,10 @@
 """Static registry of model-facing contracts and initial tool admission."""
 
+from dataclasses import dataclass
+
 from eureka.tools.ask_user_question import ASK_USER_QUESTION
 from eureka.tools.context_tools import READ_PROGRESS, MESSAGE_TODO
-from eureka.tools.domain_tools import ENABLE_TOOLS_CANONICAL
+from eureka.tools.domain_tools import ENABLE_TOOLS_CANONICAL, OBJECTIVES, plan_task_tool
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH
 from eureka.tools.group_tools import CHAT_INBOX, MY_MENTIONS, UNREAD_CHATS, GROUP_DETAIL
 from eureka.tools.todo_tools import TODO_MANAGE, TODO_ASSIGNED, TODO_BATCH, todo_creation_tools
@@ -24,6 +26,7 @@ from eureka.tools.todo_tools import TODO_LIST, TODO_PROPOSE
 _BY_ID = {
     tool.tool_id: tool
     for tool in (
+        plan_task_tool(k for kinds in OBJECTIVES.values() for k in kinds),
         ENABLE_TOOLS_CANONICAL, READ_PROGRESS, MESSAGE_TODO, ASK_USER_QUESTION, DOC_READ, DOC_SEARCH, CHAT_INBOX, MY_MENTIONS, UNREAD_CHATS, GROUP_DETAIL, TODO_MANAGE, CALENDAR_MANAGE,
         SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, GROUP_MESSAGE_LABELS,
         CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
@@ -94,3 +97,37 @@ def initial_tools(*, lookup_kind=None, scoped_summary=False, conditional_calenda
         if todo_manage_enabled:
             tools.append(TODO_MANAGE)
     return tools or [SELF_PROFILE]
+
+@dataclass(frozen=True)
+class ToolSpec:
+    domain: str
+    category: str
+    goals: tuple[str, ...]
+    actions: tuple[str, ...] = ()
+
+
+# Variants retain their actual parser. Metadata never widens a bound contract.
+_TOOL_SPECS = {
+    CALENDAR_RANGE.tool_id: ToolSpec("calendar", "read", ("calendar", "calendar_today")),
+    TODO_LIST.tool_id: ToolSpec("todo", "read", ("todos", "todos_all", "todos_done", "todos_undone")),
+    CONTACT_SEARCH.tool_id: ToolSpec("contacts", "read", ("contacts",)),
+    GROUP_SEARCH.tool_id: ToolSpec("messages", "read", ("groups",)),
+    GROUP_MESSAGES.tool_id: ToolSpec("messages", "read", ("messages",)),
+    GROUP_DETAIL.tool_id: ToolSpec("messages", "read", ("group_detail",)),
+    MESSAGE_SEARCH.tool_id: ToolSpec("messages", "read", ("messages",)),
+    CHAT_INBOX.tool_id: ToolSpec("messages", "read", ("unread", "mentions")),
+    DOC_SEARCH.tool_id: ToolSpec("docs", "read", ("document_search",)),
+    DOC_READ.tool_id: ToolSpec("docs", "read", ("document",)),
+    CALENDAR_PROPOSE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",), ("create",)),
+    CALENDAR_MANAGE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",), ("update", "delete")),
+    TODO_PROPOSE.tool_id: ToolSpec("todo", "propose", ("todo_write",), ("create",)),
+    MESSAGE_TODO.tool_id: ToolSpec("todo", "propose", ("todo_write",), ("create",)),
+    TODO_MANAGE.tool_id: ToolSpec("todo", "propose", ("todo_write",), ("update", "delete", "complete", "reopen")),
+    READ_PROGRESS.tool_id: ToolSpec("write_progress", "status", ()),
+    ASK_USER_QUESTION.tool_id: ToolSpec("", "clarify", ()),
+}
+
+
+def tool_spec(tool):
+    resolve_admitted_tool(tool.name, tool)
+    return _TOOL_SPECS[tool.tool_id]

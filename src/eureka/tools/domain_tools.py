@@ -205,3 +205,30 @@ def enable_tools_tool(available_domains: tuple[str, ...] | list[str], *, additio
 
 
 ENABLE_TOOLS_CANONICAL = enable_tools_tool(DOMAIN_ORDER)
+
+
+PLAN_TOOL = "agent.plan_task"
+PLANNING_TOOLS = frozenset({PLAN_TOOL, ENABLE_TOOLS_TOOL})
+
+
+def _parse_plan(arguments, *, kinds):
+    if not isinstance(arguments, dict) or set(arguments) != {"objectives"}:
+        raise ValueError("expected only objectives")
+    raw = arguments["objectives"]
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 8:
+        raise ValueError("invalid task plan")
+    plan = tuple(_parse_objective(item, kinds) for item in raw)
+    return ToolProposal(PLAN_TOOL, objectives=tuple(i["kind"] for i in plan), goal_plan=plan)
+
+
+def plan_task_tool(kinds):
+    """Describe outcomes only. The runtime owns tool selection and admission."""
+    kinds = tuple(sorted(kinds))
+    return ModelTool(
+        "plan_task", PLAN_TOOL,
+        "Record ordered outcomes for multi-step requests or writes. No external action.",
+        {"type": "object", "additionalProperties": False, "required": ["objectives"],
+         "properties": {"objectives": {"type": "array", "minItems": 1, "maxItems": 8,
+                                       "items": _objective_schema(list(kinds))}}},
+        parse_arguments=partial(_parse_plan, kinds=kinds), strict=False,
+    )
