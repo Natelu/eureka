@@ -26,6 +26,22 @@
 
 **共同验收要求**按租户、安装、员工和单聊会话隔离，覆盖并发、撤权、Worker 重启及清除后的在途回复。历史仅用于理解语义，外部内容视为不可信数据。引用资源须经 Tool Gateway 重新校验，写操作仍需独立确认、幂等与回查。`/clear` 清除本会话记忆及引用，保留任务和操作账本。仅用合成数据做本地回归，另记 Eureka 单聊脱敏验收证据。长期画像、向量数据库和 Mem0 暂不纳入。
 
+#### 2026-12-18 MEM-03A 选人草稿续接与时间理解 · IN_PROGRESS
+
+代码 `41e6145`。在 [Planner](../src/eureka/agent/planner.py) 和 [Worker](../src/eureka/tasks/profile_check.py) 接入受限增量，复用原检查点和同人同会话的已受理上下文。[Gateway](../src/eureka/tools/gateway_meeting.py) 重查新增姓名，保留候选，按原开始时间计算偏移和时长。[选人任务](../src/eureka/tasks/batch_selection.py) 提交时锁定原版本，旧卡过期和新卡入队在同一事务。未提交勾选无法继承。查询增加视频列表和截止过滤，明确快捷路径保留。未增加依赖或表结构。
+
+本地 `.venv/bin/python -m pytest -q --tb=short` 803 通过，含合成模型、临时 PostgreSQL、旧卡回调拒绝、跨年时间及口语补时。Helm lint 通过。用干净的已有分离工作树执行 make build、push、deploy 预演、deploy APPLY=1 和 smoke。kubernetes-admin@kubernetes / eureka-dev / eureka-v2 revision 39，镜像 20261218-41e6145，摘要 sha256:9d732d9d54f64f56c334829194ce2bac6be0b8a8c6b7962d9dc2c291911a31a8。API、Bot、两个 Worker 就绪。回滚候选 revision 38，未执行，旧代码无法继续新版编辑决策。
+
+| 北京时间与 trace 前缀 | 同一有效委托下 Eureka 单聊样本 |
+|---|---|
+| 15:49 57a75416 | 模型 calendar.list_events，Gateway ok，客户端见卡片，未逐条核对内容。 |
+| 15:50 9ee6c518 → 389eee2c | 两次 video_meetings.list 均 no_match。客户端先展示 12-23，再按省略式追问展示 12-30，均限定视频。 |
+| 15:51 1574e5c3 | todo.list_tasks ok。客户端见卡片，服务端结构化记录 next_week / no_match，未目视核对卡片正文。 |
+| 15:51 03db8124 → b422b8f4 | 缺时间时提示已送达，口语补充下周三和半小时。真实模型 calendar.edit_draft → calendar.propose_event，选人表单已受理，客户端出现两名候选。 |
+| 15:52 9fa95c88 → f4cf5ff2 | 两次 calendar.edit_draft。追加同名人后 2 → 4 候选，12-23 17:00–17:30。顺延半小时并修改时长后 17:30–18:30，保留四人。新旧三张卡均 ACCEPTED，前两版 EXPIRED，最新卡在客户端取消后 CANCELLED。未确认写入或邀请。 |
+
+边界为单员工、会议补时及待选人阶段。多卡并发和撤权场景未真机验证，旧卡仍可见，未实测新卡投递失败恢复。日程最终确认、待办草稿换版、跨业务任意任务恢复、群和文档统一引用及完整语义对照评测仍待完成。原 MEM-03 摘要验收条件保留。
+
 #### 2026-12-18 MEM-03 前置评估 REGEX-01 · DONE（仅评估）
 
 [正则逐文件评估、行为样例和复核方法](reviews/regex-audit.md)覆盖基线 `e692618` 的运行时、工具、工程脚本与测试。以 AST、调用链和合成输入核对 25 个运行时文件的 72 处正则。优先处理会提前拦截或丢失条件的自然语言判断，保留协议和授权相关的确定性校验。后续任务续接、时间解释与模型对照尚未实现，MEM-03 状态不变。
