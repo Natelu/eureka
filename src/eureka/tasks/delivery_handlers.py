@@ -85,6 +85,7 @@ class DeliveryContext:
     doc_batch_cipher: CredentialCipher | None
     group_cipher: CredentialCipher | None
     public_groups: Collection[str]
+    question_card_cipher: CredentialCipher | None = None
 
     @property
     def principal(self) -> Principal:
@@ -170,10 +171,11 @@ def _deliver_calendar_read(ctx: DeliveryContext):
         or actor_admitted(ctx.destination, ctx.calendar_pilot_actor)
     ):
         return FAILED
-    if ctx.template == MESSAGE_TODO_NOTICE and ctx.form_card_enabled:
-        params = _read_payload(question_card_params, ctx.conn, ctx.principal, ctx.task_id, ctx.oauth.cipher)
+    if ctx.template == MESSAGE_TODO_NOTICE and ctx.form_card_enabled and ctx.question_card_cipher is not None:
+        params = _read_payload(question_card_params, ctx.conn, ctx.principal, ctx.task_id,
+                               ctx.oauth.cipher, ctx.question_card_cipher)
         if params is not None:
-            result = ctx.sender.send_form_card(ctx.destination, out_track_id=str(ctx.task_id),
+            result = ctx.sender.send_form_card(ctx.destination, out_track_id=params["question_id"],
                                                template_id=FORM_CARD_TEMPLATE_ID, card_param_map=params)
             if result[0] != "FAILED":
                 # Consume the fallback text only once native delivery was accepted or became uncertain.

@@ -74,14 +74,13 @@ class InboxHandler(CallbackHandler):
 
 class FormCardCallbackHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, calendar_pilot=None, todo_pilot=None,
-                 doc_cipher=None, sender, private_members=None, question_grant_cipher=None):
+                 doc_cipher=None, sender, private_members=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
         self.calendar_pilot = calendar_pilot
         self.todo_pilot = todo_pilot
         self.doc_cipher = doc_cipher
-        self.question_grant_cipher = question_grant_cipher
         self.sender = sender
         self.private_members = private_members
 
@@ -99,10 +98,11 @@ class FormCardCallbackHandler(CallbackHandler):
             if allowed_actors and not any(actor_admitted(parsed.user_id, actors) for actors in allowed_actors):
                 raise PermissionError("actor does not match admitted form card pilot")
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
-            outcome = (handle_question_form_callback(connection, self.binding, parsed,
-                                                      self.question_grant_cipher, self.doc_cipher)
-                       if self.question_grant_cipher is not None and self.doc_cipher is not None else None)
-            if outcome is None:
+            if parsed.question_proof is not None:
+                if self.doc_cipher is None:
+                    raise PermissionError("question card key unavailable")
+                outcome = handle_question_form_callback(connection, self.binding, parsed, self.doc_cipher)
+            else:
                 outcome = handle_batch_form_callback(
                     connection, self.binding, parsed,
                     self.calendar_pilot.cipher if self.calendar_pilot is not None else None,
@@ -114,7 +114,7 @@ class FormCardCallbackHandler(CallbackHandler):
         if outcome.status.startswith("already_"):
             return outcome.status, "SKIPPED"
         updated = self.sender.update_form_card(
-            out_track_id=str(outcome.batch_id),
+            out_track_id=parsed.out_track_id or str(outcome.batch_id),
             card_param_map=outcome.card_params,
         )
         return outcome.status, updated
@@ -199,8 +199,6 @@ def main():
         form_handler = FormCardCallbackHandler(
             binding, database_url, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
             doc_cipher=model_cipher, sender=sender, private_members=private_members,
-            question_grant_cipher=(CredentialCipher(os.environ["EUREKA_CREDENTIAL_KEY"])
-                                   if model_cipher is not None and os.getenv("EUREKA_CREDENTIAL_KEY") else None),
         )
         client.register_callback_handler(CallbackHandler.TOPIC_CARD_CALLBACK, form_handler)
     client.start_forever()

@@ -1,5 +1,7 @@
 """Render a verified private clarification as a DingTalk form, not a write confirmation."""
+from hmac import compare_digest
 import json
+import re
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -47,7 +49,7 @@ def _row(conn, scope, task_id, *, locked=False):
         """ + (" FOR UPDATE OF c FOR SHARE OF o" if locked else ""), (*scope, task_id, PRIVATE_NOTICE)).fetchone()
 
 
-def question_card_params(conn, principal, task_id, cipher):
+def question_card_params(conn, principal, task_id, cipher, model_cipher):
     row = _row(conn, principal.scope[:2], task_id)
     if row is None:
         return None
@@ -58,16 +60,25 @@ def question_card_params(conn, principal, task_id, cipher):
     if item is None:
         return None
     # Reuse the proven native widget without registering a batch write.
+    track = f"q{task_id.hex}-" + model_cipher.question_card_token(principal, task_id, "track")
+    mode = "M" if item["multi_select"] else "S"
+    options = []
+    for index, label in enumerate(item["options"]):
+        key = f"{mode}{index}"
+        token = model_cipher.question_card_token(principal, task_id, key)
+        options.append(BatchOption(f"{key}-{token}", label, key))
     spec = SimpleNamespace(
         title="请选择要继续的对象", description="选定后继续原请求；如需写入，仍会另外确认。",
         field_label=item["question"],
-        items=tuple(BatchOption(ref, label, ref) for ref, label in zip(item["candidate_refs"], item["options"])),
+        items=tuple(options),
     )
-    return build_form_card_params(task_id, spec)
+    return build_form_card_params(track, spec)
 
 
-def handle_question_form_callback(conn, binding, callback, cipher, model_cipher):
+def handle_question_form_callback(conn, binding, callback, model_cipher):
     """Return None for ordinary batch cards. Otherwise queue a bound, one-use answer."""
+    if callback.question_proof is None:
+        raise PermissionError("unsigned question card")
     scope = (binding.tenant_id, binding.installation_id)
     if callback.corp_id is not None and callback.corp_id != binding.tenant_id:
         raise PermissionError("question card tenant mismatch")
@@ -80,7 +91,7 @@ def handle_question_form_callback(conn, binding, callback, cipher, model_cipher)
     with conn.transaction():
         row = _row(conn, scope, callback.batch_id)
         if row is None:
-            return None
+            raise PermissionError("unknown question card")
         if row[0] != callback.user_id:
             raise PermissionError("question card actor mismatch")
         if not _lock_active_installation(conn, *scope):
@@ -91,25 +102,33 @@ def handle_question_form_callback(conn, binding, callback, cipher, model_cipher)
         row = _row(conn, scope, callback.batch_id, locked=True)
         if row is None:
             return result("expired", "expired", "该选择已失效。", "已失效")
-        actor, chat, grant, sealed, resumed_by, current, delivery = row
+        actor, chat, grant, _, resumed_by, current, delivery = row
         principal = Principal(*scope, actor)
+        expected = model_cipher.question_card_token(principal, callback.batch_id, "track")
+        if not compare_digest(callback.question_proof, expected):
+            raise PermissionError("question card signature mismatch")
         if resumed_by:
             return result("already_submitted", "submitted", "该选择已经处理。", "已受理")
-        if not current or not cipher.credential_is_current(conn, principal, grant):
+        if not current or not model_cipher.credential_is_current(conn, principal, grant):
             return result("expired", "expired", "该选择已失效，请重新发起。", "已失效")
         if delivery not in {"ACCEPTED", "DELIVERED"}:
             raise PermissionError("question card delivery not accepted")
-        item = _question(cipher, principal, callback.batch_id, sealed)
-        if item is None:
-            raise PermissionError("not a selectable private clarification")
-        valid = item["candidate_refs"]
-        selected = callback.selected_indices
+        # The Worker signs displayed indices. The Bot never has to decrypt the prompt
+        # with the Worker-only OAuth key.
+        keys = []
+        for value in callback.selected_indices:
+            match = re.fullmatch(r"([SM][0-7])-([A-Za-z0-9_-]{22})", value)
+            if not match or not compare_digest(
+                match[2], model_cipher.question_card_token(principal, callback.batch_id, match[1]),
+            ):
+                break
+            keys.append(match[1])
         if not callback.cancelled and (
-            not selected or len(set(selected)) != len(selected) or not set(selected) <= set(valid)
-            or (not item["multi_select"] and len(selected) != 1)
+            not keys or len(keys) != len(callback.selected_indices) or len(keys) != len(set(keys))
+            or (len(keys) > 1 and any(key[0] != "M" for key in keys))
         ):
             return result("invalid_selection", "pending", "请选择有效选项后重新提交。", "待选择")
-        answer = "取消" if callback.cancelled else ",".join(chr(65 + valid.index(ref)) for ref in selected)
+        answer = "取消" if callback.cancelled else ",".join(chr(65 + int(key[1])) for key in keys)
         task = _receive(conn, InboundEvent(*scope, QUESTION_CHOICE_EVENT_PREFIX + str(callback.batch_id), actor, chat,
                                             "private", "model_query"),
                         question=answer, cipher=model_cipher, user_action=True)

@@ -25,7 +25,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 dws_mcp_actors=None, oauth=None, calendar_read_actor=None,
                 card_callback=None, form_card_enabled=False, group_search_actors=(),
                 group_messages_actors=(), doc_search_actors=(), doc_batch_cipher=None,
-                group_cipher=None, public_groups=(), ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY):
+                group_cipher=None, public_groups=(), ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY,
+                question_card_cipher=None):
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("delivery requires its own transactions")
     scope = (tenant, installation)
@@ -123,7 +124,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 card_callback=card_callback, form_card_enabled=form_card_enabled, group_search_actors=group_search_actors,
                 group_messages_actors=group_messages_actors, doc_search_actors=doc_search_actors,
                 doc_batch_cipher=doc_batch_cipher,
-                group_cipher=group_cipher, public_groups=public_groups,
+                group_cipher=group_cipher, public_groups=public_groups, question_card_cipher=question_card_cipher,
             ))
             if isinstance(result, PendingCard):
                 pending_card = result

@@ -1,6 +1,7 @@
 """Reusable DingTalk native form-card multi-selection and bounded batch execution."""
 from dataclasses import dataclass
 import json
+import re
 from uuid import UUID, uuid4
 
 import requests
@@ -130,6 +131,8 @@ class ParsedFormCallback:
     user_id: str
     cancelled: bool
     selected_indices: tuple[str, ...]
+    question_proof: str | None = None
+    out_track_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -243,8 +246,10 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
             raw_track = action_ids[0]
     if not isinstance(raw_track, str) or not raw_track.strip():
         raise ValueError("missing outTrackId")
+    raw_track = raw_track.strip()
+    question_track = re.fullmatch(r"q([0-9a-f]{32})-([A-Za-z0-9_-]{22})", raw_track)
     try:
-        batch_id = UUID(raw_track.strip())
+        batch_id = UUID(question_track[1] if question_track else raw_track)
     except ValueError:
         raise ValueError("invalid batch outTrackId") from None
 
@@ -260,6 +265,8 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
         user_id=user_id.strip(),
         cancelled=cancelled,
         selected_indices=tuple(selected),
+        question_proof=question_track[2] if question_track else None,
+        out_track_id=raw_track if question_track else None,
     )
 
 

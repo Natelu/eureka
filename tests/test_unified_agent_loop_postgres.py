@@ -685,7 +685,7 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
     sender.send_contact_read_result.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors,
-                       form_card_enabled=form_enabled)
+                       form_card_enabled=form_enabled, question_card_cipher=questions)
     if transport in {"text", "native_fallback"}:
         asked_msg = sender.send_calendar_read_result.call_args.args[1]
         assert "请问要查哪一位" in asked_msg and "C1 · 熊关越" in asked_msg
@@ -696,26 +696,30 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
         from eureka.tasks.question_card import handle_question_form_callback
         sender.send_calendar_read_result.assert_not_called()
         sent = sender.send_form_card.call_args.kwargs
-        assert sent["out_track_id"] == str(t1)
+        track = sent["out_track_id"]
+        assert track.startswith("q" + t1.hex + "-")
         options = json.loads(sent["card_param_map"]["form"])["fields"][0]["options"]
-        assert [option["value"] for option in options] == ["C1", "C2"]
+        first, second = [option["value"] for option in options]
+        assert first.startswith("S0-") and second.startswith("S1-")
         assert "2组 · 测试" in options[0]["text"] and "人事专员" in options[1]["text"]
         assert "staff-1" not in str(sent["card_param_map"])
 
-        def click(values, *, actor="A", cancel=False):
+        def click(values, *, actor="A", cancel=False, card_track=track):
             callback = parse_stream_form_callback({
-                "corpId": "T", "userId": actor, "outTrackId": str(t1),
+                "corpId": "T", "userId": actor, "outTrackId": card_track,
                 "content": {"params": {"user_cancel": cancel, "form": {"selected_items": values}}},
             })
-            return handle_question_form_callback(conn, StreamBinding("T", "I", "bot"), callback, cipher, questions)
+            return handle_question_form_callback(conn, StreamBinding("T", "I", "bot"), callback, questions)
 
         with pytest.raises(PermissionError, match="actor mismatch"):
-            click(["C1"], actor="B")
-        assert click(["C1", "C2"]).status == "invalid_selection"
-        assert click(["C9"]).status == "invalid_selection"
+            click([first], actor="B")
+        with pytest.raises(PermissionError, match="signature mismatch"):
+            click([first], card_track=track[:-1] + ("B" if track[-1] == "A" else "A"))
+        assert click([first, second]).status == "invalid_selection"
+        assert click(["S1-" + first[3:]]).status == "invalid_selection"
         cancel = transport == "native_cancel"
-        assert click(["C1"], cancel=cancel).status == ("cancelled" if cancel else "submitted")
-        assert click(["C2"]).status == "already_submitted"
+        assert click([first], cancel=cancel).status == ("cancelled" if cancel else "submitted")
+        assert click([second]).status == "already_submitted"
         t2, = conn.execute("SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
                            (t1,)).fetchone()
 

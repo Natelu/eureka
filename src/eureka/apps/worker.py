@@ -161,6 +161,7 @@ def main():
                                        group_messages_actors=group_messages_actors,
                                        doc_search_actors=doc_search_actors,
                                        doc_batch_cipher=question_cipher if doc_search_actors else None,
+                                       question_card_cipher=question_cipher,
                                        oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,
