@@ -1,6 +1,7 @@
 """Resolve explicit references to the latest delivered calendar query in this private chat."""
 import json
 
+from eureka.tasks.calendar_read_reply import displayed_calendar_refs
 from eureka.tasks.leases import _require_owner
 from eureka.tasks import memory_clear
 
@@ -12,7 +13,10 @@ def store_calendar_context(conn, lease, principal, result, credential_ref, ciphe
         return
     # An empty snapshot prevents a newer empty or incomplete result from reviving older candidates.
     refs = [event.ref for event in result.events] if result.status == "ok" and len(result.events) <= 10 else []
-    payload = json.dumps({"refs": refs, "dates": [day.isoformat() for day in date_range]})
+    payload = json.dumps({
+        "refs": refs, "dates": [day.isoformat() for day in date_range],
+        "displayed_refs": displayed_calendar_refs(result, date_range),
+    })
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_context
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)

@@ -62,8 +62,9 @@ from eureka.tasks.ai_card_stream import (
 )
 from eureka.tasks.batch_selection import CALENDAR_BATCH_KINDS, TODO_BATCH_KINDS, stage_batch_selection
 from eureka.tasks.calendar_context import read_calendar_context, store_calendar_context
+from eureka.tasks.calendar_read_scenes import CalendarSceneNotice, read_calendar_scene
 from eureka.tasks.calendar_read_reply import (
-    PRIVATE_NOTICE, format_calendar_reply, stage_calendar_notice,
+    PRIVATE_NOTICE, format_calendar_reply, literal_calendar_card_text, stage_calendar_notice,
     stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, bind_calendar_request
@@ -177,7 +178,8 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
         turn = ReadTurn(f"{domain}_write", summary="已提议批量确认卡")
         store_turn(conn, lease, principal, cipher, result.credential_ref, turn, template, card=True)
         return
-    elif isinstance(result, OfficeNoticeOutcome) and result.ok and result.pending_question is None and result.message:
+    elif isinstance(result, OfficeNoticeOutcome) and not isinstance(result, CalendarSceneNotice) \
+            and result.ok and result.pending_question is None and result.message:
         template = result.template
         turn = ReadTurn("messages", summary=_short_text(result.message))
     else:
@@ -379,6 +381,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             current = cipher.credential_is_current(conn, principal, result.credential_ref)
         body = result.message if current else "个人授权已失效，请重新授权后再试。"
+        if isinstance(result, CalendarSceneNotice):
+            body = literal_calendar_card_text(body)
         ok = result.ok and current
         card_title = "已完成查询" if ok and result.pending_question is None else "日程与待办"
         if not _dispatch_final_card(conn, lease, stream, card_title, body, failed=not ok):
@@ -487,7 +491,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             authorized = (calendar.status in {"ok", "no_match", "partial"}
                           and cipher.credential_is_current(conn, principal, credential_ref))
-        body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range)
+        body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range, card=True)
         if authorized:
             summary = "日程查询结果不完整" if calendar.status == "partial" else "已查询日程"
         else:
@@ -894,6 +898,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 lease, principal, question,
                 received_at=execution.received_at, quoted_write=quote,
             )
+
+            if checkpoint and quote is None and not card_source and not resumed:
+                scene = read_calendar_scene(
+                    conn, lease, replace(execution, question=question), oauth=oauth, cipher=cipher,
+                    question_cipher=question_cipher, calendar_actor=calendar_actor,
+                    calendar_enabled=caps.calendar_enabled, stream=stream,
+                )
+                if scene is not None:
+                    return scene
 
             session = conversation = None
             suspended = ()

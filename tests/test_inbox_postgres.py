@@ -1001,6 +1001,11 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
     if outcome == "no_tool":
         candidate = {"finish_reason": "stop", "message": {"content": "untrusted model text"}}
     model_http = Mock(return_value=streamed(Mock(status_code=200, json=Mock(return_value={"choices": [candidate]}))))
+    if range_query:
+        stopped = {"finish_reason": "stop", "message": {"content": '{"completed":["R1"],"remaining":[]}'}}
+        model_http.side_effect = [model_http.return_value, streamed(Mock(
+            status_code=200, json=Mock(return_value={"choices": [stopped]}),
+        ))]
     if outcome == "timeout":
         model_http.side_effect = requests.Timeout("do not disclose fixture key or URL")
     if outcome == "revoked_during_dispatch":
@@ -1127,7 +1132,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
             card_sender.finish_ai_card.return_value = "ACCEPTED"
         assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
                                    oauth=oauth, calendar_actor="A", ai_card_sender=card_sender) == task
-        model_http.assert_called_once()
+        assert model_http.call_count == (2 if range_query else 1)
         if card_sender is not None:
             card_sender.finish_ai_card.assert_called_once()
             assert conn.execute("SELECT accepted_read_card FROM tasks WHERE task_id=%s", (task,)).fetchone() == (
@@ -1156,11 +1161,11 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
             sender.send_calendar_read_result.assert_not_called()
         elif outcome == "calendar_range":
             sender.send_calendar_read_result.assert_called_once_with(
-                "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间）。\n• 12-02 10:00 项目周会",
+                "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间）。\n1）12-02 10:00 项目周会",
             )
         elif outcome == "calendar_observation_restart":
             assert sender.send_calendar_read_result.call_args.args[1].endswith(
-                "• 12-02 10:00 项目周会\n• 12-03 全天 全天测试",
+                "1）12-02 10:00 项目周会\n2）12-03 全天 全天测试",
             )
         elif outcome == "calendar_read_interrupted":
             sender.send_calendar_read_result.assert_called_once_with("A", "暂时无法读取今天的日程，请稍后重试。")
@@ -4343,3 +4348,137 @@ def test_private_query_receipt_only_for_first_accepted_message(conn):
     assert accept_callback(conn, binding, BOT_TOPIC, message, **options) == task
     assert accept_callback(conn, binding, BOT_TOPIC, dict(message, senderStaffId="B"), **options) is None
     assert receipts == [("dm", "private-msg")]
+
+
+@pytest.mark.parametrize("variant", [
+    "text", "card", "other_chat", "partial", "not_delivered", "no_admission", "stale", "legacy",
+    "available", "availability_partial",
+])
+def test_displayed_calendar_detail_uses_only_verified_private_number(conn, monkeypatch, variant):
+    import json
+    from base64 import b64encode
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from eureka.agent.planner import ChatPlanner
+    from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    from eureka.tasks.delivery import deliver_one
+    from eureka.tasks.model_query import process_model_query
+
+    binding = StreamBinding("T", "I", "bot")
+    principal = Principal("T", "I", "A")
+    vault, prompt = (CredentialCipher(b64encode(c * 32).decode()) for c in (b"c", b"q"))
+    auth_task = receive(conn, replace(EVENT, event_key="grant"))
+    redirect = "https://test.invalid/oauth"
+    nonce = begin_authorization(conn, principal, auth_task, redirect)
+    ref = uuid4()
+    complete_authorization(conn, principal, nonce, redirect, ref,
+                           datetime.now(timezone.utc) + timedelta(hours=1),
+                           sealed_token=vault.seal(principal, ref, "fixture"))
+    oauth = SimpleNamespace(binding=binding, cipher=vault, client_id="fixture", client_secret="fixture")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-token")
+    message = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                   senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="private",
+                   msgtype="text")
+    flags = dict(authorization_enabled=True, profile_enabled=True, model_cipher=prompt)
+
+    def enqueue(msg_id, question, chat="private"):
+        return accept_callback(conn, binding, BOT_TOPIC, dict(message, msgId=msg_id, conversationId=chat,
+                               text={"content": question}), **flags)
+
+    args = {"start_date": "2026-12-02", "end_date": "2026-12-04"}
+    call = {"type": "function", "function": {"name": "list_my_calendar_events", "arguments": json.dumps(args)}}
+    model = Mock(return_value=streamed(Mock(status_code=200, json=Mock(return_value={
+        "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [call]}}],
+    }))))
+    stopped = {"finish_reason": "stop", "message": {"content": '{"completed":["R1"],"remaining":[]}'}}
+    if variant != "partial":
+        model.side_effect = [model.return_value, streamed(Mock(
+            status_code=200, json=Mock(return_value={"choices": [stopped]}),
+        ))]
+    monkeypatch.setattr("requests.post", model)
+    earlier = datetime(2026, 12, 2, 2, tzinfo=timezone.utc)
+    later = earlier + timedelta(days=1)
+    events = (CalendarEvent("later", later, later + timedelta(hours=1), "较晚"),
+              CalendarEvent("earlier", earlier, earlier + timedelta(hours=1), "较早"))
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range",
+                        Mock(return_value=CalendarResult("partial" if variant == "partial" else "ok", events)))
+    detail = Mock(return_value={"status": "ok", "title": "已核实", "time": "2026-12-02 10:00–11:00",
+                               "location": "[非链接](https://invalid.test)", "names": ["测试参会人"]})
+    monkeypatch.setattr("eureka.tasks.calendar_read_scenes.read_own_calendar_detail", detail)
+
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", "fixture-receipt")
+    sender.start_ai_card.return_value = "ACCEPTED"
+    sender.finish_ai_card.return_value = "ACCEPTED"
+    progress = sender if variant == "card" else None
+
+    def process(admitted="A"):
+        return process_model_query(conn, "T", "I", vault, planner, prompt, oauth=oauth,
+                                   calendar_actor=admitted, ai_card_sender=progress)
+
+    if variant in {"available", "availability_partial"}:
+        received = datetime(2026, 12, 18, 1, 20, tzinfo=timezone.utc)
+        busy = datetime(2026, 12, 18, 2, tzinfo=timezone.utc)
+        provider = Mock(return_value=CalendarResult(
+            "partial" if variant == "availability_partial" else "ok",
+            (CalendarEvent("busy", busy, busy + timedelta(minutes=30), "早会"),),
+        ))
+        monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", provider)
+        task = enqueue("availability", "今天上午有半小时空档吗？")
+        conn.execute("UPDATE event_inbox SET received_at=%s WHERE event_key='availability'", (received,))
+        assert process() == task
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+        reply = sender.send_calendar_read_result.call_args.args[1]
+        if variant == "available":
+            assert "09:20–10:00、10:30–12:00" in reply
+        else:
+            assert "无法确认空档" in reply and "09:20–10:00" not in reply
+        provider.assert_called_once()
+        assert provider.call_args.kwargs["expected_ref"] == ref
+        model.assert_not_called()
+        detail.assert_not_called()
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_context").fetchone() == (0,)
+        return
+
+    listed = enqueue("list", "查12月2日至4日的日程")
+    assert process() == listed
+    if variant == "card":
+        assert "1）12-02 10:00 较早" in sender.finish_ai_card.call_args.kwargs["content"]
+    elif variant != "not_delivered":
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+        if variant == "partial":
+            assert "1）" not in sender.send_calendar_read_result.call_args.args[1]
+        else:
+            assert "1）12-02 10:00 较早" in sender.send_calendar_read_result.call_args.args[1]
+    if variant == "stale":
+        conn.execute("UPDATE eureka_secrets.calendar_context SET expires_at=clock_timestamp() WHERE task_id=%s",
+                     (listed,))
+    elif variant == "legacy":
+        ciphertext, = conn.execute("SELECT ciphertext FROM eureka_secrets.calendar_context WHERE task_id=%s",
+                                   (listed,)).fetchone()
+        old_value = json.loads(vault.open_calendar_context(principal, listed, ciphertext))
+        del old_value["displayed_refs"]
+        conn.execute("UPDATE eureka_secrets.calendar_context SET ciphertext=%s WHERE task_id=%s",
+                     (vault.seal_calendar_context(principal, listed, json.dumps(old_value)), listed))
+    model_calls = model.call_count
+    followup = enqueue("detail", "帮我看一下第一场会议的详情？",
+                       "other-private" if variant == "other_chat" else "private")
+    assert process("B" if variant == "no_admission" else "A") == followup
+    assert model.call_count == model_calls
+    if variant in {"text", "card"}:
+        detail.assert_called_once()
+        assert detail.call_args.args[3] == "earlier"
+        assert detail.call_args.kwargs["expected_ref"] == ref
+        if variant == "card":
+            assert r"\[非链接\](https：//invalid.test)" in sender.finish_ai_card.call_args.kwargs["content"]
+        else:
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+            assert "已核实" in sender.send_calendar_read_result.call_args.args[1]
+    else:
+        detail.assert_not_called()
