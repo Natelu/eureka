@@ -8,6 +8,7 @@ from eureka.tasks.group_messages_reply import (
 )
 from eureka.tasks.group_read_reply import TEMPLATE
 from eureka.tasks.leases import _require_owner
+from eureka.tasks import memory_clear
 
 
 def _beijing_day(timestamp):
@@ -86,12 +87,13 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
             raise PermissionError("message context requires the original private requester")
         if not cipher.credential_is_current(conn, principal, execution.credential_ref):
             return None
-        row = conn.execute("""
+        row = conn.execute(f"""
             WITH previous AS (
                 SELECT t.tenant_id,t.installation_id,t.task_id
                 FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
                 WHERE (t.tenant_id,t.installation_id,e.actor_ref)=(%s,%s,%s) AND e.conversation_ref=%s
                   AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
+                  AND {memory_clear.after_latest_clear("e")}
                 AND (%s::uuid IS NULL OR t.task_id=%s)
                 ORDER BY e.received_at DESC,t.task_id DESC LIMIT 1
             )

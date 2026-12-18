@@ -1,6 +1,5 @@
 """Transactional boundary for events normalized by a trusted inbound adapter."""
 from dataclasses import dataclass
-import json
 from uuid import UUID, uuid4
 
 from psycopg import Connection
@@ -9,6 +8,7 @@ from psycopg.pq import TransactionStatus
 from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, parse_todo_request, serialize_todo_request
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
+from eureka.tasks import memory_clear
 from eureka.tasks.quoted_write import encode_question
 from eureka.tasks.request_cancellation import COMMAND_WORDS, control_pending_request
 
@@ -71,7 +71,7 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
               event.actor_ref, event.conversation_ref)
     if not all(isinstance(value, str) and value.strip() for value in fields):
         raise ValueError("incomplete event identity")
-    if event.command in COMMAND_WORDS.values() and event.conversation_kind != "private":
+    if event.command in {*COMMAND_WORDS.values(), memory_clear.COMMAND} and event.conversation_kind != "private":
         raise ValueError("request controls require a private chat")
     installation = fields[:2]
     identity = fields[:3]
@@ -87,16 +87,15 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
         # Serialize only the short enqueue transaction. Transaction start times can
         # be inverted when two Stream callbacks race for the same private chat.
         received_at = None
-        if event.command == "model_query" or event.command in COMMAND_WORDS.values():
+        if event.command in {"model_query", memory_clear.COMMAND, *COMMAND_WORDS.values()}:
             scope = (*installation, event.actor_ref, event.conversation_ref)
-            connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                               (json.dumps(["eureka-inbox", *scope]),))
+            memory_clear.lock_context_scope(connection, scope)
             received_at, = connection.execute("""
                 SELECT GREATEST(clock_timestamp(), max(received_at) + interval '1 microsecond')
                 FROM event_inbox
                 WHERE (tenant_id,installation_id,actor_ref,conversation_ref)=(%s,%s,%s,%s)
-                  AND conversation_kind='private' AND command='model_query'
-            """, scope).fetchone()
+                  AND conversation_kind='private' AND command IN ('model_query', %s)
+            """, (*scope, memory_clear.COMMAND)).fetchone()
         inserted = connection.execute("""
             INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
                                      conversation_kind, command, bot_user_ref, received_at)
@@ -117,6 +116,9 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
             INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
             VALUES (%s, %s, %s, %s, 'QUEUED')
         """, (*identity, task_id))
+        if event.command == memory_clear.COMMAND:
+            memory_clear.complete_clear(connection, event, task_id)
+            return task_id
         if event.command in COMMAND_WORDS.values():
             control_pending_request(connection, event, task_id)
             return task_id

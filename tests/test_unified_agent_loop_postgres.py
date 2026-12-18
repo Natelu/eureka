@@ -618,7 +618,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
 
 
-@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_goal_conflict", "native_fallback", "native_cancel"])
+@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_goal_conflict", "native_fallback", "native_cancel", "native_clear"])
 def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch, transport):
     from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
     from eureka.workplace.entities import Candidate, Resolution
@@ -720,6 +720,17 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
             click([first], card_track=track[:-1] + ("B" if track[-1] == "A" else "A"))
         assert click([first, second]).status == "invalid_selection"
         assert click(["S1-" + first[3:]]).status == "invalid_selection"
+        if transport == "native_clear":
+            from eureka.tasks import memory_clear
+
+            receive(conn, InboundEvent("T", "I", "clear-before-click", "A", "dm-A", "private",
+                                       memory_clear.COMMAND))
+            assert click([first]).status == "expired"
+            assert conn.execute("SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                                (t1,)).fetchone() == (None,)
+            assert not conn.execute("SELECT 1 FROM jobs").fetchone()
+            assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+            return
         cancel = transport == "native_cancel"
         assert click([first], cancel=cancel).status == ("cancelled" if cancel else "submitted")
         assert click([second]).status == "already_submitted"
@@ -926,6 +937,7 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
 @pytest.mark.parametrize("case", [
     "meeting", "another_todo", "duplicate", "unknown", "revoked", "read", "clarify",
     "deferred", "cancel", "expired", "interrupted", "readback_retry", "live_shape", "repair", "resume_repair", "semantic",
+    "clear_before_confirm", "clear_after_enqueue",
 ])
 def test_verified_write_continues_original_goal(conn, database, monkeypatch, case):
     import requests
@@ -1109,6 +1121,18 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
             assert cancel_write(conn, ACTOR_A, "dm-A", WriteConfirmation(UUID(operation), nonce))
         assert step() is None and state()[0] == "CANCELLED" and model.call_count == before
         return
+    def clear():
+        from eureka.tasks import memory_clear
+
+        receive(conn, InboundEvent("T", "I", "clear-before-followup", "A", "dm-A", "private",
+                                   memory_clear.COMMAND))
+
+    if case == "clear_before_confirm":
+        clear()
+        # /clear must not change the already-issued card or the delegated credential.
+        assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (child,)).fetchone() == ("WAITING",)
+        assert cipher.credential_is_current(conn, ACTOR_A, ref)
+
     assert accept_todo_confirmation(conn, ACTOR_A, "other", confirm, pilot_cipher) is None
     assert accept_todo_confirmation(conn, ACTOR_A, "dm-A", confirm, pilot_cipher) == child
     assert accept_todo_confirmation(conn, ACTOR_A, "dm-A", confirm, pilot_cipher) is None
@@ -1142,7 +1166,21 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     expiry, = conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone()
     queued = enqueue_verified(conn, "T", "I", cipher, questions)
     assert conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone() == (expiry,)
+    if case == "clear_before_confirm":
+        assert queued is None and state() == ("BLOCKED", child)
+        assert step() is None and model.call_count == before
+        assert conn.execute("SELECT status FROM write_operations").fetchall() == [("VERIFIED",)]
+        assert not conn.execute("SELECT 1 FROM eureka_secrets.calendar_requests").fetchone()
+        post.assert_called_once()
+        return
     assert queued and enqueue_verified(conn, "T", "I", cipher, questions) is None
+    if case == "clear_after_enqueue":
+        clear()
+        assert step() == queued and model.call_count == before
+        assert conn.execute("SELECT status FROM write_operations").fetchall() == [("VERIFIED",)]
+        assert not conn.execute("SELECT 1 FROM eureka_secrets.calendar_requests").fetchone()
+        post.assert_called_once()
+        return
     if case == "revoked":
         revoke(conn, ACTOR_A)
         _grant(conn, ACTOR_A, cipher)

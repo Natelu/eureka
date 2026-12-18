@@ -148,6 +148,8 @@ class RobotReplies:
                 commands.append("/whoami  验证本人钉钉身份")
             if self.model_enabled:
                 commands.append("/ask <问题>  使用办公问答")
+                if self.profile_enabled:
+                    commands.append("/clear  重置当前私聊的短期上下文")
             if nl_ready:
                 commands.extend((
                     "/pause-request /resume-request  暂停或继续上一条办公请求",
@@ -202,6 +204,9 @@ class RobotReplies:
         return self._send_text("private", employee, message)
 
     def send_todo_read_result(self, employee, message):
+        return self._send_text("private", employee, message)
+
+    def send_memory_cleared(self, employee, message):
         return self._send_text("private", employee, message)
 
     def send_request_cancellation(self, employee, message):

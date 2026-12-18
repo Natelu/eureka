@@ -10,6 +10,7 @@ from eureka.agent.telemetry import log_fields
 from eureka.tasks.calendar_read_reply import TEMPLATE, PRIVATE_NOTICE
 from eureka.tasks import goal_controller
 from eureka.tasks.leases import _require_owner
+from eureka.tasks import memory_clear
 from eureka.tools.ask_user_question import ASK, UserQuestions
 
 logger = logging.getLogger(__name__)
@@ -112,7 +113,7 @@ def load_pending(conn, lease, execution, cipher, *, source_task=None):
             raise PermissionError("private owner required")
         if not cipher.credential_is_current(conn, principal, execution.credential_ref):
             return (), None
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             WITH recent AS (
                 SELECT t.tenant_id,t.installation_id,t.task_id,
                        row_number() OVER (ORDER BY e.received_at DESC,t.task_id DESC) AS seq
@@ -120,6 +121,7 @@ def load_pending(conn, lease, execution, cipher, *, source_task=None):
                 WHERE (e.tenant_id,e.installation_id,e.actor_ref,e.conversation_ref)=(%s,%s,%s,%s)
                   AND e.command='model_query' AND e.conversation_kind='private'
                   AND e.received_at<%s AND e.received_at >= %s
+                  AND {memory_clear.after_latest_clear("e")}
             )
             SELECT c.task_id,c.ciphertext,c.expires_at,r.seq,g.goal_id,g.ciphertext
             FROM recent r JOIN eureka_secrets.meeting_clarifications c USING (tenant_id,installation_id,task_id)
@@ -174,9 +176,12 @@ def load_pending(conn, lease, execution, cipher, *, source_task=None):
 def claim_pending(conn, lease, execution, cipher, pending):
     """A new topic leaves the original prompt available. A real answer consumes it once."""
     with conn.transaction():
-        actor, _, kind, command = _require_owner(conn, lease)
+        actor, chat, kind, command = _require_owner(conn, lease)
         if (execution.principal.scope != (*lease.key[:2], actor) or (kind, command) != ("private", "model_query")
                 or not cipher.credential_is_current(conn, execution.principal, execution.credential_ref)):
+            return False
+        scope = (*execution.principal.scope, chat)
+        if not memory_clear.context_task_current(conn, scope, pending.call_id):
             return False
         row = conn.execute("""
             UPDATE eureka_secrets.meeting_clarifications SET resumed_by=%s

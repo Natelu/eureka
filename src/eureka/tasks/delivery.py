@@ -12,6 +12,7 @@ from eureka.tasks.batch_selection import TEMPLATE_RESULT as BATCH_RESULT, TEMPLA
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
 from eureka.tasks.confirmation_card import build_pending_card, delete_confirmation_card
 from eureka.tasks.delivery_handlers import DeliveryContext, PendingCard, dispatch_delivery
+from eureka.tasks import memory_clear
 from eureka.tasks.request_cancellation import REPLIES as REQUEST_CONTROL_REPLIES, REPLY_COMMANDS
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 
@@ -112,6 +113,14 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 status, receipt = sender.send_request_cancellation(destination, REQUEST_CONTROL_REPLIES[template])
                 if bound[0] is not None:
                     close_cancelled_progress_card(sender, bound[0], ai_card_content_key)
+        elif active and kind == "private" and template == memory_clear.TEMPLATE:
+            bound = conn.execute("""
+                SELECT 1 FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
+                WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
+                  AND e.actor_ref=%s AND e.command=%s AND e.conversation_kind='private' AND t.status='SUCCEEDED'
+            """, (*key[:3], destination, memory_clear.COMMAND)).fetchone()
+            if bound is not None:
+                status, receipt = sender.send_memory_cleared(destination, memory_clear.MESSAGE)
         elif active:
             result = dispatch_delivery(DeliveryContext(
                 conn=conn, sender=sender, tenant=tenant, installation=installation,

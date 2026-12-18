@@ -354,3 +354,48 @@ def test_explicit_document_handle_survives_interruption_but_not_other_chats(conn
     assert not scenario.reads
     scenario.run(enqueue(conn, question="回到刚才第二份文档"), reference=key)
     assert scenario.reads == [("node-second", "风险")]
+
+
+def test_clear_is_private_idempotent_and_old_document_handles_do_not_revive(conn, scenario):
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, accept_callback
+    from eureka.tasks import memory_clear
+
+    t1 = enqueue(conn)
+    scenario.run(t1)
+    existing = scenario.run(enqueue(conn, question="换个话题"), today=True)
+    tool = next(t["function"] for t in existing["tools"] if t["function"]["name"] == DOC_READ.name)
+    stale = tool["parameters"]["properties"]["context_ref"]["enum"][1]
+    scenario.run(enqueue(conn, actor="B"))
+    scenario.run(enqueue(conn, chat="other"))
+
+    event = {"senderCorpId": "T", "chatbotCorpId": "T", "robotCode": "bot",
+             "senderId": "user-A", "senderStaffId": "A", "chatbotUserId": "robot",
+             "msgId": "reset-1", "conversationId": "dm", "conversationType": "1",
+             "msgtype": "text", "text": {"content": "/clear"}}
+
+    def callback(data, **kwargs):
+        return accept_callback(conn, StreamBinding("T", "I", "bot"), BOT_TOPIC, data,
+                               authorization_enabled=True, profile_enabled=True, model_cipher=_cipher(b"2"), **kwargs)
+
+    assert callback(event, private_members={"B"}) is None
+    assert callback({**event, "conversationType": "2", "isInAtList": True}) is None
+    reset = callback(event, private_members={"A"})
+    assert reset and callback(event, private_members={"A"}) == reset
+    assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (reset,)).fetchone() == (0,)
+    sent = []
+    sender = SimpleNamespace(send_memory_cleared=lambda actor, body: (sent.append((actor, body)) or ("ACCEPTED", "r")))
+    assert deliver_one(conn, "T", "I", sender)
+    assert sent == [("A", memory_clear.MESSAGE)]
+    assert conn.execute("SELECT delivery_status,template FROM reply_outbox WHERE task_id=%s",
+                        (reset,)).fetchone() == ("ACCEPTED", memory_clear.TEMPLATE)
+
+    first_new_turn = scenario.run(enqueue(conn))
+    assert stale not in str(first_new_turn) and not position_available(first_new_turn)
+    assert position_available(scenario.run(enqueue(conn), position=2))
+    assert position_available(scenario.run(enqueue(conn, actor="B"), position=2))
+    assert position_available(scenario.run(enqueue(conn, chat="other"), position=2))
+    reads_before = list(scenario.reads)
+    followup = scenario.run(enqueue(conn, question="读我重置前找的第二份"), reference=stale)
+    assert stale not in str(followup) and scenario.reads == reads_before
+    # It is a projection cutoff, not deletion of the retained encrypted/auditable history.
+    assert conn.execute("SELECT 1 FROM eureka_secrets.session_turns WHERE task_id=%s", (t1,)).fetchone()

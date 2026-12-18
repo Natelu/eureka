@@ -8,6 +8,7 @@ from uuid import UUID
 from eureka.identity.authorization import Principal
 from eureka.tasks.batch_selection import BatchCallbackOutcome, BatchOption, build_form_card_params, build_form_card_update
 from eureka.tasks.calendar_read_reply import PRIVATE_NOTICE
+from eureka.tasks import memory_clear
 from eureka.tasks.inbox import InboundEvent, QUESTION_CHOICE_EVENT_PREFIX, _receive
 from eureka.tasks.leases import _lock_active_installation
 from eureka.tools.ask_user_question import UserQuestions
@@ -54,7 +55,9 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher):
     if row is None:
         return None
     actor, _, grant, sealed, resumed_by, current, _ = row
-    if actor != principal.actor or resumed_by or not current or not cipher.credential_is_current(conn, principal, grant):
+    if (actor != principal.actor or resumed_by or not current
+            or not memory_clear.context_task_current(conn, (*principal.scope, row[1]), task_id)
+            or not cipher.credential_is_current(conn, principal, grant)):
         return None
     item = _question(cipher, principal, task_id, sealed)
     if item is None:
@@ -97,8 +100,7 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
         if not _lock_active_installation(conn, *scope):
             raise PermissionError("question card installation inactive")
         # Match inbox's lock order, including when a text reply is arriving concurrently.
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                     (json.dumps(["eureka-inbox", *scope, *row[:2]]),))
+        memory_clear.lock_context_scope(conn, (*scope, *row[:2]))
         row = _row(conn, scope, callback.batch_id, locked=True)
         if row is None:
             return result("expired", "expired", "该选择已失效。", "已失效")
@@ -109,7 +111,8 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
             raise PermissionError("question card signature mismatch")
         if resumed_by:
             return result("already_submitted", "submitted", "该选择已经处理。", "已受理")
-        if not current or not model_cipher.credential_is_current(conn, principal, grant):
+        if (not current or not memory_clear.context_task_current(conn, (*principal.scope, chat), callback.batch_id)
+                or not model_cipher.credential_is_current(conn, principal, grant)):
             return result("expired", "expired", "该选择已失效，请重新发起。", "已失效")
         if delivery not in {"ACCEPTED", "DELIVERED"}:
             raise PermissionError("question card delivery not accepted")

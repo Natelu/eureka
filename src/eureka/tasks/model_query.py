@@ -49,7 +49,7 @@ from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_re
 from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
 from eureka.tasks.message_neighbors import read_message_neighbors, requested_position
 from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
-from eureka.tasks import goal_controller, goal_continuation
+from eureka.tasks import goal_controller, goal_continuation, memory_clear
 from eureka.tasks.pending_question import (
     PENDING_QUESTION_TTL,
     PendingQuestion, discard_expired_pending_questions, load_pending, claim_pending, store_pending_question,
@@ -604,6 +604,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 _finish_read(conn, lease, principal, cipher, result,
                              authorized=result.is_authorized(conn, principal, cipher))
                 return lease.task_id
+            if isinstance(result, (WriteHandoff, BatchHandoff)) and not memory_clear.handoff_context_current(
+                conn, lease.key,
+            ):
+                result = OfficeNoticeOutcome(
+                    "原任务的短期上下文已重置，未生成新的确认卡。此前已发出的业务确认卡和已执行的操作不受影响。",
+                    result.credential_ref, ok=False, template=PRIVATE_NOTICE,
+                )
             if isinstance(result, WriteHandoff):
                 if _handoff_write_proposal(conn, lease, principal, result, cipher):
                     return lease.task_id

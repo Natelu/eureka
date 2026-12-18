@@ -6,6 +6,7 @@ import json
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.planner import ModelCallFailed
 from eureka.identity.authorization import Principal
+from eureka.tasks import memory_clear
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.leases import _require_owner
 from eureka.tasks.pending_question import PendingQuestion
@@ -76,6 +77,13 @@ def enqueue_verified(conn, tenant, installation, cipher, question_cipher):
                 WHERE (tenant_id,installation_id,goal_id)=(%s,%s,%s)
             """, ("CANCELLED" if status == "CANCELLED" else "BLOCKED", tenant, installation, goal))
             return None
+        if not memory_clear.context_task_current(conn, (*principal.scope, chat), goal):
+            # Only abandon the unused automatic continuation; retain the verified write and result.
+            conn.execute("""
+                UPDATE eureka_secrets.agent_goals SET state='BLOCKED',continuation=NULL
+                WHERE (tenant_id,installation_id,goal_id)=(%s,%s,%s)
+            """, (tenant, installation, goal))
+            return None
         event = InboundEvent(tenant, installation, _PREFIX + str(operation_id), actor, chat,
                              "private", "model_query")
         # An internal turn must not refresh personal activity or be interpreted as a user's reply.
@@ -112,9 +120,11 @@ def load_verified(conn, lease, execution, cipher):
               AND w.actor_ref=%s AND w.conversation_ref=%s AND w.operation_id::text=%s
               AND w.status='VERIFIED' AND w.verified_at IS NOT NULL
         """, (*lease.key, execution.credential_ref, actor, chat, event_key.removeprefix(_PREFIX))).fetchone()
-    if not row:
-        raise PermissionError("continuation evidence unavailable")
-    goal_id, original, child, sealed, expires_at = row
+        if not row:
+            raise PermissionError("continuation evidence unavailable")
+        goal_id, original, child, sealed, expires_at = row
+        if not memory_clear.context_task_current(conn, (*principal.scope, chat), goal_id):
+            raise PermissionError("continuation was reset")
     data = json.loads(cipher.open_goal_continuation(principal, child, sealed))
     pending = data["pending"]
     if cipher.open_goal(principal, goal_id, original) != pending["goal"]:

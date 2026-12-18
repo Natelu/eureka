@@ -12,6 +12,7 @@ from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, PROPOSE_C
 from eureka.tasks.group_intent import HELP_CMD, GroupRequest, parse_group_request, parse_resume
 from eureka.tasks.group_interaction import COMMAND as GROUP_INTERACTION, resume_group_request
 from eureka.tasks.inbox import InboundEvent, receive
+from eureka.tasks import memory_clear
 from eureka.workplace.message_text import strip_eureka_address
 from eureka.tasks.request_cancellation import COMMAND_WORDS
 from eureka.tasks.todo_confirmation import (
@@ -97,6 +98,13 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     command = content.strip().replace("\r\n", "\n").removesuffix("\n由 AI 代发").rstrip()
     if kind == "group":
         command = strip_eureka_address(command)
+    if command == memory_clear.WORD:
+        if kind != "private" or not authorization_enabled or not profile_enabled or model_cipher is None:
+            return None
+        return receive(connection, InboundEvent(
+            binding.tenant_id, binding.installation_id, data.get("msgId"),
+            data.get("senderStaffId"), data.get("conversationId"), kind, memory_clear.COMMAND, bot_user_ref,
+        ))
     if group_interaction_enabled and model_cipher is not None:
         actor, conversation = data.get("senderStaffId"), data.get("conversationId")
         event = InboundEvent(binding.tenant_id, binding.installation_id, data.get("msgId"),
