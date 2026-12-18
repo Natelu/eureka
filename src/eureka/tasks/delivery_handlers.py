@@ -325,11 +325,16 @@ def _deliver_batch_result(ctx: DeliveryContext):
                 pass
         return ctx.sender.send_group_read_result(ctx.destination, body)
     if ctx.form_card_enabled:
-        first_line = summary.splitlines()[0].rstrip("：:")
+        lines = summary.splitlines()
+        first_line = lines[0].rstrip("：:")
+        description = (
+            "\n".join(lines[:2]) if kind == "meeting_attendees" and first_line.startswith("待建会议：")
+            else f"{first_line}。"
+        )
         status = ctx.sender.update_form_card(
             out_track_id=str(batch_id),
             card_param_map=build_form_card_update(
-                card_status="submitted", description=f"{first_line}。", button_text="已完成",
+                card_status="submitted", description=description, button_text="已完成",
             ),
         )
         if status != "FAILED":

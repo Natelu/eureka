@@ -15,7 +15,7 @@ from eureka.integrations.dingtalk.dws_group_details import resolve_group_member_
 from eureka.integrations.dingtalk.dws_groups import DwsGroupMcpSource
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.batch_selection import BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS
-from eureka.tasks.calendar_request import MAX_ATTENDEES, parse_calendar_request, serialize_calendar_request
+from eureka.tasks.calendar_request import MAX_ATTENDEES, meeting_card_time, parse_calendar_request, serialize_calendar_request
 from eureka.tasks.leases import _require_owner, profile_subject
 from eureka.tools.gateway_contacts import resolve_named_staff
 from eureka.tools.gateway_delegated import gateway_dep, resolve_active_delegated_token
@@ -30,18 +30,6 @@ def _meeting_window(req: dict) -> tuple[datetime, datetime, str]:
         end_dt = datetime.combine(req["end"], time.min, zone)
         return start_dt, end_dt, zone.key
     return req["start"], req["end"], zone.key
-
-
-def _format_request_summary(req: dict) -> str:
-    zone = ZoneInfo(req.get("time_zone") or "Asia/Shanghai")
-    if req.get("is_all_day"):
-        span = req["start"].isoformat()
-        return f"全天（{span}）{req['summary']}"
-    s_loc = req["start"].astimezone(zone)
-    e_loc = req["end"].astimezone(zone)
-    if s_loc.date() == e_loc.date():
-        return f"{s_loc.strftime('%m-%d %H:%M')}-{e_loc.strftime('%H:%M')} {req['summary']}"
-    return f"{s_loc.strftime('%m-%d %H:%M')} 至 {e_loc.strftime('%m-%d %H:%M')} {req['summary']}"
 
 
 def _emit_step(on_step, label: str, previous_outcome: str | None = None) -> None:
@@ -235,18 +223,16 @@ def resolve_meeting_proposal(
         if not options:
             return "notice", "未能定位到可选择的参会人候选，请补充更精确的姓名或部门后重试。"
 
-        ambiguous_label = "、".join(name for name, _ in ambiguous_groups)
-        desc_parts = [f"待建会议：{_format_request_summary(req)}"]
+        desc_parts = [meeting_card_time(req)]
+        if partial_names:
+            desc_parts.append("以下仅展示部分候选。")
+        desc_parts.append("勾选后点「确定」，下一步再确认创建。")
         if fixed_attendees:
             fixed_names = "、".join(
                 f"{a['name']}（{a['hint']}）" if a.get("hint") else a["name"] for a in fixed_attendees
             )
             desc_parts.append(f"已唯一确认：{fixed_names}")
-        if partial_names:
-            desc_parts.append(f"提示：「{'、'.join(partial_names)}」匹配较多，以下仅展示部分候选。")
-        desc_parts.append(f"「{ambiguous_label}」存在多位候选，请勾选要邀请的同事，点击「确定」后将查询忙闲并生成最终确认卡片：")
-
-        desc_parts.append("卡片有效期内，可发「选人草稿顺延30分钟」「选人草稿时长改为45分钟」或「选人草稿加上张三」。")
+        desc_parts.append("改时间可发「选人草稿顺延30分钟」。")
         spec = BatchSelectionSpec(
             kind="meeting_attendees",
             title=f"请选择参会人：{req['summary'][:30]}",
@@ -326,14 +312,14 @@ def _replace_attendee_options(previous, raw, req, new_fixed=(), ambiguous=(), pa
     items = tuple(replace(item, request_json=json.dumps(
         dict(data, meeting_request=raw, fixed_attendees=fixed), ensure_ascii=False, separators=(",", ":"),
     )) for item, data in entries)
-    description = f"已更新：{_format_request_summary(req)}"
+    description = meeting_card_time(req) + "\n会议草稿已更新，旧卡已失效。请在本卡重新勾选。"
     if fixed:
         description += "\n已唯一确认：" + "、".join(
             f"{person['name']}（{person['hint']}）" if person.get("hint") else person["name"] for person in fixed
         )
     if partial:
         description += "\n通讯录仅返回部分候选。"
-    description += "\n旧卡已失效。请在新卡勾选后提交，随后仍需最终确认才会创建会议。"
+    description += "\n点「确定」后，仍需在最终确认卡上确认创建。"
     return "batch", replace(previous, items=items, description=description, replacement=True)
 
 
@@ -501,14 +487,13 @@ def resolve_group_meeting_proposal(
                 if len(options) >= MAX_BATCH_ITEMS:
                     break
             if options:
-                ambiguous_label = "、".join(name for name, _ in matches.ambiguous)
-                desc_parts = [
-                    f"待建会议：{_format_request_summary(req)}",
-                    f"已包含群「{resolved_title}」成员等 {len(fixed_attendees)} 人",
-                ]
+                desc_parts = [meeting_card_time(req)]
                 if matches.partial:
-                    desc_parts.append(f"提示：「{'、'.join(matches.partial)}」匹配较多，以下仅展示部分候选。")
-                desc_parts.append(f"「{ambiguous_label}」存在多位候选，请勾选要追加邀请的同事：")
+                    desc_parts.append("以下仅展示部分候选。")
+                desc_parts.extend((
+                    f"已包含群「{resolved_title}」成员等 {len(fixed_attendees)} 人",
+                    "勾选后点「确定」，下一步再确认创建。",
+                ))
                 spec = BatchSelectionSpec(
                     kind="meeting_attendees",
                     title=f"请选择参会人：{req['summary'][:30]}",

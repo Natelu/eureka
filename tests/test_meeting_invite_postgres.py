@@ -730,6 +730,13 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     form_json = sent_form_cards[0]["params"]["form"]
     assert "李明（研发一部）" in form_json
     assert "李明（运营部）" in form_json
+    from eureka.tasks.calendar_request import meeting_card_time, parse_calendar_request as parse_preview
+
+    initial_time_line = meeting_card_time(parse_preview(base_req))
+    assert sent_form_cards[0]["params"]["question_title"] == "请选择参会人：需求对齐会"
+    assert sent_form_cards[0]["params"]["question_desc"].splitlines()[0] == initial_time_line
+    assert "北京时间" in initial_time_line
+    assert json.loads(form_json)["fields"][0]["type"] == "MULTI_CHECKBOX_GROUP"
 
     # 2. User picks opt_1 (李明·研发一部) on the FormCard via Stream callback
     batch_id = uuid4().__class__(sent_form_cards[0]["out_track_id"])
@@ -830,6 +837,8 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
             changed = parse_calendar_request(data["meeting_request"])
             assert changed["summary"] == "需求对齐会"
             assert changed.get("location") == (None if draft_case == "directory_first" else "第七会议室")
+            assert sent_form_cards[1]["params"]["question_desc"].splitlines()[0] == meeting_card_time(changed)
+            assert "旧卡已失效" in sent_form_cards[1]["params"]["question_desc"]
             assert changed["start"] == start_time + timedelta(minutes=30 if draft_case in ("shift", "directory_first") else 0)
             assert changed["end"] - changed["start"] == timedelta(minutes=45 if draft_case == "duration" else 60)
             assert [person["name"] for person in data["fixed_attendees"]] == (["张三"] if draft_case == "append" else [])
@@ -857,6 +866,7 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     )
     assert cb_outcome.status == "confirmed"
     assert "查询忙闲并生成最终确认卡片" in cb_outcome.card_params["question_desc"]
+    assert cb_outcome.card_params["question_desc"].splitlines()[0] == initial_time_line
 
     # 3. Worker runs meeting_attendees batch -> streams FormCard % progress + checks DWS MCP freebusy -> hands off calendar_write
     batch_task = run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws, sender=sender)
@@ -877,6 +887,8 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     assert "查询参会人忙闲（本人、李明）" in updated_form_cards[1]["params"]["question_desc"]
     assert "生成会议确认卡片" in updated_form_cards[2]["params"]["question_desc"]
     assert updated_form_cards[3]["params"]["form_btn_text"] == "已完成"
+    assert all(card["params"]["question_desc"].splitlines()[0] == initial_time_line for card in updated_form_cards)
+    assert "最终确认卡" in updated_form_cards[3]["params"]["question_desc"]
     assert len(sent_confirm_cards) == 1
     confirm_md = json.dumps(sent_confirm_cards[0]["card_data"], ensure_ascii=False)
     assert "李明（研发一部）" in confirm_md

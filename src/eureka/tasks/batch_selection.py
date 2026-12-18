@@ -23,7 +23,7 @@ from eureka.integrations.dingtalk.todo import (
     CREATE_PATH as TODO_CREATE_PATH, _identifier as _todo_identifier,
     parse_todo_request, personal_todo_plan,
 )
-from eureka.tasks.calendar_request import bind_calendar_request, parse_calendar_request
+from eureka.tasks.calendar_request import bind_calendar_request, meeting_card_time, parse_calendar_request
 from eureka.tasks.leases import (
     LeasedJob, _lock_active_installation, _require_owner, discard_model_question, finish_with_reply,
 )
@@ -628,6 +628,10 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
             if is_doc_batch_kind(spec.kind)
             else f"已确认 {len(selected)} 项，正在逐条执行并回查结果…"
         )
+        if spec.kind == "meeting_attendees":
+            head = spec.description.splitlines()[0] if spec.description else ""
+            if head.startswith("待建会议："):
+                processing_desc = f"{head}\n{processing_desc}"
         return BatchCallbackOutcome(
             "confirmed", callback.batch_id,
             build_form_card_update(
@@ -1001,6 +1005,7 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
         try:
             first_payload = json.loads(selected_items[0].request_json)
             base_request_json = first_payload["meeting_request"]
+            time_line = meeting_card_time(parse_calendar_request(base_request_json))
             combined: list[dict] = list(first_payload.get("fixed_attendees") or [])
             seen_staff = {a["staff_id"] for a in combined if isinstance(a, dict) and isinstance(a.get("staff_id"), str)}
             for item in selected_items:
@@ -1018,7 +1023,7 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
         def _meeting_step(label: str, _prev=None):
             if on_batch_progress is not None:
                 try:
-                    on_batch_progress(batch_id, f"● 正在{label}…", "处理中")
+                    on_batch_progress(batch_id, f"{time_line}\n● 正在{label}…", "处理中")
                 except Exception:
                     pass
 
@@ -1034,11 +1039,12 @@ def process_calendar_batch(conn, tenant, installation, cipher, resolve_source, *
                 chosen = "、".join(item.label for item in selected_items)
                 _finish_batch(
                     conn, lease, principal, batch_id,
-                    f"已选定参会人：{chosen}。请在新收到的确认卡片中核对时间、参会人与忙闲信息并确认创建。",
+                    f"{time_line}\n已选定参会人：{chosen}。请在最终确认卡上核对后创建。",
                     active_cipher, task_status="SUCCEEDED",
                 )
             else:
-                _finish_batch(conn, lease, principal, batch_id, str(payload), active_cipher, task_status="FAILED")
+                _finish_batch(conn, lease, principal, batch_id,
+                              f"{time_line}\n{payload}", active_cipher, task_status="FAILED")
         return lease.task_id
 
     if todo_domain:
