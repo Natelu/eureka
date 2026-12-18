@@ -20,7 +20,7 @@ from eureka.integrations.dingtalk.reply import (
 from eureka.tasks.batch_selection import (
     FORM_CARD_TEMPLATE_ID, TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION,
     build_form_card_params, build_form_card_update, is_doc_batch_kind, take_batch_result_entry,
-    take_batch_selection_card,
+    take_batch_selection_card, expire_undelivered_meeting_selection,
 )
 from eureka.tasks.calendar_read_reply import MESSAGE_TODO_NOTICE, TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
@@ -266,6 +266,13 @@ def _deliver_batch_selection(ctx: DeliveryContext):
         )
         if result[0] != "FAILED":
             return result
+    if spec.kind == "meeting_attendees":
+        if not expire_undelivered_meeting_selection(ctx.conn, ctx.task_key, batch_id):
+            return FAILED
+        prefix = "新选人卡未送达，旧卡已失效。" if spec.replacement else "选人卡未送达。"
+        return ctx.sender.send_batch_result_text(
+            ctx.destination, prefix + "请核对姓名或部门后重新发起会议；本轮未创建会议。",
+        )
     return ctx.sender.send_batch_result_text(ctx.destination, spec.to_fallback_text())
 
 

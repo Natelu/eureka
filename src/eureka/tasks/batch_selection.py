@@ -86,6 +86,7 @@ class BatchSelectionSpec:
     field_label: str
     items: tuple[BatchOption, ...]
     default_all: bool = False
+    replacement: bool = False
 
     def __post_init__(self):
         if self.kind not in VALID_KINDS:
@@ -105,6 +106,7 @@ class BatchSelectionSpec:
             "description": self.description,
             "field_label": self.field_label,
             "default_all": self.default_all,
+            **({"replacement": True} if self.replacement else {}),
             "items": [item.to_dict() for item in self.items],
         }, ensure_ascii=False, separators=(",", ":"))
 
@@ -121,6 +123,7 @@ class BatchSelectionSpec:
             field_label=data["field_label"],
             items=items,
             default_all=bool(data.get("default_all", False)),
+            replacement=data.get("replacement") is True,
         )
 
 
@@ -270,14 +273,93 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
     )
 
 
+def pending_meeting_selections(conn, lease, execution, cipher):
+    """Find at most one previously sent attendee card in this exact private conversation."""
+    principal = execution.principal
+    with conn.transaction():
+        actor, conversation, kind, command = _require_owner(conn, lease)
+        if principal.scope != (*lease.key[:2], actor) or (kind, command) != ("private", "model_query"):
+            raise PermissionError("meeting draft edit requires the requester")
+        rows = conn.execute("""
+            SELECT b.task_id, b.batch_id, EXISTS (
+                SELECT 1 FROM eureka_secrets.agent_goals g
+                WHERE (g.tenant_id,g.installation_id,g.child_task)=(b.tenant_id,b.installation_id,b.task_id)
+                  AND (g.state<>'WAITING_SELECTION' OR g.continuation IS NOT NULL)
+            ) AS protected FROM batch_selections b
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
+            JOIN reply_outbox o USING (tenant_id, installation_id, task_id)
+            WHERE (b.tenant_id,b.installation_id,b.actor_ref,b.conversation_ref,b.credential_ref)
+                  =(%s,%s,%s,%s,%s)
+              AND b.kind='meeting_attendees' AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+              AND b.expires_at>clock_timestamp() AND o.destination_ref=b.actor_ref
+              AND o.template=%s AND o.delivery_status IN ('ACCEPTED','DELIVERED')
+              AND o.accepted_at<=%s
+            ORDER BY b.batch_id LIMIT 2
+        """, (*principal.scope, conversation, execution.credential_ref,
+              TEMPLATE_SELECTION, execution.received_at)).fetchall()
+        if not rows or not _grant_current(conn, principal, execution.credential_ref):
+            return ()
+        if len(rows) > 1:
+            return tuple((batch_id, None, protected) for _, batch_id, protected in rows)
+        task_id, batch_id, protected = rows[0]
+        if protected:
+            return ((batch_id, None, True),)
+        entry = take_batch_selection_card(conn, principal, task_id, cipher)
+        return ((*entry, False),) if entry else ()
+
+
+def _expire_locked_meeting_selection(conn, key, batch_id):
+    conn.execute("UPDATE batch_selections SET status='EXPIRED' WHERE batch_id=%s", (batch_id,))
+    conn.execute("UPDATE tasks SET status='EXPIRED' WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)", key)
+    conn.execute("DELETE FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (batch_id,))
+
+
+def expire_undelivered_meeting_selection(conn, key, batch_id):
+    """A definite delivery failure must not leave a hidden editable/usable selection."""
+    row = conn.execute("""
+        SELECT 1 FROM batch_selections b JOIN tasks t USING (tenant_id,installation_id,task_id)
+        WHERE (b.tenant_id,b.installation_id,b.task_id,b.batch_id)=(%s,%s,%s,%s)
+          AND b.kind='meeting_attendees' AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+        FOR UPDATE OF b,t
+    """, (*key, batch_id)).fetchone()
+    if row:
+        _expire_locked_meeting_selection(conn, key, batch_id)
+        conn.execute("""
+            UPDATE eureka_secrets.agent_goals SET state='BLOCKED'
+            WHERE (tenant_id,installation_id,child_task)=(%s,%s,%s) AND state='WAITING_SELECTION'
+        """, key)
+    return row is not None
+
+
 def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUID,
-                          spec: BatchSelectionSpec, cipher) -> bool:
+                          spec: BatchSelectionSpec, cipher, *, replaces: UUID | None = None) -> bool:
     """Create a WAITING_CONFIRMATION batch task and outbox form card in the parent model_query transaction."""
     actor, conversation, kind, command = _require_owner(conn, lease)
-    if kind != "private" or command != "model_query" or actor != principal.actor:
+    if kind != "private" or command != "model_query" or principal.scope != (*lease.key[:2], actor):
         raise PermissionError("batch selection requires the original private model task")
     if not _grant_current(conn, principal, credential_ref):
         return False
+
+    if replaces is not None:
+        if spec.kind != "meeting_attendees" or not spec.replacement:
+            raise ValueError("only a versioned meeting attendee card may be replaced")
+        previous = conn.execute("""
+            SELECT b.task_id FROM batch_selections b JOIN tasks t USING (tenant_id,installation_id,task_id)
+            WHERE (b.tenant_id,b.installation_id,b.actor_ref,b.conversation_ref,b.credential_ref,b.batch_id)
+                  =(%s,%s,%s,%s,%s,%s)
+              AND b.kind='meeting_attendees' AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+              AND b.expires_at>clock_timestamp()
+            FOR UPDATE OF b,t
+        """, (*principal.scope, conversation, credential_ref, replaces)).fetchone()
+        if previous is None:
+            return False
+        old_goals = conn.execute("""
+            SELECT state, continuation IS NOT NULL
+            FROM eureka_secrets.agent_goals WHERE (tenant_id,installation_id,child_task)=(%s,%s,%s)
+            FOR UPDATE
+        """, (*lease.key[:2], previous[0])).fetchall()
+        if any(state != "WAITING_SELECTION" or has_continuation for state, has_continuation in old_goals):
+            return False
 
     event_key = f"model-batch:{lease.task_id}"
     inserted = conn.execute("""
@@ -287,13 +369,23 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
         ON CONFLICT DO NOTHING RETURNING event_key
     """, (lease.tenant, lease.installation, event_key, actor, conversation, COMMAND)).fetchone()
     if inserted is not None:
+        if replaces is not None:
+            _expire_locked_meeting_selection(conn, (*lease.key[:2], previous[0]), replaces)
         child_task_id = uuid4()
         batch_id = uuid4()
         conn.execute("""
             INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
             VALUES (%s,%s,%s,%s,'WAITING_CONFIRMATION',%s)
         """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
-        goal_controller.transition(conn, lease, "WAITING_SELECTION", child=child_task_id)
+        if replaces is None:
+            goal_controller.transition(conn, lease, "WAITING_SELECTION", child=child_task_id)
+        else:
+            # Keep the original goal identity, scope and expiry across text edits. The edit
+            # turn is not a new independent goal and cannot drop prior objectives.
+            conn.execute("""
+                UPDATE eureka_secrets.agent_goals SET child_task=%s
+                WHERE (tenant_id,installation_id,child_task)=(%s,%s,%s)
+            """, (child_task_id, *lease.key[:2], previous[0]))
         conn.execute("""
             INSERT INTO batch_selections
                 (tenant_id, installation_id, task_id, batch_id, actor_ref, conversation_ref,

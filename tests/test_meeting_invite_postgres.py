@@ -526,7 +526,9 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     assert "发出邀请" not in terminal
 
 
-def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch):
+@pytest.mark.parametrize("draft_case", ("normal", "shift", "duration", "append", "callback_wins", "delivery_failed",
+                                        "delivery_unknown", "wrong_chat", "bound_continuation"))
+def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch, draft_case):
     import requests
 
     binding = StreamBinding("T", "I", "bot")
@@ -564,6 +566,12 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
             tool = json["params"]["name"]
             if tool == "get_current_user_profile":
                 return _mcp_resp(req_id, {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+            if tool == "search_user_by_key_word" and draft_case == "append" and len(sent_form_cards) == 1:
+                return _mcp_resp(req_id, {"userId": ["s-zs"]})
+            if tool == "get_user_info_by_user_ids" and draft_case == "append" and len(sent_form_cards) == 1:
+                return _mcp_resp(req_id, {"success": True, "result": [
+                    {"orgEmployeeModel": {"orgUserId": "s-zs", "orgUserName": "张三", "depts": [{"deptName": "财务部"}]}},
+                ]})
             if tool == "search_user_by_key_word":
                 return _mcp_resp(req_id, {"userId": ["s-lm-rd", "s-lm-ops"]})
             if tool == "get_user_info_by_user_ids":
@@ -600,19 +608,36 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         "summary": "需求对齐会", "is_all_day": False,
         "start": "2026-12-08T15:00:00+08:00", "end": "2026-12-08T16:00:00+08:00", "time_zone": "Asia/Shanghai",
     })
-    planner = SimpleNamespace(
-        plan_tool=lambda q, **kw: ToolProposal(
-            CALENDAR_PROPOSE_TOOL, calendar_request=base_req, calendar_attendee_names=("李明",),
-        ),
-    )
+    if draft_case != "normal":
+        start_time = datetime.now(timezone(timedelta(hours=8))).replace(hour=15, minute=0, second=0, microsecond=0)
+        start_time += timedelta(days=2)
+        base_req = serialize_calendar_request({
+            "summary": "需求对齐会", "is_all_day": False, "location": "第七会议室",
+            "start": start_time.isoformat(), "end": (start_time + timedelta(hours=1)).isoformat(),
+            "time_zone": "Asia/Shanghai",
+        })
+
+    def plan_tool(q, **kw):
+        assert "选人草稿" not in q
+        return ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request=base_req, calendar_attendee_names=("李明",))
+
+    planner = SimpleNamespace(plan_tool=plan_tool)
 
     sent_form_cards = []
     updated_form_cards = []
     sent_confirm_cards = []
+    fallback_notices = []
+    def send_form_card(emp, *, out_track_id, template_id, card_param_map):
+        sent_form_cards.append({"out_track_id": out_track_id, "params": card_param_map})
+        if len(sent_form_cards) == 2:
+            if draft_case == "delivery_failed":
+                return "FAILED", None
+            if draft_case == "delivery_unknown":
+                return "UNKNOWN", None
+        return "ACCEPTED", None
+
     sender = SimpleNamespace(
-        send_form_card=lambda emp, *, out_track_id, template_id, card_param_map: (
-            sent_form_cards.append({"out_track_id": out_track_id, "params": card_param_map}) or ("ACCEPTED", None)
-        ),
+        send_form_card=send_form_card,
         update_form_card=lambda *, out_track_id, card_param_map: (
             updated_form_cards.append({"out_track_id": out_track_id, "params": card_param_map}) or "ACCEPTED"
         ),
@@ -621,7 +646,7 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
             or ("ACCEPTED", "rcpt-confirm")
         ),
         send_calendar_confirmation=lambda emp, msg: ("ACCEPTED", "fb"),
-        send_batch_result_text=lambda emp, msg: ("ACCEPTED", "txt"),
+        send_batch_result_text=lambda emp, msg: fallback_notices.append(msg) or ("ACCEPTED", "txt"),
     )
 
     # 1. Two 李明 found -> stages meeting_attendees FormCard (ZERO write yet)
@@ -643,6 +668,107 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
 
     # 2. User picks opt_1 (李明·研发一部) on the FormCard via Stream callback
     batch_id = uuid4().__class__(sent_form_cards[0]["out_track_id"])
+    if draft_case != "normal":
+        from eureka.tasks.batch_selection import take_batch_selection_card
+        from eureka.tasks.calendar_request import parse_calendar_request
+        import eureka.tasks.meeting_draft as meeting_draft
+
+        def click(version):
+            return handle_batch_form_callback(
+                conn, binding,
+                ParsedFormCallback(corp_id="T", batch_id=version, user_id="A", cancelled=False,
+                                   selected_indices=("opt_1",)),
+                cal_cipher,
+            ).status
+
+        if draft_case == "callback_wins":
+            gateway = meeting_draft.resolve_meeting_proposal
+
+            def click_during_edit(*args, **kwargs):
+                outcome = gateway(*args, **kwargs)
+                assert click(batch_id) == "confirmed"
+                return outcome
+
+            monkeypatch.setattr(meeting_draft, "resolve_meeting_proposal", click_during_edit)
+
+        old_child = conn.execute("SELECT task_id FROM batch_selections WHERE batch_id=%s", (batch_id,)).fetchone()[0]
+        if draft_case == "bound_continuation":
+            conn.execute("UPDATE eureka_secrets.agent_goals SET continuation=%s WHERE goal_id=%s", (b"bound", task_id))
+
+        question = {
+            "append": "选人草稿加上张三",
+            "duration": "选人草稿时长改为45分钟",
+        }.get(draft_case, "选人草稿顺延30分钟")
+        edit_task = receive(conn, InboundEvent(
+            "T", "I", "m-edit", "A", "dm-other" if draft_case == "wrong_chat" else "dm-A",
+            "private", "model_query",
+        ), question=question, cipher=q_cipher)
+        assert process_model_query(
+            conn, "T", "I", oauth_cipher, planner, q_cipher,
+            oauth=oauth, calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
+        ) == edit_task
+        cards = dict(conn.execute("SELECT batch_id, status FROM batch_selections").fetchall())
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        if draft_case in ("callback_wins", "wrong_chat", "bound_continuation"):
+            assert conn.execute("""
+                SELECT child_task,state,continuation FROM eureka_secrets.agent_goals WHERE goal_id=%s
+            """, (task_id,)).fetchone() == (old_child, "WAITING_SELECTION",
+                                           b"bound" if draft_case == "bound_continuation" else None)
+            assert cards == {batch_id: "CONFIRMED" if draft_case == "callback_wins" else "WAITING"}
+            assert click(batch_id) == ("already_confirmed" if draft_case == "callback_wins" else "confirmed")
+            assert len(sent_form_cards) == 1
+            return
+
+        replacement = next(version for version in cards if version != batch_id)
+        assert cards == {batch_id: "EXPIRED", replacement: "WAITING"}
+        new_task = conn.execute("SELECT task_id FROM batch_selections WHERE batch_id=%s", (replacement,)).fetchone()[0]
+        assert conn.execute("""
+            SELECT child_task,state,continuation FROM eureka_secrets.agent_goals WHERE goal_id=%s
+        """, (task_id,)).fetchone() == (new_task, "WAITING_SELECTION", None)
+        assert click(batch_id) == "already_expired"
+        assert conn.execute("""
+            SELECT count(*) FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s
+        """, (batch_id,)).fetchone() == (0,)
+        assert deliver_one(
+            conn, "T", "I", sender, calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+            oauth=oauth, card_callback=card_cb, form_card_enabled=True,
+        ) is True
+        assert len(sent_form_cards) == 2
+        assert sent_form_cards[1]["out_track_id"] == str(replacement)
+        if draft_case == "delivery_failed":
+            assert len(fallback_notices) == 1
+            assert "新选人卡未送达，旧卡已失效" in fallback_notices[0]
+            assert click(replacement) == "already_expired"
+            assert conn.execute("""
+                SELECT child_task,state FROM eureka_secrets.agent_goals WHERE goal_id=%s
+            """, (task_id,)).fetchone() == (new_task, "BLOCKED")
+            assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+            return
+        assert fallback_notices == []
+        if draft_case == "delivery_unknown":
+            assert conn.execute("""
+                SELECT o.delivery_status FROM reply_outbox o JOIN batch_selections b
+                USING (tenant_id, installation_id, task_id) WHERE b.batch_id=%s
+            """, (replacement,)).fetchone() == ("UNKNOWN",)
+            # The provider may actually have sent the card. Never reactivate old or duplicate-send.
+            assert deliver_one(conn, "T", "I", sender) is False
+            assert click(replacement) == "confirmed"
+            return
+        _, spec = take_batch_selection_card(conn, ACTOR_A, new_task, cal_cipher)
+        assert spec.replacement and len(spec.items) == 2
+        for option in spec.items:
+            data = json.loads(option.request_json)
+            changed = parse_calendar_request(data["meeting_request"])
+            assert changed["summary"] == "需求对齐会" and changed["location"] == "第七会议室"
+            assert changed["start"] == start_time + timedelta(minutes=30 if draft_case == "shift" else 0)
+            assert changed["end"] - changed["start"] == timedelta(minutes=45 if draft_case == "duration" else 60)
+            assert [person["name"] for person in data["fixed_attendees"]] == (["张三"] if draft_case == "append" else [])
+        assert click(replacement) == "confirmed"
+        assert click(replacement) == "already_confirmed"
+        assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        return
+
     cb_outcome = handle_batch_form_callback(
         conn, binding,
         ParsedFormCallback(corp_id="T", batch_id=batch_id, user_id="A", cancelled=False, selected_indices=("opt_1",)),

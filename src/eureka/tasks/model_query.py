@@ -54,6 +54,7 @@ from eureka.tasks.pending_question import (
     PENDING_QUESTION_TTL,
     PendingQuestion, discard_expired_pending_questions, load_pending, claim_pending, store_pending_question,
 )
+from eureka.tasks.meeting_draft import handle_meeting_draft_edit
 from eureka.tasks.message_todo import draft_history_todo, draft_message_todo
 from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
@@ -596,7 +597,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 _finish_task_without_outbox(conn, lease, None, status="SUCCEEDED" if ok else "FAILED",
                                             command=command)
                 return lease.task_id
-            if command == "model_query":
+            if command == "model_query" and not (isinstance(result, BatchHandoff) and result.replaces):
+                # A draft replacement is scoped by its delivered, encrypted batch, not session memory.
                 _remember_read(conn, lease, principal, cipher, result)
             if isinstance(result, ReadOutcome):
                 _finish_read(conn, lease, principal, cipher, result,
@@ -608,9 +610,15 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, BatchHandoff):
                 if stage_batch_selection(conn, lease, principal, result.credential_ref,
-                                         result.spec, result.active_cipher):
+                                         result.spec, result.active_cipher, replaces=result.replaces):
                     return lease.task_id
-                result = ReadResult(ProfileCheck("CredentialRevoked"))
+                if result.replaces is not None:
+                    result = OfficeNoticeOutcome(
+                        "这张选人卡已被提交、替换或失效，本次未修改。请查看最新卡片。",
+                        result.credential_ref, ok=False, template=PRIVATE_NOTICE,
+                    )
+                else:
+                    result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, OfficeNoticeOutcome):
                 if result.cancelled:
                     goal_controller.transition(conn, lease, "CANCELLED")
@@ -860,6 +868,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if card_source and (quote is not None or not checkpoint):
                 return ReadResult(ProfileCheck("InvalidArgument")), None
             resumed = None if card_source else goal_continuation.load_verified(conn, lease, execution, cipher)
+            if not (card_source or quote or resumed):
+                edited_draft = handle_meeting_draft_edit(
+                    conn, lease, execution, cipher, question, caps=caps, pilot=calendar_pilot,
+                    oauth=oauth, dws_mcp=dws_mcp,
+                )
+                if edited_draft is not None:
+                    return edited_draft, None
             if resumed:
                 question = resumed.goal
             position = requested_position(question) if not (quote or card_source or resumed) else None

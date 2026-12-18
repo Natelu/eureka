@@ -1,5 +1,6 @@
 """C12 + C13 meeting attendee resolution (reusing C05), freebusy check, and disambiguation."""
-from datetime import datetime, time
+from dataclasses import replace
+from datetime import datetime, time, timedelta
 import json
 from zoneinfo import ZoneInfo
 
@@ -153,7 +154,7 @@ def build_confirmed_meeting_request(
 
 def resolve_meeting_proposal(
     conn, oauth, lease, base_request_json: str, attendee_names: tuple[str, ...],
-    *, pilot_actor, dws_mcp, expected_ref, form_card_enabled: bool = False, selected_staff=None,
+    *, pilot_actor, dws_mcp, expected_ref, form_card_enabled: bool = False, selected_staff=None, previous=None,
 ) -> tuple[str, object]:
     """Resolve meeting attendee names via C05, returning ('proposal'|'batch'|'notice', payload).
 
@@ -172,6 +173,9 @@ def resolve_meeting_proposal(
         req = parse_calendar_request(base_request_json)
     except ValueError:
         return "notice", "会议日程参数无效，请重新描述会议时间和标题。"
+
+    if previous is not None and not attendee_names:
+        return _replace_attendee_options(previous, base_request_json, req)
 
     try:
         ref, access_token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=expected_ref)
@@ -197,6 +201,11 @@ def resolve_meeting_proposal(
     if missing_names:
         joined = "、".join(missing_names)
         return "notice", f"在当前可见的本组织通讯录中未找到以下参会人：{joined}。请核对姓名后重新发起。"
+
+    if previous is not None:
+        return _replace_attendee_options(
+            previous, base_request_json, req, fixed_attendees, ambiguous_groups, partial_names,
+        )
 
     if ambiguous_groups:
         # Build reusable multi-select form card options for user disambiguation.
@@ -237,6 +246,7 @@ def resolve_meeting_proposal(
             desc_parts.append(f"提示：「{'、'.join(partial_names)}」匹配较多，以下仅展示部分候选。")
         desc_parts.append(f"「{ambiguous_label}」存在多位候选，请勾选要邀请的同事，点击「确定」后将查询忙闲并生成最终确认卡片：")
 
+        desc_parts.append("卡片有效期内，可发「选人草稿顺延30分钟」「选人草稿时长改为45分钟」或「选人草稿加上张三」。")
         spec = BatchSelectionSpec(
             kind="meeting_attendees",
             title=f"请选择参会人：{req['summary'][:30]}",
@@ -254,6 +264,77 @@ def resolve_meeting_proposal(
         conn, oauth, principal, base_request_json, fixed_attendees,
         dws_mcp=dws_mcp,
     )
+
+
+def revise_meeting_draft_request(raw, *, now, date=None, clock=None, shift=None, duration=None):
+    """Edit timing on a create-only draft, preserving all other validated request fields."""
+    req = parse_calendar_request(raw)
+    if req.get("action", "create") != "create" or req.get("attendees"):
+        raise ValueError("expected an unconfirmed meeting draft")
+    changed = any(item is not None for item in (date, clock, shift, duration))
+    start, end, zone_name = _meeting_window(req)
+    if not changed:
+        if start <= now:
+            raise ValueError("past meeting")
+        return raw
+    if req.get("is_all_day") or (shift is not None and (date is not None or clock is not None)):
+        raise ValueError("unsupported draft timing change")
+    zone = ZoneInfo(zone_name)
+    start = start.astimezone(zone)
+    length = end - req["start"]
+    start = datetime.combine(date or start.date(), clock or start.time(), zone)
+    if shift is not None:
+        if not 0 < abs(shift) <= 10080:
+            raise ValueError("draft shift out of range")
+        start += timedelta(minutes=shift)
+    if duration is not None:
+        if not 1 <= duration <= 720:
+            raise ValueError("draft duration out of range")
+        length = timedelta(minutes=duration)
+    if start <= now:
+        raise ValueError("past meeting")
+    data = json.loads(raw) if raw.startswith("{") else {"summary": req["summary"]}
+    data.update(start=start.isoformat(), end=(start + length).isoformat(), time_zone=zone_name)
+    return serialize_calendar_request(data)
+
+
+def _replace_attendee_options(previous, raw, req, new_fixed=(), ambiguous=(), partial=()):
+    """Retain server-sealed identities; validate new colleagues through the same C05 gateway."""
+    entries = [(item, json.loads(item.request_json)) for item in previous.items]
+    fixed = list(entries[0][1]["fixed_attendees"])
+    seen = {person["staff_id"] for person in fixed}
+    seen.update(data["candidate"]["staff_id"] for _, data in entries)
+    before = len(fixed), len(entries)
+    for person in new_fixed:
+        if person["staff_id"] not in seen:
+            fixed.append(person)
+            seen.add(person["staff_id"])
+    for _, candidates in ambiguous:
+        for person in candidates:
+            if person.ref in seen:
+                continue
+            seen.add(person.ref)
+            entries.append((BatchOption(
+                index=f"opt_{len(entries) + 1}",
+                label=f"{person.label}（{person.hint or '未显示部门信息'}）",
+                request_json="",
+            ), {"candidate": {"staff_id": person.ref, "name": person.label, "hint": person.hint}}))
+    if len(entries) > MAX_BATCH_ITEMS or len(fixed) >= MAX_ATTENDEES:
+        return "notice", "候选或已确认人员过多。请用更精确的姓名重试，原卡未变。"
+    if before == (len(fixed), len(entries)) and raw == entries[0][1]["meeting_request"]:
+        return "notice", "本次没有变更，原卡仍有效。"
+    items = tuple(replace(item, request_json=json.dumps(
+        dict(data, meeting_request=raw, fixed_attendees=fixed), ensure_ascii=False, separators=(",", ":"),
+    )) for item, data in entries)
+    description = f"已更新：{_format_request_summary(req)}"
+    if fixed:
+        description += "\n已唯一确认：" + "、".join(
+            f"{person['name']}（{person['hint']}）" if person.get("hint") else person["name"] for person in fixed
+        )
+    if partial:
+        description += "\n通讯录仅返回部分候选。"
+    description += "\n旧卡已失效。请在新卡勾选后提交，随后仍需最终确认才会创建会议。"
+    return "batch", replace(previous, items=items, description=description, replacement=True)
 
 
 def resolve_group_meeting_proposal(
