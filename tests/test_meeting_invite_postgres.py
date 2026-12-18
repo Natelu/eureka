@@ -526,7 +526,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     assert "发出邀请" not in terminal
 
 
-@pytest.mark.parametrize("draft_case", ("normal", "shift", "duration", "append", "callback_wins", "delivery_failed",
+@pytest.mark.parametrize("draft_case", ("normal", "shift", "duration", "append", "callback_wins", "delivery_failed", "directory_first",
                                         "delivery_unknown", "wrong_chat", "bound_continuation", "cleared"))
 def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch, draft_case):
     import requests
@@ -622,6 +622,16 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         return ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request=base_req, calendar_attendee_names=("李明",))
 
     planner = SimpleNamespace(plan_tool=plan_tool)
+    question = "明天下午3点约李明开需求对齐会"
+    if draft_case == "directory_first":
+        from eureka.agent.planner import ChatPlanner
+
+        planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
+        question = f"在 {start_time.year} 年 {start_time.month} 月 {start_time.day} 日北京时间下午 3 点和李明开 60 分钟的会，标题叫「需求对齐会」"
+        lookup = Mock(side_effect=[{"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "search_org_contacts", "arguments": '{"name":"李明"}'},
+        }]}}]}])
+        monkeypatch.setattr(planner, "_request_selection", lookup)
 
     sent_form_cards = []
     updated_form_cards = []
@@ -651,7 +661,7 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
 
     # 1. Two 李明 found -> stages meeting_attendees FormCard (ZERO write yet)
     task_id = receive(conn, InboundEvent("T", "I", "m-homonym", "A", "dm-A", "private", "model_query"),
-                      question="明天下午3点约李明开需求对齐会", cipher=q_cipher)
+                      question=question, cipher=q_cipher)
     assert process_model_query(
         conn, "T", "I", oauth_cipher, planner, q_cipher,
         oauth=oauth, calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
@@ -763,14 +773,26 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         for option in spec.items:
             data = json.loads(option.request_json)
             changed = parse_calendar_request(data["meeting_request"])
-            assert changed["summary"] == "需求对齐会" and changed["location"] == "第七会议室"
-            assert changed["start"] == start_time + timedelta(minutes=30 if draft_case == "shift" else 0)
+            assert changed["summary"] == "需求对齐会"
+            assert changed.get("location") == (None if draft_case == "directory_first" else "第七会议室")
+            assert changed["start"] == start_time + timedelta(minutes=30 if draft_case in ("shift", "directory_first") else 0)
             assert changed["end"] - changed["start"] == timedelta(minutes=45 if draft_case == "duration" else 60)
             assert [person["name"] for person in data["fixed_attendees"]] == (["张三"] if draft_case == "append" else [])
         assert click(replacement) == "confirmed"
         assert click(replacement) == "already_confirmed"
         assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (1,)
         assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        if draft_case == "directory_first":
+            assert lookup.call_count == 1
+            assert run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws, sender=sender)
+            assert run_calendar_pilot(conn, oauth, pilot)
+            while deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                              calendar_pilot_actor="A", oauth=oauth, card_callback=card_cb,
+                              form_card_enabled=True):
+                pass
+            assert len(sent_confirm_cards) == 1
+            card = json.dumps(sent_confirm_cards[0]["card_data"], ensure_ascii=False)
+            assert "李明（研发一部）" in card and "运营部" not in card
         return
 
     cb_outcome = handle_batch_form_callback(

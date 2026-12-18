@@ -618,7 +618,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
 
 
-@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_goal_conflict", "native_fallback", "native_cancel", "native_clear"])
+@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_goal_conflict", "native_fallback", "native_cancel", "native_clear", "native_without_refs", "native_mixed"])
 def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch, transport):
     from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
     from eureka.workplace.entities import Candidate, Resolution
@@ -662,6 +662,15 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
             return broken_question
         result = next(calls)
         message = result["choices"][0]["message"]
+        if transport in {"native_without_refs", "native_mixed"} and any(
+            tool["function"]["name"] == "ask_user_question" for tool in message.get("tool_calls", ())
+        ):
+            rows = [{"question": "需要找哪一位？", "candidate_refs": ["C1", "C2"]}]
+            if transport == "native_without_refs":
+                rows[0].pop("candidate_refs")
+            else:
+                rows.append({"question": "你希望哪天？", "parameter": "date"})
+            message["tool_calls"][0]["function"]["arguments"] = json.dumps({"questions": rows})
         if transport in {"native_repair", "native_goal_conflict"} and any(
             tool["function"]["name"] == "ask_user_question" for tool in message.get("tool_calls", ())
         ):
