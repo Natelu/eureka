@@ -1,5 +1,13 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-18 · E-005 / E-011 · C08 / C15 消息引用转待办与日期 · IN_PROGRESS
+
+- 12 月 17 日脱敏定位。全局检索成功后重复搜索触发 already_satisfied，后续引用又沿用旧目标拦截创建提案，未执行写入。无法通过此记录断定其他历史待办的实际截止字段。
+- 提交 89176d7、1c792dd。agent 的 planner、goal_policy 和 tasks 的 agent_execution、agent_model_steps 对同参数重复检索核对证据，message_context、model_query 保存唯一群命中的回查引用。domain_tools 和目标校验比对逐项截止时间。对已展示的消息直接规划待办并保留回查。无新依赖或迁移。
+- 本地 python -m pytest tests/test_dws_messages_postgres.py tests/test_unified_agent_loop_postgres.py tests/test_deferred_tools.py -k "previous_message_to_todo or live_shape or semantic or repair or deferred_tools or resume_calendar_and_undone or global_reference_requires" 通过 48 项。补充规划说明后对第一和第三个文件用 -k "global_date or test_deferred_tools or group_all" 复测 19 项通过。PostgreSQL 配合模拟模型和钉钉，覆盖漏日期修复、群与消息绑定、撤权拒绝、确认后续查、恢复去重。未跑全量。
+- docker buildx build 基于版本 69 镜像覆盖 Git 归档 src，离线导入后推送。确认无有效在途目标，在 kubernetes-admin@kubernetes 的 alpha-eureka-dev 使用 helm upgrade --reuse-values --atomic 发布 alpha-eureka-v2 70、71。最终镜像 sha256:00ec0bdf191f6cc2c3839d9644929f610fdb5cda7dfc5f177cac2384837e171b，API、Bot、Worker 均 Ready，live 和 ready 正常。回滚先排空 in-flight，再恢复 70（仅撤回规划提示）或 69（撤回本轮发布）。
+- 版本 70 的合成请求出现冗余搜索规划。版本 71 使用 kubectl exec 在 Worker 中用 ChatPlanner.from_env 及合成 ConversationContext 调用真实模型，模拟 12 月 17 日引用 16 日消息的次日晚六点事项。仅声明 todo_write，选择 propose_todo_from_previous_message，绑定原 M 引用，时间值与 2026-12-17T18:00:00+08:00 一致。未调用真实办公工具。仍待钉钉端到端确认卡、写入及回查验收，历史数据未修改。
+
 ## 2026-12-16 · E-005 / E-008 · C03 / C09 / C10 文件夹检索与卡片失败提示 · IN_PROGRESS
 
 - 测试环境曾出现搜索命中一项、读取返回 `unavailable`、卡片记录 `ACCEPTED` 但客户端空白。历史日志无法确认上游失败阶段或客户端实际渲染原因。
