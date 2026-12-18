@@ -47,6 +47,7 @@ from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, re
 from eureka.tasks.agent_todo import TodoReadOutcome
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
 from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
+from eureka.tasks.message_neighbors import read_message_neighbors, requested_position
 from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
 from eureka.tasks import goal_controller, goal_continuation
 from eureka.tasks.pending_question import (
@@ -450,9 +451,9 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
-            if result.summarize and authorized and not stream.final_delivery_unknown:
+            if authorized and not stream.final_delivery_unknown:
                 store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
-                                      card_accepted=True)
+                                      card_accepted=True, summarize=result.summarize)
             remember_card(authorized)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
@@ -664,8 +665,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 """, lease.key)
                 return lease.task_id
             if isinstance(result, GroupHistoryOutcome):
-                if result.summarize:
-                    store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
+                                      summarize=result.summarize)
                 stage_group_messages_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher,
                                            summarize=result.summarize)
                 conn.execute("""
@@ -861,6 +862,12 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             resumed = None if card_source else goal_continuation.load_verified(conn, lease, execution, cipher)
             if resumed:
                 question = resumed.goal
+            position = requested_position(question) if not (quote or card_source or resumed) else None
+            if position is not None:
+                return read_message_neighbors(
+                    conn, lease, execution, cipher, position=position, enabled=caps.group_messages_enabled,
+                    oauth=oauth, dws_mcp=dws_mcp, question_cipher=question_cipher, stream=stream,
+                )
             request_ctx = RequestContext.from_private(
                 lease, principal, question,
                 received_at=execution.received_at, quoted_write=quote,
