@@ -1,6 +1,10 @@
 """Format C09 document search and C10 document content replies for the private requester."""
+import re
 from datetime import datetime
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+
+from eureka.tasks.ai_card_stream import escape_card_markdown
 
 
 MAX_DISPLAYED_DOCS = 10
@@ -215,3 +219,83 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
             f"…（正文较长，已截断展示前 {len(excerpt)} 字，完整内容请{end_tip}。）",
         ))
     return "\n".join(lines)
+
+_MAX_PREVIEW = 480
+_INLINE_DOC_LINK = re.compile(r"!?\[([^\]\n]*)\]\([^\n)]*\)")
+_BARE_URL = re.compile(r"https?://[^\s<>]+", re.I)
+
+
+def _card_literal(text: str) -> str:
+    clean = "".join(ch if ch.isprintable() else " " for ch in text)
+    clean = _INLINE_DOC_LINK.sub(r"\1", clean)
+    clean = _BARE_URL.sub("［原文链接］", clean)
+    return escape_card_markdown(" ".join(clean.split()))
+
+
+def _original_link(url: str) -> str | None:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return None
+    if (parsed.scheme != "https" or parsed.username is not None or parsed.password is not None
+            or not (host == "dingtalk.com" or host.endswith(".dingtalk.com"))
+            or any(not ch.isprintable() or ch.isspace() for ch in url)):
+        return None
+    return f"[打开原文档]({url.replace('(', '%28').replace(')', '%29')})"
+
+
+def format_doc_read_card_reply(outcome, *, authorized: bool) -> str:
+    """Scannable AI-card preview. Never render document markup or imply a generated summary."""
+    if not authorized or outcome.status != "ok":
+        return escape_card_markdown(format_doc_read_reply(outcome, authorized=authorized))
+
+    doc = outcome.doc
+    title = _card_literal(doc.name if doc is not None else outcome.query or "未命名文档")
+    blocks = [f"**{title or '未命名文档'}**"]
+    if doc is not None and (kind := _card_literal(doc.type_label or "")):
+        blocks.append(kind)
+
+    needle = (outcome.content_keyword or "").strip()
+    if needle:
+        matches = outcome.keyword_matches or ()
+        lines = [f"**关键词匹配：{_card_literal(needle)}**"]
+        for i, match in enumerate(matches[:MAX_DISPLAYED_KEYWORD_MATCHES], 1):
+            snippet = " ".join(match.snippet.split())
+            clipped = snippet[:220].rstrip() + ("…" if len(snippet) > 220 else "")
+            location = _card_literal(_keyword_location(match))
+            lines.append(f"- **第 {i} 处{' ' + location if location else ''}**：{_card_literal(clipped)}")
+        if not matches:
+            lines.append("已扫描的正文范围内没有匹配片段。")
+        elif len(matches) > MAX_DISPLAYED_KEYWORD_MATCHES:
+            lines.append("另有匹配片段未展示。")
+        blocks.append("\n".join(lines))
+        if outcome.search_truncated:
+            blocks.append("仅检索了部分正文，结果可能不全。")
+    else:
+        raw = (outcome.content or "").strip()
+        preview = []
+        remaining = _MAX_PREVIEW
+        clipped = bool(outcome.truncated)
+        for line in raw.splitlines():
+            clean = re.sub(r"^\s{0,3}(?:#{1,6}|>)\s+", "", line).strip()
+            if not clean:
+                continue
+            if remaining <= 0 or len(preview) == 5:
+                clipped = True
+                break
+            if len(clean) > remaining:
+                clean = clean[:remaining].rstrip() + "…"
+                clipped = True
+            remaining -= len(clean)
+            preview.append(_card_literal(clean))
+        if preview:
+            blocks.append("**正文预览（非摘要）**\n\n" + "\n\n".join(preview))
+        else:
+            blocks.append("未取得可展示的正文。")
+        if clipped:
+            blocks.append("仅展示部分原文。")
+
+    if doc is not None and (link := _original_link(doc.doc_url or "")):
+        blocks.append(link)
+    return "\n\n".join(blocks)

@@ -363,6 +363,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             authorized = result.is_authorized(conn, principal, cipher)
         summary, body = result.render(authorized)
+        if result.render_card_body is not None:
+            body = result.render_card_body(authorized)
         completed = authorized and result.status != "group_not_found"
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=not completed):
             return False
