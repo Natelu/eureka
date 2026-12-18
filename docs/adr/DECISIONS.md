@@ -510,3 +510,12 @@ Worker 通过 ChatPlanner.from_env 创建模型客户端。未设置 EUREKA_DEFE
 - 多个业务领域可用时，首轮只给 plan_task、澄清和获准的写入进度查询。由模型声明完整目标，不根据关键词或正则判断是否复合请求。运行时仍按当前目标、已验证证据和权限装配后续步骤。多领域账号的单项查询也会多一次规划。单一业务领域保留直接读取。
 - 当前私聊运行时对同一决策共用首次选择加至多两次修复。重复读取、未开放工具、目标冲突、无效参数、无效 JSON 和提前结束均在保存决策前处理。反馈仅使用已知字段、目标编号及受控提示，规划日期和创建字段按目标位置反馈。已执行的业务结果继续使用，不重放外部写入。权限、接口失败和未知写入结果不交给模型重试。修复用尽后保留中断恢复。
 - 版本 72 遗留的无计划中断读取恢复时，先要求补全原始目标，复用已验证读取。该迁移只覆盖保存了读取证据且没有已执行写入的情况。模型仍可能一开始就漏填目标，真实调用次数与耗时需继续观察。
+
+### 2026-12-18 · E-005 可选规划、按需发现和直接读取（alpha 试点）
+
+本条取代版本 74 多领域首轮强制 plan_task 的策略。参考 [agent-loop 的 ReadHandler.available](https://github.com/Natelu/eureka/blob/fc2c84a/src/eureka/tasks/composed_read.py) 和[简单任务策略](https://github.com/Natelu/eureka/blob/fc2c84a/docs/reviews/office-agent-runtime-proposal.md)，结合 MiniMax Code [plan.ts](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/agent-tools/src/mcp-disclosure/plan.ts) 与 [loading.ts](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/agent-tools/src/mcp-disclosure/loading.ts) 中常用工具直接提供、延迟工具通过受限目录加载的机制。
+
+- 允许直接读取或显式规划。首轮读取参数 remaining 只声明尚欠的结果类型，不指定执行顺序或接口。运行时把这份声明与已验证证据分开。工具参数解析后移除该元数据，不传给钉钉，不改变读取去重键。旧响应缺失该字段时保留跨域工具，并要求终态核对 requested 与证据，不能仅凭已有步骤 ID 收尾。
+- 每步按能力、绑定实体、文件夹范围、任务状态和前置证据过滤 Handler。单项日程或待办显式声明无后续目标且查询完整时，用本地固定核对检查点结束，无需额外模型核对。无计划首读不再锁死后续领域。明确依赖计划仍执行原有作用域、目标、人员和日期校验。
+- 未规划时，tool_search 从当前授权的提案目录按确切名称选择一个工具，后续步骤重新装配并重新检查权限。查询不完整时不开放依赖它的已声明写入。目录选择不能批准业务写入，原确认卡、幂等和结果回查保持。这里未接入任意 MCP 服务器、语义检索或用户脚本。
+- 继续使用同一次决策首次调用加至多两次修复。模型仍可能错误地把复合需求声明为单项。实际测试关注漏项、完成核对、确认卡执行人和端到端耗时。保留仍有调用者的旧模式开关，删除未使用的 initial_tools、副本导入和强制补计划路径。
