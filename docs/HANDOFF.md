@@ -11,12 +11,14 @@
 
 ### 当前状态
 
+- 交接规约已从 `6a3d0fc` 的文档约定迁入仓库技能。
 - 分支 `agent-loop`。业务代码 `41e6145`，验收记录 `2ed9f91`。测试环境 `eureka-dev` 的 `eureka-v2` 已部署 revision 39。未做生产发布。
 - MEM-03A 仍在进行。已验证选人阶段追问，最终确认阶段编辑、多卡并发和撤权尚未真机验收。上次测试草稿已取消，无需重新提交。保留 [正则评估](reviews/regex-audit.md) 中未迁移的场景。
 - 收尾时另有本地改动 `.gitignore`、未跟踪的 `scripts/code_quality_dashboard.py` 和 `scripts/code_stats.sh`，均未纳入本轮提交。
 
 ### 本日记录
 
+- 16:05 · DEV-02 将每日交接封装为仓库级 [$eureka-handoff](../.agents/skills/eureka-handoff/SKILL.md)，校验通过，Codex 已识别并启用。业务停点仍为 MEM-03A。
 - 15:57 · DEV-01 建立每日交接，更新 AGENTS.md 和 WBS 入口。仅文档变更。
 - 15:54 · MEM-03A 完成首轮验收记录。803 项本地测试通过，测试环境 smoke 通过。Eureka 单聊验证补时、追加同名参会人、顺延和修改时长，旧卡服务端失效。[验收详情](WBS.md#2026-12-18-mem-03a-选人草稿续接与时间理解--in_progress)
 - 15:16 · MEM-01/02 短期记忆与日程列表引用完成首轮联合验收，记录于 `e692618`。视频列表跨话题引用及清除已验，普通日程跨话题引用仅有本地证据。

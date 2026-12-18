@@ -1,0 +1,3 @@
+interface:
+  display_name: "Eureka 每日开发交接"
+  short_description: "续接 Eureka 上次工作，按北京时间记录进展、验证结果和下次行动"
