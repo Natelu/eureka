@@ -1432,3 +1432,10 @@ $testFiles = @(
 - kubernetes-admin@kubernetes 的 alpha-eureka-dev 发布前确认未过期目标数为 0。Docker Hub 读取基础镜像返回 EOF，改用本机与版本 66 摘要一致的 alpha-258d3c8 运行层，依赖、迁移及启动配置无变化。git archive a0b67c8 提取源码，docker buildx build 后对照 Git 校验全部 126 个 Python 文件（统一换行）。docker push alpha-a0b67c8，摘要 sha256:561ab0173a9dcd1f75e41ed2d3fb6c4ee7adf3bf6477e195fd1fc6bc887b4c55。
 - helm upgrade alpha-eureka-v2 deploy/helm/eureka --reuse-values --atomic --wait --wait-for-jobs，版本 67 更新三组件镜像，版本 68 加 API 启动探针。两次均先做服务端预演。部署后 API、Bot、Worker 均 1/1，目标摘要一致，版本 68 新 API 启动期间有 5 次预期的启动探针连接失败，随后三个当前 Pod 均无重启。kubectl get --raw 校验 /health/live 和 /health/ready 均通过。Worker 独立进程以合成决策验证个人待办被拒、反馈 wrong_audience、改选指派草稿成功，没有执行真实写入。
 - 待真实钉钉和模型验收。原始意图抽取错误仍有风险，详见同日 ADR。必要时排空新协议任务后在同一测试命名空间 helm rollback alpha-eureka-v2 66 --wait 并复查 API 冷启动。
+
+### 2026-12-18 · E-005 私聊 Agent Runtime 按步骤装配 · IN_PROGRESS
+
+- 本地代码 cf23f82。agent/turn.py、planner.py、skills.py 统一首轮和后续步骤装配，tools/registry.py、domain_tools.py 定义契约元数据及可选规划，tasks/read_registry.py、agent_execution.py、model_query.py 处理分派和证据，group_messages_reply.py 复用上游卡片摘要。设计依据与回滚见同日 ADR。没有新增平台能力、数据库迁移或依赖，能力矩阵状态不变。
+- 本机执行 `.venv/Scripts/python.exe -m pytest -q tests/test_deferred_tools.py tests/test_agent_runtime.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_agent_message_search.py tests/test_e005_runtime.py tests/test_unified_agent_loop_postgres.py -rs --tb=short --basetemp=.dev/turn-postgres-6`，132 通过，4 项 LangGraph 对照因未安装可选 runtime-poc 依赖跳过。测试目录已清理。临时 PostgreSQL 使用真实迁移，模型和钉钉接口使用合成响应。
+- 新旧模式对照中，未读群到待办确认的模拟模型调用从 5 次降至 4 次，确认前写操作记录为零。写进度查询从 2 次降至 1 次。新增检查包括首轮无关写工具隐藏、受限群变体、目标间证据隔离、缺失截止时间、日程与待办中断恢复、错误筛选、撤权及写后续步。首轮定义体积增加，真实收益待测。
+- 未构建镜像、部署或发起真实请求。待授权测试环境验证真实模型规划、单聊显示、请求成本与跨版本恢复。切换前排空在途目标和旧检查点，回退可恢复原 Worker 或显式设置 EUREKA_DEFERRED_TOOLS_ENABLED=1。不得以新任务重放未知写入。

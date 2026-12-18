@@ -486,3 +486,19 @@ E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，�
 
 - 仅当目标只有一次消息检索、全局结果唯一且群消息可核实、模型重复提交同一查询时，按已验证的 O1 完成核对，检查点只保存通过校验的结束决策。保留类型化回复，后续引用按原群、消息 ID 和北京时间当天回查，仍要求原回复已送达、同一私聊和有效个人授权。
 - 新建待办的首次规划按事项顺序声明 due_times。模型根据原消息发送时间理解相对日期，无时间要求可明确填空值。服务端将计划与草稿逐项转为毫秒比较，遗漏或不一致返回模型重新提案。原有确认与写后回查不变。规划和提案同时误判仍有风险，不能将一致性校验当作自然语言理解的正确性证明。
+
+### 2026-12-18 · E-005 私聊按步骤装配（本地实现，待验收）
+
+以 [agent-loop fc2c84a 第 3 节](https://github.com/Natelu/eureka/blob/fc2c84a/docs/reviews/office-agent-runtime-proposal.md) 为设计基线。直接复用该分支已有的 group_card_summary 处理消息搜索卡片。保留本分支既有的机器人会话过滤和结构化语义判断。上游最新提交只有评审文档，运行时代码由本项目实现。
+
+| 核对的 MiniMax Code 源码 | Eureka 的实现与边界 |
+|---|---|
+| [assembleTurn](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/agent-runtime/src/registry.ts#L341) | 私聊首轮、续步、追问恢复与写后回查复用 agent/turn.py。按 ToolSpec 过滤本步契约，绑定已有短引用和受限解析器，只注入相关的本地指导。每步重算范围是 Eureka 的业务适配。 |
+| [披露计划](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/agent-tools/src/mcp-disclosure/plan.ts#L95-L191) | 首轮直接提供已准入的读取、澄清与必要的规划入口。沿用 32 KiB 请求上限，不照搬 MCP 搜索、扩展执行及数量阈值。 |
+| [runLoop](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/third_party/pi-mono/packages/agent/src/agent-loop.ts#L171-L288) | 沿用原生有界循环，读取结果只回填必要证据。只读处理器在 tasks/read_registry.py 校验，提案交还个人确认、账本与回查。群聊和已有确定性业务路径保持原入口。 |
+
+单项查询可直接读取。复合请求和写入由模型通过 plan_task 提交结构化目标，不再指定解锁领域。GoalConstraints 按首个未完成目标、动作和缺失的前置证据限制工具。前置证据按目标编号隔离，部分结果不能据此放行后续写提案。日期、对象、数量与截止时间继续在 goal_policy 中校验。每次执行仍由 Gateway 校验委托和资源权限。规划不等于授权，也不能证明模型理解了全部需求。
+
+使用 tests/test_deferred_tools.py 的 _caps()，按 len(json.dumps([t.function_schema() for t in tools], ensure_ascii=True)) 离线统计。原领域首轮 2 项 5241 字节，解锁日历后 5 项 12315 字节。新首轮 11 项 14904 字节，已有 calendar_today 目标时 2 项 2507 字节。首轮更大。定义大小不含对话、提示和结果，无法直接推断实际 Token、时延或成功率。
+
+Worker 通过 ChatPlanner.from_env 创建模型客户端。未设置 EUREKA_DEFERRED_TOOLS_ENABLED 时采用新装配，显式 1 保留领域加载，显式 0 保留旧的直接装配。切换前先排空使用旧协议的目标、追问和检查点，避免在途任务用另一套工具快照重放。回退同理，排空后设置为 1 并重启 Worker。尚未验证混合版本恢复，不重放结果未知的写入。
