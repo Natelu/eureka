@@ -1,10 +1,13 @@
 """Prefer an actionable, verified choice over prose; never authorize a write."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import re
 
 from eureka.tools.calendar_tools import CALENDAR_MEETING_PROPOSE
 from eureka.tools.ask_user_question import ask_user_question
+from eureka.tasks.calendar_request import parse_calendar_request
+from eureka.workplace.query import name_key
 
 
 # Only this complete, explicit single-meeting form may bypass further model planning.
@@ -33,7 +36,7 @@ def explicit_meeting_choice(goal, contact_query, now):
     if not isinstance(goal, str) or len(goal) > 240:
         return None
     match = _EXPLICIT_MEETING.fullmatch(goal)
-    if not match or not contact_query or match["person"].strip() != contact_query.strip():
+    if not match or (contact_query and match["person"].strip() != contact_query.strip()):
         return None
     try:
         hour = int(match["hour"])
@@ -55,10 +58,47 @@ def explicit_meeting_choice(goal, contact_query, now):
         return CALENDAR_MEETING_PROPOSE.parse_arguments({
             "summary": match["title"], "is_all_day": False,
             "start_at": start.isoformat(), "end_at": (start + timedelta(minutes=duration)).isoformat(),
-            "attendee_names": [contact_query],
+            "attendee_names": [match["person"].strip()],
         })
     except (ValueError, OverflowError):
         return None
+
+
+def selected_meeting_proposal(pending, reply, memory, received_at):
+    """Resume a fully specified single meeting using the original, authenticated input.
+
+    No model-generated known fields are used. The most recent user answer may
+    explicitly restate the whole request; do not replay past details over a
+    newer partial edit. Bind the parsed name to exactly one verified selection.
+    """
+    if pending.quote or pending.source_group or pending.interruption or not pending.asked:
+        return None
+    choices = pending.asked.selection(reply) or []
+    if len(choices) != 1 or not choices[0]["ref"] or not choices[0]["ref"].startswith("C"):
+        return None
+    key = choices[0]["ref"]
+    if key not in memory.selected_people or key not in memory.contacts:
+        return None
+    # The clicked contact comes from the original ACL-checked directory result.
+    person_ref, person_name, _ = memory.contacts[key]
+    if memory.contact_bindings().get(person_name) != [person_ref]:
+        return None
+    if pending.history:
+        turn = pending.history[-1]
+        text, asked_at = turn.get("answer"), turn.get("answered_at")
+    else:
+        text, asked_at = pending.goal, pending.requested_at
+    try:
+        at = datetime.fromisoformat(asked_at)
+        if at.utcoffset() is None:
+            return None
+        draft = explicit_meeting_choice(text, None, at.astimezone(ZoneInfo("Asia/Shanghai")))
+        if (not draft or name_key(draft.calendar_attendee_names[0]) != name_key(person_name)
+                or parse_calendar_request(draft.calendar_request)["start"] <= received_at):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return replace(draft, calendar_attendee_names=(person_name,))
 
 
 def prefer_verified_choice(proposal, contact_choices):

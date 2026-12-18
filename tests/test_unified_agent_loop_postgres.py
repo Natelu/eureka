@@ -618,7 +618,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
 
 
-@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_goal_conflict", "native_fallback", "native_cancel", "native_clear", "native_without_refs", "native_mixed"])
+@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_goal_conflict", "native_fallback", "native_cancel", "native_clear", "native_without_refs", "native_mixed", "native_in_place", "native_update_failed", "native_update_unknown"])
 def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch, transport):
     from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
     from eureka.workplace.entities import Candidate, Resolution
@@ -746,18 +746,35 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
         t2, = conn.execute("SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
                            (t1,)).fetchone()
 
+    in_place = transport in {"native_in_place", "native_update_failed", "native_update_unknown"}
+    progress = Mock() if in_place else None
     assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
-                               form_card_enabled=form_enabled) == t2
+                               form_card_enabled=form_enabled, ai_card_sender=progress) == t2
+    if in_place:
+        progress.start_ai_card.assert_not_called()
     if transport == "native_cancel":
         assert conn.execute("SELECT current_task,state FROM eureka_secrets.agent_goals WHERE goal_id=%s",
                             (t1,)).fetchone() == (t2, "CANCELLED")
         sender.send_contact_read_result.assert_not_called()
         assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
         return
-    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    if in_place:
+        sender.update_form_card.return_value = {
+            "native_in_place": "ACCEPTED", "native_update_failed": "FAILED", "native_update_unknown": "UNKNOWN",
+        }[transport]
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors,
+                       form_card_enabled=in_place, question_card_cipher=questions if in_place else None)
     assert conn.execute("SELECT current_task,state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
                         (t1,)).fetchone() == (t2, "COMPLETED", 1)
-    final_msg = sender.send_contact_read_result.call_args.args[1]
+    if in_place:
+        args = sender.update_form_card.call_args.kwargs
+        assert args["out_track_id"] == track
+        assert sender.send_form_card.call_count == 1
+        if transport != "native_update_failed":
+            sender.send_contact_read_result.assert_not_called()
+        final_msg = args["card_param_map"]["question_desc"]
+    else:
+        final_msg = sender.send_contact_read_result.call_args.args[1]
     assert "找到唯一匹配同事" in final_msg and "熊关越（2组 · 测试）" in final_msg
     assert "人事专员" not in final_msg
     # Pending question is consumed and no longer lingers

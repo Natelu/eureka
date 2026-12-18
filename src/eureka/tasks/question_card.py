@@ -144,5 +144,36 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
         return result("submitted", "submitted", "已选择，正在继续原请求。", "已受理")
 
 
+def question_result_track(conn, principal, task_id, model_cipher):
+    """Track only the native form that authentically resumed this same private request."""
+    row = conn.execute("""
+        SELECT p.task_id, src.conversation_ref, p.credential_ref
+        FROM tasks answer JOIN event_inbox dst USING (tenant_id, installation_id, event_key)
+        JOIN eureka_secrets.meeting_clarifications p
+          ON (p.tenant_id,p.installation_id,p.resumed_by)
+             =(answer.tenant_id,answer.installation_id,answer.task_id)
+        JOIN tasks origin ON (origin.tenant_id,origin.installation_id,origin.task_id)
+                             =(p.tenant_id,p.installation_id,p.task_id)
+        JOIN event_inbox src ON (src.tenant_id,src.installation_id,src.event_key)
+                                =(origin.tenant_id,origin.installation_id,origin.event_key)
+        JOIN reply_outbox o ON (o.tenant_id,o.installation_id,o.task_id)
+                               =(origin.tenant_id,origin.installation_id,origin.task_id)
+        WHERE (answer.tenant_id,answer.installation_id,answer.task_id)=(%s,%s,%s)
+          AND dst.actor_ref=%s AND src.actor_ref=dst.actor_ref
+          AND src.conversation_ref=dst.conversation_ref
+          AND src.conversation_kind='private' AND dst.conversation_kind='private'
+          AND src.command='model_query' AND dst.command='model_query'
+          AND dst.event_key=(%s || p.task_id::text) AND o.destination_ref=dst.actor_ref
+          AND o.template=%s AND o.delivery_status IN ('ACCEPTED','DELIVERED')
+    """, (*principal.scope[:2], task_id, principal.actor, QUESTION_CHOICE_EVENT_PREFIX, PRIVATE_NOTICE)).fetchone()
+    if row is None:
+        return None
+    source, chat, grant = row
+    if (not memory_clear.context_task_current(conn, (*principal.scope, chat), source)
+            or not model_cipher.credential_is_current(conn, principal, grant)):
+        return None
+    return f"q{source.hex}-" + model_cipher.question_card_token(principal, source, "track")
+
+
 def question_choice_source(event_key):
     return UUID(event_key.removeprefix(QUESTION_CHOICE_EVENT_PREFIX)) if event_key.startswith(QUESTION_CHOICE_EVENT_PREFIX) else None

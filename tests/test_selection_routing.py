@@ -54,3 +54,30 @@ def test_only_current_verified_person_refs_repair_a_bare_choice():
     result = prefer_verified_choice(ask, CHOICES)
     assert result.user_questions.questions[0]["candidate_refs"] == ["C1", "C2"]
     assert result.user_questions.known == {"时间": "17:00"}
+
+
+def test_card_resume_uses_latest_explicit_user_request_not_modeled_known_time():
+    from dataclasses import replace
+    from datetime import timedelta
+    from uuid import uuid4
+    from eureka.agent.loop_memory import LoopMemory
+    from eureka.tasks.pending_question import PendingQuestion
+    from eureka.tasks.selection_routing import selected_meeting_proposal
+
+    asked = ask_user_question(candidates=CHOICES).parse_arguments({
+        "known": [{"label": "时间", "value": "19:00"}],
+        "questions": [{"question": "选哪位同事？", "candidate_refs": ["C1", "C2"]}],
+    }).user_questions
+    memory = LoopMemory(contacts={"C1": ["staff-1", "李明", "研发"], "C2": ["staff-2", "李明", "运营"]})
+    memory.select(asked, "B")
+    pending = PendingQuestion.start(REQUEST, NOW, uuid4(), asked, business_tool="agent")
+    draft = selected_meeting_proposal(pending, "B", memory, NOW)
+    assert parse_calendar_request(draft.calendar_request)["start"].hour == 17
+    assert memory.contact_bindings() == {"李明": ["staff-2"]}
+    assert selected_meeting_proposal(pending, "A", memory, NOW) is None
+    has_edit = pending.advance("改到下午两点", NOW, uuid4(), asked)
+    assert selected_meeting_proposal(has_edit, "B", memory, NOW) is None
+    new_complete = pending.advance(REQUEST.replace("下午 5 点", "下午 2 点"), NOW, uuid4(), asked)
+    assert parse_calendar_request(selected_meeting_proposal(new_complete, "B", memory, NOW).calendar_request)["start"].hour == 14
+    assert selected_meeting_proposal(pending, "B", memory, NOW + timedelta(days=5)) is None
+    assert selected_meeting_proposal(replace(pending, quote="旧转发"), "B", memory, NOW) is None

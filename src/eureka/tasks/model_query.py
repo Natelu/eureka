@@ -13,6 +13,7 @@ from eureka.agent.planner import (
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.session import ReadTurn
 from eureka.agent.conversation import ConversationContext
+from eureka.agent.goal_policy import goal_conflict
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
@@ -38,6 +39,7 @@ from eureka.tasks.profile_check import finish_profile_reply, record_profile_chec
 from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
 from eureka.tasks.question_card import question_choice_source
+from eureka.tasks.selection_routing import explicit_meeting_choice, selected_meeting_proposal
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
 from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop, saved_reply
@@ -942,6 +944,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         request_ctx = replace(request_ctx, question=question)
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
+                if stream is not None and (card_source or (previous and caps.form_card_enabled)):
+                    # A follow-up already has a visible reply or selection card.
+                    # Do not create another AI progress card just for this turn.
+                    stream.silence_unstarted()
             memory = LoopMemory.restore(resumed.loop_state if resumed else None, caps)
             if resumed:
                 request_ctx = replace(request_ctx, source_group_id=resumed.source_group)
@@ -1104,6 +1110,21 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                    credential_ref, ok=claimed, cancelled=claimed, template=PRIVATE_NOTICE), None
                     if previous.asked:
                         memory.select(previous.asked, question)
+                    if (card_source and caps.calendar_write_enabled and caps.meeting_invite_enabled
+                            and previous.business_tool == "agent"):
+                        draft = selected_meeting_proposal(previous, question, memory, execution.received_at)
+                        if draft and not goal_conflict(
+                            draft, {**memory.facts, "goal_evidence": memory.evidence()},
+                            execution.received_at.astimezone(CALENDAR_ZONE).date(),
+                        ):
+                            if not claim_pending(conn, lease, execution, cipher, previous):
+                                return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
+                                                           ok=False, template=PRIVATE_NOTICE), None
+                            logging.getLogger(__name__).info("selected_meeting_resumed", extra=log_fields(
+                                "selected_meeting_resumed", tool_id=CALENDAR_PROPOSE_TOOL,
+                                outcome="verified_selection", decision_source="workflow",
+                            ))
+                            return dispatch(draft)
                     if stream is not None:
                         stream.start_step("恢复中断任务" if previous.interruption else "处理补充信息")
                     decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
@@ -1170,6 +1191,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         previous.context(question, execution.received_at), ensure_ascii=False,
                     ), source_group_id=previous.source_group)
             if decision is None:
+                if (checkpoint and previous is None and not (card_source or quote or resumed)
+                        and caps.calendar_write_enabled and caps.meeting_invite_enabled and caps.form_card_enabled):
+                    draft = explicit_meeting_choice(question, None, execution.received_at.astimezone(CALENDAR_ZONE))
+                    if draft:
+                        # The meeting Gateway revalidates access, looks up the named attendees,
+                        # and emits a real selection/confirmation card. No interim AI card.
+                        return dispatch(draft)
                 if conversation and session.turns:
                     checkpoint = partial(checkpoint, observation_key=conversation.evidence_key)
                 if callable(getattr(type(planner), "decide", None)):
