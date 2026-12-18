@@ -1,10 +1,10 @@
 """Private runtime assembly. Scope candidates before binding model-visible variants."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from eureka.agent.goal_policy import next_objective, prerequisite
+from eureka.agent.goal_policy import next_objective, pending_outcomes, prerequisite
 from eureka.agent.skills import turn_guidance
 from eureka.agent.tool_availability import disclose_loop_followup_tools, domain_guidance
-from eureka.tools.domain_tools import OBJECTIVES, admitted_domains, plan_task_tool
+from eureka.tools.domain_tools import admitted_domains, plan_task_tool, tool_search
 from eureka.tools.proposals import ModelTool
 from eureka.tools.registry import ToolSpec, admitted_tools, tool_spec
 
@@ -27,19 +27,6 @@ class GoalConstraints:
                         if k not in verified and k != goal["kind"] and prerequisite(k, goal))
         return cls(goal["kind"], goal["action"], missing, False)
 
-    def allows(self, spec: ToolSpec):
-        if spec.category == "clarify":
-            return True
-        if self.complete:
-            return False
-        if self.kind is None:
-            return spec.category in ("read", "status")
-        if self.requires:
-            return spec.category == "read" and any(g in self.requires for g in spec.goals)
-        if spec.category == "read":
-            return self.kind in spec.goals
-        return self.kind in spec.goals and self.action in spec.actions
-
 
 @dataclass(frozen=True)
 class Turn:
@@ -47,52 +34,97 @@ class Turn:
     guidance: str
 
 
+@dataclass(frozen=True)
+class Handler:
+    """One admitted, request-scoped variant. Visibility never grants execution rights."""
+    tool: ModelTool
+    spec: ToolSpec
+
+    def available(self, constraints, *, initial, folder_searched, pending):
+        spec = self.spec
+        if spec.category == "clarify":
+            return True
+        if constraints.complete or (folder_searched and spec.domain == "docs"):
+            return False
+        if spec.category == "status":
+            return initial and pending is None
+        if constraints.kind is None:
+            # A previous lookup is evidence, never a domain allowlist.
+            if spec.category == "read" or pending is None:
+                return True
+            # Do not offer a write until preceding declared reads have complete evidence.
+            return bool(pending) and pending[0] in spec.goals
+        if constraints.requires:
+            return spec.category == "read" and any(g in constraints.requires for g in spec.goals)
+        if spec.category == "read":
+            return constraints.kind in spec.goals
+        return constraints.kind in spec.goals and constraints.action in spec.actions
+
+
+def _direct_read(tool, kinds):
+    # Bind after entity resolution. Never pass disclosure metadata to the provider.
+    params = tool.function_schema()["function"]["parameters"]
+    # Older checkpoints omitted this field. Replay them through the full review.
+    params["required"] = [*params.get("required", ()), "remaining"]
+    params["properties"]["remaining"] = {
+        "type": "array", "maxItems": 7, "items": {"type": "string", "enum": sorted(kinds)},
+        "description": "Other requested results still owed after this read. [] only for a standalone lookup.",
+    }
+
+    def parse(args):
+        if not isinstance(args, dict) or "remaining" not in args:
+            return tool.parse_arguments(args)
+        args = dict(args)
+        rest = args.pop("remaining")
+        if not isinstance(rest, list) or len(rest) > 7 or any(
+            not isinstance(k, str) or k not in kinds for k in rest
+        ):
+            raise ValueError("invalid remaining outcomes")
+        return replace(tool.parse_arguments(args), remaining_outcomes=tuple(rest))
+
+    return replace(tool, parameters=params, parse_arguments=parse)
+
+
 def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=False,
                   source_group=False, folder_searched=False, memory=None, conversation=None,
                   switching=False, initial=False):
     constraints = GoalConstraints.from_facts(facts)
-    # A direct lookup has no cross-domain plan. Keep follow-up evidence in its source.
-    domains = admitted_domains(caps)
-    if not initial and constraints.kind is None and facts.get("goal_evidence"):
-        kinds = set(facts["goal_evidence"].values())
-        domains = tuple(d for d in domains if kinds.intersection(OBJECTIVES[d]))
     candidates = disclose_loop_followup_tools(
         caps, verified_group_count=group_count, verified_doc_count=doc_count,
         has_history_groups=history_groups, source_group_bound=source_group,
-        unlocked_domains=domains,
+        unlocked_domains=admitted_domains(caps),
     )
-    tools, goals, visible, writes = [], set(), set(), set()
-    for tool in candidates:
-        spec = tool_spec(tool)
-        if folder_searched and spec.domain == "docs":
+    discovered = facts.get("discovered_tools", ())
+    pending = pending_outcomes(facts) if facts.get("objectives") else None
+    tools, goals, visible, writes, deferred = [], set(), set(), set(), set()
+    handlers = (Handler(tool, tool_spec(tool)) for tool in candidates)
+    for handler in handlers:
+        if not handler.available(constraints, initial=initial, folder_searched=folder_searched,
+                                 pending=pending):
             continue
+        tool, spec = handler.tool, handler.spec
         goals.update(spec.goals)
-        if not constraints.allows(spec):
-            continue
-        if spec.category == "status" and not initial:
+        if spec.category == "propose" and constraints.kind is None and tool.name not in discovered:
+            deferred.add(tool.name)
             continue
         tools.append(tool)
         visible.add(spec.domain)
         if spec.category == "propose":
             writes.add(spec.domain)
-    # A group detail contract requires a verified group. Allow planning its lookup
-    # before that evidence exists, without disclosing the detail tool itself.
     if caps.group_messages_enabled and caps.group_search_enabled:
         goals.add("group_detail")
-    planning = initial and bool(goals) and not facts.get("goal_plan")
-    # Before the first action the server cannot infer how many domains the user
-    # requested. A single observed read must never define a multi-domain goal.
-    require_plan = planning and len(set(domains) - {"write_progress"}) > 1
-    if require_plan:
-        tools = [t for t in tools if tool_spec(t).category in {"clarify", "status"}]
-        visible = {tool_spec(t).domain for t in tools}
-    if planning:
-        tools.append(plan_task_tool(goals))
     if memory is not None:
         tools = memory.bind(tools)
     if conversation is not None:
         tools = conversation.bind(tools, memory=memory, switching=switching)
+    planning = bool(goals) and not facts.get("objectives") and not discovered
+    if planning:
+        if initial and not facts.get("goal_evidence"):
+            tools = [_direct_read(t, goals) if tool_spec(t).category == "read" else t for t in tools]
+        tools.append(plan_task_tool(goals))
+    if deferred:
+        tools.append(tool_search(deferred))
     admitted_tools(*tools)
-    guidance = turn_guidance(visible, planning=planning, require_plan=require_plan)
+    guidance = turn_guidance(visible, planning=planning, discovery=bool(deferred))
     hints = domain_guidance(writes | (visible & {"contacts", "messages", "docs"}), caps)
     return Turn(tuple(tools), " ".join(filter(None, (guidance, hints))))

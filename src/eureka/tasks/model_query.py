@@ -16,7 +16,7 @@ from eureka.agent.conversation import ConversationContext
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
-from eureka.tools.domain_tools import PLANNING_TOOLS, loaded_tool_status
+from eureka.tools.domain_tools import LOCAL_TOOLS, loaded_tool_status
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
@@ -1141,7 +1141,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return ReadResult(ProfileCheck("Unsupported")), None
             if proposal.tool_id == ASK:
                 return ask(proposal)
-            if proposal.tool_id in UNIFIED_READ_TOOL_IDS or proposal.tool_id in PLANNING_TOOLS:
+            if proposal.tool_id in UNIFIED_READ_TOOL_IDS or proposal.tool_id in LOCAL_TOOLS:
                 return execute_unified_agent_loop(
                     conn, lease, execution, request_ctx, proposal,
                     caps=caps, oauth=oauth, dws_mcp=dws_mcp,

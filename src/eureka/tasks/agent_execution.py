@@ -22,7 +22,7 @@ from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.loop_memory import LoopMemory
 from eureka.agent.goal_policy import READ_KINDS as _READ_KINDS, goal_items, next_objective, prerequisite, read_identity as _read_identity
 from eureka.tools.group_tools import is_group_reference
-from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed
+from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed, validate_completion
 from eureka.agent.runtime import (
     AgentState,
     ModelDecision,
@@ -66,7 +66,7 @@ from eureka.tasks.request_context import RequestContext
 from eureka.tasks.todo_read_reply import format_todo_reply
 from eureka.tools.ask_user_question import ASK
 from eureka.tools.context_tools import PROGRESS
-from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLAN_TOOL, PLANNING_TOOLS, admitted_domains, loaded_tool_status
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLAN_TOOL, SEARCH_TOOL, LOCAL_TOOLS, admitted_domains, loaded_tool_status
 from eureka.agent.turn import assemble_turn
 from eureka.tools.proposals import ToolProposal
 from eureka.tools.gateway import (
@@ -160,7 +160,7 @@ def saved_reply(memory):
 
 def _select_final_outcome(observations: tuple[Observation, ...], credential_ref):
     """Return the richest single typed outcome or a grounded combined multi-step reply."""
-    observations = tuple(obs for obs in observations if obs.payload[0] not in PLANNING_TOOLS)
+    observations = tuple(obs for obs in observations if obs.payload[0] not in LOCAL_TOOLS)
     if not observations:
         return None
     if len(observations) == 1:
@@ -606,6 +606,9 @@ def execute_unified_agent_loop(
         cal = outcome.result if isinstance(outcome, CalendarReadOutcome) else None
         status = cal.status if cal is not None else "denied"
         projected_steps[f"step_{prior_steps + step}_tool"] = "read_calendar"
+        if cal is not None:
+            start, end = outcome.date_range or (today, today)
+            projected_steps[f"step_{prior_steps + step}_calendar_dates"] = [str(start), str(end)]
         projected_steps[f"step_{prior_steps + step}_status"] = status
         if cal is not None and cal.status in {"ok", "partial"}:
             items = []
@@ -633,6 +636,11 @@ def execute_unified_agent_loop(
         res = outcome.result if isinstance(outcome, TodoReadOutcome) else None
         status = res.status if res is not None else "denied"
         projected_steps[f"step_{prior_steps + step}_tool"] = "list_my_todos"
+        projected_steps[f"step_{prior_steps + step}_todo_filter"] = {
+            "is_done": decision.action.todo_is_done,
+            "due_after": str(decision.action.todo_due_after) if decision.action.todo_due_after else None,
+            "due_before": str(decision.action.todo_due_before) if decision.action.todo_due_before else None,
+        }
         projected_steps[f"step_{prior_steps + step}_status"] = status
         if isinstance(outcome, TodoReadOutcome) and outcome.due_range is not None:
             da, db = outcome.due_range
@@ -679,7 +687,20 @@ def execute_unified_agent_loop(
         goal_controller.register_plan(memory, decision.action)
         return Observation("ok", True, (PLAN_TOOL, None))
 
+    def handle_search(decision, state):
+        # Reassemble against current capabilities on replay too. Never dispatch by name.
+        evidence = {**memory.evidence(), **goal_evidence(state.observations, prior_steps + step_offset)}
+        turn = assemble_turn(caps, dict(memory.project(), goal_evidence=evidence),
+                             source_group=bool(request_ctx.source_group_id))
+        search = next((t for t in turn.tools if t.tool_id == SEARCH_TOOL), None)
+        name = decision.action.discovered_tool
+        if not search or name not in search.parameters["properties"]["name"]["enum"]:
+            return Observation("denied", True, (SEARCH_TOOL, None))
+        memory.facts["discovered_tools"] = [name]
+        return Observation("ok", True, (SEARCH_TOOL, None))
+
     read_handlers = bind_read_handlers({
+        SEARCH_TOOL: handle_search,
         PLAN_TOOL: handle_plan,
         ENABLE_TOOLS_TOOL: handle_enable_tools,
         GROUP_SEARCH_TOOL: handle_group_search,
@@ -702,6 +723,9 @@ def execute_unified_agent_loop(
         def read(decision, state):
             key, scope = _read_identity(decision.action, today)
             completed_reads.add(key)
+            remaining = decision.action.remaining_outcomes
+            if remaining is not None and not memory.facts.get("objectives"):
+                memory.facts["objectives"] = [scope or _READ_KINDS[decision.tool_id], *remaining]
             if memory.facts.get("goal_plan"):
                 evidence = {**memory.evidence(), **goal_evidence(state.observations, prior_steps + step_offset)}
                 current = next_objective({**memory.facts, "goal_evidence": evidence})
@@ -778,7 +802,7 @@ def execute_unified_agent_loop(
             if conversation:
                 followup_tools = conversation.bind(followup_tools)
             domain_hint = domain_guidance(memory.unlocked_domains, caps) if deferred_active else ""
-        has_business_obs = any(obs.payload[0] not in PLANNING_TOOLS for obs in state.observations)
+        has_business_obs = any(obs.payload[0] not in LOCAL_TOOLS for obs in state.observations)
         unlock_prefix = (
             "You have only unlocked tool schemas so far and have NOT executed any business read or write yet. "
             "Call the single most appropriate unlocked tool to fulfill the user's request "
@@ -822,13 +846,27 @@ def execute_unified_agent_loop(
                          "This leaves the task pending. Never mark that request complete.")
         evidence = [memory.snapshot(), conversation.evidence_key] if conversation else memory.snapshot()
         evidence_key = sha256(json.dumps([evidence, facts["goal_evidence"], facts.get("can_select_message")], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        # Only a complete, explicitly standalone direct lookup has a fixed finish.
+        # Keep a real review checkpoint even when no second model call is needed.
+        simple = (
+            runtime_turns and original_goal is not None and len(state.observations) == 1
+            and initial_proposal.remaining_outcomes == () and not restored and not memory.write_keys
+            and not memory.facts.get("discovered_tools")
+            and last_tool in {CALENDAR_RANGE_TOOL, TODO_LIST_TOOL} and bool(current_reads)
+            and not facts.get("goal_plan") and len(facts.get("objectives", ())) == 1
+        )
         step_checkpoint = take_followup(
-            conn, lease, execution.principal, question_cipher, ref,
+            conn, lease, execution.principal, question_cipher, ref, model_dispatch=not simple,
             observation_key=evidence_key, step_no=next_step, step_limit=step_limit,
             enforce_token_budget=False,
         )
         if step_checkpoint is None:
             return ModelDecision("FINISH")
+        if simple:
+            items = goal_items(facts["goal_evidence"], facts["objectives"], facts.get("read_scopes"))
+            review = json.dumps({"completed": list(items), "remaining": []})
+            decision = validate_completion(review, original_goal, facts["goal_evidence"], items)
+            return step_checkpoint(lambda: decision, None, fixed_action={"review": decision.review})
         if stream is not None:
             stage = "选择工具" if not has_business_obs else "核对查询结果并规划下一步"
             loaded = loaded_tool_status(memory.unlocked_domains)
@@ -947,7 +985,7 @@ def execute_unified_agent_loop(
         return OfficeNoticeOutcome(saved_reply(memory), ref, template=PRIVATE_NOTICE), stream
     final_outcome = _select_final_outcome(outcome.state.observations, ref)
     if final_outcome is None:
-        business_obs = [obs for obs in outcome.state.observations if obs.payload[0] not in PLANNING_TOOLS]
+        business_obs = [obs for obs in outcome.state.observations if obs.payload[0] not in LOCAL_TOOLS]
         if business_obs:
             final_outcome = business_obs[0].payload[1]
         elif outcome.state.observations and outcome.state.stop_reason in ("finish", "repeated_action"):

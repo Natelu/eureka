@@ -208,7 +208,28 @@ ENABLE_TOOLS_CANONICAL = enable_tools_tool(DOMAIN_ORDER)
 
 
 PLAN_TOOL = "agent.plan_task"
+SEARCH_TOOL = "agent.tool_search"
 PLANNING_TOOLS = frozenset({PLAN_TOOL, ENABLE_TOOLS_TOOL})
+LOCAL_TOOLS = PLANNING_TOOLS | {SEARCH_TOOL}
+
+
+def tool_search(names):
+    """Only names from the current filtered catalog can be requested."""
+    catalog = tuple(sorted(names))
+
+    def parse(args):
+        if not isinstance(args, dict) or set(args) != {"name"} or args["name"] not in catalog:
+            raise ValueError("unavailable tool")
+        return ToolProposal(SEARCH_TOOL, discovered_tool=args["name"])
+
+    return ModelTool(
+        "tool_search", SEARCH_TOOL,
+        "Load one listed proposal schema for an explicitly requested change. "
+        "No business action. Never use for read-only requests.",
+        {"type": "object", "required": ["name"], "additionalProperties": False,
+         "properties": {"name": {"type": "string", "enum": list(catalog)}}},
+        parse_arguments=parse,
+    )
 
 
 def _parse_plan(arguments, *, kinds):
@@ -231,7 +252,7 @@ def plan_task_tool(kinds):
         )
     return ModelTool(
         "plan_task", PLAN_TOOL,
-        "Record all outcomes before execution. For simple reads supply only kind. "
+        "Optional plan for dependent steps. Include all requested outcomes, even prior reads. For simple reads supply only kind. "
         "Dates only on calendar, in pairs. Creation fields only for action=create. No external action.",
         {"type": "object", "additionalProperties": False, "required": ["objectives"],
          "properties": {"objectives": {"type": "array", "minItems": 1, "maxItems": 8,

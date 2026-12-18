@@ -39,6 +39,9 @@ def read_identity(action, today):
     else:
         scope = None
         data = asdict(action)
+        # Disclosure metadata is not part of the business operation or legacy cache key.
+        data.pop("remaining_outcomes")
+        data.pop("discovered_tool")
     return sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest(), scope
 
 
@@ -83,9 +86,25 @@ def prerequisite(kind, expected):
             and not (kind == "todos" and expected["kind"].startswith("todos")))
 
 
+def pending_outcomes(facts):
+    """Direct calls can declare unfinished results without specifying an execution plan."""
+    items = goal_items(facts.get("goal_evidence", {}), facts.get("objectives", ()), facts.get("read_scopes"))
+    return tuple(item["kind"] for item in items.values() if item["step"] is None)
+
+
 def goal_conflict(proposal, facts, today):
     """Return only a safe mismatch report. The original goal remains in its own data channel."""
-    if proposal is None or proposal.tool_id in (ASK, ENABLE_TOOLS_TOOL) or not facts.get("goal_plan"):
+    if proposal is None or proposal.tool_id in (ASK, ENABLE_TOOLS_TOOL):
+        return None
+    if not facts.get("goal_plan"):
+        if facts.get("objectives") and proposal.tool_id in READ_KINDS:
+            kind = READ_KINDS[proposal.tool_id]
+            if kind in ("calendar", "todos"):
+                pending = pending_outcomes(facts)
+                scopes = [k for k in pending if k.startswith(kind + "_")]
+                if scopes and kind not in pending and read_identity(proposal, today)[1] not in scopes:
+                    return {"reason": "wrong_todo_filter" if kind == "todos" else "wrong_calendar_scope",
+                            "hint": "Match the remaining requested scope.", "expected": scopes}
         return None
     current = next_objective(facts)
     if not current:

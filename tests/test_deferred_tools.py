@@ -445,7 +445,11 @@ def test_runtime_rejects_unadmitted_plan_and_scoped_folder_expansion():
     with pytest.raises(ValueError):
         bind_read_handlers({"external.write": lambda: None})
     turn = assemble_turn(caps, {"goal_evidence": {"1": "document_search"}}, folder_searched=True)
-    assert [t.name for t in turn.tools] == ["ask_user_question"]
+    names = {t.name for t in turn.tools}
+    assert "ask_user_question" in names and "list_my_todos" in names
+    assert not names.intersection({"search_my_docs", "read_my_doc_content", "tool_search"})
+    assert "document" not in next(t for t in turn.tools if t.name == "plan_task").parameters[
+        "properties"]["objectives"]["items"]["properties"]["kind"]["enum"]
 
 
 def test_runtime_message_summary_distinguishes_no_match_and_partial():
@@ -505,17 +509,15 @@ def test_runtime_preserves_create_deadline_guard(monkeypatch):
     assert request.call_count == 3
 
 
-def test_multi_domain_cannot_commit_unplanned_first_read(monkeypatch):
+def test_multi_domain_can_read_first_without_forcing_a_plan(monkeypatch):
     def call(name, **args):
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
         }]}}]}
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=True)
-    model = Mock(side_effect=[
-        call("list_my_calendar_events", start_date="2026-12-16", end_date="2026-12-16"),
-        call("plan_task", objectives=[{"kind": "calendar_today"}, {"kind": "todos_undone"}]),
-    ])
+    model = Mock(return_value=call("list_my_calendar_events", start_date="2026-12-16",
+                                   end_date="2026-12-16", remaining=["todos_undone"]))
     monkeypatch.setattr(planner, "_request_selection", model)
     saved = []
 
@@ -526,11 +528,29 @@ def test_multi_domain_cannot_commit_unplanned_first_read(monkeypatch):
 
     decision = planner.decide(_dm_ctx("先查我今天的日程，再列出我还没完成的待办。"), caps=_caps(),
                               checkpoint=checkpoint)
-    assert {t.name for t in model.call_args_list[0].args[2]} == {
-        "ask_user_question", "read_write_progress", "plan_task"}
-    assert saved == [decision.proposal]
-    assert decision.proposal.objectives == ("calendar_today", "todos_undone")
-    assert "invalid_or_unavailable_call" in model.call_args.args[1]
+    names = {t.name for t in model.call_args.args[2]}
+    assert {"ask_user_question", "list_my_calendar_events", "list_my_todos", "plan_task", "tool_search"} <= names
+    assert saved == [decision.proposal] and model.call_count == 1
+    assert decision.proposal.remaining_outcomes == ("todos_undone",)
+
+
+def test_deferred_catalog_is_request_scoped_and_never_unlocks_permissions():
+    from eureka.agent.turn import assemble_turn
+
+    def tools(caps, facts):
+        return {t.name: t for t in assemble_turn(caps, facts).tools}
+
+    initial = tools(_caps(), {})
+    assert "propose_my_todo" not in initial
+    search = initial["tool_search"]
+    proposal = search.parse_arguments({"name": "propose_my_todo"})
+    with pytest.raises(ValueError):
+        search.parse_arguments({"name": "arbitrary"})
+    facts = {"discovered_tools": [proposal.discovered_tool]}
+    loaded = tools(_caps(), facts)
+    assert "propose_my_todo" in loaded and "manage_my_todos" not in loaded
+    assert "propose_my_todo" not in tools(_caps(todo_write_enabled=False), facts)
+    assert "tool_search" not in tools(_caps(), {"objectives": ["calendar_today", "todos_undone"]})
 
 
 def test_duplicate_read_repaired_before_checkpoint_and_shared_limit(monkeypatch):
@@ -580,3 +600,25 @@ def test_runtime_repairs_extraneous_read_fields_and_one_sided_date(monkeypatch):
     assert "objectives[0].start_date" in feedback and "objectives[1].targets" in feedback
     assert "private" not in feedback and "2026-12-16" not in feedback
     assert "objectives[0].end_date" in model.call_args_list[2].args[1]
+
+
+def test_direct_outcome_guards_do_not_grant_writes_on_partial_results():
+    from eureka.agent.goal_policy import goal_conflict
+    from eureka.agent.turn import assemble_turn
+    from eureka.tools.todo_tools import TODO_LIST
+
+    facts = {"objectives": ["calendar_today", "todos_undone", "todo_write"],
+             "goal_evidence": {"1": "calendar"}, "read_scopes": {"1": "calendar_today"}}
+    def names():
+        return {t.name for t in assemble_turn(_caps(), facts).tools}
+
+    assert "list_my_todos" in names() and "tool_search" not in names()
+    assert goal_conflict(TODO_LIST.parse_arguments({"status": "all"}), facts, None)["reason"] == "wrong_todo_filter"
+    assert goal_conflict(TODO_LIST.parse_arguments({"status": "undone"}), facts, None) is None
+    facts["goal_evidence"]["2"] = "todos"
+    facts["read_scopes"]["2"] = "todos_undone"
+    assert "tool_search" in names()
+    facts["discovered_tools"] = ["propose_my_todo"]
+    assert "propose_my_todo" in names()
+    facts["goal_evidence"].pop("1")
+    assert "propose_my_todo" not in names() and "tool_search" not in names()

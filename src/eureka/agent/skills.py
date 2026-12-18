@@ -20,31 +20,22 @@ SKILL_REGISTRY = {
 }
 
 
-def turn_guidance(domains, *, planning=False, require_plan=False):
+def turn_guidance(domains, *, planning=False, discovery=False):
     """Only repository-owned guidance can contribute to a model request."""
     parts = [body for key, body in SKILL_REGISTRY.items() if key in domains]
+    if discovery:
+        parts.append("Use tool_search to load a listed proposal only for an explicit user request. "
+                     "Loading is not approval or completion.")
     if planning:
         parts.append(
-            "Use plan_task before any business action, including a single read. "
-            "Only explicit progress checks can call read_write_progress directly."
-            if require_plan else
-            "Call a read directly for a single lookup. Use plan_task first for writes or multiple steps."
-        )
-        parts.append(
-            "Enumerate ALL requested outcomes in order, including those after a lookup. "
-            'For today’s calendar then unfinished todos use exactly '
-            '{"objectives":[{"kind":"calendar_today"},{"kind":"todos_undone"}]}. '
-            'Simple reads need ONLY kind. Never add quantity, audience, targets or due_times to reads. '
-            'Only kind=calendar accepts dates, always provide BOTH start_date and end_date (YYYY-MM-DD) '
-            'for explicit ranges, equal for a single day. calendar_today accepts neither. '
-            "Use requires for prerequisite reads only, never for a separately requested result "
-            "(groups before history or group_detail, contacts for disambiguation). "
-            "For creations give action, audience, exact targets and quantity. For todo creation always "
-            "include due_times, one per item, null only if undated. For a displayed message plan only "
-            "todo_write and resolve deadlines using its Beijing send time. "
-            'Example for checking a date and then creating an undated todo: '
-            '{"objectives":[{"kind":"calendar","start_date":"YYYY-MM-DD","end_date":"YYYY-MM-DD"},'
-            '{"kind":"todo_write","action":"create","audience":"self","due_times":[null]}]}. '
-            "Never expand the requested scope."
+            "Choose a business tool directly whenever possible. plan_task is optional for complex dependencies. "
+            "Check EVERY clause of the original request. On a direct read report remaining outcomes, "
+            "e.g. remaining=[\"todos_undone\"] when today's calendar is followed by unfinished todos. "
+            "Set remaining=[] only for a standalone lookup. Never drop a later write or read. "
+            "If planning, include all outcomes in order, including reads already performed. "
+            "Read objectives need only kind. Only calendar accepts start_date and end_date as a pair. "
+            "Use requires only for prerequisite reads. For creation include audience, exact targets, "
+            "quantity and one due_times entry per todo (null only if undated). Resolve referenced "
+            "deadlines from the source message's Beijing timestamp. Never expand scope."
         )
     return " ".join(parts)

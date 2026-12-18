@@ -1,15 +1,15 @@
-"""Static registry of model-facing contracts and initial tool admission."""
+"""Static registry of model-facing contracts and tool metadata."""
 
 from dataclasses import dataclass
 
 from eureka.tools.ask_user_question import ASK_USER_QUESTION
 from eureka.tools.context_tools import READ_PROGRESS, MESSAGE_TODO
-from eureka.tools.domain_tools import ENABLE_TOOLS_CANONICAL, OBJECTIVES, plan_task_tool
+from eureka.tools.domain_tools import ENABLE_TOOLS_CANONICAL, OBJECTIVES, plan_task_tool, tool_search
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH
 from eureka.tools.group_tools import CHAT_INBOX, MY_MENTIONS, UNREAD_CHATS, GROUP_DETAIL
-from eureka.tools.todo_tools import TODO_MANAGE, TODO_ASSIGNED, TODO_BATCH, todo_creation_tools
+from eureka.tools.todo_tools import TODO_MANAGE, TODO_ASSIGNED, TODO_BATCH
 from eureka.tools.calendar_tools import (
-    CALENDAR_MANAGE, CALENDAR_PROPOSE_WITH_BATCH, CALENDAR_MEETING_PROPOSE_WITH_BATCH,
+    CALENDAR_MANAGE,
     CALENDAR_BATCH_CREATE, CALENDAR_CANCEL, CALENDAR_FUNCTION, CALENDAR_MEETING_PROPOSE,
     CALENDAR_PROPOSE, CALENDAR_RANGE, CALENDAR_UPDATE,
 )
@@ -26,7 +26,7 @@ from eureka.tools.todo_tools import TODO_LIST, TODO_PROPOSE
 _BY_ID = {
     tool.tool_id: tool
     for tool in (
-        plan_task_tool(k for kinds in OBJECTIVES.values() for k in kinds),
+        tool_search(()), plan_task_tool(k for kinds in OBJECTIVES.values() for k in kinds),
         ENABLE_TOOLS_CANONICAL, READ_PROGRESS, MESSAGE_TODO, ASK_USER_QUESTION, DOC_READ, DOC_SEARCH, CHAT_INBOX, MY_MENTIONS, UNREAD_CHATS, GROUP_DETAIL, TODO_MANAGE, CALENDAR_MANAGE,
         SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, GROUP_MESSAGE_LABELS,
         CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
@@ -60,43 +60,6 @@ def resolve_admitted_tool(name: str, admitted: ModelTool | str) -> ModelTool:
         raise ValueError("unregistered tool name or alias")
     return tool
 
-
-def initial_tools(*, lookup_kind=None, scoped_summary=False, conditional_calendar=False, calendar_enabled=False,
-                  calendar_write_enabled=False, todo_read_enabled=False, todo_write_enabled=False,
-                  contact_search_enabled=False, meeting_invite_enabled=False, group_search_enabled=False,
-                  group_messages_enabled=False, form_card_enabled=False, doc_search_enabled=False,
-                  todo_manage_enabled=False):
-    """Select Step-0 enabled schema variants for a private request (capability-driven, no regex narrowing)."""
-    del lookup_kind, scoped_summary  # Deprecated regex pre-filters removed in P3.
-    if conditional_calendar:
-        return [CALENDAR_RANGE] if calendar_enabled else []
-
-    tools = []
-    if contact_search_enabled:
-        tools.append(CONTACT_SEARCH)
-    if group_search_enabled:
-        tools.append(GROUP_SEARCH)
-    if group_messages_enabled:
-        # Cohesive Step-0 chat surface: keyword search + unified inbox (@me / unread).
-        # Raw/summarized C07 history is progressively disclosed after a group is verified.
-        tools.extend((MESSAGE_SEARCH, CHAT_INBOX))
-    if doc_search_enabled:
-        tools.extend((DOC_SEARCH, DOC_READ))
-    if calendar_enabled:
-        tools.append(CALENDAR_RANGE)
-    if calendar_write_enabled:
-        if meeting_invite_enabled:
-            tools.append(CALENDAR_MEETING_PROPOSE_WITH_BATCH if form_card_enabled else CALENDAR_MEETING_PROPOSE)
-        else:
-            tools.append(CALENDAR_PROPOSE_WITH_BATCH if form_card_enabled else CALENDAR_PROPOSE)
-        tools.append(CALENDAR_MANAGE)
-    if todo_read_enabled:
-        tools.append(TODO_LIST)
-    if todo_write_enabled:
-        tools.extend(todo_creation_tools(contact_search_enabled, form_card_enabled))
-        if todo_manage_enabled:
-            tools.append(TODO_MANAGE)
-    return tools or [SELF_PROFILE]
 
 @dataclass(frozen=True)
 class ToolSpec:

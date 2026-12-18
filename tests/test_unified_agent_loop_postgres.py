@@ -400,9 +400,10 @@ def test_correct_name_retry_invalid_question_and_resume_original_goal(conn, data
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("runtime", [False, True])
-def test_cross_domain_and_write_progress(conn, database, monkeypatch, runtime):
-    """Exercise both the legacy domain loader and the runtime snapshot through confirmation."""
+@pytest.mark.parametrize("path", ["legacy", "planned", "discovery"])
+def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
+    """Exercise domain loading, explicit planning and direct reads with late proposal discovery."""
+    runtime = path != "legacy"
     cipher, question_cipher = _cipher(b"5"), _cipher(b"6")
     oauth = _oauth(database, cipher)
     dws = DwsMcpSettings(
@@ -438,6 +439,19 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, runtime):
                     "type": "function", "function": {"name": "read_write_progress", "arguments": '{"scope":"todo"}'},
                 }]}}]})
 
+            if path == "discovery":
+                if len(turns) == 1:
+                    assert "plan_task" in names and CHAT_INBOX.name in names and TODO_PROPOSE.name not in names
+                    return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                        "type": "function", "function": {"name": CHAT_INBOX.name,
+                            "arguments": '{"kind":"unread","remaining":["messages","todo_write"]}'},
+                    }]}}]})
+                if len(turns) == 3:
+                    assert "tool_search" in names and TODO_PROPOSE.name not in names
+                    return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                        "type": "function", "function": {"name": "tool_search",
+                            "arguments": '{"name":"propose_my_todo"}'},
+                    }]}}]})
             if len(turns) == 1 and runtime:
                 assert "plan_task" in names and "enable_tools" not in names and TODO_PROPOSE.name not in names
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -452,12 +466,12 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, runtime):
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["messages"],"objectives":[{"kind":"todo_write","action":"create","audience":"self","due_times":["' + today_str + 'T18:00:00+08:00"],"requires":["unread","messages"]}]}'},
                 }]}}]})
-            if len(turns) == 2:
+            if len(turns) == 2 and path != "discovery":
                 assert CHAT_INBOX.name in names and TODO_PROPOSE.name not in names and "read_write_progress" not in names
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": CHAT_INBOX.name, "arguments": '{"kind":"unread"}'},
                 }]}}]})
-            if len(turns) == 3:
+            if len(turns) == (2 if path == "discovery" else 3):
                 assert GROUP_MESSAGES.name in names and TODO_PROPOSE.name not in names
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {
@@ -473,7 +487,7 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, runtime):
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["todo"]}'},
                 }]}}]})
-            if runtime:
+            if path == "planned":
                 assert CHAT_INBOX.name not in names and "enable_tools" not in names
             assert TODO_PROPOSE.name in names
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -1170,7 +1184,8 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     (runtime, mode)
     for runtime in (False, True)
     for mode in ("normal", "after_calendar", "after_both", "bad_review", "different_filter", "revoked")
-] + [(False, "redundant_calendar"), (True, "repair_second"), (True, "legacy_resume")])
+] + [(False, "redundant_calendar"), (True, "repair_second"), (True, "legacy_resume"),
+     (True, "direct"), (True, "no_hint"), (True, "simple")])
 def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runtime, mode, caplog):
     from eureka.agent.planner import ModelCallFailed
     from eureka.identity.authorization import revoke
@@ -1206,6 +1221,14 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
     plan = (call("plan_task", objectives=objectives) if runtime else
             call("enable_tools", domains=["calendar", "todo"], objectives=objectives))
     steps = [plan, query]
+    if mode == "simple":
+        goal = "我今天有什么日程？"
+        steps = [call("list_my_calendar_events", start_date=day, end_date=day, remaining=[])]
+    if mode == "direct":
+        steps = [call("list_my_calendar_events", start_date=day, end_date=day, remaining=["todos_undone"]),
+                 stop(["O1"])]
+    if mode == "no_hint":
+        steps = [query, stop(["R1"])]
     if mode == "legacy_resume":
         # Revision 72 allowed a direct calendar lookup without an ordered plan.
         planner.runtime_turns = False
@@ -1223,7 +1246,13 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
         steps.extend([stop(["O1"])] * (3 if runtime else 2))
     if mode == "redundant_calendar":
         steps.append(query)
-    steps.append(stop(["O1", "O2"]))
+    if mode == "no_hint":
+        review = stop(["R1", "R2"])
+        review["choices"][0]["message"]["content"] = json.dumps(
+            {"completed": ["R1", "R2"], "remaining": [], "requested": ["calendar", "todos"]})
+        steps.append(review)
+    else:
+        steps.append(stop(["O1", "O2"]))
     model = Mock(side_effect=steps)
     monkeypatch.setattr(planner, "_request_selection", model)
     caplog.set_level("INFO")
@@ -1244,7 +1273,19 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
         assert "invalid_or_unavailable_call" in model.call_args_list[3].args[1]
         assert "missing_evidence" in model.call_args_list[4].args[1]
         assert '"missing":["O2"]' in model.call_args_list[4].args[1]
-    if mode not in ("normal", "repair_second"):
+    if mode == "simple":
+        assert model.call_count == 1
+        calendar.assert_called_once()
+        todos.assert_not_called()
+        assert conn.execute("SELECT state,review_step FROM eureka_secrets.agent_goals").fetchone() == ("COMPLETED", 2)
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+        assert "模拟项目例会" in sender.send_calendar_read_result.call_args.args[1]
+        return
+    if mode in ("direct", "no_hint"):
+        assert model.call_count == 4
+        assert "list_my_todos" in {t.name for t in model.call_args_list[1].args[2]}
+        assert model.call_args_list[2].kwargs["phase"] == "repair_tool"
+    if mode not in ("normal", "repair_second", "direct", "no_hint"):
         assert conn.execute("SELECT state FROM eureka_secrets.agent_goals").fetchone() == ("INTERRUPTED",)
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
         body = sender.send_calendar_read_result.call_args.args[1]

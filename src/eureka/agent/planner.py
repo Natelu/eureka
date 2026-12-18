@@ -14,7 +14,7 @@ import requests
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES, model_usage_count
 from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
 from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, context_tools
-from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLAN_TOOL, PLANNING_TOOLS
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLANNING_TOOLS
 from eureka.agent.turn import assemble_turn
 from eureka.agent.loop_memory import LoopMemory
 from eureka.agent.goal_policy import READ_KINDS, goal_conflict, goal_items, read_identity
@@ -154,7 +154,17 @@ _REVIEW_RULES = (
 )
 
 
-def validate_completion(content, goal, evidence, items=None):
+_UNPLANNED_REVIEW = (
+    " No ordered plan was chosen. Re-read EVERY clause of the original request. "
+    "goal_items only describes verified operations. It does NOT specify the full request. "
+    "Do not repeat a covered date range or filter. If any result is missing, call its tool now. "
+    "For an explicit write use tool_search to find the proposal. Never stop with unfinished work. "
+    "Only once complete, return ONLY JSON, no prose or markdown. List requested kinds from goal_items.kind and IDs. "
+    'Example: {"requested":["calendar","todos"],"completed":["R1","R2"],"remaining":[]}.'
+)
+
+
+def validate_completion(content, goal, evidence, items=None, *, require_coverage=False):
     """Only server-issued identifiers can certify an evidenced outcome."""
     items = goal_items(evidence) if items is None else items
 
@@ -175,13 +185,21 @@ def validate_completion(content, goal, evidence, items=None):
         reject("remaining_or_missing")
     if not items or any(item["step"] is None for item in items.values()):
         reject("missing_evidence")
+    if require_coverage:
+        requested = data.pop("requested", None)
+        if (not isinstance(requested, list) or not all(isinstance(k, str) for k in requested)
+                or sorted(requested) != sorted(item["kind"] for item in items.values())):
+            reject("requested_outcomes_mismatch")
     if set(data) != {"completed", "remaining"}:
         reject("invalid_schema")
     done = data["completed"]
     if (not isinstance(done, list) or not all(isinstance(key, str) for key in done)
             or len(done) != len(items) or set(done) != set(items)):
         reject("objective_mismatch")
-    review = json.dumps({"completed": list(items), "remaining": []}, separators=(",", ":"))
+    verified = {"completed": list(items), "remaining": []}
+    if require_coverage:
+        verified["requested"] = requested
+    review = json.dumps(verified, separators=(",", ":"))
     return ModelDecision("FINISH", review=review)
 
 
@@ -824,8 +842,9 @@ class ChatPlanner:
             )
 
         if completion_goal is not None:
-            instruction += _REVIEW_RULES
             obs = context.observations
+            require_coverage = self.runtime_turns and not obs.get("objectives")
+            instruction += _UNPLANNED_REVIEW if require_coverage else _REVIEW_RULES
             items = goal_items(obs.get("goal_evidence", {}), obs.get("objectives", ()), obs.get("read_scopes"))
             data = json.dumps({"request": context.request, "observations": {**obs, "goal_items": items}},
                               ensure_ascii=False)
@@ -836,7 +855,8 @@ class ChatPlanner:
                 content = body["choices"][0]["message"].get("content")
                 if content == "SELECT_MESSAGE_FOR_TODO" and context.observations.get("can_select_message"):
                     return ModelDecision("FINISH", reason=content)
-                return validate_completion(content, completion_goal, obs.get("goal_evidence", {}), items)
+                return validate_completion(content, completion_goal, obs.get("goal_evidence", {}), items,
+                                           require_coverage=require_coverage)
             if completion_goal is not None:
                 # A redundant lookup after an evidenced, single global search cannot advance the goal.
                 # Keep the typed result (and its delivered reference) instead of retrying the search.
@@ -1001,17 +1021,9 @@ class ChatPlanner:
                 "capability domains (e.g. ['docs'], ['calendar'], ['messages']) instead of replying in plain text."
             )
 
-        recover_plan = bool(self.runtime_turns and pending.interruption and memory and memory.read_cache
-                            and not memory.facts.get("goal_plan") and not memory.write_keys
-                            and any(t.tool_id == PLAN_TOOL for t in tools))
-        if recover_plan:
-            rules += (" This interrupted task has prior reads but no original plan. On continuation call "
-                      "plan_task with ALL original outcomes, including verified reads. Resolve dates against "
-                      "requested_at. Prior reads alone cannot establish completion. Never repeat a read. "
-                      "For a different request return NEW_REQUEST.")
-        elif memory and reviewable:
-            rules += _REVIEW_RULES
-        if pending.interruption and not recover_plan:
+        if memory and reviewable:
+            rules += _UNPLANNED_REVIEW if self.runtime_turns and not obs.get("objectives") else _REVIEW_RULES
+        if pending.interruption:
             rules += (" This task was interrupted during model planning. There is no unanswered question. "
                       "On a retry use the saved request, answers, observations and unlocked tools to continue "
                       "from the interrupted step. Never interpret retry as approval. Ask only for genuinely "
@@ -1043,10 +1055,9 @@ class ChatPlanner:
                 if control in ("CANCEL", "NEW_REQUEST"):
                     return ModelDecision("FINISH", reason=control)
                 if pending.business_tool == "agent" and memory:
-                    if recover_plan:
-                        raise IncompleteGoal("restore_plan_before_review")
                     if reviewable:
-                        return validate_completion(control, pending.goal, memory.evidence(), obs["goal_items"])
+                        return validate_completion(control, pending.goal, memory.evidence(), obs["goal_items"],
+                                                   require_coverage=self.runtime_turns and not obs.get("objectives"))
                     selected = memory.facts.get("selected_candidates") or []
                     verified = set(memory.contacts) | set(memory.groups)
                     if (not selected and not memory.write_keys and memory.unlocked_domains == ["contacts"]
@@ -1064,8 +1075,10 @@ class ChatPlanner:
                             return ModelDecision("FINISH", reason=control)
                         raise IncompleteGoal("directory choice still requires an explicit decision")
                 raise InvalidToolProposal("invalid question continuation")
-            if recover_plan and proposal.tool_id in READ_KINDS:
-                raise IncompleteGoal("restore_plan_before_review")
+            if self.runtime_turns and memory and proposal.tool_id in READ_KINDS and pending.interruption:
+                key = read_identity(proposal, ctx.received_at.astimezone(CALENDAR_ZONE).date())[0]
+                if any(entry["key"] == key for entry in memory.read_cache.values()):
+                    raise _duplicate_read()
             if proposal.tool_id == ASK:
                 return ModelDecision("CLARIFY", proposal=proposal)
             if proposal.tool_id != CALENDAR_PROPOSE_TOOL:

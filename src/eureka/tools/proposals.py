@@ -51,6 +51,8 @@ class ToolProposal:
     user_questions: object | None = field(default=None, repr=False)
     message_labels: tuple[tuple[int, str], ...] = ()
     enabled_domains: tuple[str, ...] = ()
+    discovered_tool: str | None = None
+    remaining_outcomes: tuple[str, ...] | None = field(default=None, compare=False)
     objectives: tuple[str, ...] = ()
     goal_plan: tuple[dict, ...] = field(default=(), repr=False)
     context_ref: str | None = None
