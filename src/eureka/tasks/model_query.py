@@ -56,13 +56,15 @@ from eureka.tasks.pending_question import (
     PENDING_QUESTION_TTL,
     PendingQuestion, discard_expired_pending_questions, load_pending, claim_pending, store_pending_question,
 )
-from eureka.tasks.meeting_draft import handle_meeting_draft_edit
+from eureka.tasks.meeting_draft import DRAFT_NOT_EDIT, handle_meeting_draft_edit
 from eureka.tasks.message_todo import draft_history_todo, draft_message_todo
 from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
-from eureka.tasks.batch_selection import CALENDAR_BATCH_KINDS, TODO_BATCH_KINDS, stage_batch_selection
+from eureka.tasks.batch_selection import (
+    CALENDAR_BATCH_KINDS, TODO_BATCH_KINDS, MeetingSelectionAlreadyOpen, stage_batch_selection,
+)
 from eureka.tasks.calendar_context import read_calendar_context, store_calendar_context
 from eureka.tasks.calendar_read_scenes import CalendarSceneNotice, read_calendar_scene
 from eureka.tasks.calendar_read_reply import (
@@ -622,10 +624,20 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, BatchHandoff):
-                if stage_batch_selection(conn, lease, principal, result.credential_ref,
-                                         result.spec, result.active_cipher, replaces=result.replaces):
-                    return lease.task_id
-                if result.replaces is not None:
+                blocked_by_open_card = False
+                try:
+                    if stage_batch_selection(conn, lease, principal, result.credential_ref,
+                                             result.spec, result.active_cipher, replaces=result.replaces,
+                                             refresh_from=result.refresh_from):
+                        return lease.task_id
+                except MeetingSelectionAlreadyOpen:
+                    blocked_by_open_card = True
+                if blocked_by_open_card:
+                    result = OfficeNoticeOutcome(
+                        "当前私聊已有一张待选人的会议卡，请先在原卡选人或取消。这次没有另开一张。",
+                        result.credential_ref, ok=False, template=PRIVATE_NOTICE,
+                    )
+                elif result.replaces is not None:
                     result = OfficeNoticeOutcome(
                         "这张选人卡已被提交、替换或失效，本次未修改。请查看最新卡片。",
                         result.credential_ref, ok=False, template=PRIVATE_NOTICE,
@@ -881,13 +893,23 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if card_source and (quote is not None or not checkpoint):
                 return ReadResult(ProfileCheck("InvalidArgument")), None
             resumed = None if card_source else goal_continuation.load_verified(conn, lease, execution, cipher)
+            draft_step_offset = 0
             if not (card_source or quote or resumed):
                 edited_draft = handle_meeting_draft_edit(
                     conn, lease, execution, cipher, question, caps=caps, pilot=calendar_pilot,
-                    oauth=oauth, dws_mcp=dws_mcp,
+                    oauth=oauth, dws_mcp=dws_mcp, planner=planner, checkpoint=checkpoint,
                 )
-                if edited_draft is not None:
-                    return edited_draft, None
+                if edited_draft is DRAFT_NOT_EDIT:
+                    draft_step_offset = 1
+                    checkpoint = take_followup(
+                        conn, lease, principal, question_cipher, credential_ref,
+                        step_no=2, step_limit=MAX_UNIFIED_LOOP_STEPS, enforce_token_budget=False,
+                    )
+                    if not checkpoint:
+                        raise PlanningFailed("draft interpretation checkpoint unavailable")
+                    execution = replace(execution, checkpoint=checkpoint)
+                elif edited_draft is not None:
+                    return edited_draft
             if resumed:
                 question = resumed.goal
             position = requested_position(question) if not (quote or card_source or resumed) else None
@@ -912,7 +934,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 
             session = conversation = None
             suspended = ()
-            step_offset = 0
+            step_offset = draft_step_offset
             if quote is not None:
                 if quote.credential_ref is not None and quote.credential_ref != credential_ref:
                     return ReadResult(ProfileCheck("CredentialRevoked")), None

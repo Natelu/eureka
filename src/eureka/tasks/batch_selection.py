@@ -1,5 +1,5 @@
 """Reusable DingTalk native form-card multi-selection and bounded batch execution."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 from uuid import UUID, uuid4
@@ -41,6 +41,10 @@ TODO_BATCH_KINDS = frozenset({"todo_create", "todo_complete", "todo_update", "to
 DOC_BATCH_KINDS = frozenset({"doc_read"})
 VALID_KINDS = CALENDAR_BATCH_KINDS | TODO_BATCH_KINDS | DOC_BATCH_KINDS
 _UNSET = object()
+
+
+class MeetingSelectionAlreadyOpen(Exception):
+    """This private chat already has an actionable attendee selection."""
 
 
 def is_todo_batch_kind(kind: str) -> bool:
@@ -87,10 +91,13 @@ class BatchSelectionSpec:
     items: tuple[BatchOption, ...]
     default_all: bool = False
     replacement: bool = False
+    revision: str = ""
 
     def __post_init__(self):
         if self.kind not in VALID_KINDS:
             raise ValueError("unsupported batch selection kind")
+        if self.revision and (self.kind != "meeting_attendees" or not re.fullmatch(r"[a-f0-9]{16}", self.revision)):
+            raise ValueError("invalid meeting card revision")
         if not 1 <= len(self.items) <= MAX_BATCH_ITEMS:
             raise ValueError("batch selection item count out of bounds")
 
@@ -107,6 +114,7 @@ class BatchSelectionSpec:
             "field_label": self.field_label,
             "default_all": self.default_all,
             **({"replacement": True} if self.replacement else {}),
+            **({"revision": self.revision} if self.revision else {}),
             "items": [item.to_dict() for item in self.items],
         }, ensure_ascii=False, separators=(",", ":"))
 
@@ -124,6 +132,7 @@ class BatchSelectionSpec:
             items=items,
             default_all=bool(data.get("default_all", False)),
             replacement=data.get("replacement") is True,
+            revision=data.get("revision", ""),
         )
 
 
@@ -340,7 +349,8 @@ def expire_undelivered_meeting_selection(conn, key, batch_id):
 
 
 def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUID,
-                          spec: BatchSelectionSpec, cipher, *, replaces: UUID | None = None) -> bool:
+                          spec: BatchSelectionSpec, cipher, *, replaces: UUID | None = None,
+                          refresh_from: str | None = None) -> bool:
     """Create a WAITING_CONFIRMATION batch task and outbox form card in the parent model_query transaction."""
     actor, conversation, kind, command = _require_owner(conn, lease)
     if kind != "private" or command != "model_query" or principal.scope != (*lease.key[:2], actor):
@@ -348,6 +358,18 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
     if not _grant_current(conn, principal, credential_ref):
         return False
 
+    if spec.kind == "meeting_attendees":
+        scope = (*principal.scope, conversation)
+        memory_clear.lock_context_scope(conn, scope)
+        if not memory_clear.handoff_context_current(conn, lease.key):
+            return False
+        if replaces is None and conn.execute("""
+            SELECT 1 FROM batch_selections
+            WHERE (tenant_id,installation_id,actor_ref,conversation_ref)=(%s,%s,%s,%s)
+              AND kind='meeting_attendees' AND status='WAITING' AND expires_at>clock_timestamp()
+            LIMIT 1
+        """, scope).fetchone():
+            raise MeetingSelectionAlreadyOpen()
     if replaces is not None:
         if spec.kind != "meeting_attendees" or not spec.replacement:
             raise ValueError("only a versioned meeting attendee card may be replaced")
@@ -377,6 +399,47 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
         if any(state != "WAITING_SELECTION" or has_continuation for state, has_continuation in old_goals):
             return False
 
+    if refresh_from is not None:
+        if replaces is None:
+            raise ValueError("a refresh requires an existing card")
+        # Lock the delivered outbox row and use a compare-and-swap over the encrypted
+        # spec. Concurrent edits and form callbacks must not reuse stale values.
+        row = conn.execute("""
+            SELECT p.sealed_items FROM eureka_secrets.batch_selection_payloads p
+            JOIN reply_outbox o ON (o.tenant_id,o.installation_id,o.task_id)=(%s,%s,%s)
+            WHERE p.batch_id=%s AND o.template=%s AND o.destination_ref=%s
+              AND o.delivery_status IN ('ACCEPTED','DELIVERED')
+            FOR UPDATE OF o
+        """, (*lease.key[:2], previous[0], replaces, TEMPLATE_SELECTION, actor)).fetchone()
+        if row is None:
+            return False
+        current = BatchSelectionSpec.from_json(cipher.open_batch_payload(principal, replaces, row[0], part="items"))
+        if current.revision != refresh_from:
+            return False
+        revision = uuid4().hex[:16]
+        spec = replace(spec, revision=revision, description=spec.description.replace(
+            "会议草稿已更新，旧卡已失效。请在本卡重新勾选。", "会议草稿已更新，请在本卡重新勾选。",
+        ), items=tuple(replace(item, index=f"v{revision}_{i}")
+                       for i, item in enumerate(spec.items, 1)))
+        sealed = cipher.seal_batch_payload(principal, replaces, spec.to_json(), part="items")
+        conn.execute("""
+            UPDATE eureka_secrets.batch_selection_payloads SET sealed_items=%s
+            WHERE batch_id=%s
+        """, (sealed, replaces))
+        conn.execute("""
+            UPDATE reply_outbox SET delivery_status='PENDING', started_at=NULL, accepted_at=NULL,
+                                    process_query_key=NULL, verification_count=0, next_verification_at=DEFAULT
+            WHERE (tenant_id,installation_id,task_id,template)=(%s,%s,%s,%s)
+        """, (*lease.key[:2], previous[0], TEMPLATE_SELECTION))
+        conn.execute("UPDATE tasks SET status='SUCCEEDED' WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)", lease.key)
+        conn.execute("DELETE FROM jobs WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)", lease.key)
+        discard_model_question(conn, lease)
+        return True
+
+    if spec.revision:
+        spec = replace(spec, revision="", items=tuple(
+            replace(item, index=f"opt_{i}") for i, item in enumerate(spec.items, 1)
+        ))
     event_key = f"model-batch:{lease.task_id}"
     inserted = conn.execute("""
         INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
@@ -591,6 +654,12 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         for idx in callback.selected_indices:
             if idx in valid_indices and idx not in selected:
                 selected.append(idx)
+        if spec.kind == "meeting_attendees" and spec.revision and (
+            not selected or len(selected) != len(callback.selected_indices)
+        ):
+            # An old client can still post the old option values. Never map them
+            # by position or cancel the current draft on an empty old submit.
+            return BatchCallbackOutcome("stale_selection", callback.batch_id, {})
         if spec.kind == "calendar_target" and (len(callback.selected_indices) != 1 or len(selected) != 1):
             return BatchCallbackOutcome(
                 "invalid_selection", callback.batch_id,

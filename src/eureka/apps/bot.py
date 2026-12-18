@@ -111,7 +111,7 @@ class FormCardCallbackHandler(CallbackHandler):
                     calendar_actor=self.calendar_pilot.actor if self.calendar_pilot is not None else None,
                     todo_actor=self.todo_pilot.actor if self.todo_pilot is not None else None,
                 )
-        if outcome.status.startswith("already_"):
+        if outcome.status.startswith("already_") or not outcome.card_params:
             return outcome.status, "SKIPPED"
         updated = self.sender.update_form_card(
             out_track_id=parsed.out_track_id or str(outcome.batch_id),

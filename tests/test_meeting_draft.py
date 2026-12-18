@@ -32,3 +32,27 @@ def test_revised_meeting_draft_preserves_request_and_rejects_past_or_unbounded_t
     for invalid in ({"shift": -120}, {"shift": 10081}, {"duration": 0}, {"duration": 721}):
         with pytest.raises(ValueError):
             revise_meeting_draft_request(original, now=now, **invalid)
+
+
+def test_relative_edit_has_no_wake_word_and_composes_offsets():
+    from eureka.tasks.meeting_draft import parse_relative_edit
+
+    assert parse_relative_edit("日期提起1天，提前1h。").shift == -1500
+    assert parse_relative_edit("日期提前 1 天，再提前 1 小时").shift == -1500
+    assert parse_relative_edit("麻烦往后挪半小时吧").shift == 30
+    assert parse_relative_edit("推迟1天，提前30分钟").shift == 1410
+    assert parse_relative_edit("如果提前1小时会怎么样？") is None
+    assert parse_relative_edit("查一下日期提前了没有") is None
+
+
+def test_semantic_draft_tool_accepts_bounded_delta_not_extra_authority():
+    from eureka.tools.meeting_edits import meeting_edit_tool
+
+    tool = meeting_edit_tool("把开会时间改到四点，顺便加上张三")
+    assert tool.parse_arguments({"clock": "16:00", "append_attendees": ["张三"]}).calendar_modify == {
+        "clock": "16:00", "append_attendees": ["张三"],
+    }
+    for payload in ({"clock": "24:00"}, {"shift_minutes": True}, {"shift_minutes": -10081},
+                    {"append_attendees": ["李四"]}, {"create": True}, {"calendar_id": "other"}):
+        with pytest.raises(ValueError):
+            tool.parse_arguments(payload)

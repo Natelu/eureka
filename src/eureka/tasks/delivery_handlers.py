@@ -278,7 +278,17 @@ def _deliver_batch_selection(ctx: DeliveryContext):
     batch_id, spec = entry
     if is_doc_batch_kind(spec.kind) and (ctx.oauth is None or ctx.destination not in ctx.doc_search_actors):
         return FAILED
-    if ctx.form_card_enabled:
+    if ctx.form_card_enabled and spec.revision:
+        update = getattr(ctx.sender, "update_form_card", None)
+        status = "FAILED"
+        if callable(update):
+            try:
+                status = update(out_track_id=str(batch_id), card_param_map=build_form_card_params(batch_id, spec))
+            except Exception:
+                status = "UNKNOWN"
+        if status in ("ACCEPTED", "DELIVERED", "UNKNOWN"):
+            return status, None
+    elif ctx.form_card_enabled:
         result = ctx.sender.send_form_card(
             ctx.destination, out_track_id=str(batch_id), template_id=FORM_CARD_TEMPLATE_ID,
             card_param_map=build_form_card_params(batch_id, spec),
@@ -288,7 +298,8 @@ def _deliver_batch_selection(ctx: DeliveryContext):
     if spec.kind == "meeting_attendees":
         if not expire_undelivered_meeting_selection(ctx.conn, ctx.task_key, batch_id):
             return FAILED
-        prefix = "新选人卡未送达，旧卡已失效。" if spec.replacement else "选人卡未送达。"
+        prefix = ("选人卡刷新失败，旧选择已失效。" if spec.revision else
+                  "新选人卡未送达，旧卡已失效。" if spec.replacement else "选人卡未送达。")
         return ctx.sender.send_batch_result_text(
             ctx.destination, prefix + "请核对姓名或部门后重新发起会议；本轮未创建会议。",
         )

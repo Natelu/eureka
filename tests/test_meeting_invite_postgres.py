@@ -526,7 +526,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     assert "发出邀请" not in terminal
 
 
-@pytest.mark.parametrize("draft_case", ("normal", "shift", "duration", "append", "callback_wins", "delivery_failed", "directory_first", "legacy_selection",
+@pytest.mark.parametrize("draft_case", ("normal", "shift", "duration", "append", "callback_wins", "delivery_failed", "directory_first", "legacy_selection", "plain_refresh", "semantic_refresh", "duplicate_card",
                                         "delivery_unknown", "wrong_chat", "bound_continuation", "cleared"))
 def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch, draft_case):
     import requests
@@ -623,7 +623,7 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
 
     planner = SimpleNamespace(plan_tool=plan_tool)
     question = "明天下午3点约李明开需求对齐会"
-    if draft_case in ("directory_first", "legacy_selection"):
+    if draft_case in ("directory_first", "legacy_selection", "semantic_refresh"):
         from eureka.agent.planner import ChatPlanner
 
         planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
@@ -635,6 +635,16 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         lookup = Mock(side_effect=[{"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": "search_org_contacts", "arguments": '{"name":"李明"}'},
         }]}}]}, choice_response, choice_response])
+        if draft_case == "semantic_refresh":
+            def interpret(data, instructions, tools, *, phase, **kwargs):
+                assert phase == "meeting_draft_edit"
+                assert [tool.name for tool in tools] == ["edit_active_attendee_card"]
+                assert "挪到四点一刻" in data
+                return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "edit_active_attendee_card",
+                                                      "arguments": '{"clock":"16:15"}'},
+                }]}}]}
+            lookup = Mock(side_effect=interpret)
         monkeypatch.setattr(planner, "_request_selection", lookup)
 
     sent_form_cards = []
@@ -752,6 +762,47 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
                                    selected_indices=("opt_1",)),
                 cal_cipher,
             ).status
+
+        if draft_case in ("plain_refresh", "semantic_refresh", "duplicate_card"):
+            text = {"plain_refresh": "日期提起1天，提前1h。", "semantic_refresh": "把开始时间挪到四点一刻",
+                    "duplicate_card": "明天下午另开一场需求会"}[draft_case]
+            new_task = receive(conn, InboundEvent("T", "I", "next-meeting-command", "A", "dm-A",
+                                                  "private", "model_query"),
+                               question=text, cipher=q_cipher)
+            assert process_model_query(
+                conn, "T", "I", oauth_cipher, planner, q_cipher, oauth=oauth,
+                calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
+            ) == new_task
+            assert conn.execute("SELECT batch_id,status FROM batch_selections").fetchall() == [(batch_id, "WAITING")]
+            if draft_case == "duplicate_card":
+                assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (new_task,)).fetchone() == ("FAILED",)
+                assert click(batch_id) == "confirmed"
+                return
+            assert click(batch_id) == "stale_selection"
+            assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+            assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                               calendar_pilot_actor="A", oauth=oauth, card_callback=card_cb, form_card_enabled=True)
+            assert len(sent_form_cards) == 1  # no second bubble
+            assert len(updated_form_cards) == 1
+            assert click(batch_id) == "stale_selection"
+            refresh = updated_form_cards[0]
+            assert refresh["out_track_id"] == str(batch_id)
+            choices = json.loads(refresh["params"]["form"])["fields"][0]["options"]
+            assert len(choices) == 2 and all(c["value"].startswith("v") for c in choices)
+            expected = "16:15–17:15" if draft_case == "semantic_refresh" else "14:00–15:00"
+            assert expected in refresh["params"]["question_desc"]
+            if draft_case == "semantic_refresh":
+                lookup.assert_called_once()
+            again = handle_batch_form_callback(conn, binding, ParsedFormCallback(
+                "T", batch_id, "A", False, (choices[0]["value"], "opt_2"),
+            ), cal_cipher)
+            assert again.status == "stale_selection" and again.card_params == {}
+            good = handle_batch_form_callback(conn, binding, ParsedFormCallback(
+                "T", batch_id, "A", False, (choices[0]["value"],),
+            ), cal_cipher)
+            assert good.status == "confirmed"
+            assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+            return
 
         if draft_case == "callback_wins":
             gateway = meeting_draft.resolve_meeting_proposal

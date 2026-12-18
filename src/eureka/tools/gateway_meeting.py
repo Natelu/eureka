@@ -232,7 +232,7 @@ def resolve_meeting_proposal(
                 f"{a['name']}（{a['hint']}）" if a.get("hint") else a["name"] for a in fixed_attendees
             )
             desc_parts.append(f"已唯一确认：{fixed_names}")
-        desc_parts.append("改时间可发「选人草稿顺延30分钟」。")
+        desc_parts.append("想改时间直接说，例如「提前半小时」。")
         spec = BatchSelectionSpec(
             kind="meeting_attendees",
             title=f"请选择参会人：{req['summary'][:30]}",
