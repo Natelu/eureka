@@ -32,13 +32,19 @@ def turn_guidance(domains, *, planning=False, require_plan=False):
         )
         parts.append(
             "Enumerate ALL requested outcomes in order, including those after a lookup. "
-            "For today's calendar then unfinished todos use calendar_today followed by todos_undone. "
-            "For calendar queries other than today use calendar with start_date and end_date. "
+            'For today’s calendar then unfinished todos use exactly '
+            '{"objectives":[{"kind":"calendar_today"},{"kind":"todos_undone"}]}. '
+            'Simple reads need ONLY kind. Never add quantity, audience, targets or due_times to reads. '
+            'Only kind=calendar accepts dates, always provide BOTH start_date and end_date (YYYY-MM-DD) '
+            'for explicit ranges, equal for a single day. calendar_today accepts neither. '
             "Use requires for prerequisite reads only, never for a separately requested result "
             "(groups before history or group_detail, contacts for disambiguation). "
             "For creations give action, audience, exact targets and quantity. For todo creation always "
             "include due_times, one per item, null only if undated. For a displayed message plan only "
-            "todo_write and resolve deadlines using its Beijing send time. Include explicit calendar "
-            "start_date/end_date. Never expand the requested scope."
+            "todo_write and resolve deadlines using its Beijing send time. "
+            'Example for checking a date and then creating an undated todo: '
+            '{"objectives":[{"kind":"calendar","start_date":"YYYY-MM-DD","end_date":"YYYY-MM-DD"},'
+            '{"kind":"todo_write","action":"create","audience":"self","due_times":[null]}]}. '
+            "Never expand the requested scope."
         )
     return " ".join(parts)

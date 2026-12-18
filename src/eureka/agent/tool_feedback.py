@@ -75,6 +75,24 @@ def validation_feedback(tool, arguments, error):
                     check(schema["items"], item, f"{path}[{i}]")
 
     check(tool.parameters, arguments)
+    if tool.name == "plan_task" and isinstance(arguments, dict) and isinstance(arguments.get("objectives"), list):
+        for i, item in enumerate(arguments["objectives"][:8]):
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("kind")
+            fields = {"quantity", "targets", "audience", "due_times"} if (
+                kind not in ("calendar_write", "todo_write") or item.get("action") != "create"
+            ) else set()
+            if kind != "calendar":
+                fields.update(("start_date", "end_date"))
+            for field in sorted(fields.intersection(item)):
+                if len(issues) < 5:
+                    issues.append(dict(field=f"objectives[{i}].{field}", reason="not_applicable",
+                                       hint="Remove this field entirely. A simple read needs only kind."))
+            if kind == "calendar" and ("start_date" in item) != ("end_date" in item) and len(issues) < 5:
+                field = "end_date" if "start_date" in item else "start_date"
+                issues.append(dict(field=f"objectives[{i}].{field}", reason="required",
+                                   hint="Provide both inclusive dates, equal for a single day."))
     if not issues:
         field, hint = _HINTS.get(str(error), ("arguments", "Check formats, field combinations and verified references."))
         issues.append(dict(field=field, reason="invalid_arguments", hint=hint))

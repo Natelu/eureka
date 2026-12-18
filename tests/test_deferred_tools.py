@@ -557,3 +557,26 @@ def test_duplicate_read_repaired_before_checkpoint_and_shared_limit(monkeypatch)
     assert "repeated_action" in model.call_args_list[1].args[1]
     assert "remaining_or_missing" in model.call_args_list[2].args[1]
     assert key not in str(model.call_args_list)
+
+
+def test_runtime_repairs_extraneous_read_fields_and_one_sided_date(monkeypatch):
+    def response(first, second):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "plan_task",
+                "arguments": json.dumps({"objectives": [first, second]})},
+        }]}}]}
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=True)
+    model = Mock(side_effect=[
+        response({"kind": "calendar_today", "start_date": "2026-12-16", "quantity": 1, "targets": ["private"]},
+                 {"kind": "todos_undone", "quantity": 1, "targets": []}),
+        response({"kind": "calendar", "start_date": "2026-12-16"}, {"kind": "todos_undone"}),
+        response({"kind": "calendar_today"}, {"kind": "todos_undone"}),
+    ])
+    monkeypatch.setattr(planner, "_request_selection", model)
+    result = planner.decide(_dm_ctx("先查今天日程，再列出没完成的待办"), caps=_caps())
+    assert result.proposal.objectives == ("calendar_today", "todos_undone")
+    feedback = model.call_args_list[1].args[1].split("Validation report: ")[1]
+    assert "objectives[0].start_date" in feedback and "objectives[1].targets" in feedback
+    assert "private" not in feedback and "2026-12-16" not in feedback
+    assert "objectives[0].end_date" in model.call_args_list[2].args[1]

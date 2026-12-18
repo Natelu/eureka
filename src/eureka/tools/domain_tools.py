@@ -224,11 +224,17 @@ def _parse_plan(arguments, *, kinds):
 def plan_task_tool(kinds):
     """Describe outcomes only. The runtime owns tool selection and admission."""
     kinds = tuple(sorted(kinds))
+    item = _objective_schema(list(kinds))
+    for field in ("start_date", "end_date"):
+        item["properties"][field]["description"] = (
+            "ONLY for kind=calendar. Supply both dates even for one day. Omit for calendar_today and writes."
+        )
     return ModelTool(
         "plan_task", PLAN_TOOL,
-        "Record ordered outcomes for multi-step requests or writes. No external action.",
+        "Record all outcomes before execution. For simple reads supply only kind. "
+        "Dates only on calendar, in pairs. Creation fields only for action=create. No external action.",
         {"type": "object", "additionalProperties": False, "required": ["objectives"],
          "properties": {"objectives": {"type": "array", "minItems": 1, "maxItems": 8,
-                                       "items": _objective_schema(list(kinds))}}},
+                                       "items": item}}},
         parse_arguments=partial(_parse_plan, kinds=kinds), strict=False,
     )
