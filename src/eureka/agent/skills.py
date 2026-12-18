@@ -20,13 +20,21 @@ SKILL_REGISTRY = {
 }
 
 
-def turn_guidance(domains, *, planning=False):
+def turn_guidance(domains, *, planning=False, require_plan=False):
     """Only repository-owned guidance can contribute to a model request."""
     parts = [body for key, body in SKILL_REGISTRY.items() if key in domains]
     if planning:
         parts.append(
-            "Call a read directly for a single lookup. Use plan_task first for writes, multiple outcomes "
-            "or dependent steps. Include all outcomes in order. Use requires for prerequisite reads "
+            "Use plan_task before any business action, including a single read. "
+            "Only explicit progress checks can call read_write_progress directly."
+            if require_plan else
+            "Call a read directly for a single lookup. Use plan_task first for writes or multiple steps."
+        )
+        parts.append(
+            "Enumerate ALL requested outcomes in order, including those after a lookup. "
+            "For today's calendar then unfinished todos use calendar_today followed by todos_undone. "
+            "For calendar queries other than today use calendar with start_date and end_date. "
+            "Use requires for prerequisite reads only, never for a separately requested result "
             "(groups before history or group_detail, contacts for disambiguation). "
             "For creations give action, audience, exact targets and quantity. For todo creation always "
             "include due_times, one per item, null only if undated. For a displayed message plan only "

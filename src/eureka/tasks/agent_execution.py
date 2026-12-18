@@ -696,9 +696,12 @@ def execute_unified_agent_loop(
         CONTACT_SEARCH_TOOL: handle_contact_search,
     })
 
+    completed_reads = set()
+
     def cached(handler):
         def read(decision, state):
             key, scope = _read_identity(decision.action, today)
+            completed_reads.add(key)
             if memory.facts.get("goal_plan"):
                 evidence = {**memory.evidence(), **goal_evidence(state.observations, prior_steps + step_offset)}
                 current = next_objective({**memory.facts, "goal_evidence": evidence})
@@ -837,6 +840,7 @@ def execute_unified_agent_loop(
             return planner.decide(
                 request_ctx, state, caps=caps, tools=followup_tools, observations=facts,
                 checkpoint=step_checkpoint, guidance=instructions, phase=phase, now=now_local,
+                **({"completed_reads": completed_reads} if runtime_turns else {}),
             )
 
         try:
@@ -852,11 +856,16 @@ def execute_unified_agent_loop(
                 return ModelDecision("FINISH", reason="partial")
             memory.remaining = state.remaining_steps
             raise ModelCallFailed("incomplete_goal", "goal_review") from None
-        except ModelCallFailed:
+        except ModelCallFailed as error:
+            if (error.outcome == "incomplete_goal" and state.observations[-1].status == "partial"
+                    and "folder_search" in projected_steps):
+                return ModelDecision("FINISH", reason="partial")
             memory.remaining = state.remaining_steps
             raise
         except InvalidToolProposal as exc:
             memory.remaining = state.remaining_steps
+            if runtime_turns:
+                raise
             logger.warning("unified_loop_planning_failed", extra=log_fields(
                 "agent_tool_decision", step_id=next_step, outcome="planning_failed",
                 error_type=type(exc).__name__,

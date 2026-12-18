@@ -1170,7 +1170,7 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     (runtime, mode)
     for runtime in (False, True)
     for mode in ("normal", "after_calendar", "after_both", "bad_review", "different_filter", "revoked")
-] + [(False, "redundant_calendar")])
+] + [(False, "redundant_calendar"), (True, "repair_second"), (True, "legacy_resume")])
 def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runtime, mode, caplog):
     from eureka.agent.planner import ModelCallFailed
     from eureka.identity.authorization import revoke
@@ -1206,15 +1206,21 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
     plan = (call("plan_task", objectives=objectives) if runtime else
             call("enable_tools", domains=["calendar", "todo"], objectives=objectives))
     steps = [plan, query]
+    if mode == "legacy_resume":
+        # Revision 72 allowed a direct calendar lookup without an ordered plan.
+        planner.runtime_turns = False
+        steps = [query, ModelCallFailed("timeout", "unified_agent_step"), plan]
+    if mode == "repair_second":
+        steps.extend([query, stop(["O1"])])
     if mode == "after_calendar":
-        steps.extend([stop(["O1"]), stop(["O1"])])
+        steps.extend([stop(["O1"])] * (3 if runtime else 2))
     if mode == "different_filter":
         steps.extend([call("list_my_todos", status="all")] * 3)
     steps.append(call("list_my_todos", status="undone"))
     if mode in ("after_both", "redundant_calendar", "revoked"):
         steps.append(ModelCallFailed("timeout", "unified_agent_step"))
     if mode == "bad_review":
-        steps.extend([stop(["O1"]), stop(["O1"])])
+        steps.extend([stop(["O1"])] * (3 if runtime else 2))
     if mode == "redundant_calendar":
         steps.append(query)
     steps.append(stop(["O1", "O2"]))
@@ -1233,12 +1239,17 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
         return task
 
     root = turn(goal)
-    if mode != "normal":
+    if mode == "repair_second":
+        assert model.call_count == 6
+        assert "invalid_or_unavailable_call" in model.call_args_list[3].args[1]
+        assert "missing_evidence" in model.call_args_list[4].args[1]
+        assert '"missing":["O2"]' in model.call_args_list[4].args[1]
+    if mode not in ("normal", "repair_second"):
         assert conn.execute("SELECT state FROM eureka_secrets.agent_goals").fetchone() == ("INTERRUPTED",)
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
         body = sender.send_calendar_read_result.call_args.args[1]
         assert "模拟项目例会" in body and "继续" in body
-        assert ("模拟交周报" in body) == (mode not in {"after_calendar", "different_filter"})
+        assert ("模拟交周报" in body) == (mode not in {"after_calendar", "different_filter", "legacy_resume"})
         if mode == "after_calendar":
             todos.assert_not_called()
             assert any(getattr(r, "agent_event", {}).get("outcome") == "missing_evidence" for r in caplog.records)
@@ -1247,8 +1258,12 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
             _grant(conn, ACTOR_A, cipher)
             model.side_effect = [call("ask_user_question", questions=[{"question": "需要查询什么？"}])]
         sender.reset_mock()
+        planner.runtime_turns = runtime
         turn("继续")
-        resumed = model.call_args_list[5 if mode in {"bad_review", "different_filter"} else 4]
+        resume_index = 5 if mode in {"bad_review", "different_filter"} else 4
+        if runtime and mode in {"bad_review", "after_calendar"}:
+            resume_index += 1
+        resumed = model.call_args_list[2 if mode == "legacy_resume" else resume_index]
         if mode == "revoked":
             assert goal not in resumed.args[0] and "模拟项目例会" not in resumed.args[0]
             assert resumed.kwargs["phase"] == "initial"
@@ -1256,7 +1271,11 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
         assert resumed.kwargs["phase"] == "resume_interrupted"
         data = json.loads(resumed.args[0])
         assert data["request"] == goal
-        assert data["observations"]["goal_items"]["O1"]["step"] == "2"
+        if mode == "legacy_resume":
+            assert data["observations"]["goal_items"]["R1"]["step"] == "1"
+            assert "plan_task" in [t.name for t in resumed.args[2]]
+        else:
+            assert data["observations"]["goal_items"]["O1"]["step"] == "2"
         assert "private-event" not in resumed.args[0] and "private-todo" not in resumed.args[0]
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
     body = sender.send_calendar_read_result.call_args.args[1]

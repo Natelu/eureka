@@ -82,6 +82,13 @@ def validation_feedback(tool, arguments, error):
 
 
 def repair_instruction(feedback, *, repeated=False):
+    if feedback.get("category") == "incomplete_goal":
+        if feedback["errors"][0]["reason"] == "restore_plan_before_review":
+            return " Restore all original outcomes via plan_task first. Prior reads are already saved."
+        return (" Completion rejected. Inspect goal_items, use the next missing tool or clarify missing details. "
+                "If all have evidence, return only JSON with all completed IDs and an empty remaining array. "
+                "Do not repeat verified actions. Validation report: "
+                + json.dumps(feedback, ensure_ascii=True, separators=(",", ":")))
     if feedback.get("category") == "goal_conflict" and any(
         err.get("reason") == "already_satisfied" for err in feedback.get("errors", ())
     ):

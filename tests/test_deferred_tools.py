@@ -377,7 +377,7 @@ def test_prerequisite_read_is_not_evidence_for_post_write_goal():
 
 
 def test_runtime_initial_read_uses_exact_admitted_snapshot(monkeypatch):
-    from eureka.agent.planner import InvalidToolProposal
+    from eureka.agent.planner import ModelCallFailed
 
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=True)
     ctx = _dm_ctx("我今天有什么日程？")
@@ -391,14 +391,17 @@ def test_runtime_initial_read_uses_exact_admitted_snapshot(monkeypatch):
         }]}}]})
 
     monkeypatch.setattr(requests, "post", fake_post)
-    decision = planner.decide(ctx, caps=_caps())
+    single = _caps(group_search_enabled=False, group_messages_enabled=False, contact_search_enabled=False,
+                   todo_read_enabled=False, todo_write_enabled=False, doc_search_enabled=False)
+    decision = planner.decide(ctx, caps=single)
     assert decision.kind == "CALL_TOOL" and len(captured) == 1
     names = {item["function"]["name"] for item in captured[0]["tools"]}
     assert {"list_my_calendar_events", "plan_task", "ask_user_question"} <= names
     assert "enable_tools" not in names and not any(n.startswith(("manage_", "propose_")) for n in names)
-    with pytest.raises(InvalidToolProposal):
+    with pytest.raises(ModelCallFailed):
         planner.decide(ctx, caps=_caps(calendar_enabled=False))
-    assert len(captured) == 2
+    assert len(captured) == 4
+    assert "invalid_or_unavailable_call" in captured[-1]["messages"][0]["content"]
 
 
 def test_runtime_registry_keeps_goal_evidence_and_variant_scoped():
@@ -500,3 +503,57 @@ def test_runtime_preserves_create_deadline_guard(monkeypatch):
     with pytest.raises(ModelCallFailed):
         planner.decide(_dm_ctx("明天交报告"), caps=_caps())
     assert request.call_count == 3
+
+
+def test_multi_domain_cannot_commit_unplanned_first_read(monkeypatch):
+    def call(name, **args):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}]}
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=True)
+    model = Mock(side_effect=[
+        call("list_my_calendar_events", start_date="2026-12-16", end_date="2026-12-16"),
+        call("plan_task", objectives=[{"kind": "calendar_today"}, {"kind": "todos_undone"}]),
+    ])
+    monkeypatch.setattr(planner, "_request_selection", model)
+    saved = []
+
+    def checkpoint(dispatch, parse):
+        decision = parse(dispatch())
+        saved.append(decision)
+        return decision
+
+    decision = planner.decide(_dm_ctx("先查我今天的日程，再列出我还没完成的待办。"), caps=_caps(),
+                              checkpoint=checkpoint)
+    assert {t.name for t in model.call_args_list[0].args[2]} == {
+        "ask_user_question", "read_write_progress", "plan_task"}
+    assert saved == [decision.proposal]
+    assert decision.proposal.objectives == ("calendar_today", "todos_undone")
+    assert "invalid_or_unavailable_call" in model.call_args.args[1]
+
+
+def test_duplicate_read_repaired_before_checkpoint_and_shared_limit(monkeypatch):
+    from eureka.agent.runtime import DecisionContext
+    from eureka.agent.planner import ModelCallFailed
+    from eureka.agent.goal_policy import read_identity
+    from eureka.tools.calendar_tools import CALENDAR_RANGE
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture", runtime_turns=True)
+    args = {"start_date": "2026-12-19", "end_date": "2026-12-19"}
+    today = _dm_ctx("明天").received_at.date()
+    key = read_identity(CALENDAR_RANGE.parse_arguments(args), today)[0]
+    duplicate = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": CALENDAR_RANGE.name, "arguments": json.dumps(args)},
+    }]}}]}
+    stop = {"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
+    model = Mock(side_effect=[duplicate, stop, duplicate])
+    monkeypatch.setattr(planner, "_request_selection", model)
+    with pytest.raises(ModelCallFailed):
+        planner.select_read_tool(DecisionContext("查明天", {"goal_evidence": {"1": "calendar"}}),
+                                 [CALENDAR_RANGE], checkpoint=None, today=today, completed_reads={key},
+                                 completion_goal="查明天")
+    assert model.call_count == 3
+    assert "repeated_action" in model.call_args_list[1].args[1]
+    assert "remaining_or_missing" in model.call_args_list[2].args[1]
+    assert key not in str(model.call_args_list)

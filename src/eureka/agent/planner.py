@@ -14,10 +14,10 @@ import requests
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES, model_usage_count
 from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
 from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, context_tools
-from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLANNING_TOOLS
+from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLAN_TOOL, PLANNING_TOOLS
 from eureka.agent.turn import assemble_turn
 from eureka.agent.loop_memory import LoopMemory
-from eureka.agent.goal_policy import goal_conflict, goal_items, read_identity
+from eureka.agent.goal_policy import READ_KINDS, goal_conflict, goal_items, read_identity
 from eureka.agent.telemetry import log_fields
 from eureka.agent.tool_feedback import repair_instruction, validation_feedback
 from eureka.agent.tool_availability import (
@@ -163,7 +163,9 @@ def validate_completion(content, goal, evidence, items=None):
         logger.info("goal_review_rejected", extra=log_fields(
             "goal_review_rejected", outcome=reason, evidence_count=len(evidence), missing_count=len(missing),
         ))
-        raise IncompleteGoal(reason)
+        error = IncompleteGoal(reason)
+        error.missing = missing
+        raise error
 
     try:
         data = _parse_model_json(content)
@@ -191,6 +193,16 @@ class InvalidToolProposal(PlanningFailed):
         self.tool_name = tool_name
         self.detail = detail
         self.feedback = None
+
+
+def _duplicate_read():
+    error = InvalidToolProposal("duplicate read", detail="repeated_action")
+    error.feedback = {"tool": "selection", "category": "goal_conflict", "errors": [{
+        "reason": "repeated_action",
+        "hint": "This exact read already ran. Use its evidence. Choose the next missing objective "
+                "or return the exact completion JSON if all requested results are verified.",
+    }]}
+    return error
 
 
 def _guard_goal(proposal, facts, today, body):
@@ -363,6 +375,7 @@ class ChatPlanner:
         caps=None,
         tools=None,
         observations: dict[str, str] | None = None,
+        completed_reads=(),
         checkpoint=None,
         session=None,
         calendar_context_dates=None,
@@ -436,6 +449,7 @@ class ChatPlanner:
                 followup_tools,
                 checkpoint=checkpoint,
                 guidance=guidance,
+                completed_reads=completed_reads,
                 phase=phase,
                 completion_goal=state.goal if phase == "unified_agent_step" else None,
                 require_exact_tool=not allow_actions,
@@ -702,13 +716,37 @@ class ChatPlanner:
                     return parse(dispatch())
                 kwargs = {"observation_key": observation_key} if observation_key is not None else {}
                 return checkpoint(dispatch, parse, **kwargs)
-            except InvalidToolProposal as error:
-                if not error.feedback or error.tool_name == ASK:
-                    raise
-                repeated = (feedback is not None and feedback["tool"] == error.feedback["tool"]
-                            and feedback["errors"] == error.feedback["errors"])
-                feedback = error.feedback
+            except (InvalidToolProposal, IncompleteGoal, ModelCallFailed) as error:
+                # One shared budget for malformed arguments, unavailable tools and
+                # premature completion. Only rejected decisions reach this point.
+                if isinstance(error, ModelCallFailed):
+                    if not self.runtime_turns or error.outcome != "invalid_json":
+                        raise
+                    report = {"tool": "response", "errors": [{"reason": "invalid_json"}]}
+                elif isinstance(error, IncompleteGoal):
+                    if not self.runtime_turns:
+                        raise
+                    report = {"tool": "review", "category": "incomplete_goal",
+                              "errors": [{"reason": str(error), "missing": getattr(error, "missing", [])}]}
+                else:
+                    if error.detail == "tool_mismatch":
+                        raise
+                    if not self.runtime_turns and (not error.feedback or error.tool_name == ASK):
+                        raise
+                    report = error.feedback or {
+                        "tool": "selection", "errors": [{"reason": "invalid_or_unavailable_call",
+                        "hint": "Select one available tool for the next missing objective. If all are verified, "
+                                "return the exact completion JSON. Do not repeat a previous read."}]}
+                repeated = feedback == report
+                feedback = report
+                if self.runtime_turns:
+                    logger.info("agent_selection_repair", extra=log_fields(
+                        "agent_selection_repair", phase=phase, outcome=feedback.get("category", "invalid_proposal"),
+                        attempt=attempt + 1, retrying=attempt < 2,
+                    ))
                 if attempt == 2:
+                    if feedback.get("category") == "incomplete_goal":
+                        raise ModelCallFailed("incomplete_goal", "goal_review") from None
                     failure = (ModelCallFailed("goal_conflict", "repair_goal")
                                if feedback.get("category") == "goal_conflict"
                                else ModelCallFailed("invalid_proposal", "repair_tool"))
@@ -758,6 +796,7 @@ class ChatPlanner:
             return self._decision(choice)
 
     def select_read_tool(self, context: DecisionContext, tools, *, checkpoint, guidance="", phase="read_decision",
+                         completed_reads=(),
                          validate=None, completion_goal=None, require_exact_tool: bool = True, allow_actions: bool = False,
                          today: date | None = None, now: datetime | None = None):
         """Select from caller-admitted contracts and checkpoint the validated decision."""
@@ -806,7 +845,12 @@ class ChatPlanner:
                         and list(items) == ["O1"] and items["O1"]["step"] is not None):
                     return validate_completion('{"completed":["O1"],"remaining":[]}', completion_goal,
                                                obs["goal_evidence"], items)
-                _guard_goal(proposal, obs, today or (now or datetime.now(CALENDAR_ZONE)).astimezone(CALENDAR_ZONE).date(), body)
+                day = today or (now or datetime.now(CALENDAR_ZONE)).astimezone(CALENDAR_ZONE).date()
+                _guard_goal(proposal, obs, day, body)
+                if self.runtime_turns and proposal.tool_id in READ_KINDS:
+                    key = read_identity(proposal, day)[0]
+                    if key in completed_reads:
+                        raise _duplicate_read()
             if proposal is not None and validate is not None:
                 validate(proposal)
             return proposal
@@ -957,9 +1001,17 @@ class ChatPlanner:
                 "capability domains (e.g. ['docs'], ['calendar'], ['messages']) instead of replying in plain text."
             )
 
-        if memory and reviewable:
+        recover_plan = bool(self.runtime_turns and pending.interruption and memory and memory.read_cache
+                            and not memory.facts.get("goal_plan") and not memory.write_keys
+                            and any(t.tool_id == PLAN_TOOL for t in tools))
+        if recover_plan:
+            rules += (" This interrupted task has prior reads but no original plan. On continuation call "
+                      "plan_task with ALL original outcomes, including verified reads. Resolve dates against "
+                      "requested_at. Prior reads alone cannot establish completion. Never repeat a read. "
+                      "For a different request return NEW_REQUEST.")
+        elif memory and reviewable:
             rules += _REVIEW_RULES
-        if pending.interruption:
+        if pending.interruption and not recover_plan:
             rules += (" This task was interrupted during model planning. There is no unanswered question. "
                       "On a retry use the saved request, answers, observations and unlocked tools to continue "
                       "from the interrupted step. Never interpret retry as approval. Ask only for genuinely "
@@ -991,6 +1043,8 @@ class ChatPlanner:
                 if control in ("CANCEL", "NEW_REQUEST"):
                     return ModelDecision("FINISH", reason=control)
                 if pending.business_tool == "agent" and memory:
+                    if recover_plan:
+                        raise IncompleteGoal("restore_plan_before_review")
                     if reviewable:
                         return validate_completion(control, pending.goal, memory.evidence(), obs["goal_items"])
                     selected = memory.facts.get("selected_candidates") or []
@@ -1010,6 +1064,8 @@ class ChatPlanner:
                             return ModelDecision("FINISH", reason=control)
                         raise IncompleteGoal("directory choice still requires an explicit decision")
                 raise InvalidToolProposal("invalid question continuation")
+            if recover_plan and proposal.tool_id in READ_KINDS:
+                raise IncompleteGoal("restore_plan_before_review")
             if proposal.tool_id == ASK:
                 return ModelDecision("CLARIFY", proposal=proposal)
             if proposal.tool_id != CALENDAR_PROPOSE_TOOL:

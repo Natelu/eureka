@@ -80,6 +80,12 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
     if caps.group_messages_enabled and caps.group_search_enabled:
         goals.add("group_detail")
     planning = initial and bool(goals) and not facts.get("goal_plan")
+    # Before the first action the server cannot infer how many domains the user
+    # requested. A single observed read must never define a multi-domain goal.
+    require_plan = planning and len(set(domains) - {"write_progress"}) > 1
+    if require_plan:
+        tools = [t for t in tools if tool_spec(t).category in {"clarify", "status"}]
+        visible = {tool_spec(t).domain for t in tools}
     if planning:
         tools.append(plan_task_tool(goals))
     if memory is not None:
@@ -87,6 +93,6 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
     if conversation is not None:
         tools = conversation.bind(tools, memory=memory, switching=switching)
     admitted_tools(*tools)
-    guidance = turn_guidance(visible, planning=planning)
+    guidance = turn_guidance(visible, planning=planning, require_plan=require_plan)
     hints = domain_guidance(writes | (visible & {"contacts", "messages", "docs"}), caps)
     return Turn(tuple(tools), " ".join(filter(None, (guidance, hints))))
