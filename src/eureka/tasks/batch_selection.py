@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import requests
 from psycopg.pq import TransactionStatus
 
-from eureka.tasks import goal_controller
+from eureka.tasks import goal_controller, memory_clear
 from eureka.identity.admission import actor_admitted, actor_list
 from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.calendar_write import (
@@ -280,15 +280,23 @@ def pending_meeting_selections(conn, lease, execution, cipher):
         actor, conversation, kind, command = _require_owner(conn, lease)
         if principal.scope != (*lease.key[:2], actor) or (kind, command) != ("private", "model_query"):
             raise PermissionError("meeting draft edit requires the requester")
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT b.task_id, b.batch_id, EXISTS (
                 SELECT 1 FROM eureka_secrets.agent_goals g
                 WHERE (g.tenant_id,g.installation_id,g.child_task)=(b.tenant_id,b.installation_id,b.task_id)
                   AND (g.state<>'WAITING_SELECTION' OR g.continuation IS NOT NULL)
             ) AS protected FROM batch_selections b
             JOIN tasks t USING (tenant_id, installation_id, task_id)
-            JOIN reply_outbox o USING (tenant_id, installation_id, task_id)
-            WHERE (b.tenant_id,b.installation_id,b.actor_ref,b.conversation_ref,b.credential_ref)
+            JOIN event_inbox child USING (tenant_id,installation_id,event_key)
+            JOIN tasks parent ON (parent.tenant_id,parent.installation_id)=(b.tenant_id,b.installation_id)
+                             AND child.event_key='model-batch:' || parent.task_id::text
+            JOIN event_inbox origin ON (origin.tenant_id,origin.installation_id,origin.event_key)
+                                      =(parent.tenant_id,parent.installation_id,parent.event_key)
+            JOIN reply_outbox o ON (o.tenant_id,o.installation_id,o.task_id)=(b.tenant_id,b.installation_id,b.task_id)
+            WHERE origin.actor_ref=b.actor_ref AND origin.conversation_ref=b.conversation_ref
+              AND origin.conversation_kind='private' AND origin.command='model_query'
+              AND {memory_clear.after_latest_clear("origin")}
+              AND (b.tenant_id,b.installation_id,b.actor_ref,b.conversation_ref,b.credential_ref)
                   =(%s,%s,%s,%s,%s)
               AND b.kind='meeting_attendees' AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
               AND b.expires_at>clock_timestamp() AND o.destination_ref=b.actor_ref
@@ -343,9 +351,17 @@ def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUI
     if replaces is not None:
         if spec.kind != "meeting_attendees" or not spec.replacement:
             raise ValueError("only a versioned meeting attendee card may be replaced")
-        previous = conn.execute("""
+        previous = conn.execute(f"""
             SELECT b.task_id FROM batch_selections b JOIN tasks t USING (tenant_id,installation_id,task_id)
-            WHERE (b.tenant_id,b.installation_id,b.actor_ref,b.conversation_ref,b.credential_ref,b.batch_id)
+            JOIN event_inbox child USING (tenant_id,installation_id,event_key)
+            JOIN tasks parent ON (parent.tenant_id,parent.installation_id)=(b.tenant_id,b.installation_id)
+                             AND child.event_key='model-batch:' || parent.task_id::text
+            JOIN event_inbox origin ON (origin.tenant_id,origin.installation_id,origin.event_key)
+                                      =(parent.tenant_id,parent.installation_id,parent.event_key)
+            WHERE origin.actor_ref=b.actor_ref AND origin.conversation_ref=b.conversation_ref
+              AND origin.conversation_kind='private' AND origin.command='model_query'
+              AND {memory_clear.after_latest_clear("origin")}
+              AND (b.tenant_id,b.installation_id,b.actor_ref,b.conversation_ref,b.credential_ref,b.batch_id)
                   =(%s,%s,%s,%s,%s,%s)
               AND b.kind='meeting_attendees' AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
               AND b.expires_at>clock_timestamp()

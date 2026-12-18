@@ -527,7 +527,7 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
 
 
 @pytest.mark.parametrize("draft_case", ("normal", "shift", "duration", "append", "callback_wins", "delivery_failed",
-                                        "delivery_unknown", "wrong_chat", "bound_continuation"))
+                                        "delivery_unknown", "wrong_chat", "bound_continuation", "cleared"))
 def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch, draft_case):
     import requests
 
@@ -694,6 +694,10 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         old_child = conn.execute("SELECT task_id FROM batch_selections WHERE batch_id=%s", (batch_id,)).fetchone()[0]
         if draft_case == "bound_continuation":
             conn.execute("UPDATE eureka_secrets.agent_goals SET continuation=%s WHERE goal_id=%s", (b"bound", task_id))
+        if draft_case == "cleared":
+            from eureka.tasks.memory_clear import COMMAND as CLEAR_MEMORY
+            receive(conn, InboundEvent("T", "I", "clear-before-edit", "A", "dm-A", "private", CLEAR_MEMORY))
+
 
         question = {
             "append": "选人草稿加上张三",
@@ -709,7 +713,7 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         ) == edit_task
         cards = dict(conn.execute("SELECT batch_id, status FROM batch_selections").fetchall())
         assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
-        if draft_case in ("callback_wins", "wrong_chat", "bound_continuation"):
+        if draft_case in ("callback_wins", "wrong_chat", "bound_continuation", "cleared"):
             assert conn.execute("""
                 SELECT child_task,state,continuation FROM eureka_secrets.agent_goals WHERE goal_id=%s
             """, (task_id,)).fetchone() == (old_child, "WAITING_SELECTION",
