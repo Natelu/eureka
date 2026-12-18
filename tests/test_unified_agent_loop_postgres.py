@@ -444,7 +444,7 @@ def test_deferred_tools_end_to_end_cross_domain_and_write_progress(conn, databas
             if len(turns) == 1:
                 assert names == ["enable_tools", "ask_user_question"]
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-                    "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["messages"],"objectives":[{"kind":"todo_write","action":"create","audience":"self","requires":["unread","messages"]}]}'},
+                    "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["messages"],"objectives":[{"kind":"todo_write","action":"create","audience":"self","due_times":["' + today_str + 'T18:00:00+08:00"],"requires":["unread","messages"]}]}'},
                 }]}}]})
             if len(turns) == 2:
                 assert CHAT_INBOX.name in names and TODO_PROPOSE.name not in names and "read_write_progress" not in names
@@ -924,7 +924,7 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
         monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", events)
         choices = [call("enable_tools", {"domains": ["todo", "calendar"],
                                          "objectives": [
-                                             {"kind": "todo_write", "action": "create", "audience": "self"},
+                                             {"kind": "todo_write", "action": "create", "audience": "self", "due_times": [due]},
                                              {"kind": "calendar", "start_date": str(day), "end_date": str(day)},
                                          ]})]
         invalid = call("propose_my_todo", {"subject": subject, "due_time": "bad-time"})
@@ -944,7 +944,7 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     elif case == "deferred":
         planner.deferred_tools = True
         choices.insert(0, call("enable_tools", {"domains": ["todo"], "objectives": [
-            {"kind": "todo_write", "action": "create", "audience": "self"},
+            {"kind": "todo_write", "action": "create", "audience": "self", "due_times": [None]},
             {"kind": "calendar_write", "action": "create", "audience": "self"},
         ]}))
         choices.extend([call("enable_tools", {"domains": ["calendar"]}), meeting])

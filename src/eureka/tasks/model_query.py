@@ -45,7 +45,7 @@ from eureka.tasks.agent_model_steps import DelegationChanged, take_followup
 from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, require_tool_dispatch
 from eureka.tasks.agent_todo import TodoReadOutcome
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
-from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
+from eureka.tasks.message_context import read_message_context, reference_scope, store_history_context, store_message_context
 from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
 from eureka.tasks import goal_controller, goal_continuation
 from eureka.tasks.pending_question import (
@@ -127,6 +127,7 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
             refs.extend(("M", item.resource_ref, _short_text(f"{i}. {item.title or ''} {item.snippet}", 48)) for i, item in enumerate(items[:10], 1))
         turn = ReadTurn("messages", dates=dates, groups=groups, summary=summary, references=tuple(refs))
     elif isinstance(result, _MessageSearchOutcome) and result.outcome.status in {"ok", "partial"}:
+        result = replace(result, outcome=reference_scope(result.outcome))
         template = GROUP_READ_REPLY
         dates = tuple(day.isoformat() for day in result.outcome.date_range or ())
         groups = (result.outcome.group_name,) if result.outcome.group_name else ()

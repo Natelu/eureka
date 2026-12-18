@@ -262,6 +262,11 @@ def test_chat_planner_disable_thinking_env_and_request_payload(monkeypatch):
 
 
 @pytest.mark.parametrize(("goal", "wrong", "reason"), [
+    ({"kind": "todo_write", "action": "create", "audience": "self", "due_times": ["2027-01-02T18:00:00+08:00"]},
+     ("propose_my_todo", {"subject": "周报"}), "wrong_due_time"),
+    ({"kind": "todo_write", "action": "create", "audience": "self", "quantity": 2,
+      "due_times": [None, "2027-01-02T18:00:00+08:00"]},
+     ("propose_my_todo_batch", {"items": [{"subject": "周报"}, {"subject": "月报"}]}), "wrong_due_time"),
     ({"kind": "todo_write", "action": "create", "audience": "named", "targets": ["张三"]},
      ("propose_my_todo", {"subject": "周报"}), "wrong_audience"),
     ({"kind": "todo_write", "action": "create", "audience": "named", "targets": ["张三"]},
@@ -322,6 +327,24 @@ def test_goal_mismatch_is_repaired_before_checkpoint(monkeypatch, goal, wrong, r
         assert decision.user_questions
 
 
+
+
+def test_todo_plan_requires_one_deadline_decision_per_item():
+    from eureka.agent.planner import InvalidToolProposal, _guard_goal
+
+    enable = enable_tools_tool(admitted_domains(_caps()))
+    goal = {"kind": "todo_write", "action": "create", "audience": "self"}
+    def plan(item):
+        return enable.parse_arguments({"domains": ["todo"], "objectives": [item]})
+
+    body = {"choices": [{"message": {"tool_calls": [{"function": {"name": "enable_tools"}}]}}]}
+    with pytest.raises(InvalidToolProposal) as error:
+        _guard_goal(plan(goal), {}, None, body)
+    assert error.value.detail == "missing_due_times"
+    for invalid in ([], [None, None], ["not-a-time"], [False]):
+        with pytest.raises(ValueError):
+            plan(dict(goal, due_times=invalid))
+    _guard_goal(plan(dict(goal, due_times=[None])), {}, None, body)
 
 
 def test_prerequisite_read_is_not_evidence_for_post_write_goal():

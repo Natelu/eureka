@@ -16,7 +16,7 @@ from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
 from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, context_tools
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
 from eureka.agent.loop_memory import LoopMemory
-from eureka.agent.goal_policy import goal_conflict, goal_items
+from eureka.agent.goal_policy import goal_conflict, goal_items, read_identity
 from eureka.agent.telemetry import log_fields
 from eureka.agent.tool_feedback import repair_instruction, validation_feedback
 from eureka.agent.tool_availability import (
@@ -196,9 +196,15 @@ def _guard_goal(proposal, facts, today, body):
     if proposal is None:
         return
     if proposal.tool_id == ENABLE_TOOLS_TOOL:
-        if facts.get("objectives") or proposal.goal_plan or proposal.enabled_domains == ("write_progress",):
+        if facts.get("objectives") or proposal.enabled_domains == ("write_progress",):
             return
-        conflict = {"reason": "missing_plan", "hint": "Declare ordered objectives with kind, write action and creation audience."}
+        if not proposal.goal_plan:
+            conflict = {"reason": "missing_plan", "hint": "Declare ordered objectives with kind, write action and creation audience."}
+        elif any(i["kind"] == "todo_write" and i["action"] == "create" and "due_times" not in i
+                 for i in proposal.goal_plan):
+            conflict = {"reason": "missing_due_times", "hint": "Include due_times for each todo creation, [null] only if undated."}
+        else:
+            return
     else:
         conflict = goal_conflict(proposal, facts, today)
     if conflict:
@@ -498,12 +504,14 @@ class ChatPlanner:
             "You are Eureka, a DingTalk workplace assistant using on-demand tool loading. "
             "First call enable_tools to unlock the 1-2 capability domains needed for the user's request "
             "(pick 2 domains for cross-domain requests, e.g. ['messages','calendar'] to search chat then schedule a meeting). "
-            "Declare all outcomes in objectives, in requested order. Use requires for prerequisite reads only. "
+            "Declare all outcomes in objectives, in requested order. "
+            "For todo creation include due_times in item order. Resolve relative dates from the referenced "
+            "message using its Beijing send time, or from today for the current request. Use requires for prerequisite reads only. "
             "For today's calendar and unfinished todos use [{\"kind\":\"calendar_today\"},{\"kind\":\"todos_undone\"}]. "
             "Include start_date and end_date for other explicit calendar query dates (YYYY-MM-DD). "
             "For each creation specify action=create, quantity and audience. Use named with exact targets "
             "for colleagues. Use self only for personal actions. Ask if recipients are ambiguous. "
-            "Example: [{\"kind\":\"todo_write\",\"action\":\"create\",\"audience\":\"named\",\"targets\":[\"张三\"]}]. "
+            "Example: [{\"kind\":\"todo_write\",\"action\":\"create\",\"audience\":\"named\",\"targets\":[\"张三\"],\"due_times\":[null]}]. "
             "Choose write_progress ONLY when the user explicitly asks about the progress or confirmation status of a "
             "previously submitted write or confirmation card. "
             "If the user's message is an ambiguous reply fragment without context (e.g. a bare option letter, time, or "
@@ -750,6 +758,13 @@ class ChatPlanner:
                     return ModelDecision("FINISH", reason=content)
                 return validate_completion(content, completion_goal, obs.get("goal_evidence", {}), items)
             if completion_goal is not None:
+                # A redundant lookup after an evidenced, single global search cannot advance the goal.
+                # Keep the typed result (and its delivered reference) instead of retrying the search.
+                if (proposal.tool_id == MESSAGE_SEARCH.tool_id and obs.get("resolved_search_key")
+                        and read_identity(proposal, today)[0] == obs["resolved_search_key"]
+                        and list(items) == ["O1"] and items["O1"]["step"] is not None):
+                    return validate_completion('{"completed":["O1"],"remaining":[]}', completion_goal,
+                                               obs["goal_evidence"], items)
                 _guard_goal(proposal, obs, today or (now or datetime.now(CALENDAR_ZONE)).astimezone(CALENDAR_ZONE).date(), body)
             if proposal is not None and validate is not None:
                 validate(proposal)

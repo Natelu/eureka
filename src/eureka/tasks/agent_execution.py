@@ -11,7 +11,7 @@ asks `planner.decide(...)` to choose the next step from ALL dynamically disclose
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -20,7 +20,7 @@ from time import monotonic
 
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.loop_memory import LoopMemory
-from eureka.agent.goal_policy import READ_KINDS as _READ_KINDS, goal_items, next_objective, prerequisite
+from eureka.agent.goal_policy import READ_KINDS as _READ_KINDS, goal_items, next_objective, prerequisite, read_identity as _read_identity
 from eureka.tools.group_tools import is_group_reference
 from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed
 from eureka.agent.runtime import (
@@ -42,6 +42,7 @@ from eureka.tasks.agent_directory import ContactReadOutcome, GroupReadOutcome, e
 from eureka.tasks.agent_message_search import observe_scoped_message_search, restrict_group_search_outcome, merge_scoped_message_evidence
 from eureka.tasks.agent_policy import resolve_verified_group
 from eureka.tasks.agent_model_steps import take_followup
+from eureka.tasks.message_context import reference_scope
 from eureka.tasks.agent_outcomes import OfficeNoticeOutcome
 from eureka.tasks.agent_todo import TodoReadOutcome, execute_todo_read
 from eureka.tasks.ai_card_stream import escape_card_markdown
@@ -156,21 +157,6 @@ def _format_step_text(outcome) -> str | None:
     if hasattr(outcome, "outcome") and hasattr(outcome.outcome, "hits"):
         return format_message_search_reply(outcome.outcome, authorized=True)
     return None
-
-
-def _read_identity(action, today):
-    """Canonicalize equivalent calendar calls without collapsing distinct ranges or todo filters."""
-    if action.tool_id in {CALENDAR_TODAY_TOOL, CALENDAR_RANGE_TOOL}:
-        start, end = (today, today) if action.tool_id == CALENDAR_TODAY_TOOL else (action.start_date, action.end_date)
-        scope = "calendar_today" if start == end == today else "calendar"
-        data = ["calendar", start, end]
-    elif action.tool_id == TODO_LIST_TOOL:
-        scope = {True: "todos_done", False: "todos_undone", None: "todos_all"}[action.todo_is_done]
-        data = [scope, action.todo_due_after, action.todo_due_before]
-    else:
-        scope = None
-        data = asdict(action)
-    return sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest(), scope
 
 
 def saved_reply(memory):
@@ -523,7 +509,8 @@ def execute_unified_agent_loop(
             for idx, hit in enumerate(outcome.hits[:8], 1):
                 if not hit.single_chat and hit.open_conversation_id:
                     _record_group(hit.open_conversation_id, hit.conversation_title)
-                lines.append(f"[{idx}] [{hit.conversation_title}] {hit.sender}: {_trim(hit.snippet)}")
+                when = hit.occurred_at.astimezone(CALENDAR_ZONE).strftime("%Y-%m-%d %H:%M") if hit.occurred_at else ""
+                lines.append(f"[{idx}] {when} [{hit.conversation_title}] {hit.sender}: {_trim(hit.snippet)}")
             projected_steps[f"step_{prior_steps + step}_hits"] = "\n".join(lines)
         return Observation(group_status(outcome), outcome.status in {"ok", "no_match"}, (MESSAGE_SEARCH_TOOL, wrapped))
 
@@ -806,6 +793,10 @@ def execute_unified_agent_loop(
         facts = dict(facts, goal_evidence={**memory.evidence(), **current_reads})
         last_tool, last_result = state.observations[-1].payload
         search = getattr(last_result, "outcome", None)
+        if (original_goal is not None and last_tool == MESSAGE_SEARCH_TOOL and search and not restored
+                and tuple(facts.get("objectives", ())) == ("messages",)
+                and len(current_reads) == 1 and reference_scope(search) is not search):
+            facts["resolved_search_key"] = memory.read_cache[next(iter(current_reads))]["key"]
         if (last_tool == MESSAGE_SEARCH_TOOL and caps.todo_write_enabled and search
                 and search.status == "ok" and search.group_ref and search.date_range
                 and len(search.hits) > 1 and all(not h.single_chat and h.open_message_id

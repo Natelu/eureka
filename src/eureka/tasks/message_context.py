@@ -1,14 +1,33 @@
 """Resolve references to recently delivered private group evidence."""
 
 import json
+from dataclasses import replace
 
 from eureka.tasks.group_messages_reply import SHANGHAI, displayed_history_sections, displayed_message_sections
 from eureka.tasks.group_read_reply import TEMPLATE
 from eureka.tasks.leases import _require_owner
 
 
+def reference_scope(outcome):
+    """Bind a unique global hit for later authorized re-read without changing the displayed search."""
+    if (outcome.group_ref or outcome.group_name or outcome.status != "ok" or not outcome.keyword
+            or not outcome.date_range or len(outcome.hits) != 1 or outcome.review_unverified
+            or outcome.conflicting_keys or outcome.summary_kind):
+        return outcome
+    hit, = outcome.hits
+    if (hit.single_chat or not hit.open_conversation_id or not hit.open_message_id
+            or not hit.conversation_title or not hit.occurred_at):
+        return outcome
+    day = hit.occurred_at.astimezone(SHANGHAI).date()
+    if not outcome.date_range[0] <= day <= outcome.date_range[1]:
+        return outcome
+    return replace(outcome, group_ref=hit.open_conversation_id, group_name=hit.conversation_title,
+                   date_range=(day, day))
+
+
 def store_message_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False,
                           todo_selection=False):
+    outcome = reference_scope(outcome)
     if (outcome.status != "ok" or not outcome.group_ref or not outcome.group_name
             or outcome.date_range is None or not outcome.hits):
         return

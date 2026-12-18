@@ -1,5 +1,10 @@
 """Match a typed proposal against the next unresolved, server-held goal before checkpointing."""
 
+from dataclasses import asdict
+from hashlib import sha256
+import json
+
+from eureka.integrations.dingtalk.todo import _validate_due_time, parse_todo_request
 from eureka.tools.ask_user_question import ASK
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL, CALENDAR_UPDATE_TOOL,
@@ -20,6 +25,21 @@ READ_KINDS = {
     GROUP_MESSAGES_TOOL: "messages", MESSAGE_SEARCH_TOOL: "messages", MY_MENTIONS_TOOL: "mentions",
     UNREAD_CHATS_TOOL: "unread", DOC_SEARCH_TOOL: "document_search", DOC_READ_TOOL: "document",
 }
+
+
+def read_identity(action, today):
+    """Canonicalize equivalent calendar calls without collapsing distinct ranges or todo filters."""
+    if action.tool_id in {CALENDAR_TODAY_TOOL, CALENDAR_RANGE_TOOL}:
+        start, end = (today, today) if action.tool_id == CALENDAR_TODAY_TOOL else (action.start_date, action.end_date)
+        scope = "calendar_today" if start == end == today else "calendar"
+        data = ["calendar", start, end]
+    elif action.tool_id == TODO_LIST_TOOL:
+        scope = {True: "todos_done", False: "todos_undone", None: "todos_all"}[action.todo_is_done]
+        data = [scope, action.todo_due_after, action.todo_due_before]
+    else:
+        scope = None
+        data = asdict(action)
+    return sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest(), scope
 
 
 def _effect(proposal):
@@ -76,7 +96,7 @@ def goal_conflict(proposal, facts, today):
 
     def mismatch(reason):
         return {"goal": key, "reason": reason, "actual": {"kind": kind, "action": action},
-                "expected": {k: v for k, v in expected.items() if k != "targets"},
+                "expected": {k: v for k, v in expected.items() if k not in ("targets", "due_times")},
                 "hint": "Choose a tool for this goal or its declared prerequisite. Preserve all requested recipients."}
 
     # Only explicit read prerequisites are allowed out of order. They can never authorize writes.
@@ -108,6 +128,16 @@ def goal_conflict(proposal, facts, today):
         count = len(proposal.todo_batch_create or proposal.calendar_batch_create or ()) or 1
         if count != expected["quantity"]:
             return mismatch("wrong_quantity")
+        if "due_times" in expected:
+            planned = [_validate_due_time(v) if v is not None else None for v in expected["due_times"]]
+            if proposal.previous_message is not None:
+                actual = [proposal.previous_message_due_time]
+            else:
+                actual = [parse_todo_request(req).get("due_time")
+                          for req in proposal.todo_batch_create or (proposal.todo_subject,)]
+            if planned != actual:
+                return {**mismatch("wrong_due_time"),
+                        "hint": "Match each due_time to goal_plan.due_times in order. Use the source message date."}
     return None
 
 

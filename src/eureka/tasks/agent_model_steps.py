@@ -189,8 +189,12 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             {"type": call["type"], "function": {key: call["function"][key] for key in ("name", "arguments")}}
             for call in (choice["message"].get("tool_calls") or [])
         ]
-        envelope["response"] = {"choices": [{"finish_reason": choice["finish_reason"], "message": {"tool_calls": calls}}]}
-        if not calls and getattr(proposal, "review", None):
+        finish = choice["finish_reason"]
+        if getattr(proposal, "review", None):
+            # A redundant tool call can resolve to a validated review. Replay only the accepted decision.
+            calls, finish = [], "stop"
+        envelope["response"] = {"choices": [{"finish_reason": finish, "message": {"tool_calls": calls}}]}
+        if getattr(proposal, "review", None):
             envelope["response"]["choices"][0]["message"]["content"] = proposal.review
         if not calls and (getattr(proposal, "reason", None) in ("CANCEL", "NEW_REQUEST", "SELECT_MESSAGE_FOR_TODO")
                           or getattr(proposal, "reason", "").startswith(("SWITCH Q", "DONE "))):

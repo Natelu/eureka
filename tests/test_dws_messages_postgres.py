@@ -1696,8 +1696,26 @@ def test_single_message_search_resumes_without_reissuing_provider_call(conn, dat
         assert "暂时无法搜索聊天消息" in result and "合成压测证据" not in result
 
 
+def test_global_reference_requires_one_verified_group_message():
+    from dataclasses import replace
+    from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
+    from eureka.tasks.message_context import reference_scope
+    from eureka.tools.gateway_messages import MessageSearchOutcome
+
+    when = datetime(2026, 12, 16, 20, tzinfo=timezone.utc)
+    day = date(2026, 12, 17)
+    hit = MessageSearchHit("m", "cid", "试点群", False, when, "合成员工", "压测")
+    result = MessageSearchOutcome("ok", keyword="压测", hits=(hit,), date_range=(date(2026, 12, 1), day))
+    assert reference_scope(result).date_range == (day, day)
+    for unsafe in (replace(result, hits=(hit, hit)), replace(result, status="partial"),
+                   replace(result, review_unverified=True), replace(result, hits=(replace(hit, single_chat=True),)),
+                   replace(result, hits=(replace(hit, open_message_id=""),)),
+                   replace(result, date_range=(when.date(), when.date()))):
+        assert reference_scope(unsafe).group_ref is None
+
+
 @pytest.mark.parametrize("case", [
-    "card", "text", "group_all", "group_denied", "pending", "late", "different_chat", "different_message", "reauthorized",
+    "global_date", "card", "text", "group_all", "group_denied", "pending", "late", "different_chat", "different_message", "reauthorized",
     "numbered_summary", "numbered_followup", "unknown_number", "ambiguous_reference",
     "todo_choice_card", "todo_choice_text", "todo_choice_pending", "ordinary_search_choice",
 ])
@@ -1739,9 +1757,25 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     position = 2 if case.startswith("todo_choice_") else positions.get(case, 0)
     responses.append(finish if case == "ordinary_search_choice" else
                      tool_call("propose_todo_from_previous_message", {"position": position}))
+    hit = MessageSearchHit("m-1", "cid", "试点群", False, datetime.now(timezone.utc), "合成员工", "原文压测证据")
+    if case == "global_date":
+        planner.deferred_tools = True
+        first_request = "找一下压测消息"
+        hit = replace(hit, occurred_at=datetime(2026, 12, 16, 16, 16, tzinfo=SHANGHAI),
+                      snippet="原文压测证据 明天晚上6点压测")
+        due = "2026-12-17T18:00:00+08:00"
+        responses = [
+            tool_call("enable_tools", {"domains": ["messages"], "objectives": [{"kind": "messages"}]}),
+            tool_call(MESSAGE_SEARCH.name, {"keyword": "压测"}),
+            tool_call(MESSAGE_SEARCH.name, {"keyword": "压测"}),
+            tool_call("enable_tools", {"domains": ["todo", "messages"], "objectives": [
+                {"kind": "todo_write", "action": "create", "audience": "self", "due_times": [due]},
+            ]}),
+            tool_call("propose_todo_from_previous_message", {"position": 0, "due_time": None}),
+            tool_call("propose_todo_from_previous_message", {"position": 0, "due_time": due}),
+        ]
     model = Mock(side_effect=responses)
     monkeypatch.setattr("requests.post", model)
-    hit = MessageSearchHit("m-1", "cid", "试点群", False, datetime.now(timezone.utc), "合成员工", "原文压测证据")
     day = hit.occurred_at.astimezone(SHANGHAI).date()
     result = MessageSearchOutcome("ok", keyword="压测", group_name="试点群",
                                   group_ref="cid", hits=(hit,), date_range=(day, day))
@@ -1756,9 +1790,15 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         result = replace(result, summary_kind="discussion",
                          hits=(replace(hit, snippet="我来补齐采样。"), conclusion))
         repeated_result = replace(repeated_result, hits=(conclusion, rechecked))
+    if case == "global_date":
+        result = replace(result, group_ref=None, group_name="", date_range=(day.replace(day=1), day))
+        repeated_result = replace(result, group_ref="cid", group_name="试点群",
+                                  hits=(replace(rechecked, snippet="重查压测证据 明天晚上6点压测"),))
     search_results = [result, repeated_result]
     if case == "numbered_followup":
-        clue = replace(hit, open_message_id="m-initial", snippet="待核实 DEC-42")
+        # The referenced conclusion is newer and therefore displayed as citation 1.
+        clue = replace(hit, open_message_id="m-initial", snippet="待核实 DEC-42",
+                       occurred_at=hit.occurred_at - timedelta(seconds=1))
         conclusion = replace(hit, snippet="评审结论：批准压测方案")
         search_results = [
             replace(result, hits=(clue,)),
@@ -1790,7 +1830,7 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         detail = Mock(return_value=GroupDetailOutcome("ok", "试点群", GroupInfo("cid", "T", "试点群")))
         monkeypatch.setattr("eureka.tasks.agent_execution.read_group_detail", detail)
         responses[-1:] = [tool_call("enable_tools", {"domains": ["todo", "messages"], "objectives": [
-            {"kind": "todo_write", "action": "create", "audience": "group", "requires": ["group_detail"]},
+            {"kind": "todo_write", "action": "create", "audience": "group", "due_times": [None], "requires": ["group_detail"]},
         ]})]
         if case == "group_all":
             # Reproduce the misplaced group reference from the original second turn.
@@ -1825,6 +1865,7 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
     followup = receive(conn, InboundEvent(
         "T", "I", "followup", "A", "dm-other" if case == "different_chat" else "dm-A", "private", "model_query",
     ), question={
+        "global_date": "根据这个创建待办",
         "numbered_summary": "把第 二 条消息转成我的待办",
         "numbered_followup": "把第1条消息转成我的待办",
         "unknown_number": "把第3条消息转成我的待办",
@@ -1865,14 +1906,18 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         assert search.call_count == 3
         assert search.call_args.args[3] == "DEC-42"
         assert search.call_args.kwargs["expected_group_ref"] == "cid"
-    elif case in {"card", "text", "different_message", "numbered_summary", "todo_choice_card", "todo_choice_text"}:
+    elif case in {"global_date", "card", "text", "different_message", "numbered_summary", "todo_choice_card", "todo_choice_text"}:
         assert search.call_count == 2 and search.call_args.kwargs["expected_group_ref"] == "cid"
         assert search.call_args.kwargs["start_date"] == search.call_args.kwargs["end_date"] == day
     else:
         search.assert_called_once()
-    if case in {"card", "text", "numbered_summary", "numbered_followup", "todo_choice_card", "todo_choice_text"}:
+    if case in {"global_date", "card", "text", "numbered_summary", "numbered_followup", "todo_choice_card", "todo_choice_text"}:
         (child, ciphertext), = drafts
         draft = cipher.open_todo_request(ACTOR_A, child, ciphertext)
+        if case == "global_date":
+            assert "wrong_due_time" in str(model.call_args.kwargs["json"])
+            assert "2026-12-16 16:16" in str(model.call_args_list[3].kwargs["json"])
+            assert str(int(datetime.fromisoformat(due).timestamp() * 1000)) in draft
         assert "重查压测证据" in draft and "原文压测证据" not in draft
         assert "先核验样本" not in draft
         assert "另一条压测消息" not in draft

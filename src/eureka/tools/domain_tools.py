@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date
 from functools import partial
 
+from eureka.integrations.dingtalk.todo import _validate_due_time
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 ENABLE_TOOLS_FUNCTION = "enable_tools"
@@ -81,6 +82,9 @@ def _objective_schema(kinds):
                          "description": "Required for create. named_self includes requester as a todo executor."},
             "targets": {"type": "array", "maxItems": 20, "items": {"type": "string"},
                         "description": "Exact requested colleague names or calendar group name. Omit for self."},
+            "due_times": {"type": "array", "maxItems": 10, "items": {"type": ["string", "null"]},
+                          "description": "Required for todo create. One ISO timestamp (+08:00) per item, "
+                                         "null only for items with no stated date/time."},
             "quantity": {"type": "integer", "minimum": 1, "maximum": 10,
                          "description": "Number of items in this creation, not number of people."},
             "start_date": {"type": "string"}, "end_date": {"type": "string"},
@@ -112,6 +116,16 @@ def _parse_objective(item, allowed):
             raise ValueError("invalid goal dates")
         if date.fromisoformat(item["start_date"]) > date.fromisoformat(item["end_date"]):
             raise ValueError("invalid goal dates")
+    if "due_times" in item:
+        dates = item["due_times"]
+        if (kind != "todo_write" or action != "create" or not isinstance(dates, list)
+                or len(dates) != item.get("quantity", 1) or len(dates) > 10):
+            raise ValueError("invalid goal due_times")
+        for value in dates:
+            if value is not None:
+                if not isinstance(value, str):
+                    raise ValueError("invalid goal due_time")
+                _validate_due_time(value)
     if action == "create":
         audience = item.get("audience")
         quantity = item.get("quantity", 1)
