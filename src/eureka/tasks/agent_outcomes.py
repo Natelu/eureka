@@ -20,6 +20,7 @@ class BatchHandoff:
     spec: BatchSelectionSpec = field(repr=False)
     credential_ref: UUID = field(repr=False)
     pilot: object = field(repr=False)
+    replaces: UUID | None = None
 
 
 @dataclass(frozen=True)

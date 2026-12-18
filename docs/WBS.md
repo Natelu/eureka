@@ -26,6 +26,12 @@
 
 **共同验收要求**按租户、安装、员工和单聊会话隔离，覆盖并发、撤权、Worker 重启及清除后的在途回复。历史仅用于理解语义，外部内容视为不可信数据。引用资源须经 Tool Gateway 重新校验，写操作仍需独立确认、幂等与回查。`/clear` 清除本会话记忆及引用，保留任务和操作账本。仅用合成数据做本地回归，另记 Eureka 单聊脱敏验收证据。长期画像、向量数据库和 Mem0 暂不纳入。
 
+#### 2026-12-18 MEM-03 前置评估 REGEX-01 · DONE（仅评估）
+
+[正则逐文件评估、行为样例和复核方法](reviews/regex-audit.md)覆盖基线 `e692618` 的运行时、工具、工程脚本与测试。以 AST、调用链和合成输入核对 25 个运行时文件的 72 处正则。优先处理会提前拦截或丢失条件的自然语言判断，保留协议和授权相关的确定性校验。后续任务续接、时间解释与模型对照尚未实现，MEM-03 状态不变。
+
+本地运行 `.venv/bin/python -m pytest -q tests/test_meeting_invite.py tests/test_office_queries.py tests/test_tool_registry.py tests/test_dws_messages_postgres.py tests/test_meeting_invite_postgres.py` 通过 167 项，`.venv/bin/python -m pytest -q` 通过 791 项。边界样例另行直接调用函数，未衡量线上误判率。仅新增评估报告并更新 WBS，未提交、未部署，无运行时回滚项。本轮未开展真机测试或业务写入。
+
 #### 2026-12-18 MEM-01 本地实现 · IN_PROGRESS
 
 [Worker](../src/eureka/tasks/profile_check.py)、[短追问解析](../src/eureka/tasks/conversation.py)、[会话存储](../src/eureka/tasks/conversation_store.py)和[迁移 0054](../migrations/versions/0054_conversation_memory.py)接入本人日程、视频会议与待办的短追问。首轮继续走已有规划或领域入口。支持的省略式追问在通用规划前解析为固定只读决策并写入检查点，再由既有 Gateway 重新查询。存储内容限加密的结构化查询条件和结果状态。数据库记录必须对应追问收件前已获钉钉受理的 AI 卡片或 Outbox 回复。受理回执与客户端显示分别验收。配置、授权、清理和回退边界见[决策记录](adr/DECISIONS.md#2026-12-18-mem-01-单聊短追问proposed)。

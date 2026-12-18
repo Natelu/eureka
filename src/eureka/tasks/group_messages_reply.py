@@ -35,6 +35,8 @@ _UNCERTAIN = re.compile(r"还没|未定|尚未|暂定|待确认|待定|待讨论
 
 def _summary_section(snippet, labels):
     text = snippet.strip()
+    if any(term in text for term in ("不属实", "并非事实", "已撤回", "已作废")):
+        return "其他线索", False
     for title, prefixes, _ in labels:
         if any(text.startswith(prefix) and text[len(prefix):].strip() for prefix in prefixes):
             return title, False

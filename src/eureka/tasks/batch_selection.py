@@ -232,13 +232,28 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
 
 
 def stage_batch_selection(conn, lease, principal: Principal, credential_ref: UUID,
-                          spec: BatchSelectionSpec, cipher) -> bool:
+                          spec: BatchSelectionSpec, cipher, *, replaces=None) -> bool:
     """Create a WAITING_CONFIRMATION batch task and outbox form card in the parent model_query transaction."""
     actor, conversation, kind, command = _require_owner(conn, lease)
     if kind != "private" or command != "model_query" or actor != principal.actor:
         raise PermissionError("batch selection requires the original private model task")
     if not _grant_current(conn, principal, credential_ref):
         return False
+
+    if replaces is not None:
+        row = conn.execute("""
+            SELECT b.task_id FROM batch_selections b JOIN tasks t USING (tenant_id,installation_id,task_id)
+            WHERE (b.tenant_id,b.installation_id,b.actor_ref,b.conversation_ref,b.credential_ref,b.batch_id)
+                  =(%s,%s,%s,%s,%s,%s)
+              AND b.kind='meeting_attendees' AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+              AND b.expires_at>clock_timestamp() FOR UPDATE OF b,t
+        """, (*principal.scope, conversation, credential_ref, replaces)).fetchone()
+        if row is None:
+            return False
+        conn.execute("UPDATE batch_selections SET status='EXPIRED' WHERE batch_id=%s", (replaces,))
+        conn.execute("UPDATE tasks SET status='EXPIRED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                     (*lease.key[:2], row[0]))
+        conn.execute("DELETE FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s", (replaces,))
 
     event_key = f"model-batch:{lease.task_id}"
     inserted = conn.execute("""
@@ -730,3 +745,35 @@ def discard_expired_batch_selections(conn, tenant, installation):
             WHERE p.batch_id=b.batch_id AND b.tenant_id=%s AND b.installation_id=%s
               AND p.expires_at<=clock_timestamp()
         """, (tenant, installation))
+
+
+def pending_selections(conn, lease, execution, cipher):
+    """Only one delivered version can be an implicit edit target."""
+    principal = execution.principal
+    with conn.transaction():
+        actor, chat, kind, command = _require_owner(conn, lease)
+        if actor != principal.actor or kind != "private" or command != "model_query":
+            raise PermissionError("private request required")
+        rows = conn.execute("""
+            SELECT b.task_id,b.batch_id FROM batch_selections b
+            JOIN tasks t USING (tenant_id,installation_id,task_id)
+            JOIN reply_outbox o USING (tenant_id,installation_id,task_id)
+            WHERE (b.tenant_id,b.installation_id,b.actor_ref,b.conversation_ref,b.credential_ref)
+                  =(%s,%s,%s,%s,%s)
+              AND b.kind='meeting_attendees' AND b.status='WAITING' AND t.status='WAITING_CONFIRMATION'
+              AND b.expires_at>clock_timestamp() AND o.destination_ref=b.actor_ref
+              AND o.template=%s AND o.delivery_status IN ('ACCEPTED','DELIVERED')
+              AND o.accepted_at<%s AND NOT EXISTS (
+                  SELECT 1 FROM event_inbox e WHERE e.tenant_id=b.tenant_id AND e.installation_id=b.installation_id
+                  AND e.actor_ref=b.actor_ref AND e.conversation_ref=b.conversation_ref
+                  AND e.command='clear_memory' AND e.received_at>=o.accepted_at
+              ) ORDER BY b.batch_id LIMIT 2
+        """,
+            (*principal.scope, chat, execution.credential_ref, TEMPLATE_SELECTION, execution.received_at)).fetchall()
+        if not rows or not _grant_current(conn, principal, execution.credential_ref):
+            return ()
+        if len(rows) > 1:
+            return tuple((version, None) for _, version in rows)
+        task, _ = rows[0]
+        selected = take_batch_selection_card(conn, principal, task, cipher)
+        return (selected,) if selected else ()

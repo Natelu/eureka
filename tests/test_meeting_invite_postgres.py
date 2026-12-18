@@ -106,7 +106,7 @@ def _grant_actor(conn, principal: Principal, cipher: CredentialCipher, *, access
 @pytest.mark.parametrize("case", [
     "accepted", "different_chat", "late", "changed_time", "ambiguous", "restart_after_expiry", "reply_after_expiry",
     "cancel_before_handoff", "reauthorized_before_confirmation", "date_then_time", "time_then_date",
-    "duration_date_time",
+    "duration_date_time", "semantic_time",
 ])
 def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeypatch, caplog, case):
     import logging
@@ -134,6 +134,12 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
     end = start + timedelta(minutes=90 if case == "time_then_date" else 45)
 
     def model(_url, *, json, **_kwargs):
+        if case == "semantic_time" and json["messages"][1]["content"] != first_question:
+            assert "edit_pending_meeting" in {t["function"]["name"] for t in json["tools"]}
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": "edit_pending_meeting",
+                "arguments": '{"clock":"14:00","duration_minutes":45}'},
+            }]}}]})
         assert first_question == json["messages"][1]["content"]
         assert start.isoformat() in json["messages"][0]["content"]
         assert end.isoformat() in json["messages"][0]["content"]
@@ -197,7 +203,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         post.assert_not_called()
         resolve.assert_not_called()
     reply_text = {
-        "ambiguous": "2点", "date_then_time": "下午2点，45分钟", "time_then_date": start.date().isoformat(),
+        "semantic_time": "那就下午两点开始吧，开三刻钟", "ambiguous": "2点", "date_then_time": "下午2点，45分钟", "time_then_date": start.date().isoformat(),
         "duration_date_time": "下午2点",
     }.get(case, "下午 2 点，45分钟")
     reply = receive(conn, InboundEvent(
@@ -229,8 +235,8 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert exists == ((1,) if case == "restart_after_expiry" else None)
     with psycopg.connect(database, autocommit=True) as replacement:
         assert run(replacement) == (None if case == "cancel_before_handoff" else reply)
-    if multi_part or case in {"accepted", "restart_after_expiry", "reauthorized_before_confirmation"}:
-        post.assert_called_once()
+    if multi_part or case in {"semantic_time", "accepted", "restart_after_expiry", "reauthorized_before_confirmation"}:
+        assert post.call_count == (2 if case == "semantic_time" else 1)
         assert resolve.call_count == (2 if case == "restart_after_expiry" else 1)
         assert resolve.call_args.args[4] == ("李明",)
         draft = parse_calendar_request(resolve.call_args.args[3])
@@ -489,7 +495,8 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     assert "发出邀请" not in terminal
 
 
-def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch):
+@pytest.mark.parametrize("edit", [False, True])
+def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch, edit):
     import requests
 
     binding = StreamBinding("T", "I", "bot")
@@ -603,6 +610,41 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     form_json = sent_form_cards[0]["params"]["form"]
     assert "李明（研发一部）" in form_json
     assert "李明（运营部）" in form_json
+
+    if edit:
+        from eureka.agent.planner import ChatPlanner
+        from eureka.tasks.batch_selection import take_batch_selection_card
+        from eureka.tasks.calendar_request import parse_calendar_request
+        from types import SimpleNamespace as NS
+
+        model = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture")
+        def choose(q, prompt, tools):
+            assert "edit_pending_meeting" in {t.name for t in tools}
+            return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": "edit_pending_meeting",
+                    "arguments": json.dumps({"append": ["测试甲"], "date": "2099-01-02", "duration_minutes": 30})}
+            }]}}]}
+        monkeypatch.setattr(model, "_request_selection", choose)
+        monkeypatch.setattr("eureka.tools.gateway_meeting.resolve_contact_search",
+                            lambda *a: NS(status="resolved", candidates=[NS(ref="s-extra", label="测试甲", hint="")]))
+        task = receive(conn, InboundEvent("T", "I", "edit", "A", "dm-A", "private", "model_query"),
+                       question="再加上测试甲吧，改到2099年1月2日，半小时", cipher=q_cipher)
+        assert process_model_query(conn, "T", "I", oauth_cipher, model, q_cipher, oauth=oauth,
+                                   calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True) == task
+        child, = conn.execute("SELECT task_id FROM batch_selections WHERE status='WAITING'").fetchone()
+        version, spec = take_batch_selection_card(conn, ACTOR_A, child, cal_cipher)
+        assert str(version) != sent_form_cards[0]["out_track_id"]
+        assert len(spec.items) == 2
+        for item in spec.items:
+            data = json.loads(item.request_json)
+            assert data["fixed_attendees"][0]["staff_id"] == "s-extra"
+            req = parse_calendar_request(data["meeting_request"])
+            assert req["end"] - req["start"] == timedelta(minutes=30)
+        old = uuid4().__class__(sent_form_cards[0]["out_track_id"])
+        outcome = handle_batch_form_callback(conn, binding, ParsedFormCallback("T", old, "A", False, ("opt_1",)), cal_cipher)
+        assert outcome.status == "already_expired"
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        return
 
     # 2. User picks opt_1 (李明·研发一部) on the FormCard via Stream callback
     batch_id = uuid4().__class__(sent_form_cards[0]["out_track_id"])

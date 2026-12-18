@@ -10,7 +10,9 @@ _UPDATE = re.compile(r"推迟|延后|顺延|提前|改期|修改|改到|改成|�
 
 
 def refers_to_calendar_query(question: str) -> bool:
-    return bool(_REFERENCE.search(question) and _UPDATE.search(question))
+    return bool(_REFERENCE.search(question) and _UPDATE.search(question)
+                and not question.rstrip().endswith(("吗", "?", "？"))
+                and not any(word in question for word in ("不要", "不用", "别改")))
 
 
 def store_calendar_context(conn, lease, principal, result, credential_ref, cipher, date_range):

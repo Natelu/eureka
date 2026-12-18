@@ -111,3 +111,41 @@ def test_shadow_counts_without_extra_dispatch_or_sensitive_logs(caplog, monkeypa
     with pytest.raises(PlanningFailed):
         planner.select_read_tool(DecisionContext("x"), [r.TODO_PROPOSE], phase="initial", checkpoint=Mock())
     request.assert_called_once()
+
+
+@pytest.mark.parametrize("args", [{"staff_id": "other"}, {"clock": "15:60"}, {"shift_minutes": True},
+                                  {"duration_minutes": 0}, {"date": "2026-02-29"}, {"append": []},
+                                  {"clock": "12:00", "shift_minutes": 10}])
+def test_draft_edit_rejects_invalid_delta(args):
+    with pytest.raises(ValueError):
+        r.EDIT_DRAFT.parse_arguments(args)
+    with pytest.raises(PlanningFailed):
+        parse_tool_proposal(call(r.EDIT_DRAFT, {"append": ["测试甲"]}), initial().allowed)
+
+
+def test_draft_time_preserves_duration_and_video_across_midnight():
+    from datetime import datetime
+    from eureka.tools.gateway_meeting import revised_request
+    raw = json.dumps({"summary": "合成", "time_zone": "Asia/Shanghai", "is_all_day": False,
+                      "start": "2026-12-31T23:45:00+08:00", "end": "2027-01-01T00:15:00+08:00",
+                      "online_meeting": True})
+    now = datetime.fromisoformat("2026-12-31T20:00:00+08:00")
+    revised = json.loads(revised_request(raw, {"shift_minutes": 30}, now))
+    assert revised["start"] == "2027-01-01T00:15:00+08:00"
+    assert revised["end"] == "2027-01-01T00:45:00+08:00"
+    assert revised["online_meeting"]
+    with pytest.raises(ValueError):
+        revised_request(raw, {"clock": "12:00"}, now)
+
+
+def test_contextual_scope_and_language_boundaries():
+    from eureka.tasks.calendar_context import refers_to_calendar_query
+    from eureka.tasks.meeting_clarification import missing_meeting_time
+    from eureka.tools.todo_tools import is_todo_status_change_request
+    assert not is_todo_status_change_request("把待办里标记为已完成的列出来")
+    assert not refers_to_calendar_query("刚才那场会议不要改期")
+    assert not missing_meeting_time("帮我约半小时后开会")
+    assert r.EDIT_DRAFT not in initial(draft=True, calendar_write_enabled=False).tools
+    assert r.EDIT_DRAFT not in initial(draft=True, lookup_kind="person").tools
+    assert r.VIDEO_LIST not in r.contextual_snapshot(initial(calendar_enabled=False)).tools
+    assert r.FILTERED_TODOS not in r.contextual_snapshot(initial(todo_read_enabled=False)).tools

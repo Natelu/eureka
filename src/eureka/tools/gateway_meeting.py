@@ -1,5 +1,6 @@
 """C12 + C13 meeting attendee resolution (reusing C05), freebusy check, and disambiguation."""
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
+from dataclasses import replace
 import json
 from zoneinfo import ZoneInfo
 
@@ -149,7 +150,7 @@ def build_confirmed_meeting_request(
 
 def resolve_meeting_proposal(
     conn, oauth, lease, base_request_json: str, attendee_names: tuple[str, ...],
-    *, pilot_actor, dws_mcp, expected_ref, form_card_enabled: bool = False,
+    *, pilot_actor, dws_mcp, expected_ref, form_card_enabled: bool = False, previous=None,
 ) -> tuple[str, object]:
     """Resolve meeting attendee names via C05, returning ('proposal'|'batch'|'notice', payload).
 
@@ -214,6 +215,33 @@ def resolve_meeting_proposal(
         joined = "、".join(missing_names)
         return "notice", f"在当前可见的本组织通讯录中未找到以下参会人：{joined}。请核对姓名后重新发起。"
 
+    if previous:
+        options = list(previous.items)
+        old = [json.loads(item.request_json) for item in options]
+        existing = old[0]["fixed_attendees"]
+        seen = {a["staff_id"] for a in existing} | {o["candidate"]["staff_id"] for o in old}
+        fixed = existing + [a for a in fixed_attendees if a["staff_id"] not in seen]
+        seen.update(seen_fixed)
+        for _, candidates in ambiguous_groups:
+            for candidate in candidates:
+                if candidate.ref in seen:
+                    continue
+                seen.add(candidate.ref)
+                old.append({"candidate": {"staff_id": candidate.ref, "name": candidate.label, "hint": candidate.hint}})
+                options.append(BatchOption(f"opt_{len(options)+1}", f"{candidate.label}（{candidate.hint or '未显示部门'}）", ""))
+        if len(options) > MAX_BATCH_ITEMS or len(fixed) >= MAX_ATTENDEES:
+            return "notice", "候选过多，请补充完整姓名。原卡未变。"
+        if len(options) == len(previous.items) and len(fixed) == len(existing) and attendee_names:
+            return "notice", "新增人员已在候选或名单中，请在原卡上选择。"
+        items = tuple(replace(item, request_json=json.dumps(dict(data, meeting_request=base_request_json,
+                      fixed_attendees=fixed), ensure_ascii=False)) for item, data in zip(options, old, strict=True))
+        desc = f"已更新：{_format_request_summary(req)}\n请重新勾选，旧卡已失效。"
+        if fixed:
+            desc += " 已加入：" + "、".join(a["name"] for a in fixed)
+        if partial_names:
+            desc += " 仅展示部分候选。"
+        return "batch", replace(previous, items=items, description=desc)
+
     if ambiguous_groups:
         # Build reusable multi-select form card options for user disambiguation.
         options: list[BatchOption] = []
@@ -270,3 +298,38 @@ def resolve_meeting_proposal(
         conn, oauth, principal, base_request_json, fixed_attendees,
         dws_mcp=dws_mcp,
     )
+
+
+def revised_request(raw, changes, now):
+    req = parse_calendar_request(raw)
+    if req.get("is_all_day"):
+        if changes:
+            raise ValueError("timed edits only")
+        return raw
+    start = req["start"].astimezone(ZoneInfo("Asia/Shanghai"))
+    duration = req["end"] - start
+    if "date" in changes:
+        start = datetime.combine(datetime.fromisoformat(changes["date"]).date(), start.timetz())
+    if "clock" in changes:
+        start = datetime.combine(start.date(), time.fromisoformat(changes["clock"]), start.tzinfo)
+    start += timedelta(minutes=changes.get("shift_minutes", 0))
+    if "duration_minutes" in changes:
+        duration = timedelta(minutes=changes["duration_minutes"])
+    if start <= now:
+        raise ValueError("past meeting")
+    if not changes:
+        return raw
+    data = json.loads(raw) if raw.startswith("{") else {"summary": req["summary"], "is_all_day": False}
+    data.update(start=start.isoformat(), end=(start + duration).isoformat(), time_zone="Asia/Shanghai")
+    return serialize_calendar_request(data)
+
+
+def edit_selection(conn, oauth, lease, execution, spec, proposal, actor, dws):
+    raw = json.loads(spec.items[0].request_json)["meeting_request"]
+    try:
+        updated = revised_request(raw, proposal.calendar_modify, execution.received_at)
+    except (ValueError, OverflowError):
+        return "notice", "请提供明确且尚未过去的会议时间，原卡未变。"
+    return resolve_meeting_proposal(conn, oauth, lease, updated, proposal.calendar_attendee_names,
+                                    pilot_actor=actor, dws_mcp=dws, expected_ref=execution.credential_ref,
+                                    form_card_enabled=True, previous=spec)

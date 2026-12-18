@@ -20,7 +20,7 @@ from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, Write
 from eureka.tasks.agent_message_search import (
     execute_exact_group_search, execute_message_search, observe_scoped_message_search,
 )
-from eureka.tasks.agent_model_steps import DelegationChanged
+from eureka.tasks.agent_model_steps import DelegationChanged, take_followup
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, checkpoint_fixed_tool, open_agent_context, require_tool_dispatch
 from eureka.tasks.agent_todo import TodoReadOutcome, execute_todo_read
@@ -32,7 +32,7 @@ from eureka.tasks.message_context import read_message_context, store_history_con
 from eureka.tasks.meeting_clarification import (
     CLOCK_PROMPT as MEETING_CLOCK_PROMPT, DATE_PROMPT as MEETING_DATE_PROMPT, PROMPT as MEETING_TIME_PROMPT, PendingMeeting,
     discard_expired_meeting_clarifications, meeting_clock_reply, meeting_time_reply, missing_meeting_time,
-    read_meeting_clarification, resolve_meeting_time,
+    read_meeting_clarification, resolve_meeting_time, apply_time_fields,
     store_meeting_clarification,
 )
 from eureka.tasks.message_todo import (
@@ -43,7 +43,10 @@ from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
-from eureka.tasks.batch_selection import stage_batch_selection
+from eureka.tasks.batch_selection import stage_batch_selection, pending_selections
+from eureka.tools.gateway_meeting import edit_selection
+from eureka.tools.calendar_tools import EDIT_DRAFT
+from eureka.tasks.conversation_store import latest_delivered_turn
 from eureka.tasks.calendar_context import read_calendar_context, refers_to_calendar_query, store_calendar_context
 from eureka.tasks.calendar_read_reply import (
     MESSAGE_TODO_NOTICE, format_calendar_reply, stage_calendar_notice,
@@ -429,9 +432,10 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, BatchHandoff):
                 if stage_batch_selection(conn, lease, principal, result.credential_ref,
-                                         result.spec, result.pilot.cipher):
+                                         result.spec, result.pilot.cipher, replaces=result.replaces):
                     return lease.task_id
-                result = ReadResult(ProfileCheck("CredentialRevoked"))
+                result = (OfficeNoticeOutcome("原选择卡已失效或已提交，请核对最新状态。", result.credential_ref, ok=False)
+                          if result.replaces else ReadResult(ProfileCheck("CredentialRevoked")))
             if isinstance(result, OfficeNoticeOutcome):
                 if result.pending_meeting is not None:
                     store_meeting_clarification(conn, lease, principal, result.credential_ref, cipher,
@@ -731,6 +735,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     "当前无法完成下午日程和待办的组合查询，请核对权限或分别查询两项。",
                     credential_ref, ok=False,
                 ), None
+            draft = prior = incomplete = time_reply = None
+            selections = ()
+            if (meeting_invite_enabled and form_card_enabled and checkpoint and
+                    not (conditional or context or source)):
+                selections = pending_selections(conn, lease, execution, calendar_pilot.cipher)
+                if len(selections) == 1:
+                    draft = selections[0]
             if calendar_write_enabled and checkpoint is not None:
                 time_reply = meeting_time_reply(question)
                 if missing_meeting_time(question):
@@ -740,10 +751,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     ), None
                 if time_reply is not None:
                     pending_meeting = read_meeting_clarification(conn, lease, execution, cipher)
-                    if pending_meeting is None and meeting_clock_reply(time_reply):
+                    if len(selections) > 1:
+                        return OfficeNoticeOutcome("有多个待选会议，请先在相应卡片取消不再需要的草稿。", credential_ref), None
+                    if pending_meeting is None and not draft and meeting_clock_reply(time_reply):
                         return OfficeNoticeOutcome(
                             "找不到可继续的会议请求。请告诉我会议主题和要安排的时间。", credential_ref,
                         ), None
+                    if pending_meeting is not None and draft:
+                        return OfficeNoticeOutcome("有多个会议请求，请说明要修改哪一场。", credential_ref), None
                     if pending_meeting is not None:
                         try:
                             resolved = resolve_meeting_time(time_reply, pending_meeting, execution.received_at)
@@ -771,6 +786,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if continuation is not None:
                     return continuation
             filters = filtered_todo_request(question) if checkpoint and not conditional and meeting_times is None else None
+            if checkpoint and not (filters or conditional or context or meeting_times or source):
+                if calendar_write_enabled and not time_reply:
+                    incomplete = read_meeting_clarification(conn, lease, execution, cipher)
+                if calendar_enabled or todo_read_enabled:
+                    prior = latest_delivered_turn(conn, lease, execution, cipher)
+                    if prior and not (todo_read_enabled if prior["topic"] == "todo" else calendar_enabled):
+                        prior = None
             if filters:
                 if not todo_read_enabled:
                     return OfficeNoticeOutcome("当前无法查询本人待办。", credential_ref, ok=False), None
@@ -786,12 +808,48 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     group_messages_enabled=group_messages_enabled,
                     meeting_invite_enabled=meeting_invite_enabled,
                     form_card_enabled=form_card_enabled,
+                    **({"draft_version": ",".join(str(v) for v, _ in selections)} if selections and not incomplete else {}),
+                    **({"time_prompt": True, "draft_version": incomplete.received_at.isoformat()} if incomplete else {}),
+                    **({"prior_read": prior} if prior else {}),
                     **({"document_search_enabled": True} if document_enabled else {}),
                     **({"checkpoint": checkpoint} if checkpoint is not None else {}),
                     **({"calendar_context_dates": context["dates"]} if context is not None else {}),
                     **({"conditional_calendar": True} if conditional else {}),
                     **({"meeting_times": meeting_times} if meeting_times is not None else {}),
                 )
+            if len(selections) > 1 and (proposal is None or proposal.tool_id == EDIT_DRAFT.tool_id):
+                return OfficeNoticeOutcome("有多个待选会议，请先在相应卡片取消不再需要的草稿。", credential_ref), None
+            if incomplete and (proposal is None or proposal.tool_id == EDIT_DRAFT.tool_id):
+                changes = proposal.calendar_modify if proposal else {}
+                if not changes or proposal.calendar_attendee_names or "shift_minutes" in changes or draft:
+                    return OfficeNoticeOutcome("请明确要继续的会议和开始日期、时间。", credential_ref,
+                                               pending_meeting=incomplete), None
+                pending_meeting = incomplete
+                try:
+                    resolved = apply_time_fields(incomplete, changes, execution.received_at)
+                except (ValueError, OverflowError):
+                    return OfficeNoticeOutcome("请补充有效且未过去的会议时间。", credential_ref,
+                                               pending_meeting=incomplete), None
+                if isinstance(resolved, PendingMeeting):
+                    prompt = MEETING_DATE_PROMPT if resolved.clock else MEETING_CLOCK_PROMPT
+                    return OfficeNoticeOutcome(prompt, credential_ref, pending_meeting=resolved), None
+                follow = take_followup(conn, lease, principal, question_cipher, credential_ref,
+                                       observation_key=resolved[0].isoformat())
+                if follow is None:
+                    raise PlanningFailed("missing time continuation")
+                proposal = planner.plan_tool(incomplete.question, now=execution.received_at,
+                                             calendar_write_enabled=True, meeting_invite_enabled=meeting_invite_enabled,
+                                             meeting_times=resolved, checkpoint=follow)
+            if draft and proposal is None:
+                return OfficeNoticeOutcome("有一场会议正在选人。请说明要追加的姓名、调整的时间或在卡片上选择。", credential_ref), None
+            if proposal and proposal.tool_id == EDIT_DRAFT.tool_id:
+                if not draft or any(name not in question for name in proposal.calendar_attendee_names):
+                    return OfficeNoticeOutcome("请明确要追加的姓名或修改的时间。", credential_ref), None
+                require_tool_dispatch(conn, lease, execution, cipher)
+                kind, content = edit_selection(conn, oauth, lease, execution, draft[1], proposal, calendar_pilot.actor, dws_mcp)
+                if kind == "batch":
+                    return BatchHandoff(content, credential_ref, calendar_pilot, draft[0]), None
+                return OfficeNoticeOutcome(content, credential_ref, ok=kind == "notice"), None
             if proposal is None and pending_meeting is not None:
                 raise PlanningFailed("meeting draft was not produced")
             if proposal is None or (context is not None and proposal.tool_id != CALENDAR_UPDATE_TOOL):

@@ -58,6 +58,8 @@ class PendingMeeting:
 
 
 def missing_meeting_time(question):
+    if any(word in question for word in ("小时后", "分钟后", "刻钟后", "明早", "明晚")):
+        return False
     request = _LEADING_DATE.sub("", question.strip(), count=1)
     return (is_meeting_creation_request(request) and not _MULTIPLE.search(request)
             and not _TIMED.search(question))
@@ -130,6 +132,19 @@ def resolve_meeting_time(reply, pending, received_at):
     current = received_at.astimezone(CALENDAR_ZONE)
     parts = reply.groupdict()
     day = _day(parts["day"], current) if parts.get("day") else pending.day
+    clock = _resolve_clock(reply, pending.question) if meeting_clock_reply(reply) else pending.clock
+    duration = _duration_minutes(parts["duration"]) if parts.get("duration") else pending.duration_minutes
+    return _finish_time(pending, day, clock, duration, current)
+
+
+def apply_time_fields(pending, changes, received_at):
+    current = received_at.astimezone(CALENDAR_ZONE)
+    day = date.fromisoformat(changes["date"]) if "date" in changes else pending.day
+    clock = tuple(map(int, changes["clock"].split(":"))) if "clock" in changes else pending.clock
+    return _finish_time(pending, day, clock, changes.get("duration_minutes", pending.duration_minutes), current)
+
+
+def _finish_time(pending, day, clock, duration, current):
     if day is None:
         original = pending.received_at.astimezone(CALENDAR_ZONE)
         days = {_day(value, original) for value in _DATE_EXPRESSION.findall(pending.question)}
@@ -137,8 +152,6 @@ def resolve_meeting_time(reply, pending, received_at):
             day, = days
     if day is not None and day < current.date():
         raise ValueError("meeting date is already past")
-    clock = _resolve_clock(reply, pending.question) if meeting_clock_reply(reply) else pending.clock
-    duration = _duration_minutes(parts["duration"]) if parts.get("duration") else pending.duration_minutes
     if day is None or clock is None:
         return replace(pending, day=day, clock=clock, duration_minutes=duration)
     start = datetime(day.year, day.month, day.day, *clock, tzinfo=CALENDAR_ZONE)

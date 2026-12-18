@@ -2528,3 +2528,18 @@ def test_explicit_video_reference_never_falls_back_to_old_list(conn, memory_work
     assert ("请告诉我想查看列表中的第几场" if case == "missing_position" else "没有对应的日程编号") in text
     detail.assert_not_called()
     worker.select.assert_not_called()
+
+
+def test_semantic_video_continuation_uses_only_structured_context(memory_worker):
+    worker = memory_worker
+    assert worker.run(cards=_FakeAICardSender()) is None
+    source = worker.enqueue("本周视频会议")
+    assert worker.run(cards=_FakeAICardSender()) == source
+    day = worker.monday + timedelta(days=9)
+    worker.select.return_value = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+        {"type": "function", "function": {"name": "list_my_video_meetings",
+         "arguments": json.dumps({"start_date": str(day), "end_date": str(day)})}}]}}]}
+    followup = worker.enqueue("下个礼拜三呢")
+    assert worker.run(cards=_FakeAICardSender()) == followup
+    assert '"topic": "video"' in worker.select.call_args.args[1]
+    assert worker.calendar.call_args.args[3:5] == (day, day)

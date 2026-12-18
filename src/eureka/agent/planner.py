@@ -37,7 +37,7 @@ from eureka.tools.profile_tools import (
     SELF_PROFILE,
 )
 from eureka.tools.proposals import ToolProposal as ToolProposal
-from eureka.tools.registry import initial_snapshot, label_snapshot, resolve_admitted_tool, snapshot
+from eureka.tools.registry import contextual_snapshot, initial_snapshot, label_snapshot, resolve_admitted_tool, snapshot
 from eureka.tools.todo_tools import (
     TODO_LIST_FUNCTION as TODO_LIST_FUNCTION,
     TODO_PROPOSE_FUNCTION as TODO_PROPOSE_FUNCTION,
@@ -114,7 +114,7 @@ class ChatPlanner:
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
                   meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None, checkpoint=None, calendar_context_dates=None,
-                  conditional_calendar=False, document_search_enabled=False, meeting_times=None) -> ToolProposal | None:
+                  conditional_calendar=False, document_search_enabled=False, meeting_times=None, draft_version=None, prior_read=None, time_prompt=False) -> ToolProposal | None:
         lookup_kind = direct_lookup_kind(question)
         if (lookup_kind == "group" and not group_search_enabled
                 or lookup_kind == "person" and not contact_search_enabled):
@@ -131,7 +131,7 @@ class ChatPlanner:
                           and group_summary_kind(question) is not None)
         source = requested_search_source(question) if not conditional_calendar and meeting_times is None else None
         step = initial_snapshot(
-            source=source, meeting=meeting_times is not None,
+            source=source, meeting=meeting_times is not None, draft="time" if time_prompt else bool(draft_version),
             lookup_kind=lookup_kind, scoped_summary=scoped_summary, conditional_calendar=conditional_calendar,
             calendar_enabled=calendar_enabled, calendar_write_enabled=calendar_write_enabled,
             todo_read_enabled=todo_read_enabled, todo_write_enabled=todo_write_enabled,
@@ -139,6 +139,8 @@ class ChatPlanner:
             group_search_enabled=group_search_enabled, group_messages_enabled=group_messages_enabled,
             form_card_enabled=form_card_enabled, document_search_enabled=document_search_enabled,
         )
+        if checkpoint and not (lookup_kind or scoped_summary or source or conditional_calendar or meeting_times or calendar_context_dates):
+            step = contextual_snapshot(step)
         if not step.tools:
             return None
         meeting_instructions = ""
@@ -220,8 +222,21 @@ class ChatPlanner:
             f"{other_person_rule}"
             f"{group_rule if source != 'documents' else 'Use the document search tool for knowledge-base documents. '}"
             "Never substitute chat search for public news or a knowledge-base document lookup. "
-            "Do not answer with personal information."
+            "Do not answer with personal information. Interpret dates relative to Beijing receipt time, "
+            "weeks Monday to Sunday. Preserve video-only and deadline filters, never substitute an unfiltered list. "
+            "Do not propose changes for negated, hypothetical, conditional or status questions. "
+            "Distinguish relative start, shift from existing event, and duration. Never guess ambiguous times."
         )
+        if time_prompt:
+            system_prompt += (" The previous meeting lacks a start. For a time reply use edit_pending_meeting "
+                              "with only explicit date, clock or duration; never add names or infer missing fields. "
+                              "For an unrelated new request ignore the meeting.")
+        elif draft_version:
+            system_prompt += " A meeting is awaiting participant selection. For changes use only edit_pending_meeting."
+        if prior_read:
+            filters = {k: prior_read[k] for k in ("topic", "dates", "done", "due", "priority") if k in prior_read}
+            system_prompt += (" For an elliptical read follow-up preserve the prior filters unless changed: "
+                              + json.dumps(filters) + ". Ignore this for independent requests.")
         def parse(body):
             proposal = parse_tool_proposal(body, step.allowed)
             if scoped_summary and proposal is not None and not proposal.group_query:
@@ -243,6 +258,8 @@ class ChatPlanner:
         def dispatch():
             return self._request_selection(question, system_prompt, step.tools)
 
+        if checkpoint is not None and draft_version:
+            return checkpoint(dispatch, parse, observation_key=str(draft_version))
         return checkpoint(dispatch, parse) if checkpoint is not None else parse(dispatch())
 
     def select_read_tool(self, context: DecisionContext, tools, *, checkpoint, guidance="", phase="read_decision",

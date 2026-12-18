@@ -6,7 +6,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from eureka.tools.calendar_tools import (
-    CALENDAR_BATCH_CREATE, CALENDAR_CANCEL, CALENDAR_FUNCTION, CALENDAR_MEETING_PROPOSE,
+    EDIT_DRAFT, CALENDAR_BATCH_CREATE, CALENDAR_CANCEL, CALENDAR_FUNCTION, CALENDAR_MEETING_PROPOSE,
     CALENDAR_PROPOSE, CALENDAR_RANGE, CALENDAR_UPDATE,
 )
 from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH, REPORT_EXCERPT_CONFLICT
@@ -43,7 +43,7 @@ _SCENES = {
         "groups": (GROUP_SEARCH,),
         "messages": (GROUP_MESSAGES, MESSAGE_SEARCH, MESSAGE_CONTEXT),
         "documents": (DOCUMENT_SEARCH, DOCUMENT_CONTENT),
-        "calendar": (CALENDAR_RANGE, CALENDAR_DETAIL, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE,
+        "calendar": (EDIT_DRAFT, CALENDAR_RANGE, CALENDAR_DETAIL, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE,
                      CALENDAR_UPDATE, CALENDAR_CANCEL),
         "video_meetings": (VIDEO_LIST, VIDEO_JOIN),
         "todos": (TODO_LIST, TODO_PROPOSE),
@@ -56,12 +56,13 @@ _SCENES = {
 # Phases restrict the contracts a caller may supply. The caller must still establish
 # user admission, provider availability and evidence before supplying candidates.
 _SPECS = (
+    ToolSpec(EDIT_DRAFT, ("initial",), "propose"),
     ToolSpec(SELF_PROFILE, ("initial",)),
     ToolSpec(CONTACT_SEARCH, ("initial", "read_decision")),
     ToolSpec(CONTACT_VERIFY_FROM_EVIDENCE, ("read_decision",), variant="verified"),
     ToolSpec(GROUP_SEARCH, ("initial",)),
     ToolSpec(MESSAGE_CONTEXT, ("fixed",)),
-    ToolSpec(VIDEO_LIST, ("fixed",)),
+    ToolSpec(VIDEO_LIST, ("fixed", "contextual")),
     ToolSpec(VIDEO_JOIN, ("fixed",)),
     ToolSpec(CALENDAR_DETAIL, ("fixed",)),
     ToolSpec(GROUP_MESSAGES, ("fixed",)),
@@ -75,7 +76,7 @@ _SPECS = (
     ToolSpec(CALENDAR_BATCH_CREATE, ("initial",), "propose"),
     ToolSpec(CALENDAR_UPDATE, ("initial",), "propose"),
     ToolSpec(CALENDAR_CANCEL, ("initial",), "propose"),
-    ToolSpec(FILTERED_TODOS, ("fixed",), variant="filtered"),
+    ToolSpec(FILTERED_TODOS, ("fixed", "contextual"), variant="filtered"),
     ToolSpec(TODO_LIST, ("initial", "todo_followup", "fixed")),
     ToolSpec(TODO_PROPOSE, ("initial",), "propose"),
     ToolSpec(DOCUMENT_SEARCH, ("initial", "read_decision", "fixed")),
@@ -89,7 +90,7 @@ def _index(specs):
     table = {}
     names = {}
     phases = {
-        "read": {"initial", "fixed", "read_decision", "message_followup", "todo_followup"},
+        "read": {"contextual", "initial", "fixed", "read_decision", "message_followup", "todo_followup"},
         "analysis": {"group_history_labels", "evidence_comparison"},
         "propose": {"initial"},
     }
@@ -205,7 +206,7 @@ def snapshot(phase: str, tools: Iterable[ModelTool], *, accept_today=False, scen
     return ToolSnapshot(tuple(visible), MappingProxyType(allowed), tuple(reads))
 
 
-def initial_snapshot(*, source, meeting, **options) -> ToolSnapshot:
+def initial_snapshot(*, source, meeting, draft=False, **options) -> ToolSnapshot:
     tools = initial_tools(**options)
     if meeting:
         tools = ([CALENDAR_MEETING_PROPOSE if options["meeting_invite_enabled"] else CALENDAR_PROPOSE]
@@ -213,7 +214,25 @@ def initial_snapshot(*, source, meeting, **options) -> ToolSnapshot:
     elif source:
         scenes = frozenset({source}) if source in {"documents", "messages"} else frozenset()
         return snapshot("initial", tools, scenes=scenes)
+    elif (draft and options["calendar_write_enabled"] and not options["lookup_kind"]
+          and not options["scoped_summary"] and not options["conditional_calendar"]
+          and (draft == "time" or options["meeting_invite_enabled"])):
+        tools.append(EDIT_DRAFT)
     return snapshot("initial", tools, accept_today=options["lookup_kind"] is None)
+
+
+def contextual_snapshot(step):
+    """Extend only capabilities already admitted for the user's own lists."""
+    tools = list(step.tools)
+    if CALENDAR_RANGE in tools:
+        tools.append(snapshot("contextual", (VIDEO_LIST,)).tools[0])
+    if TODO_LIST in tools:
+        tools[tools.index(TODO_LIST)] = snapshot("contextual", (FILTERED_TODOS,)).tools[0]
+    allowed = admitted_tools(*tools)
+    if CALENDAR_FUNCTION in step.allowed:
+        allowed[CALENDAR_FUNCTION] = CALENDAR_TODAY_TOOL
+    return ToolSnapshot(tuple(tools), MappingProxyType(allowed),
+                        tuple(t for t in tools if t in step.read_only or t in (VIDEO_LIST, FILTERED_TODOS)))
 
 
 def label_snapshot(count: int) -> ToolSnapshot:

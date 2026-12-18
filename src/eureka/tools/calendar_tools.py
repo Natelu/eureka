@@ -468,3 +468,40 @@ CALENDAR_CANCEL = ModelTool(
     strict=False,
     parse_arguments=_parse_calendar_cancel,
 )
+
+
+def _parse_edit(args):
+    if not isinstance(args, dict) or not args or args.keys() - _EDIT_FIELDS.keys():
+        raise ValueError("invalid draft changes")
+    names = _parse_attendee_names(args.get("append"))
+    changes = {k: v for k, v in args.items() if k != "append"}
+    if not names and (not changes or changes == {"shift_minutes": 0}):
+        raise ValueError("empty edit")
+    if "shift_minutes" in changes and ("date" in changes or "clock" in changes):
+        raise ValueError("conflicting time anchors")
+    for key, value in changes.items():
+        if key == "date":
+            if not isinstance(value, str) or not DATE_TEXT.fullmatch(value):
+                raise ValueError("invalid date")
+            date.fromisoformat(value)
+        elif key == "clock":
+            if not isinstance(value, str) or not TIME_HM.fullmatch(value):
+                raise ValueError("invalid clock")
+        elif type(value) is not int or not _EDIT_FIELDS[key]["minimum"] <= value <= _EDIT_FIELDS[key]["maximum"]:
+            raise ValueError("invalid minutes")
+    return ToolProposal("workplace.calendar.edit_draft", calendar_attendee_names=names, calendar_modify=changes)
+
+
+_EDIT_FIELDS = {
+    "append": {"type": "array", "items": {"type": "string"}, "description": "Only new names verbatim"},
+    "date": {"type": "string", "description": "YYYY-MM-DD"},
+    "clock": {"type": "string", "description": "24h HH:MM Beijing"},
+    "shift_minutes": {"type": "integer", "minimum": -10080, "maximum": 10080},
+    "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 720},
+}
+EDIT_DRAFT = ModelTool(
+    "edit_pending_meeting", "workplace.calendar.edit_draft",
+    "Modify the pending attendee selection only. For 再加上某人 append names. 推迟 moves start, 开半小时 "
+    "changes duration. Omit unchanged fields. No call if negative, ambiguous or unsupported.",
+    {"type": "object", "properties": _EDIT_FIELDS, "additionalProperties": False}, _parse_edit, strict=False,
+)

@@ -26,7 +26,9 @@ _TODO_STATUS_CHANGE = re.compile(
 
 def is_todo_status_change_request(question: str) -> bool:
     """Identify explicit status mutations without treating completed-todo queries as writes."""
-    return _TODO_STATUS_CHANGE.match(question.strip()) is not None
+    text = question.strip()
+    return _TODO_STATUS_CHANGE.match(text) is not None and not text.rstrip("。？?").endswith(
+        ("列出来", "有哪些", "有多少", "列一下", "列出"))
 
 
 def _parse_todo_list_args(arguments) -> ToolProposal:
@@ -112,6 +114,8 @@ TODO_PROPOSE = ModelTool(
 
 
 def _parse_filtered(arguments):
+    if isinstance(arguments, dict) and set(arguments) == {"status"}:
+        return _parse_todo_list_args(arguments)
     if not isinstance(arguments, dict) or set(arguments) != {"status", "due", "priority"}:
         raise ValueError("invalid todo filters")
     due, priority = arguments["due"], arguments["priority"]
@@ -124,7 +128,7 @@ def _parse_filtered(arguments):
 
 
 FILTERED_TODOS = ModelTool(
-    TODO_LIST.name, TODO_LIST.tool_id, "Filter visible personal todos by deadline and urgency.",
+    TODO_LIST.name, TODO_LIST.tool_id, "List own todos. Default undone, due any, priority any. Use exact due filter; never widen unsupported dates.",
     {"type": "object", "properties": {
         "status": TODO_LIST.parameters["properties"]["status"],
         "due": {"type": "string", "enum": list(TODO_DUE_FILTERS)},
