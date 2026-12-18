@@ -391,7 +391,9 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             _reserve_final_card(conn, lease)
             authorized = todo_result_is_authorized(conn, principal, result.result, result.credential_ref, cipher)
-        body = escape_card_markdown(format_todo_reply(result.result, authorized=authorized, is_done=result.is_done))
+        body = escape_card_markdown(format_todo_reply(
+            result.result, authorized=authorized, is_done=result.is_done, filter_label=result.filter_label,
+        ))
         if authorized:
             summary = "待办查询结果不完整" if result.result.status == "partial" else "已查询待办"
         else:
@@ -639,7 +641,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 return lease.task_id
             if isinstance(result, TodoReadOutcome):
                 stage_todo_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
-                                 is_done=result.is_done)
+                                 is_done=result.is_done, filter_label=result.filter_label)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -910,7 +912,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             def tool_context():
                 return ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                    calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
-                                   previous.source_group if previous else request_ctx.source_group_id, question_cipher)
+                                   previous.source_group if previous else request_ctx.source_group_id, question_cipher,
+                                   received_at=execution.received_at)
 
             def dispatch(proposal, *, recent_node_id=None, message_step=None):
                 result, reporter = run_tool(proposal, recent_node_id=recent_node_id, message_step=message_step)

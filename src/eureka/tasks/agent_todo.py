@@ -8,6 +8,7 @@ from eureka.agent.budget import MAX_AGENT_STEPS
 from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
 from eureka.tasks.agent_model_steps import checkpoint_observation
+from eureka.tasks.todo_filters import filter_todos
 from eureka.tools.gateway import TODO_LIST_TOOL, read_todo_list
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,7 @@ class TodoReadOutcome:
     result: TodoListResult = field(repr=False)
     credential_ref: UUID = field(repr=False)
     is_done: bool | None = False
+    filter_label: str = ""
 
 
 def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, todo_mcp, dws_mcp, enabled,
@@ -62,4 +64,5 @@ def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, t
     else:
         result = checkpoint_observation(conn, lease, execution.principal, question_cipher, ref, step_no,
                                         observe, encode=encode, decode=decode, failed=failed, step_limit=step_limit)
-    return TodoReadOutcome(result, ref, is_done), stream
+    result, label = filter_todos(result, proposal, execution.received_at)
+    return TodoReadOutcome(result, ref, is_done, label), stream

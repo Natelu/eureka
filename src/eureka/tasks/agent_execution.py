@@ -146,7 +146,8 @@ def _format_step_text(outcome) -> str | None:
     if isinstance(outcome, CalendarReadOutcome):
         return format_calendar_reply(outcome.result, authorized=True, date_range=outcome.date_range)
     if isinstance(outcome, TodoReadOutcome):
-        return format_todo_reply(outcome.result, authorized=True, is_done=outcome.is_done)
+        return format_todo_reply(outcome.result, authorized=True, is_done=outcome.is_done,
+                                 filter_label=outcome.filter_label)
     if isinstance(outcome, ContactReadOutcome):
         return format_contact_reply(outcome.result, authorized=True, query_name=outcome.query_name)
     if isinstance(outcome, GroupReadOutcome):
@@ -167,6 +168,8 @@ def _read_identity(action, today):
     elif action.tool_id == TODO_LIST_TOOL:
         scope = {True: "todos_done", False: "todos_undone", None: "todos_all"}[action.todo_is_done]
         data = [scope]
+        if (action.todo_due, action.todo_priority) != ("any", "any"):
+            data.extend((action.todo_due, action.todo_priority))
     else:
         scope = None
         data = asdict(action)
@@ -656,6 +659,8 @@ def execute_unified_agent_loop(
         res = outcome.result if isinstance(outcome, TodoReadOutcome) else None
         status = res.status if res is not None else "denied"
         projected_steps[f"step_{prior_steps + step}_tool"] = "list_my_todos"
+        if isinstance(outcome, TodoReadOutcome) and outcome.filter_label:
+            projected_steps[f"step_{prior_steps + step}_todo_filter"] = outcome.filter_label
         projected_steps[f"step_{prior_steps + step}_status"] = status
         if res is not None and res.status in {"ok", "partial"}:
             items = [f"{idx}. [{'已完成' if t.done else '未完成'}] {_trim(t.subject, 60)}" for idx, t in enumerate(res.items[:10], 1)]

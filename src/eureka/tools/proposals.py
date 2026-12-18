@@ -21,6 +21,8 @@ class ToolProposal:
     todo_include_self: bool = False
     todo_assign_source_group: bool = False
     todo_is_done: bool | None = None
+    todo_due: str = "any"
+    todo_priority: str = "any"
     todo_batch_create: tuple[str, ...] | None = None
     todo_manage: dict | None = None
     contact_query: str | None = None

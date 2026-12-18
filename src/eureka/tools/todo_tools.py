@@ -25,6 +25,8 @@ TODO_PROPOSE_TOOL = "workplace.todo.propose_task"
 TODO_MANAGE_FUNCTION = "manage_my_todos"
 TODO_MANAGE_TOOL = "workplace.todo.manage_tasks"
 TODO_STATUS_FILTER = {"undone": False, "done": True, "all": None}
+TODO_DUE_FILTERS = ("any", "today", "tomorrow", "week", "overdue", "unknown")
+TODO_PRIORITY_FILTERS = ("any", "high")
 
 _DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _TITLE_QUOTES = "《》「」『』“”\"'‘’"
@@ -49,12 +51,18 @@ def _strip_quotes(value: str) -> str:
 
 
 def _parse_todo_list_args(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or set(arguments.keys()) != {"status"}:
+    if (not isinstance(arguments, dict) or "status" not in arguments
+            or not arguments.keys() <= {"status", "due", "priority"}):
         raise ValueError("unexpected todo list arguments")
     status = arguments["status"]
     if not isinstance(status, str) or status not in TODO_STATUS_FILTER:
         raise ValueError("invalid todo list status")
-    return ToolProposal(TODO_LIST_TOOL, todo_is_done=TODO_STATUS_FILTER[status])
+    due, priority = arguments.get("due", "any"), arguments.get("priority", "any")
+    if due not in TODO_DUE_FILTERS or priority not in TODO_PRIORITY_FILTERS:
+        raise ValueError("invalid todo list filter")
+    if due == "overdue" and status != "undone":
+        raise ValueError("overdue requires unfinished todos")
+    return ToolProposal(TODO_LIST_TOOL, todo_is_done=TODO_STATUS_FILTER[status], todo_due=due, todo_priority=priority)
 
 
 TODO_LIST = ModelTool(
@@ -63,6 +71,8 @@ TODO_LIST = ModelTool(
     "Read-only query: list the requester's own DingTalk todo tasks in the current organization. "
     "Use status='undone' by default when the user asks what todos they have; "
     "use 'done' for completed todos, or 'all' if they explicitly ask for both done and undone. "
+    "For requested deadlines (today, tomorrow, this week, overdue, no deadline) and priority, set due and priority. "
+    "Use overdue only with undone; high includes urgent and very urgent. Otherwise set due and priority to any. "
     "Use ONLY to view/check todos; NEVER call this before completing, updating, or deleting a todo "
     "(call manage_my_todos directly instead).",
     {
@@ -73,8 +83,12 @@ TODO_LIST = ModelTool(
                 "enum": ["undone", "done", "all"],
                 "description": "Completion filter: 'undone', 'done', or 'all'.",
             },
+            "due": {"type": "string", "enum": list(TODO_DUE_FILTERS),
+                    "description": "Deadline filter, based on Beijing time. Week is Monday through Sunday."},
+            "priority": {"type": "string", "enum": list(TODO_PRIORITY_FILTERS),
+                         "description": "Urgent and very urgent only (high), or any priority."},
         },
-        "required": ["status"],
+        "required": ["status", "due", "priority"],
         "additionalProperties": False,
     },
     parse_arguments=_parse_todo_list_args,
