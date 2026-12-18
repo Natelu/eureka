@@ -103,7 +103,7 @@ def store_pending_question(conn, lease, principal, credential_ref, cipher, pendi
 MAX_SUSPENDED = 3
 
 
-def load_pending(conn, lease, execution, cipher):
+def load_pending(conn, lease, execution, cipher, *, source_task=None):
     """Return recent delivered prompts, newest first. A picker is valid for one immediate reply."""
     principal = execution.principal
     with conn.transaction():
@@ -125,17 +125,19 @@ def load_pending(conn, lease, execution, cipher):
             FROM recent r JOIN eureka_secrets.meeting_clarifications c USING (tenant_id,installation_id,task_id)
             JOIN reply_outbox o USING (tenant_id,installation_id,task_id)
             LEFT JOIN eureka_secrets.agent_goals g
-              ON (g.tenant_id,g.installation_id,g.current_task,g.credential_ref)=
-                 (c.tenant_id,c.installation_id,COALESCE(c.resumed_by,c.task_id),c.credential_ref)
+              ON (g.tenant_id,g.installation_id,g.credential_ref)=
+                 (c.tenant_id,c.installation_id,c.credential_ref)
+             AND g.current_task IN (c.task_id,c.resumed_by)
              AND g.expires_at=c.expires_at AND g.state IN ('WAITING_INPUT','INTERRUPTED','ACTIVE')
             WHERE c.credential_ref=%s AND c.expires_at>%s
               AND (c.resumed_by IS NULL OR c.resumed_by=%s)
+              AND (%s::uuid IS NULL OR (c.task_id=%s AND c.resumed_by=%s))
               AND o.template IN (%s,%s) AND o.destination_ref=%s AND o.conversation_kind='private'
               AND o.delivery_status IN ('ACCEPTED','DELIVERED') AND o.accepted_at<%s
             ORDER BY r.seq LIMIT 20
         """, (*principal.scope, chat, execution.received_at, execution.received_at - PENDING_QUESTION_TTL,
               execution.credential_ref,
-              execution.received_at, lease.task_id, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchall()
+              execution.received_at, lease.task_id, source_task, source_task, lease.task_id, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchall()
     tasks, picker = [], None
     for task_id, sealed, expires_at, seq, goal_id, objective in rows:
         payload = cipher.open_meeting_clarification(principal, task_id, sealed)

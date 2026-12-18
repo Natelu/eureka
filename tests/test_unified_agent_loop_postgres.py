@@ -618,7 +618,8 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
 
 
-def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch):
+@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_fallback", "native_cancel"])
+def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch, transport):
     from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
     from eureka.workplace.entities import Candidate, Resolution
 
@@ -655,22 +656,77 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
         {"choices": [{"finish_reason": "stop", "message": {"content": "您要查的第一位是熊关越（2组 · 测试）。"}}]},
         {"choices": [{"finish_reason": "stop", "message": {"content": "DONE C1"}}]},
     ])
-    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: next(calls))
+    def select(*args, **kwargs):
+        phase = kwargs.get("phase")
+        if transport == "native_repair" and phase == "repair_question":
+            return broken_question
+        result = next(calls)
+        message = result["choices"][0]["message"]
+        if transport == "native_repair" and any(
+            tool["function"]["name"] == "ask_user_question" for tool in message.get("tool_calls", ())
+        ):
+            return broken_question
+        return result
+
+    broken_question = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": "ask_user_question", "arguments": json.dumps({
+            "questions": [{"question": "选择", "options": ["未在目录中的选项"]}],
+        })},
+    }]}}]}
+    monkeypatch.setattr(planner, "_request_selection", select)
 
     t1 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
                  question="查一下通讯录里的熊关越", cipher=questions)
-    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == t1
+    form_enabled = transport != "text"
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
+                               form_card_enabled=form_enabled) == t1
     sender = Mock()
+    sender.send_form_card.return_value = ("FAILED" if transport == "native_fallback" else "ACCEPTED", None)
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
     sender.send_contact_read_result.return_value = ("ACCEPTED", None)
-    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
-    asked_msg = sender.send_calendar_read_result.call_args.args[1]
-    assert "请问要查哪一位" in asked_msg and "C1 · 熊关越" in asked_msg
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors,
+                       form_card_enabled=form_enabled)
+    if transport in {"text", "native_fallback"}:
+        asked_msg = sender.send_calendar_read_result.call_args.args[1]
+        assert "请问要查哪一位" in asked_msg and "C1 · 熊关越" in asked_msg
+        t2 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                     question="我要查第一位", cipher=questions)
+    else:
+        from eureka.tasks.batch_selection import parse_stream_form_callback
+        from eureka.tasks.question_card import handle_question_form_callback
+        sender.send_calendar_read_result.assert_not_called()
+        sent = sender.send_form_card.call_args.kwargs
+        assert sent["out_track_id"] == str(t1)
+        options = json.loads(sent["card_param_map"]["form"])["fields"][0]["options"]
+        assert [option["value"] for option in options] == ["C1", "C2"]
+        assert "2组 · 测试" in options[0]["text"] and "人事专员" in options[1]["text"]
+        assert "staff-1" not in str(sent["card_param_map"])
 
-    # User replies with Chinese ordinal "我要查第一位" -> must deterministically finish with verified C1, not loop!
-    t2 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
-                 question="我要查第一位", cipher=questions)
-    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == t2
+        def click(values, *, actor="A", cancel=False):
+            callback = parse_stream_form_callback({
+                "corpId": "T", "userId": actor, "outTrackId": str(t1),
+                "content": {"params": {"user_cancel": cancel, "form": {"selected_items": values}}},
+            })
+            return handle_question_form_callback(conn, StreamBinding("T", "I", "bot"), callback, cipher, questions)
+
+        with pytest.raises(PermissionError, match="actor mismatch"):
+            click(["C1"], actor="B")
+        assert click(["C1", "C2"]).status == "invalid_selection"
+        assert click(["C9"]).status == "invalid_selection"
+        cancel = transport == "native_cancel"
+        assert click(["C1"], cancel=cancel).status == ("cancelled" if cancel else "submitted")
+        assert click(["C2"]).status == "already_submitted"
+        t2, = conn.execute("SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                           (t1,)).fetchone()
+
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
+                               form_card_enabled=form_enabled) == t2
+    if transport == "native_cancel":
+        assert conn.execute("SELECT current_task,state FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                            (t1,)).fetchone() == (t2, "CANCELLED")
+        sender.send_contact_read_result.assert_not_called()
+        assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+        return
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
     assert conn.execute("SELECT current_task,state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
                         (t1,)).fetchone() == (t2, "COMPLETED", 1)

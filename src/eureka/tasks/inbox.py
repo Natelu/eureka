@@ -13,6 +13,9 @@ from eureka.tasks.quoted_write import encode_question
 from eureka.tasks.request_cancellation import COMMAND_WORDS, control_pending_request
 
 
+QUESTION_CHOICE_EVENT_PREFIX = "model-question-choice:"
+
+
 @dataclass(frozen=True)
 class InboundEvent:
     tenant_id: str
@@ -29,6 +32,8 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
+    if isinstance(event.event_key, str) and event.event_key.startswith(QUESTION_CHOICE_EVENT_PREFIX):
+        raise ValueError("reserved inbox event key")
     return _receive(connection, event, user_action=True, **payload)
 
 

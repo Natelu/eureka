@@ -16,6 +16,7 @@ from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.tasks.batch_selection import handle_batch_form_callback, parse_stream_form_callback
+from eureka.tasks.question_card import handle_question_form_callback
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +74,14 @@ class InboxHandler(CallbackHandler):
 
 class FormCardCallbackHandler(CallbackHandler):
     def __init__(self, binding, database_url, *, calendar_pilot=None, todo_pilot=None,
-                 doc_cipher=None, sender, private_members=None):
+                 doc_cipher=None, sender, private_members=None, question_grant_cipher=None):
         super().__init__()
         self.binding = binding
         self.database_url = database_url
         self.calendar_pilot = calendar_pilot
         self.todo_pilot = todo_pilot
         self.doc_cipher = doc_cipher
+        self.question_grant_cipher = question_grant_cipher
         self.sender = sender
         self.private_members = private_members
 
@@ -97,14 +99,18 @@ class FormCardCallbackHandler(CallbackHandler):
             if allowed_actors and not any(actor_admitted(parsed.user_id, actors) for actors in allowed_actors):
                 raise PermissionError("actor does not match admitted form card pilot")
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
-            outcome = handle_batch_form_callback(
-                connection, self.binding, parsed,
-                self.calendar_pilot.cipher if self.calendar_pilot is not None else None,
-                todo_cipher=self.todo_pilot.cipher if self.todo_pilot is not None else None,
-                doc_cipher=self.doc_cipher,
-                calendar_actor=self.calendar_pilot.actor if self.calendar_pilot is not None else None,
-                todo_actor=self.todo_pilot.actor if self.todo_pilot is not None else None,
-            )
+            outcome = (handle_question_form_callback(connection, self.binding, parsed,
+                                                      self.question_grant_cipher, self.doc_cipher)
+                       if self.question_grant_cipher is not None and self.doc_cipher is not None else None)
+            if outcome is None:
+                outcome = handle_batch_form_callback(
+                    connection, self.binding, parsed,
+                    self.calendar_pilot.cipher if self.calendar_pilot is not None else None,
+                    todo_cipher=self.todo_pilot.cipher if self.todo_pilot is not None else None,
+                    doc_cipher=self.doc_cipher,
+                    calendar_actor=self.calendar_pilot.actor if self.calendar_pilot is not None else None,
+                    todo_actor=self.todo_pilot.actor if self.todo_pilot is not None else None,
+                )
         if outcome.status.startswith("already_"):
             return outcome.status, "SKIPPED"
         updated = self.sender.update_form_card(
@@ -193,6 +199,8 @@ def main():
         form_handler = FormCardCallbackHandler(
             binding, database_url, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
             doc_cipher=model_cipher, sender=sender, private_members=private_members,
+            question_grant_cipher=(CredentialCipher(os.environ["EUREKA_CREDENTIAL_KEY"])
+                                   if model_cipher is not None and os.getenv("EUREKA_CREDENTIAL_KEY") else None),
         )
         client.register_callback_handler(CallbackHandler.TOPIC_CARD_CALLBACK, form_handler)
     client.start_forever()

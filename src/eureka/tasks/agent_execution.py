@@ -62,7 +62,7 @@ from eureka.tasks.group_read_reply import format_group_reply
 from eureka.tasks.model_read_outcomes import ReadOutcome, group_detail_outcome
 from eureka.tasks.request_context import RequestContext
 from eureka.tasks.todo_read_reply import format_todo_reply
-from eureka.tools.ask_user_question import ASK
+from eureka.tools.ask_user_question import ASK, ask_user_question
 from eureka.tools.context_tools import PROGRESS
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, admitted_domains, loaded_tool_status
 from eureka.tools.proposals import ToolProposal
@@ -873,6 +873,22 @@ def execute_unified_agent_loop(
                     return retry
             except InvalidToolProposal:
                 logger.warning("agent_clarification_retry_failed")
+            # Recover the same-name case without requiring a third model-generated payload.
+            # Only the last verified directory result can supply these choices.
+            if caps.form_card_enabled and exc.tool_name == ASK and state.observations:
+                tool, outcome = state.observations[-1].payload
+                if tool == CONTACT_SEARCH_TOOL and isinstance(outcome, ContactReadOutcome):
+                    resolution = outcome.result.resolution
+                    if resolution.status == "clarify":
+                        verified = {c.ref for c in resolution.candidates[:8]}
+                        labels = memory.labels()
+                        choices = {key: labels[key] for key, row in memory.contacts.items() if row[0] in verified}
+                        if 2 <= len(choices) <= 8:
+                            proposal = ask_user_question(candidates=choices).parse_arguments({
+                                "questions": [{"question": "通讯录中有多位匹配的同事，请选择一位。",
+                                               "candidate_refs": list(choices)}],
+                            })
+                            return ModelDecision("CLARIFY", proposal=proposal)
             raise ModelCallFailed("invalid_proposal", "repair_question")
         if decision.kind != "FINISH":
             logger.info("unified_loop_decision", extra=log_fields(

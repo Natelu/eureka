@@ -34,6 +34,7 @@ from eureka.tasks.group_interaction import (
 )
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.private_confirmation import take_confirmation_entry
+from eureka.tasks.question_card import question_card_params
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_READ_REPLY, TEMPLATE as TODO_READ_REPLY, take_todo_reply
 
@@ -169,6 +170,15 @@ def _deliver_calendar_read(ctx: DeliveryContext):
         or actor_admitted(ctx.destination, ctx.calendar_pilot_actor)
     ):
         return FAILED
+    if ctx.template == MESSAGE_TODO_NOTICE and ctx.form_card_enabled:
+        params = _read_payload(question_card_params, ctx.conn, ctx.principal, ctx.task_id, ctx.oauth.cipher)
+        if params is not None:
+            result = ctx.sender.send_form_card(ctx.destination, out_track_id=str(ctx.task_id),
+                                               template_id=FORM_CARD_TEMPLATE_ID, card_param_map=params)
+            if result[0] != "FAILED":
+                # Consume the fallback text only once native delivery was accepted or became uncertain.
+                _read_payload(take_calendar_reply, ctx.conn, ctx.principal, ctx.task_id, ctx.oauth.cipher)
+                return result
     return _deliver_read(ctx, take_calendar_reply, "send_calendar_read_result", ctx.oauth.cipher)
 
 

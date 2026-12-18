@@ -30,6 +30,7 @@ class AgentContext:
     question: str = field(repr=False)
     checkpoint: Callable | None = field(repr=False)
     received_at: datetime
+    event_key: str = ""
 
 
 def checkpoint_fixed_tool(checkpoint, tool, arguments):
@@ -62,8 +63,8 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth) -> 
     with conn.transaction():
         actor = profile_subject(conn, lease)
         principal = Principal(lease.tenant, lease.installation, actor)
-        received_at, = conn.execute("""
-            SELECT e.received_at FROM tasks t
+        received_at, event_key = conn.execute("""
+            SELECT e.received_at, e.event_key FROM tasks t
             JOIN event_inbox e USING (tenant_id, installation_id, event_key)
             WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
         """, lease.key).fetchone()
@@ -95,4 +96,4 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth) -> 
     logger.info("agent_input_opened", extra=log_fields(
         "agent_input_opened", received_at=received_at.isoformat(),
     ))
-    return AgentContext(principal, credential_ref, question, checkpoint, received_at)
+    return AgentContext(principal, credential_ref, question, checkpoint, received_at, event_key)

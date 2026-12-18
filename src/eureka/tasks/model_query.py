@@ -37,6 +37,7 @@ from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, exe
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
+from eureka.tasks.question_card import question_choice_source
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
 from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop, saved_reply
@@ -850,7 +851,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 question, quote = decode_question(question)
             except ValueError:
                 return ReadResult(ProfileCheck("InvalidArgument")), None
-            resumed = goal_continuation.load_verified(conn, lease, execution, cipher)
+            card_source = question_choice_source(execution.event_key)
+            if card_source and (quote is not None or not checkpoint):
+                return ReadResult(ProfileCheck("InvalidArgument")), None
+            resumed = None if card_source else goal_continuation.load_verified(conn, lease, execution, cipher)
             if resumed:
                 question = resumed.goal
             request_ctx = RequestContext.from_private(
@@ -868,13 +872,16 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return ReadResult(ProfileCheck("PermissionDenied")), None
             elif checkpoint and not resumed:
                 session = load_session(conn, lease, execution, cipher, caps)
-                tasks, picker = load_pending(conn, lease, execution, cipher)
+                tasks, picker = load_pending(conn, lease, execution, cipher, source_task=card_source)
                 enabled = {k for k, v in caps.to_planner_kwargs().items() if v}
                 suspended = tuple(t for t in tasks if set((t.loop_state or {}).get("permissions", ())) <= enabled
                                   and (t.business_tool == "agent" or
                                        (t.business_tool == CALENDAR_PROPOSE_TOOL and caps.calendar_write_enabled) or
                                        (t.business_tool == TODO_PROPOSE_TOOL and caps.todo_write_enabled)))
                 previous = suspended[0] if suspended else None
+                if card_source and not previous:
+                    return OfficeNoticeOutcome("所选任务已过期或不可用。", credential_ref,
+                                               ok=False, template=PRIVATE_NOTICE), None
                 if picker:
                     choice = picker.asked.selection(question)
                     if choice and len(choice) == 1:
@@ -1044,7 +1051,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if previous:
                 for attempt in range(2):
                     memory = LoopMemory.restore(previous.loop_state, caps)
-                    if previous.interruption and question.strip() == "取消":
+                    if (card_source or previous.interruption) and question.strip() == "取消":
                         claimed = claim_pending(conn, lease, execution, cipher, previous)
                         return OfficeNoticeOutcome("已取消本次请求。" if claimed else "该任务已处理或不可用。",
                                                    credential_ref, ok=claimed, cancelled=claimed, template=PRIVATE_NOTICE), None
@@ -1054,6 +1061,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         stream.start_step("恢复中断任务" if previous.interruption else "处理补充信息")
                     decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
                                               pending_question=previous, loop_memory=memory)
+                    if card_source and (decision.reason == "NEW_REQUEST" or decision.reason.startswith("SWITCH ")):
+                        raise PlanningFailed("card selection cannot change the bound goal")
                     if not decision.reason.startswith("SWITCH "):
                         break
                     if attempt:
