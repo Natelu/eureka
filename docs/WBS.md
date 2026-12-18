@@ -1439,3 +1439,10 @@ $testFiles = @(
 - 本机执行 `.venv/Scripts/python.exe -m pytest -q tests/test_deferred_tools.py tests/test_agent_runtime.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_agent_message_search.py tests/test_e005_runtime.py tests/test_unified_agent_loop_postgres.py -rs --tb=short --basetemp=.dev/turn-postgres-6`，132 通过，4 项 LangGraph 对照因未安装可选 runtime-poc 依赖跳过。测试目录已清理。临时 PostgreSQL 使用真实迁移，模型和钉钉接口使用合成响应。
 - 新旧模式对照中，未读群到待办确认的模拟模型调用从 5 次降至 4 次，确认前写操作记录为零。写进度查询从 2 次降至 1 次。新增检查包括首轮无关写工具隐藏、受限群变体、目标间证据隔离、缺失截止时间、日程与待办中断恢复、错误筛选、撤权及写后续步。首轮定义体积增加，真实收益待测。
 - 未构建镜像、部署或发起真实请求。待授权测试环境验证真实模型规划、单聊显示、请求成本与跨版本恢复。切换前排空在途目标和旧检查点，回退可恢复原 Worker 或显式设置 EUREKA_DEFERRED_TOOLS_ENABLED=1。不得以新任务重放未知写入。
+
+### 2026-12-18 · E-005 / C11 / C14 多目标与自动修复 · IN_PROGRESS
+
+- alpha 72 脱敏日志。14:17 任务 2c2c0c99 直接选择日程，随后结束，缺少待办调用。14:18 c02d35b6 和 14:19 2789fffe 在重复日程调用后以 repeated_action 停止。未推断第二张截图对应的原始请求。
+- d3a2ad4 修改 agent/planner、turn、skills、tool_feedback、tasks/agent_execution 和两组测试。python -m pytest -q tests/test_deferred_tools.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_agent_runtime.py tests/test_unified_agent_loop_postgres.py 配合独立 basetemp，130 通过。包括重复调用再提前结束，第二次修复补查待办，两次业务读取各执行一次。保留版本 72 休眠中的无计划读取恢复能力。发布时无运行任务，未清除中断目标。
+- alpha 73 真实模型规划出现只读目标误填创建字段及单侧日期，三次均未通过校验。1fb9b93 修改 agent/skills、agent/tool_feedback、tools/domain_tools 和 test_deferred_tools，补充字段位置与修复提示。上述前四文件复测 83 通过，PostgreSQL 用 -k "repair_second or legacy_resume or cross_domain_and_write_progress or (resume_calendar_and_undone and normal)" 复测 6 通过。
+- docker buildx build 使用 72 基线加 Git 归档 src，离线导入检查、推送、helm upgrade --reuse-values --atomic --wait --wait-for-jobs。kubernetes-admin@kubernetes / alpha-eureka-dev / alpha-eureka-v2 版本 74，镜像 sha256:ca5af08bda93e1e4482708610ed476686b01c648c8393fd2ec03bf37c4bdd3e0。三组件 Ready，live、ready 均 200。Worker 内真实模型配合合成证据，plan_task 声明 calendar_today、todos_undone，依次选择 workplace.calendar.list_events 和 workplace.todo.list_tasks，完成核对通过。未调用真实办公接口，待用户单聊复测。未改能力矩阵验收状态。必要时排空任务再回退 72，注意旧版本存在本次遗漏风险。
