@@ -123,7 +123,11 @@ def _fetch(url, params, token):
         if (cursor not in (None, "") and (not isinstance(cursor, str) or not cursor.strip())
                 or len(raw_events) > PAGE_SIZE):
             return None
-        return tuple(_event(item) for item in raw_events), cursor
+        # eventsview also returns cancelled instances of recurring events.
+        # Exclude them before numbering meetings or computing busy intervals.
+        if any(not isinstance(item, dict) for item in raw_events):
+            return None
+        return tuple(_event(item) for item in raw_events if item.get("status") != "cancelled"), cursor
     except (requests.RequestException, ValueError, TypeError, KeyError, OverflowError):
         return None
 
