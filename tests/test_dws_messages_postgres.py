@@ -1916,7 +1916,9 @@ def test_previous_message_to_todo_rechecks_original_delivered_reference(conn, da
         draft = cipher.open_todo_request(ACTOR_A, child, ciphertext)
         if case == "global_date":
             assert "wrong_due_time" in str(model.call_args.kwargs["json"])
-            assert "2026-12-16 16:16" in str(model.call_args_list[3].kwargs["json"])
+            planning = str(model.call_args_list[3].kwargs["json"])
+            assert "2026-12-16 16:16" in planning
+            assert "rechecks the original automatically" in planning
             assert str(int(datetime.fromisoformat(due).timestamp() * 1000)) in draft
         assert "重查压测证据" in draft and "原文压测证据" not in draft
         assert "先核验样本" not in draft

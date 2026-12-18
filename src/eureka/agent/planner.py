@@ -520,6 +520,15 @@ class ChatPlanner:
             "For greetings, thanks, or unsupported requests, call NO tool."
         )
 
+        if session:
+            system_prompt += (
+                " When the user only asks to create a todo from an already displayed message in recent reads, "
+                "enable both messages and todo, with only a todo_write creation objective. "
+                "The previous-message proposal rechecks the original automatically. Do not plan another search. "
+                "Resolve relative deadlines against that message's Beijing timestamp. For example, 明天晚上六点 "
+                "means 18:00 on the day after the source message was sent."
+            )
+
         def parse(body):
             proposal = parse_tool_proposal(body, allowed_tools)
             _guard_goal(proposal, {}, today, body)
