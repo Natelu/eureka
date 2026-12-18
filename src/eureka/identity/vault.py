@@ -153,6 +153,12 @@ class CredentialCipher:
     def open_model_step(self, principal: Principal, task_id, step_no: int, ciphertext: bytes) -> str:
         return self._open(f"agent-model-step:{step_no}", principal, task_id, ciphertext)
 
+    def seal_conversation_turn(self, principal, task_id, conversation, payload):
+        return self._seal("conversation-turn", principal, (conversation, task_id), payload)
+
+    def open_conversation_turn(self, principal, task_id, conversation, payload):
+        return self._open("conversation-turn", principal, (conversation, task_id), payload)
+
     def seal_calendar_context(self, principal, task_id, payload):
         return self._seal("calendar-context", principal, task_id, payload)
 

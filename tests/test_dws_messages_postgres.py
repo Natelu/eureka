@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from alembic import command
 from alembic.config import Config
 import psycopg
+from psycopg import sql
 import pytest
 
 from eureka.agent.planner import ChatPlanner, ToolProposal
@@ -2233,3 +2234,297 @@ def test_scene_reads_in_private_worker(conn, database, monkeypatch):
     assert "不完整" in ask("本周视频会议")
     assert "没有对应" in ask("第一场会议的入会链接")
     assert detail.call_count == 2
+
+
+@pytest.fixture
+def memory_worker(conn, database, monkeypatch):
+    from eureka.integrations.dingtalk.calendar import CalendarResult
+
+    cipher, questions = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A", "B"}))
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    _grant_employee(conn, ACTOR_B, cipher, access="token-B")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture")
+    now = datetime.now(SHANGHAI)
+    monday = now.date() - timedelta(days=now.weekday())
+    select = Mock(return_value={"choices": [{
+        "finish_reason": "tool_calls", "message": {"tool_calls": [{"type": "function", "function": {
+            "name": "list_my_calendar_events", "arguments": json.dumps({
+                "start_date": str(monday), "end_date": str(monday + timedelta(days=6)),
+            })}}]},
+    }]})
+    monkeypatch.setattr(planner, "_request_selection", select)
+    calendar = Mock(return_value=CalendarResult("no_match"))
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", calendar)
+
+    def enqueue(question, *, actor="A", conversation="dm-A"):
+        event = InboundEvent("T", "I", str(uuid4()), actor, conversation, "private", "model_query")
+        return receive(conn, event, question=question, cipher=questions)
+
+    def run(worker=conn, cards=None, calendar_actor=("A", "B")):
+        return process_model_query(worker, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
+                                   calendar_actor=calendar_actor, ai_card_sender=cards)
+
+    return SimpleNamespace(enqueue=enqueue, run=run, calendar=calendar, select=select, cipher=cipher,
+                           monday=monday, oauth=oauth)
+
+
+@pytest.mark.parametrize("via_card", [True, False])
+def test_private_memory_continues_dates_and_switches_topic(conn, database, memory_worker, monkeypatch, via_card):
+    from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
+
+    worker = memory_worker
+    tomorrow = datetime.now(SHANGHAI).replace(hour=12) + timedelta(days=1)
+    todo = Mock(return_value=TodoListResult("ok", (
+        TodoItem("fixture", "合成明日待办", False, int(tomorrow.timestamp() * 1000)),
+    )))
+    monkeypatch.setattr("eureka.tasks.agent_todo.read_todo_list", todo)
+    cards = _FakeAICardSender() if via_card else None
+    sender = Mock(send_calendar_read_result=Mock(return_value=("ACCEPTED", "fixture")),
+                  send_todo_read_result=Mock(return_value=("ACCEPTED", "fixture")))
+
+    def ask(question):
+        task = worker.enqueue(question)
+        with psycopg.connect(database, autocommit=True) as replacement:
+            assert worker.run(replacement, cards=cards) == task
+        if not via_card:
+            assert deliver_one(conn, "T", "I", sender, oauth=worker.oauth,
+                               calendar_read_actor="A", dws_mcp_actors=("A",))
+        return task
+
+    ask("查本周日程")
+    ask("那下周呢")
+    assert worker.calendar.call_args.args[3:5] == (worker.monday + timedelta(days=7),
+                                                    worker.monday + timedelta(days=13))
+    ask("查今天到期的待办")
+    task = ask("那明天呢")
+    message = cards.updates[-1][1] if cards else sender.send_todo_read_result.call_args.args[1]
+    assert "明天到期" in message and "合成明日待办" in message
+    worker.select.assert_called_once()
+    assert worker.calendar.call_count == todo.call_count == 2
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.conversation_turns WHERE task_id=%s",
+                           (task,)).fetchone()
+    saved = worker.cipher.open_conversation_turn(ACTOR_A, task, "dm-A", sealed)
+    assert json.loads(saved) == {"topic": "todo", "due": "tomorrow", "done": False, "priority": "any",
+                                 "status": "ok", "count": 1}
+    with pytest.raises(PermissionError):
+        worker.cipher.open_conversation_turn(ACTOR_A, task, "dm-other", sealed)
+
+
+@pytest.mark.parametrize("case", ["pending", "accepted_late", "unknown_card", "expired", "different_employee", "different_chat",
+                                 "new_grant", "admission_removed", "later_topic"])
+def test_private_memory_requires_prior_visible_scoped_result(conn, memory_worker, case):
+    from eureka.tasks.profile_check import discard_expired_questions
+
+    worker = memory_worker
+    source = worker.enqueue("查本周日程")
+    cards = None if case in {"pending", "accepted_late"} else _FakeAICardSender()
+    if case == "unknown_card":
+        cards.finish_ai_card = Mock(return_value="UNKNOWN")
+    assert worker.run(cards=cards) == source
+    if case == "expired":
+        conn.execute("UPDATE eureka_secrets.conversation_turns SET expires_at=clock_timestamp() WHERE task_id=%s",
+                     (source,))
+        discard_expired_questions(conn, "T", "I")
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.conversation_turns").fetchone() == (0,)
+    if case == "new_grant":
+        revoke_task = receive(conn, InboundEvent("T", "I", "revoke-A", "A", "dm-A", "private", "revoke"))
+        assert process_revocation(conn, "T", "I") == revoke_task
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.conversation_turns").fetchone() == (0,)
+        _grant_employee(conn, ACTOR_A, worker.cipher, access="token-A-new")
+    if case == "later_topic":
+        latest = worker.enqueue("查实时新闻")
+        assert worker.run() == latest
+    actor = "B" if case == "different_employee" else "A"
+    chat = "dm-other" if case == "different_chat" else "dm-A"
+    followup = worker.enqueue("那下周呢", actor=actor, conversation=chat)
+    if case == "accepted_late":
+        sender = Mock(send_calendar_read_result=Mock(return_value=("ACCEPTED", "fixture")))
+        assert deliver_one(conn, "T", "I", sender, oauth=worker.oauth, calendar_read_actor="A")
+        sender.send_calendar_read_result.assert_called_once()
+    assert worker.run(calendar_actor=("B",) if case == "admission_removed" else ("A", "B")) == followup
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.calendar_read_replies WHERE task_id=%s",
+                           (followup,)).fetchone()
+    notice = worker.cipher.open_calendar_reply(Principal("T", "I", actor), followup, sealed)
+    assert ("当前无法读取本人日历" if case == "admission_removed" else "请补充查询对象和时间") in notice
+    worker.select.assert_called_once()
+    worker.calendar.assert_called_once()
+
+
+def test_clear_memory_is_private_and_late_card_cannot_restore_context(conn, database, memory_worker):
+    from eureka.apps.grant_runtime import grant_runtime
+    from eureka.integrations.dingtalk.inbound import accept_callback, BOT_TOPIC
+
+    worker = memory_worker
+    role = "fixture_memory_runtime"
+    conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
+    grant_runtime(conn, role)
+    other = worker.enqueue("查本周日程", conversation="dm-other")
+    assert worker.run(cards=_FakeAICardSender()) == other
+    previous = worker.enqueue("查本周日程")
+    assert worker.run(cards=_FakeAICardSender()) == previous
+    late = worker.enqueue("那下周呢")
+    callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+                    senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId="clear-memory",
+                    conversationId="dm-A", msgtype="text", text={"content": "/clear"})
+    assert accept_callback(conn, worker.oauth.binding, BOT_TOPIC,
+                           dict(callback, conversationType="2", isInAtList=True)) is None
+    cards = _FakeAICardSender()
+    finish = cards.finish_ai_card
+
+    def clear_during_delivery(**kwargs):
+        with psycopg.connect(database, user=role, autocommit=True) as bot:
+            task = accept_callback(bot, worker.oauth.binding, BOT_TOPIC, callback)
+            assert task is not None
+            assert accept_callback(bot, worker.oauth.binding, BOT_TOPIC, callback) == task
+        return finish(**kwargs)
+
+    cards.finish_ai_card = clear_during_delivery
+    with psycopg.connect(database, user=role, autocommit=True) as runtime:
+        assert worker.run(runtime, cards=cards) == late
+    for table in ("conversation_turns", "calendar_context"):
+        assert conn.execute(sql.SQL("SELECT task_id FROM eureka_secrets.{}").format(
+            sql.Identifier(table))).fetchall() == [(other,)]
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (late,)).fetchone() == ("SUCCEEDED",)
+    sender = Mock(send_request_cancellation=Mock(return_value=("ACCEPTED", "fixture")))
+    assert deliver_one(conn, "T", "I", sender)
+    sender.send_request_cancellation.assert_called_once_with("A", "已清除本单聊的短期记忆和查询引用。")
+    fresh = worker.enqueue("那明天呢")
+    assert worker.run() == fresh
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.calendar_read_replies WHERE task_id=%s",
+                           (fresh,)).fetchone()
+    assert "请补充查询对象和时间" in worker.cipher.open_calendar_reply(ACTOR_A, fresh, sealed)
+
+
+def test_memory_followup_replays_checkpoint_on_worker_takeover(conn, database, memory_worker, monkeypatch):
+    from eureka.tasks import profile_check
+
+    worker = memory_worker
+    source = worker.enqueue("查本周日程")
+    assert worker.run(cards=_FakeAICardSender()) == source
+    followup = worker.enqueue("那下周呢")
+    with monkeypatch.context() as patch:
+        patch.setattr(profile_check, "stage_calendar_reply", Mock(side_effect=SystemExit))
+        with pytest.raises(SystemExit):
+            worker.run()
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (followup,))
+    with psycopg.connect(database, autocommit=True) as replacement:
+        assert worker.run(replacement) == followup
+    assert worker.calendar.call_count == 2
+    worker.select.assert_called_once()
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (followup,)).fetchone() == ("SUCCEEDED",)
+
+
+def test_memory_followup_keeps_video_filter(conn, memory_worker):
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+
+    worker = memory_worker
+    now = datetime.now(SHANGHAI)
+    end = now + timedelta(hours=1)
+    worker.calendar.return_value = CalendarResult("ok", (
+        CalendarEvent("calendar", now, end, "普通日程"),
+        CalendarEvent("video", now, end, "合成视频会议", video_meeting=True),
+    ))
+    source = worker.enqueue("本周视频会议")
+    assert worker.run(cards=_FakeAICardSender()) == source
+    followup = worker.enqueue("那下周呢")
+    cards = _FakeAICardSender()
+    assert worker.run(cards=cards) == followup
+    assert "合成视频会议" in cards.updates[-1][1] and "普通日程" not in cards.updates[-1][1]
+    assert worker.calendar.call_args.args[3:5] == (worker.monday + timedelta(days=7),
+                                                   worker.monday + timedelta(days=13))
+    worker.select.assert_not_called()
+
+
+def test_explicit_calendar_references_return_to_the_named_list(conn, memory_worker, monkeypatch):
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+    from eureka.integrations.dingtalk.todo import TodoListResult
+
+    worker = memory_worker
+    start = datetime.combine(worker.monday, datetime.min.time(), SHANGHAI)
+    regular = CalendarEvent("calendar", start + timedelta(hours=9), start + timedelta(hours=10), "普通日程")
+    video = CalendarEvent("video", start + timedelta(hours=10), start + timedelta(hours=11),
+                          "合成视频会议", video_meeting=True)
+    worker.calendar.return_value = CalendarResult("ok", (video, regular))
+    monkeypatch.setattr("eureka.tasks.agent_todo.read_todo_list", Mock(return_value=TodoListResult("no_match")))
+    details = iter([
+        {"status": "ok", "title": "合成视频会议", "time": "10:00", "location": "", "names": []},
+        {"status": "ok", "title": "普通日程", "time": "09:00", "location": "测试地点", "names": []},
+        {"status": "ok", "time": "10:00", "join": {"conference_id": "fixture", "url": ""}},
+    ])
+    pinned_sources = []
+
+    def get_detail(_conn, _oauth, lease, _event_id, **_kwargs):
+        pinned_sources.append(conn.execute("""
+            SELECT calendar_context_task_id FROM eureka_secrets.agent_model_steps WHERE task_id=%s AND step_no=1
+        """, (lease.task_id,)).fetchone())
+        return next(details)
+
+    detail = Mock(side_effect=get_detail)
+    monkeypatch.setattr("eureka.tasks.office_queries.read_event_detail", detail)
+
+    def ask(question, *, cards=None):
+        task = worker.enqueue(question)
+        assert worker.run(cards=cards) == task
+        return task
+
+    videos = ask("本周视频会议", cards=_FakeAICardSender())
+    cards = _FakeAICardSender()
+    calendar = ask("查本周日程", cards=cards)
+    assert "〔1〕" in cards.updates[-1][1] and "09:00 普通日程" in cards.updates[-1][1]
+    assert "〔2〕" in cards.updates[-1][1] and "10:00 合成视频会议" in cards.updates[-1][1]
+    ask("查今天到期的待办", cards=_FakeAICardSender())
+    for question, source, event_id, text, join in (
+        ("回到刚才视频会议的第一场", videos, "video", "合成视频会议", False),
+        ("查看刚才日程的第一条详情", calendar, "calendar", "测试地点", False),
+        ("刚才的钉钉视频会议，第1场的入会链接", videos, "video", "fixture", True),
+    ):
+        task = ask(question)
+        assert pinned_sources[-1] == (source,)
+        sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.calendar_read_replies WHERE task_id=%s",
+                               (task,)).fetchone()
+        assert text in worker.cipher.open_calendar_reply(ACTOR_A, task, sealed)
+        assert detail.call_args.args[3] == event_id and detail.call_args.kwargs["include_join"] is join
+    worker.select.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["empty", "partial", "unavailable", "expired", "cleared", "pending", "unknown_card",
+                                 "wrong_conversation", "missing_position", "out_of_range", "legacy"])
+def test_explicit_video_reference_never_falls_back_to_old_list(conn, memory_worker, monkeypatch, case):
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+
+    worker = memory_worker
+    now = datetime.now(SHANGHAI)
+    video = CalendarEvent("video-old", now, now + timedelta(hours=1), "旧视频会议", video_meeting=True)
+    worker.calendar.return_value = CalendarResult("ok", (video,))
+    detail = Mock(side_effect=AssertionError("invalid reference must never reach the Gateway"))
+    monkeypatch.setattr("eureka.tasks.office_queries.read_event_detail", detail)
+    source = worker.enqueue("本周视频会议")
+    assert worker.run(cards=_FakeAICardSender()) == source
+    if case in {"empty", "partial", "unavailable", "expired", "pending", "unknown_card", "legacy"}:
+        result = {"empty": CalendarResult("no_match"), "partial": CalendarResult("partial", (video,)),
+                  "unavailable": CalendarResult("unavailable")}.get(case, worker.calendar.return_value)
+        worker.calendar.return_value = result
+        latest = worker.enqueue("下周视频会议")
+        cards = None if case == "pending" else _FakeAICardSender()
+        if case == "unknown_card":
+            cards.finish_ai_card = Mock(return_value="UNKNOWN")
+        assert worker.run(cards=cards) == latest
+        if case == "expired":
+            conn.execute("UPDATE eureka_secrets.calendar_context SET expires_at=clock_timestamp() WHERE task_id=%s",
+                         (latest,))
+        if case == "legacy":
+            conn.execute("UPDATE eureka_secrets.calendar_context SET list_kind=NULL WHERE task_id=%s", (latest,))
+    if case == "cleared":
+        receive(conn, InboundEvent("T", "I", "clear-references", "A", "dm-A", "private", "clear_memory"))
+    question = {"missing_position": "回到刚才视频会议",
+                "out_of_range": "回到刚才视频会议的第二场"}.get(case, "回到刚才视频会议的第一场")
+    task = worker.enqueue(question, conversation="dm-other" if case == "wrong_conversation" else "dm-A")
+    assert worker.run() == task
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.calendar_read_replies WHERE task_id=%s",
+                           (task,)).fetchone()
+    text = worker.cipher.open_calendar_reply(ACTOR_A, task, sealed)
+    assert ("请告诉我想查看列表中的第几场" if case == "missing_position" else "没有对应的日程编号") in text
+    detail.assert_not_called()
+    worker.select.assert_not_called()

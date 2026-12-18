@@ -13,6 +13,8 @@ TODO_LIST_FUNCTION = "list_my_todos"
 TODO_PROPOSE_FUNCTION = "propose_my_todo"
 TODO_PROPOSE_TOOL = "workplace.todo.propose_task"
 TODO_STATUS_FILTER = {"undone": False, "done": True, "all": None}
+TODO_DUE_FILTERS = ("any", "yesterday", "today", "tomorrow", "after_tomorrow", "last_week", "week", "next_week",
+                    "overdue", "unknown")
 
 
 _TODO_STATUS_CHANGE = re.compile(
@@ -113,7 +115,7 @@ def _parse_filtered(arguments):
     if not isinstance(arguments, dict) or set(arguments) != {"status", "due", "priority"}:
         raise ValueError("invalid todo filters")
     due, priority = arguments["due"], arguments["priority"]
-    if due not in ("any", "today", "tomorrow", "week", "overdue", "unknown") or priority not in ("any", "high"):
+    if due not in TODO_DUE_FILTERS or priority not in ("any", "high"):
         raise ValueError("invalid todo filters")
     base = _parse_todo_list_args({"status": arguments["status"]})
     if due == "overdue" and base.todo_is_done is not False:
@@ -125,7 +127,7 @@ FILTERED_TODOS = ModelTool(
     TODO_LIST.name, TODO_LIST.tool_id, "Filter visible personal todos by deadline and urgency.",
     {"type": "object", "properties": {
         "status": TODO_LIST.parameters["properties"]["status"],
-        "due": {"type": "string", "enum": ["any", "today", "tomorrow", "week", "overdue", "unknown"]},
+        "due": {"type": "string", "enum": list(TODO_DUE_FILTERS)},
         "priority": {"type": "string", "enum": ["any", "high"]},
     }, "required": ["status", "due", "priority"], "additionalProperties": False}, _parse_filtered,
 )

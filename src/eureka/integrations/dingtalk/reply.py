@@ -132,6 +132,7 @@ class RobotReplies:
                 commands.append("/ask <问题>  使用办公问答")
             if nl_ready:
                 commands.extend((
+                    "/clear  清除本单聊短期记忆和查询引用",
                     "/pause-request /resume-request  暂停或继续上一条办公请求",
                     "/cancel-request  撤回上一条尚未提交结果的请求",
                 ))

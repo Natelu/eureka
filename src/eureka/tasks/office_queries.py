@@ -20,17 +20,25 @@ from eureka.tools.office_queries import CALENDAR_DETAIL, MESSAGE_CONTEXT
 from eureka.tools.video_meetings import VIDEO_JOIN, VIDEO_LIST
 
 _PREFIX = r"(?:请)?(?:帮我)?(?:查一下|查看|看看|查询|看一下|找一下|找出|找)?(?:刚才的?|上一条的?)?"
-_INDEX = r"第([1-9]|1[0-5]|[一二三四五六七八九十])"
+_INDEX = r"第(?P<index>[1-9]|1[0-5]|[一二三四五六七八九十])"
+_JOIN_ACTION = r"入会信息|入会链接|参会链接|会议链接|会议号|会议ID|怎么加入|怎么入会"
+_DETAIL_ACTION = r"详情|参会人(?:员)?|地点|在哪里|谁参加|有哪些人参加"
 _CONTEXT = re.compile(_PREFIX + _INDEX + r"条(?:消息)?的?(?:上下文|前后(?:的)?消息|前后说了什么)")
 _JOIN = re.compile(_PREFIX + _INDEX + r"(?:场|个|条)(?:钉钉)?(?:视频会议|线上会议|在线会议|会议|日程|会)?"
-                   r"的?(?:入会信息|入会链接|参会链接|会议链接|会议号|会议ID|怎么加入|怎么入会)")
-_EVENT = re.compile(_PREFIX + _INDEX + r"(?:场|个|条)(?:视频会议|线上会议|在线会议|会议|会|日程)的?(?:详情|参会人(?:员)?|地点|在哪里|谁参加|有哪些人参加)")
+                   rf"的?(?:{_JOIN_ACTION})")
+_EVENT = re.compile(_PREFIX + _INDEX + r"(?:场|个|条)(?:视频会议|线上会议|在线会议|会议|会|日程)"
+                    rf"的?(?:{_DETAIL_ACTION})")
+_LIST_REFERENCE = re.compile(
+    r"(?:请)?(?:回到|看|看看|再看|查看|查)?(?:刚才|刚刚|上一次)(?:的)?"
+    r"(?:(?P<video>(?:钉钉)?(?:视频会议|线上会议|在线会议|视频会))|日程|日历)"
+    rf"(?:(?:列表)?[，,的 ]*{_INDEX}(?:场|个|条)(?:会议|日程)?(?:的)?(?:(?P<join>{_JOIN_ACTION})|{_DETAIL_ACTION})?)?"
+)
 _SLOT = re.compile(_PREFIX + r"(今天|明天|后天)(上午|下午|晚上)?(?:我)?(?:帮我找|有(?:没有|哪些|什么)?|的|哪段时间有)?"
                    r"(?:一个|一段)?(半小时|一小时|两小时|\d{1,3}分钟)?的?(?:空闲时间|空档|空闲|空|时间段)(?:吗)?")
 
 
 def _position(match):
-    token = match[1]
+    token = match["index"]
     return int(token) if token.isdecimal() else "零一二三四五六七八九十".index(token)
 
 
@@ -96,8 +104,9 @@ def office_query(conn, lease, execution, *, oauth, cipher, question_cipher, dws_
         dates = video_dates(text, now.date())
     except ValueError:
         return OfficeNoticeOutcome("请提供有效的视频会议日期。", ref, ok=False), None
-    join = _JOIN.fullmatch(text)
-    event = join or _EVENT.fullmatch(text)
+    scoped_event = _LIST_REFERENCE.fullmatch(text)
+    join = _JOIN.fullmatch(text) if scoped_event is None else scoped_event["join"]
+    event = scoped_event or join or _EVENT.fullmatch(text)
     slot = _SLOT.fullmatch(text)
     if not event and not slot and not dates:
         return None
@@ -110,8 +119,14 @@ def office_query(conn, lease, execution, *, oauth, cipher, question_cipher, dws_
         return _read_calendar(conn, lease, execution, proposal, oauth=oauth, reader=calendar_actor,
                               stream=stream, question_cipher=question_cipher)
     if event:
+        list_kind = None
+        if scoped_event:
+            list_kind = "video" if scoped_event["video"] else "calendar"
+            if scoped_event["index"] is None:
+                return OfficeNoticeOutcome("请告诉我想查看列表中的第几场会议或第几条日程。", ref, ok=False), None
         pos = _position(event)
-        context = read_calendar_context(conn, lease, execution.principal, ref, cipher, for_display=True)
+        context = read_calendar_context(conn, lease, execution.principal, ref, cipher,
+                                        for_display=True, list_kind=list_kind)
         refs = context.get("displayed_refs", ()) if context else ()
         if pos > len(refs) or pos > 10:
             return OfficeNoticeOutcome("没有对应的日程编号，请先查询日程。", ref, ok=False), None

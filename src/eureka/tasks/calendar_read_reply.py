@@ -27,12 +27,18 @@ def _event_sort_key(event):
     return datetime.combine(event.start, time.min, ZONE), 0
 
 
+def displayed_calendar_order(events, date_range):
+    if date_range and date_range[0] != date_range[1]:
+        return sorted(events, key=_event_sort_key)
+    return events
+
+
 def format_calendar_reply(result, *, authorized: bool,
                           date_range: tuple[date, date] | None = None, today: date | None = None) -> str:
     label, multi_day = _range_label(date_range, today)
     subject = f"{label}" if label == "今天" else f"{label} "
     if authorized and getattr(result, "video_only", False):
-        ordered = sorted(result.events, key=_event_sort_key) if multi_day else result.events
+        ordered = displayed_calendar_order(result.events, date_range)
         lines = [f"{subject}主日历中标记为钉钉视频会议的日程（北京时间）"]
         for i, event in enumerate(ordered[:10], 1):
             if isinstance(event.start, datetime):
@@ -55,17 +61,19 @@ def format_calendar_reply(result, *, authorized: bool,
             lines = [f"{subject}主日历没有日程（北京时间）。"]
         else:
             lines = [f"{subject}主日历的日程（北京时间）。"]
-            ordered = sorted(result.events, key=_event_sort_key) if multi_day else result.events
-            for event in ordered[:10]:
+            ordered = displayed_calendar_order(result.events, date_range)
+            for i, event in enumerate(ordered[:10], 1):
                 if isinstance(event.start, datetime):
                     local = event.start.astimezone(ZONE)
                     when = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
                 else:
                     when = f"{event.start.strftime('%m-%d')} 全天" if multi_day else "全天"
                 title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
-                lines.append(f"• {when} {title or '未命名日程'}")
+                lines.append(f"〔{i}〕{when} {title or '未命名日程'}")
             if result.status == "partial" or len(result.events) > 10:
                 lines.append("这里只显示部分结果，完整日程请查看钉钉日历。")
+            elif ordered:
+                lines.append("可继续问“第一条日程详情”。")
     elif result.status == "denied":
         lines = [f"{label}的日程读取缺少有效授权，请检查权限或发送 /authorize。"]
     else:

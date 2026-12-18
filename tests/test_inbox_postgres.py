@@ -1145,11 +1145,11 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
             sender.send_calendar_read_result.assert_not_called()
         elif outcome == "calendar_range":
             sender.send_calendar_read_result.assert_called_once_with(
-                "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间）。\n• 12-02 10:00 项目周会",
+                "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间）。\n〔1〕12-02 10:00 项目周会",
             )
         elif outcome == "calendar_observation_restart":
             assert sender.send_calendar_read_result.call_args.args[1].endswith(
-                "• 12-02 10:00 项目周会\n• 12-03 全天 全天测试",
+                "〔1〕12-02 10:00 项目周会\n〔2〕12-03 全天 全天测试\n可继续问“第一条日程详情”。",
             )
         elif outcome == "calendar_read_interrupted":
             sender.send_calendar_read_result.assert_called_once_with("A", "暂时无法读取今天的日程，请稍后重试。")

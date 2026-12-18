@@ -4,17 +4,21 @@ CANCEL = "cancel_model_query"
 PAUSE = "pause_model_query"
 RESUME = "resume_model_query"
 
+CLEAR = "clear_memory"
 COMMAND_WORDS = {
+    "/clear": CLEAR,
     "/cancel-request": CANCEL, "撤回上一条请求": CANCEL,
     "/pause-request": PAUSE, "暂停上一条请求": PAUSE,
     "/resume-request": RESUME, "继续上一条请求": RESUME,
 }
 _TEMPLATES = {
+    CLEAR: ("memory_cleared_v1",),
     CANCEL: ("model_query_cancelled_v1", "model_query_not_cancelled_v1"),
     PAUSE: ("model_query_paused_v1", "model_query_not_paused_v1"),
     RESUME: ("model_query_resumed_v1", "model_query_not_resumed_v1"),
 }
 REPLIES = {
+    "memory_cleared_v1": "已清除本单聊的短期记忆和查询引用。",
     "model_query_cancelled_v1": "已撤回上一条办公请求。",
     "model_query_not_cancelled_v1": "上一条办公请求无法撤回，可能正在提交结果，或此会话没有可撤回的请求。",
     "model_query_paused_v1": "已收到暂停请求。正在处理的任务会在可恢复的检查点暂停，可在原请求过期前发送 /resume-request 继续。",
@@ -48,6 +52,11 @@ def park_at_checkpoint(conn, lease):
 def control_pending_request(conn, event, control_task_id):
     scope = (event.tenant_id, event.installation_id)
     command = event.command
+    if command == CLEAR:
+        from eureka.tasks.conversation_store import clear_memory
+
+        clear_memory(conn, event, control_task_id)
+        return
     expected = {CANCEL: ["QUEUED", "PAUSED", "RUNNING"], PAUSE: ["QUEUED", "RUNNING"],
                 RESUME: ["PAUSED", "RUNNING"]}[command]
     latest = conn.execute("""

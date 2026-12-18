@@ -18,6 +18,8 @@ class TodoReadOutcome:
     credential_ref: UUID = field(repr=False)
     is_done: bool | None = False
     filter_label: str = ""
+    due: str = "any"
+    priority: str = "any"
 
 
 def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, todo_mcp, dws_mcp, enabled,
@@ -65,7 +67,7 @@ def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, t
     label = ""
     if proposal.todo_due:
         result, label = filter_todos(result, proposal, execution.received_at)
-    return TodoReadOutcome(result, ref, is_done, label), stream
+    return TodoReadOutcome(result, ref, is_done, label, proposal.todo_due or "any", proposal.todo_priority or "any"), stream
 
 
 def filter_todos(result, proposal, received_at):
@@ -76,7 +78,8 @@ def filter_todos(result, proposal, received_at):
 
     due = proposal.todo_due
     today = received_at.astimezone(CALENDAR_ZONE).date()
-    label = {"any": "", "today": "今天到期", "tomorrow": "明天到期", "week": "本周到期",
+    label = {"any": "", "yesterday": "昨天到期", "today": "今天到期", "tomorrow": "明天到期",
+             "after_tomorrow": "后天到期", "last_week": "上周到期", "week": "本周到期", "next_week": "下周到期",
              "overdue": "已逾期", "unknown": "未取得截止时间"}[due]
     high = proposal.todo_priority == "high"
     if high:
@@ -94,9 +97,10 @@ def filter_todos(result, proposal, received_at):
         if due == "overdue":
             return not item.done and item.due_time < int(received_at.timestamp() * 1000)
         day = datetime.fromtimestamp(item.due_time / 1000, CALENDAR_ZONE).date()
-        if due == "week":
-            return day.isocalendar()[:2] == today.isocalendar()[:2]
-        return day == today + timedelta(days=int(due == "tomorrow"))
+        if due in {"last_week", "week", "next_week"}:
+            week = today + timedelta(weeks={"last_week": -1, "week": 0, "next_week": 1}[due])
+            return day.isocalendar()[:2] == week.isocalendar()[:2]
+        return day == today + timedelta(days={"yesterday": -1, "today": 0, "tomorrow": 1, "after_tomorrow": 2}[due])
 
     if result.status in {"ok", "partial"}:
         items = tuple(item for item in result.items if matches(item))

@@ -24,6 +24,8 @@ from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.agent_policy import ExecutionMode, ExecutionPolicy
 from eureka.tasks.agent_runtime import AgentContextError, checkpoint_fixed_tool, open_agent_context, require_tool_dispatch
 from eureka.tasks.agent_todo import TodoReadOutcome, execute_todo_read
+from eureka.tasks.conversation import continue_read, summarize
+from eureka.tasks.conversation_store import discard_expired_turns, remember
 from eureka.tasks.office_queries import office_query
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
 from eureka.tasks.message_context import read_message_context, store_history_context, store_message_context
@@ -242,6 +244,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
+            if authorized and not stream.final_delivery_unknown:
+                remember(conn, lease, principal, result.credential_ref, cipher, summarize(result), card=True)
             _finish_task_without_outbox(
                 conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command,
                 accepted_read_card="todo" if authorized and result.result.status in {"ok", "no_match"} else None,
@@ -332,7 +336,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             summary = "日程查询未完成"
         def reserve_calendar_context():
             if command == "model_query" and date_range is not None:
-                store_calendar_context(conn, lease, principal, CalendarResult("partial"), credential_ref, cipher, date_range)
+                pending = CalendarResult("partial", video_only=calendar.video_only)
+                store_calendar_context(conn, lease, principal, pending, credential_ref, cipher, date_range)
 
         if not _dispatch_final_card(
             conn, lease, stream, summary, body, failed=not authorized, before_dispatch=reserve_calendar_context,
@@ -341,6 +346,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             if command == "model_query" and date_range is not None and not stream.final_delivery_unknown:
                 store_calendar_context(conn, lease, principal, calendar, credential_ref, cipher, date_range)
+                if authorized:
+                    remember(conn, lease, principal, credential_ref, cipher, summarize(result), card=True)
             _finish_task_without_outbox(
                 conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command,
                 accepted_read_card="calendar" if authorized and calendar.status in {"ok", "no_match"} else None,
@@ -413,6 +420,9 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         with conn.transaction():
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
+            turn = summarize(result)
+            if command == "model_query" and turn is not None:
+                remember(conn, lease, principal, result.credential_ref, cipher, turn)
             if isinstance(result, WriteHandoff):
                 if _handoff_write_proposal(conn, lease, principal, result, cipher):
                     return lease.task_id
@@ -751,6 +761,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                             return OfficeNoticeOutcome(prompt, credential_ref, pending_meeting=resolved), None
                         meeting_times = resolved
                         question = pending_meeting.question
+            if checkpoint is not None and meeting_times is None:
+                continuation = continue_read(
+                    conn, lease, execution, cipher=cipher, question_cipher=question_cipher, oauth=oauth, stream=stream,
+                    calendar_actor=calendar_actor if calendar_enabled else None, todo_enabled=todo_read_enabled,
+                    todo_actor=todo_pilot.actor if todo_pilot else None,
+                    todo_mcp=todo_mcp if todo_mcp_enabled else None, dws_mcp=dws_mcp if dws_mcp_enabled else None,
+                )
+                if continuation is not None:
+                    return continuation
             filters = filtered_todo_request(question) if checkpoint and not conditional and meeting_times is None else None
             if filters:
                 if not todo_read_enabled:
@@ -882,6 +901,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 def discard_expired_questions(conn, tenant, installation):
     with conn.transaction():
         expire_paused_requests(conn, tenant, installation)
+        discard_expired_turns(conn, tenant, installation)
         conn.execute("""
             DELETE FROM eureka_secrets.message_context
             WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()

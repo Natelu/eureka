@@ -22,6 +22,7 @@ GRANTS = (
     "SELECT, INSERT, DELETE ON eureka_secrets.calendar_read_replies, eureka_secrets.todo_read_replies, eureka_secrets.contact_read_replies",
     "SELECT, INSERT, DELETE, UPDATE (ciphertext, stored_at) ON eureka_secrets.calendar_context",
     "SELECT, INSERT, DELETE ON eureka_secrets.message_context",
+    "SELECT, INSERT, DELETE ON eureka_secrets.conversation_turns",
     "SELECT, INSERT, DELETE ON eureka_secrets.meeting_clarifications",
     "SELECT, INSERT, DELETE, UPDATE (dispatched_at) ON eureka_secrets.model_questions",
     "SELECT, INSERT, UPDATE (result_ciphertext, observation_started, observation_ciphertext, calendar_context_task_id) ON eureka_secrets.agent_model_steps",

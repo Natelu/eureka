@@ -9,7 +9,7 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, validate_todo_subject
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
 from eureka.tasks.document_jobs import COMMAND as DOCUMENT_COMMAND, validate_document_keyword
-from eureka.tasks.request_cancellation import COMMAND_WORDS, control_pending_request
+from eureka.tasks.request_cancellation import CLEAR, COMMAND_WORDS, control_pending_request
 
 
 @dataclass(frozen=True)
@@ -67,10 +67,14 @@ def receive(connection: Connection, event: InboundEvent, *, question=None, calen
         """, installation).fetchone()
         if not allowed:
             raise PermissionError("inactive or unknown installation")
+        if event.command in {"model_query", DOCUMENT_COMMAND, CLEAR}:
+            connection.execute("SELECT eureka_secrets.lock_private_memory(%s,%s,%s,%s)",
+                               (*installation, event.actor_ref, event.conversation_ref))
         inserted = connection.execute("""
             INSERT INTO event_inbox (tenant_id, installation_id, event_key, actor_ref, conversation_ref,
-                                     conversation_kind, command)
-            VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING event_key
+                                     conversation_kind, command, received_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp())
+            ON CONFLICT DO NOTHING RETURNING event_key
         """, content).fetchone()
         if not inserted:
             row = connection.execute("""

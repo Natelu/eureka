@@ -51,8 +51,11 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
     else:
         start, end = proposal.start_date, proposal.end_date
     ref = execution.credential_ref
+    def failed(status):
+        return CalendarResult(status, video_only=video_only)
+
     if reader is None:
-        return CalendarReadOutcome(CalendarResult("denied"), ref, None if today_only else (start, end)), None
+        return CalendarReadOutcome(failed("denied"), ref, None if today_only else (start, end)), None
     span = "今天" if today_only else start.isoformat()
     if start != end:
         span += f" 至 {end.isoformat()}"
@@ -70,6 +73,8 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
             matches = tuple(item for item in result.events if item.video_meeting)
             status = "partial" if result.status == "partial" else "ok" if matches else "no_match"
             result = CalendarResult(status, matches, video_only=True)
+        elif video_only:
+            result = failed(result.status)
         _log(lease, proposal.tool_id, started, result.status)
         return result
 
@@ -84,7 +89,7 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
 
     def decode(saved):
         if saved.get("kind") != ("video_list" if video_only else "calendar_read") or saved.get("dates") != dates:
-            return CalendarResult("unavailable")
+            return failed("unavailable")
         events = []
         for event_id, start_text, end_text, title, all_day in saved["events"]:
             parse_time = date.fromisoformat if all_day else datetime.fromisoformat
@@ -96,7 +101,7 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
     else:
         result = checkpoint_observation(
             conn, lease, execution.principal, question_cipher, ref, 1,
-            observe, encode=encode, decode=decode, failed=CalendarResult,
+            observe, encode=encode, decode=decode, failed=failed,
         )
     return CalendarReadOutcome(result, ref, (start, end)), stream
 
