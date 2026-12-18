@@ -618,7 +618,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
 
 
-@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_fallback", "native_cancel"])
+@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_goal_conflict", "native_fallback", "native_cancel"])
 def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch, transport):
     from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
     from eureka.workplace.entities import Candidate, Resolution
@@ -662,9 +662,12 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
             return broken_question
         result = next(calls)
         message = result["choices"][0]["message"]
-        if transport == "native_repair" and any(
+        if transport in {"native_repair", "native_goal_conflict"} and any(
             tool["function"]["name"] == "ask_user_question" for tool in message.get("tool_calls", ())
         ):
+            if transport == "native_goal_conflict":
+                from eureka.agent.planner import ModelCallFailed
+                raise ModelCallFailed("goal_conflict", "repair_goal")
             return broken_question
         return result
 

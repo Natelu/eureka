@@ -741,6 +741,27 @@ def execute_unified_agent_loop(
     if original_goal is not None:
         read_handlers = {key: cached(fn) if key in _READ_KINDS else fn for key, fn in read_handlers.items()}
 
+    def recover_contact_selection(state):
+        # Only the last authorized directory read may provide these choices.
+        if not caps.form_card_enabled or not state.observations:
+            return None
+        tool, outcome = state.observations[-1].payload
+        if tool != CONTACT_SEARCH_TOOL or not isinstance(outcome, ContactReadOutcome):
+            return None
+        resolution = outcome.result.resolution
+        if resolution.status != "clarify":
+            return None
+        verified = {c.ref for c in resolution.candidates[:8]}
+        labels = memory.labels()
+        choices = {key: labels[key] for key, row in memory.contacts.items() if row[0] in verified}
+        if not 2 <= len(choices) <= 8:
+            return None
+        proposal = ask_user_question(candidates=choices).parse_arguments({
+            "questions": [{"question": "通讯录中有多位匹配的同事，请选择一位。",
+                           "candidate_refs": list(choices)}],
+        })
+        return ModelDecision("CLARIFY", proposal=proposal)
+
     def decide_next(state: AgentState) -> ModelDecision:
         next_step = _step_no(state)
         if next_step > step_limit:
@@ -841,13 +862,19 @@ def execute_unified_agent_loop(
                 decision = choose(guidance + f" Your prior stop lacked evidence ({error}). Check goal_items for null steps. "
                                   "Continue with the next missing tool, clarify, or submit a valid read review.")
         except IncompleteGoal:
+            if (recovered := recover_contact_selection(state)) is not None:
+                memory.remaining = state.remaining_steps
+                return recovered
             # A scoped partial result has its own typed warning. Preserve it without certifying success.
             if state.observations[-1].status == "partial" and "folder_search" in projected_steps:
                 return ModelDecision("FINISH", reason="partial")
             memory.remaining = state.remaining_steps
             raise ModelCallFailed("incomplete_goal", "goal_review") from None
-        except ModelCallFailed:
+        except ModelCallFailed as exc:
             memory.remaining = state.remaining_steps
+            if exc.outcome in {"incomplete_goal", "goal_conflict", "invalid_proposal"}:
+                if (recovered := recover_contact_selection(state)) is not None:
+                    return recovered
             raise
         except InvalidToolProposal as exc:
             memory.remaining = state.remaining_steps
@@ -873,22 +900,8 @@ def execute_unified_agent_loop(
                     return retry
             except InvalidToolProposal:
                 logger.warning("agent_clarification_retry_failed")
-            # Recover the same-name case without requiring a third model-generated payload.
-            # Only the last verified directory result can supply these choices.
-            if caps.form_card_enabled and exc.tool_name == ASK and state.observations:
-                tool, outcome = state.observations[-1].payload
-                if tool == CONTACT_SEARCH_TOOL and isinstance(outcome, ContactReadOutcome):
-                    resolution = outcome.result.resolution
-                    if resolution.status == "clarify":
-                        verified = {c.ref for c in resolution.candidates[:8]}
-                        labels = memory.labels()
-                        choices = {key: labels[key] for key, row in memory.contacts.items() if row[0] in verified}
-                        if 2 <= len(choices) <= 8:
-                            proposal = ask_user_question(candidates=choices).parse_arguments({
-                                "questions": [{"question": "通讯录中有多位匹配的同事，请选择一位。",
-                                               "candidate_refs": list(choices)}],
-                            })
-                            return ModelDecision("CLARIFY", proposal=proposal)
+            if exc.tool_name == ASK and (recovered := recover_contact_selection(state)) is not None:
+                return recovered
             raise ModelCallFailed("invalid_proposal", "repair_question")
         if decision.kind != "FINISH":
             logger.info("unified_loop_decision", extra=log_fields(

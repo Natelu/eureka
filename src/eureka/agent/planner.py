@@ -5,6 +5,7 @@ from datetime import date, datetime, time
 import json
 import logging
 import os
+import re
 from time import monotonic
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -192,7 +193,44 @@ class InvalidToolProposal(PlanningFailed):
         self.feedback = None
 
 
+_DRAFT_WORKFLOW = (
+    "Only ask for genuinely missing business fields or verified candidate selections. "
+    "When enough information is known, call the admitted write proposal tool; "
+    "that tool creates the real confirmation card. If a tool-discovery action is required, "
+    "use it before the proposal, not another text confirmation. Never claim a draft "
+    "was generated inside ask_user_question and never ask the user to type confirmation for it. "
+    "A text response must never approve or execute a write. "
+)
+
+
+def _guard_draft_clarification(proposal):
+    if proposal is None or proposal.tool_id != ASK or not proposal.user_questions:
+        return
+    for item in proposal.user_questions.questions:
+        text = item["question"]
+        forged_status = re.search(
+            r"(?:会议|日程|待办|写入).{0,10}(?:提案|草案|确认卡).{0,12}已.{0,10}(?:生成|创建|发送)"
+            r"|已(?:生成|创建|发送).{0,12}(?:会议|日程|待办|写入).{0,10}(?:提案|草案|确认卡)",
+            text,
+        )
+        no_business_field = not (item["parameter"] or item["candidate_refs"] or item["options"])
+        pseudo_confirm = no_business_field and re.search(
+            r"是否按此安排|最后一项确认|回复.{0,8}确认.{0,4}即可|确认后.{0,10}(?:生成|创建).{0,8}(?:提案|草案|确认卡)"
+            r"|(?:should i|shall i|would you like me to) (?:now )?(?:generate|create|send) (?:the |a )?(?:meeting |calendar |todo )?(?:draft|proposal|confirmation card)",
+            text, re.I,
+        )
+        if forged_status or pseudo_confirm:
+            error = InvalidToolProposal("text cannot replace a write confirmation card",
+                                        tool_name=ASK, detail="draft_confirmation")
+            error.feedback = {
+                "tool": ASK, "category": "draft_confirmation",
+                "errors": [{"reason": "use_real_proposal", "hint": _DRAFT_WORKFLOW.strip()}],
+            }
+            raise error
+
+
 def _guard_goal(proposal, facts, today, body):
+    _guard_draft_clarification(proposal)
     if proposal is None:
         return
     if proposal.tool_id == ENABLE_TOOLS_TOOL:
@@ -635,6 +673,7 @@ class ChatPlanner:
 
         def parse(body):
             proposal = parse_tool_proposal(body, allowed_tools)
+            _guard_draft_clarification(proposal)
             return proposal
 
         return self._validated_selection(question, system_prompt, tools, parse, checkpoint, session=session)
@@ -658,7 +697,9 @@ class ChatPlanner:
                 kwargs = {"observation_key": observation_key} if observation_key is not None else {}
                 return checkpoint(dispatch, parse, **kwargs)
             except InvalidToolProposal as error:
-                if not error.feedback or error.tool_name == ASK:
+                if not error.feedback or (
+                    error.tool_name == ASK and error.feedback.get("category") != "draft_confirmation"
+                ):
                     raise
                 repeated = (feedback is not None and feedback["tool"] == error.feedback["tool"]
                             and feedback["errors"] == error.feedback["errors"])
@@ -883,6 +924,7 @@ class ChatPlanner:
             "For cancellation of this draft only, return exactly CANCEL without tools. "
             "For an unrelated task return exactly NEW_REQUEST without tools."
         )
+        rules += " " + _DRAFT_WORKFLOW
 
         if any(t.tool_id == ENABLE_TOOLS_TOOL for t in tools):
             rules += (
@@ -913,6 +955,8 @@ class ChatPlanner:
 
         def parse(body):
             proposal = parse_tool_proposal(body, admitted_tools(*tools), require_exact_tool=pending.business_tool != "agent")
+            if pending.business_tool != "agent" or memory is None:
+                _guard_draft_clarification(proposal)
             if memory and pending.business_tool == "agent":
                 _guard_goal(proposal, {**obs, "goal_evidence": memory.evidence()},
                             (ctx.received_at or datetime.now(CALENDAR_ZONE)).astimezone(CALENDAR_ZONE).date(), body)
