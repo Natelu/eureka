@@ -1473,3 +1473,9 @@ $testFiles = @(
 - 在含其他授权工作的本地工作区运行 .venv/Scripts/python.exe -m pytest -q --tb=short，分批使用 --basetemp=.dev/card-unify-NN。07 执行 tests/test_ai_card_stream.py tests/test_calendar_read_scenes.py tests/test_video_meetings.py tests/test_dingtalk_todo.py tests/test_dws_messages.py tests/test_dws_docs.py tests/test_dws_contacts.py tests/test_dws_group_details.py tests/test_document_card_layout.py tests/test_message_neighbors.py，155 通过。
 - 临时 PostgreSQL 与模拟接口，02 和 05 均执行 tests/test_unified_agent_loop_postgres.py tests/test_inbox_postgres.py tests/test_dws_docs_postgres.py tests/test_dws_messages_postgres.py，共同筛选 -k "interrupted_model_retry or goal_review_never or displayed_calendar_detail or todo_mcp_oauth_pkce or shared_robot or c09_c10_docs_ai_card"，同一批 26 项通过。02 另选 message_search_ai_card，两例在首次选工具时因出现 read_group_messages 失败。05 另选 c16_unread_chats_ai_card 和 c16_mentions_private_stream，两例收到任务中断卡片。03、06 以 git archive 导出的 e73405e src 配合 pytest -o pythonpath=.dev/card-unify-base/src 分别复现这四项失败，保留原断言，待排查工具披露及模型模拟。没有将 C08/C16 记为通过。
 - 未推送、未部署，真实客户端换行、编号追问、恢复消息待用户验证。无需数据迁移，部署后可回滚上一版镜像。
+
+### 2026-12-21 · E-005 / E-008 · C08、C16 四项本地回归修复 · DONE
+
+- 93f011e 仅改 tests/test_dws_messages_postgres.py。更正前次定位，首轮隐藏群历史工具正常，旧模拟把核对轮当作首次选工具。按服务端目标类型、步骤与证据模拟完成，按结构化空结果换词，重名群用独立会话核对实际澄清投递，验证收件人、候选和内部 ID 隔离。重启检查点透传步骤限制，校验两次选工具和一次核对。仅跨午夜用例延长模拟任务有效期，防止回填昨日收件时间导致测试目标已过期。生产授权、过期和重试逻辑未变。
+- .venv/Scripts/python.exe -m pytest -q -s --tb=short tests/test_dws_messages_postgres.py -k "c08_message_search_ai_card or c16_mentions_private_stream or c16_unread_chats_ai_card" --basetemp=.dev/msgfix6，4 通过、81 未选。另跑 .venv/Scripts/python.exe -m pytest -q --tb=short tests/test_dws_messages.py tests/test_ai_card_stream.py tests/test_message_neighbors.py --basetemp=.dev/msgfix7，52 通过。git diff --check 通过。
+- 仅临时 PostgreSQL 和模拟接口，真实模型、钉钉和生产过期场景未验收。无部署或迁移，回退测试提交即可。
