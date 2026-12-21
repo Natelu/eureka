@@ -230,7 +230,7 @@ def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
 
 
 def build_welcome_auth_sent_card() -> dict:
-    """In-place update for the Welcome Card after the user clicks '开启个人授权'."""
+    """In-place update after the user clicks '开启个人授权'."""
     return {
         "config": {
             "autoLayout": True,
@@ -239,7 +239,7 @@ def build_welcome_auth_sent_card() -> dict:
         "header": {
             "title": {
                 "type": "text",
-                "text": "👋 欢迎使用 Eureka 个人办公助手",
+                "text": "Eureka 个人办公助手",
             },
         },
         "contents": [

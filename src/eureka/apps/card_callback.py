@@ -174,7 +174,7 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
                 logger.warning("onboarding card callback outcome=db_unavailable")
                 return _json_response({"error": "unavailable"}, 503)
             updated = False
-            if onboarding_click.action == ACTION_START_AUTHORIZE and onboarding_click.card_kind == "welcome":
+            if onboarding_click.action == ACTION_START_AUTHORIZE:
                 updated = updater.update_confirmation_card(
                     card_biz_id=str(onboarding_click.card_biz_id),
                     card_data=build_welcome_auth_sent_card(),

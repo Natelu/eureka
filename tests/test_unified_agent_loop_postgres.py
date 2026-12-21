@@ -925,7 +925,7 @@ def test_auto_authorize_queues_private_invite_on_missing_grant(conn, database, m
     while deliver_one(conn, "T", "I", card_sender, card_callback=cb_cfg):
         pass
     assert len(cards_sent) == 1 and cards_sent[0][0] == "C"
-    assert cards_sent[0][1]["card_data"]["header"]["title"]["text"] == "👋 欢迎使用 Eureka 个人办公助手"
+    assert cards_sent[0][1]["card_data"]["header"]["title"]["text"] == "Eureka 个人办公助手"
     assert "/ob1" in cards_sent[0][1]["callback_url"] and "." not in cards_sent[0][1]["callback_url"].rsplit("/", 1)[-1]
 
 
