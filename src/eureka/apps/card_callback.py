@@ -104,7 +104,7 @@ def _safe_payload_shape(payload) -> str:
 
 
 def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
-                         group_cipher=None, group_private_members=None):
+                         group_cipher=None):
     router = APIRouter()
     updater = card_updater or RobotReplies(
         settings.client_id, settings.client_secret, settings.binding.robot_code,
@@ -132,8 +132,7 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
             return _json_response({"error": "bad_request"}, 400)
         if group_click is not None:
             source_id, actor = group_click
-            if (payload.get("corpId") not in (None, settings.binding.tenant_id)
-                    or (group_private_members is not None and actor not in group_private_members)):
+            if payload.get("corpId") not in (None, settings.binding.tenant_id):
                 return _json_response({"error": "forbidden"}, 403)
             try:
                 with psycopg.connect(settings.dsn, connect_timeout=5) as conn:

@@ -64,7 +64,7 @@ def _send(conn, event_key, content, *, actor="A", private=False, mention=True,
                 conversationType="1" if private else "2", msgtype="text", isInAtList=mention,
                 text={"content": content, **(text_extra or {})})
     return accept_callback(conn, binding, BOT_TOPIC, data, authorization_enabled=True, profile_enabled=True,
-                           model_cipher=CIPHER, private_members={"A", "B"}, group_interaction_enabled=True)
+                           model_cipher=CIPHER, group_interaction_enabled=True)
 
 
 def _planner(decision: GroupRouteDecision):
@@ -82,7 +82,8 @@ def test_group_handoff_is_private_atomic_and_bound(conn, monkeypatch):
     monkeypatch.setattr("eureka.tasks.group_interaction.read_group_interaction", reader)
     question = "我明天有什么日程"
     assert _send(conn, "ordinary", question, mention=False) is None
-    assert _send(conn, "disallowed", question, actor="C") is None
+    with pytest.raises(PermissionError):
+        _send(conn, "other-tenant", question, actor="C", binding=StreamBinding("other", "I", "bot"))
     task = _send(conn, "group-question", question)
     assert _send(conn, "group-question", question) == task
     planner = _planner(GroupRouteDecision("handoff_private", handoff_scope="personal"))
@@ -110,6 +111,7 @@ def test_group_handoff_is_private_atomic_and_bound(conn, monkeypatch):
         assert CIPHER.take_question(conn, Principal("T", "I", "A"), continued) == question
     _send(conn, "private-replay", command_text, private=True)
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (1,)
+    assert _send(conn, "new-employee", question, actor="C") is not None
 
 
 @pytest.mark.parametrize(("reason", "question", "source", "tool", "arguments", "template", "member_status"), [

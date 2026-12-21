@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from eureka.identity.admission import actor_admitted
+from eureka.identity.admission import Admission, actor_admitted
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -92,14 +92,15 @@ class ToolCapabilities:
 
     @classmethod
     def for_request(cls, principal: Principal, oauth: OAuthSettings | None, *,
-                    calendar_actor: str | None, calendar_pilot: WritePilot | None,
+                    calendar_actor: Admission, calendar_pilot: WritePilot | None,
                     todo_pilot: WritePilot | None, todo_mcp: TodoMcpSettings | None,
                     dws_mcp: DwsMcpSettings | None, form_card_enabled: bool) -> ToolCapabilities:
         actor = principal.actor
-        delegated = oauth is not None
+        delegated = (oauth is not None and principal.scope[:2] ==
+                     (oauth.binding.tenant_id, oauth.binding.installation_id))
         calendar_write = delegated and calendar_pilot is not None and actor_admitted(actor, calendar_pilot.actor)
         todo_write = delegated and todo_pilot is not None and actor_admitted(actor, todo_pilot.actor)
-        todo_access = delegated and todo_mcp is not None and actor == todo_mcp.actor
+        todo_access = delegated and todo_mcp is not None and todo_mcp.allows(principal)
         dws_access = delegated and dws_mcp is not None and dws_mcp.allows(principal)
         return cls(
             calendar_enabled=delegated and actor_admitted(actor, calendar_actor),
@@ -142,7 +143,7 @@ class ToolContext:
     oauth: OAuthSettings | None
     stream: AICardStreamReporter
     caps: ToolCapabilities
-    calendar_actor: str | None
+    calendar_actor: Admission
     calendar_pilot: WritePilot | None
     todo_pilot: WritePilot | None
     todo_mcp: TodoMcpSettings | None

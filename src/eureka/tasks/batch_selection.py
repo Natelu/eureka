@@ -577,7 +577,7 @@ def handle_batch_form_callback(conn, binding, callback: ParsedFormCallback, ciph
         if actor_ref != callback.user_id:
             raise PermissionError("batch callback user mismatch")
         if is_doc_batch_kind(kind):
-            if doc_actors is not None and actor_ref not in doc_actors:
+            if doc_actors is not None and not actor_admitted(actor_ref, doc_actors):
                 raise PermissionError("batch callback actor not admitted for doc read")
         elif is_todo_batch_kind(kind):
             if todo_actor is not None and not actor_admitted(actor_ref, todo_actor):
@@ -891,7 +891,7 @@ def _claim_batch_job(conn, tenant, installation, *, has_calendar: bool, calendar
                      has_doc: bool = False, doc_actors=None, seconds: int = 120):
     if not _lock_active_installation(conn, tenant, installation):
         return None
-    doc_actor_list = sorted(doc_actors) if doc_actors is not None else None
+    doc_actor_list = actor_list(doc_actors)
     row = conn.execute("""
         SELECT j.task_id, e.actor_ref, e.conversation_ref, e.conversation_kind, t.trace_id
         FROM jobs j

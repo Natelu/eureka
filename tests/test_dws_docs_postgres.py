@@ -140,7 +140,7 @@ def test_c09_c10_docs_ai_card_clarify_unsupported_isolation_outbox_and_revocatio
     question_cipher = _cipher(b"2")
     oauth = _oauth(database, cipher)
     dws = DwsMcpSettings(
-        StreamBinding("T", "I", "bot"), frozenset({"A", "B"}),
+        StreamBinding("T", "I", "bot"),
         doc_search_enabled=True,
     )
     for principal in (ACTOR_A, ACTOR_B):
@@ -156,12 +156,25 @@ def test_c09_c10_docs_ai_card_clarify_unsupported_isolation_outbox_and_revocatio
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
             tool_names = {t["function"]["name"] for t in json["tools"]}
-            assert DOC_SEARCH.name in tool_names and DOC_READ.name in tool_names
+            codec = __import__("json")
+            name = next_tool_call["name"]
+            if name not in tool_names:
+                catalog = next(t["function"] for t in json["tools"] if t["function"]["name"] == "tool_search")
+                assert name in catalog["parameters"]["properties"]["name"]["enum"]
+                name, args = "tool_search", {"name": name}
+            else:
+                obs = codec.loads(json["messages"][1]["content"])["observations"]
+                if obs["goal_evidence"]:
+                    assert obs["goal_items"]["O1"]["step"] is not None
+                    return _json_resp({"choices": [{"finish_reason": "stop", "message": {
+                        "content": '{"completed":["O1"],"remaining":[]}',
+                    }}]})
+                args = dict(next_tool_call["args"], remaining=[])
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function",
                 "function": {
-                    "name": next_tool_call["name"],
-                    "arguments": __import__("json").dumps(next_tool_call["args"], ensure_ascii=False),
+                    "name": name,
+                    "arguments": codec.dumps(args, ensure_ascii=False),
                 },
             }]}}]})
         token = headers["x-user-access-token"]
@@ -223,7 +236,7 @@ def test_c09_c10_docs_ai_card_clarify_unsupported_isolation_outbox_and_revocatio
 
     monkeypatch.setattr(requests, "get", fake_get)
     monkeypatch.setattr(requests, "post", fake_post)
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key", runtime_turns=True)
     ai_cards = _FakeAICardSender()
 
     # 1. C09 Search -> single AI card in-place overwrite, ZERO Outbox rows

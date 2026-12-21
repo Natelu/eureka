@@ -68,20 +68,9 @@ spec:
           env:
             {{- include "eureka.installationEnv" $ | nindent 12 }}
             {{- if eq $component "bot" }}
-            - name: EUREKA_PRIVATE_MEMBERS
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $.Values.installationSecretName | quote }}
-                  key: EUREKA_PRIVATE_MEMBERS
-                  optional: true
             {{- if $.Values.todoMcp.enabled }}
             - name: EUREKA_TODO_MCP_ENABLED
               value: "1"
-            - name: EUREKA_TODO_MCP_ACTOR
-              valueFrom:
-                secretKeyRef:
-                  name: {{ required "todoMcp.secretName is required when todoMcp.enabled is true" $.Values.todoMcp.secretName | quote }}
-                  key: EUREKA_TODO_MCP_ACTOR
             {{- end }}
             {{- end }}
             {{- if $.Values.oauth.enabled }}
@@ -97,18 +86,8 @@ spec:
             {{- end }}
             {{- if eq $component "worker" }}
             {{- if $.Values.oauth.calendarRead }}
-            - name: EUREKA_CALENDAR_READ_ACTOR
-              valueFrom:
-                secretKeyRef:
-                  name: {{ required "oauth.calendarReadSecretName is required" $.Values.oauth.calendarReadSecretName | quote }}
-                  key: EUREKA_CALENDAR_READ_ACTOR
-                  optional: true
-            - name: EUREKA_CALENDAR_READ_ACTORS
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $.Values.oauth.calendarReadSecretName | quote }}
-                  key: EUREKA_CALENDAR_READ_ACTORS
-                  optional: true
+            - name: EUREKA_CALENDAR_READ_ENABLED
+              value: "1"
             {{- end }}
             {{- include "eureka.oauthSecrets" $ | nindent 12 }}
             {{- if $.Values.todoMcp.enabled }}
@@ -176,17 +155,12 @@ spec:
             - name: {{ $prefix }}_ENABLED
               value: "1"
             {{- $secret := required (printf "%sPilot.secretName is required" $kind) $pilot.secretName }}
-            {{- range $suffix := list "ACTOR" "KEY" "ACTORS" }}
-            {{- $key := printf "%s_%s" $prefix $suffix }}
+            {{- $key := printf "%s_KEY" $prefix }}
             - name: {{ $key }}
               valueFrom:
                 secretKeyRef:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
-                  {{- if or (eq $suffix "ACTOR") (eq $suffix "ACTORS") }}
-                  optional: true
-                  {{- end }}
-            {{- end }}
             {{- end }}
             {{- end }}
           resources:

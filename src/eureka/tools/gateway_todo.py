@@ -183,8 +183,7 @@ def read_todo_dws_mcp_pilot(conn, oauth, dws_mcp, principal, *, is_done=False, e
 
 def read_todo_mcp_pilot(conn, todo_mcp, principal, *, is_done=False):
     """Read personal + org todos in the current org via the user's OAuth 2.1 Todo MCP grant."""
-    expected = Principal(todo_mcp.binding.tenant_id, todo_mcp.binding.installation_id, todo_mcp.actor)
-    if principal != expected:
+    if not todo_mcp.allows(principal):
         return TodoListResult("denied", coverage="personal_org")
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("todo MCP pilot requires its own transactions")

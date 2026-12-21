@@ -1071,7 +1071,7 @@ def execute_unified_agent_loop(
             return OfficeNoticeOutcome("本轮已达步骤上限，未能核实全部要求。请拆分请求后重试。",
                                        ref, ok=False, template=PRIVATE_NOTICE), None
         # Do not hide a failed last operation behind a successful earlier lookup.
-        if len(outcome.state.observations) > 1:
+        if sum(obs.payload[0] not in LOCAL_TOOLS for obs in outcome.state.observations) > 1:
             return OfficeNoticeOutcome("后续查询未成功，未能完成全部要求。请检查权限或稍后重试。",
                                        ref, ok=False, template=PRIVATE_NOTICE), None
     if reviewed and restored and saved_reply(memory) and not any(

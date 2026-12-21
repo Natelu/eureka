@@ -144,7 +144,11 @@ def test_dws_mcp_settings_validation_and_extensibility(monkeypatch):
     monkeypatch.setenv("EUREKA_DWS_MCP_DOC_SEARCH_ENABLED", "1")
     monkeypatch.delenv("EUREKA_DWS_MCP_ACTOR", raising=False)
     loaded = DwsMcpSettings.from_env()
-    assert loaded is not None and loaded.actors == frozenset({"A", "B"})
+    assert loaded is not None
+    assert loaded.allows(Principal("T", "I", "new-employee"))
+    assert not loaded.allows(Principal("T", "other", "new-employee"))
+    assert not loaded.allows(Principal("other", "I", "new-employee"))
+    assert not loaded.allows(Principal("T", "I", ""))
     assert loaded.group_messages_enabled is True
     assert loaded.doc_search_enabled is True
 

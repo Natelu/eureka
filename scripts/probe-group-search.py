@@ -13,7 +13,7 @@ from eureka.workplace.query import parse_query
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("keyword", help="Approved synthetic test group name or nonmatching keyword")
-    parser.add_argument("--actor", help="Admitted test employee ID, required if multiple employees are configured")
+    parser.add_argument("--actor", required=True, help="Approved test employee ID")
     parser.add_argument("--expect", choices=("resolved", "clarify", "no_match", "partial"), required=True)
     args = parser.parse_args()
     keyword = args.keyword.strip()
@@ -24,9 +24,7 @@ def main():
     settings = DwsMcpSettings.from_env()
     if oauth is None or settings is None or not settings.group_search_enabled:
         raise SystemExit("OAuth, DWS MCP, and C06 must be enabled in the test runtime")
-    if args.actor is None and len(settings.actors) != 1:
-        parser.error("--actor is required for a multi-employee test runtime")
-    actor = args.actor or next(iter(settings.actors))
+    actor = args.actor
     principal = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, actor)
     if not settings.allows_group_search(principal):
         raise SystemExit("employee is not admitted for the C06 pilot")

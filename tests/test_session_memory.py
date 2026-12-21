@@ -377,10 +377,9 @@ def test_clear_is_private_idempotent_and_old_document_handles_do_not_revive(conn
         return accept_callback(conn, StreamBinding("T", "I", "bot"), BOT_TOPIC, data,
                                authorization_enabled=True, profile_enabled=True, model_cipher=_cipher(b"2"), **kwargs)
 
-    assert callback(event, private_members={"B"}) is None
     assert callback({**event, "conversationType": "2", "isInAtList": True}) is None
-    reset = callback(event, private_members={"A"})
-    assert reset and callback(event, private_members={"A"}) == reset
+    reset = callback(event)
+    assert reset and callback(event) == reset
     assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (reset,)).fetchone() == (0,)
     sent = []
     sender = SimpleNamespace(send_memory_cleared=lambda actor, body: (sent.append((actor, body)) or ("ACCEPTED", "r")))

@@ -6,7 +6,7 @@ from functools import partial
 
 import psycopg
 
-from eureka.identity.admission import actor_list
+from eureka.identity.admission import INSTALLATION
 from eureka.agent.planner import ChatPlanner
 from eureka.agent.group_summary import GroupSummarizer
 from eureka.agent.telemetry import configure_runtime_logging, log_fields
@@ -16,7 +16,6 @@ from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import (
     discard_expired_personal_grants, issue_next_authorization, process_revocation,
 )
-from eureka.identity.admission import calendar_read_admission
 from eureka.identity.installations import is_active_installation
 from eureka.identity.mcp_authorization import (
     PROVIDER_TODO_MCP, discard_expired_mcp_states, issue_next_mcp_authorization,
@@ -62,17 +61,11 @@ def main():
     group_enabled = question_cipher is not None and os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1"
     group_summarizer = GroupSummarizer.from_env() if group_enabled else None
     public_groups = parse_public_groups(os.getenv("EUREKA_GROUP_PUBLIC_CONVERSATIONS")) if group_enabled else ()
-    calendar_read_actor = calendar_read_admission(
-        os.getenv("EUREKA_CALENDAR_READ_ACTOR"), os.getenv("EUREKA_CALENDAR_READ_ACTORS"),
-    )
-    todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
+    calendar_read_actor = INSTALLATION if os.getenv("EUREKA_CALENDAR_READ_ENABLED") == "1" else None
+    todo_read_actors = INSTALLATION if dws_mcp or todo_mcp or todo_pilot else ()
     group_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_search_enabled else ()
     group_messages_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_messages_enabled else ()
     doc_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.doc_search_enabled else ()
-    if todo_mcp is not None:
-        todo_read_actors.add(todo_mcp.actor)
-    if todo_pilot is not None:
-        todo_read_actors.update(actor_list(todo_pilot.actor))
     sender = RobotReplies(
         os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
         os.environ["DINGTALK_ROBOT_CODE"], authorization_enabled=oauth is not None,

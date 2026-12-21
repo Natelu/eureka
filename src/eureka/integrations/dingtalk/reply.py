@@ -16,11 +16,11 @@ PROFILE_REPLIES = {
 CALENDAR_VERIFIED_REPLY = "日程已创建，并通过钉钉日历回查确认。"
 TODO_VERIFIED_REPLY = "个人待办已创建，并通过钉钉待办详情回查确认。"
 CALENDAR_OUTCOME_REPLIES = {
-    "calendar_failed_v1": "本次日程变更未提交执行。请先在钉钉日历核对最新日程，再通过 Eureka 重新发起。如提示授权失效，请重新授权。",
+    "calendar_failed_v1": "本次日程变更未提交执行。请先在钉钉日历核对最新日程，再通过 Eureka 重新发起。如缺少权限，请发送 /authorize 重新授权。",
     "calendar_unknown_v1": "本次日程变更的执行结果无法确认。请先查看本人钉钉日历，再决定是否重新发起。",
 }
 TODO_OUTCOME_REPLIES = {
-    "todo_failed_v1": "本次待办操作未提交执行。请检查个人授权和待办参数后重新发起。",
+    "todo_failed_v1": "本次待办操作未提交执行。请检查待办参数。如缺少权限，请发送 /authorize 重新授权后再发起。",
     "todo_unknown_v1": "本次待办操作的执行结果无法确认。请先查看钉钉待办，再决定是否重新发起。",
 }
 
@@ -40,12 +40,12 @@ class RobotReplies:
         self.model_enabled = model_enabled
         self.calendar_read_actor = calendar_read_actor
         self.calendar_write_actor = calendar_write_actor
-        self.todo_read_actors = frozenset(a for a in todo_read_actors if isinstance(a, str) and a.strip())
+        self.todo_read_actors = todo_read_actors
         self.todo_write_actor = todo_write_actor
-        self.contact_search_actors = frozenset(a for a in contact_search_actors if isinstance(a, str) and a.strip())
-        self.group_search_actors = frozenset(group_search_actors)
-        self.group_messages_actors = frozenset(group_messages_actors)
-        self.doc_search_actors = frozenset(doc_search_actors)
+        self.contact_search_actors = contact_search_actors
+        self.group_search_actors = group_search_actors
+        self.group_messages_actors = group_messages_actors
+        self.doc_search_actors = doc_search_actors
         self.form_card_enabled = form_card_enabled
 
     def _token(self):
@@ -101,7 +101,7 @@ class RobotReplies:
                 capabilities.append("• 查日程：如「我今天有什么日程」「下周安排」")
             if actor_admitted(destination, self.calendar_write_actor):
                 has_write = True
-                can_invite = destination in self.contact_search_actors
+                can_invite = actor_admitted(destination, self.contact_search_actors)
                 if self.form_card_enabled and can_invite:
                     capabilities.append(
                         "• 管日程与约会：创建/修改/取消、批量操作及约同事开会（如「明天下午3点约李明开评审会」「明天日程延后1小时」）"
@@ -114,11 +114,11 @@ class RobotReplies:
                     capabilities.append("• 管日程与约会：创建/修改/取消日程或约同事开会（如「明天下午3点约李明开评审会」）")
                 else:
                     capabilities.append("• 管日程：创建、修改或取消本人日程（如「明天下午3点建周会」）")
-            if destination in self.todo_read_actors or actor_admitted(destination, self.todo_write_actor):
+            if actor_admitted(destination, self.todo_read_actors) or actor_admitted(destination, self.todo_write_actor):
                 capabilities.append("• 查待办：如「我有什么未完成待办」「查看已完成待办」")
             if actor_admitted(destination, self.todo_write_actor):
                 has_write = True
-                can_manage = destination in self.contact_search_actors
+                can_manage = actor_admitted(destination, self.contact_search_actors)
                 if can_manage and self.form_card_enabled:
                     capabilities.append(
                         "• 建待办/管待办：创建、指派同事、标记完成、修改、删除及批量操作（如「周五前提交周报」「给李明建个待办：周五前交方案」）"
@@ -129,14 +129,14 @@ class RobotReplies:
                     )
                 else:
                     capabilities.append("• 建待办：如「帮我建个待办：周五前提交周报」")
-            if destination in self.contact_search_actors:
+            if actor_admitted(destination, self.contact_search_actors):
                 capabilities.append("• 找同事：如「帮我找李明」「查一下王芳在哪个部门」")
-            if destination in self.group_search_actors:
+            if actor_admitted(destination, self.group_search_actors):
                 capabilities.append("• 找群与成员：如「帮我找项目评审群」「查看测试群有哪些人」")
-            if destination in self.group_messages_actors:
+            if actor_admitted(destination, self.group_messages_actors):
                 capabilities.append("• 搜消息与总结讨论：如「找项目群上周关于评审的消息」「总结项目群今天的讨论」")
                 capabilities.append("• 查 @ 我的消息与未读会话：如「今天谁@了我」「总结一下未读群聊」")
-            if destination in self.doc_search_actors:
+            if actor_admitted(destination, self.doc_search_actors):
                 capabilities.append(
                     "• 找/读文档与文件：支持在线文档、PDF/Word/PPT/Excel、链接直读及指定文件夹检索（如「帮我找周报文档」「在 测试1 文件夹里找概念漂移」）"
                 )

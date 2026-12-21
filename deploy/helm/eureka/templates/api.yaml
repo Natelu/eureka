@@ -55,12 +55,6 @@ spec:
                 secretKeyRef:
                   name: {{ required "model.questionSecretName is required" .Values.model.questionSecretName | quote }}
                   key: EUREKA_MODEL_QUESTION_KEY
-            - name: EUREKA_PRIVATE_MEMBERS
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.installationSecretName | quote }}
-                  key: EUREKA_PRIVATE_MEMBERS
-                  optional: true
             {{- end }}
             {{- end }}
           {{- end }}

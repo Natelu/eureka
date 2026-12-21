@@ -97,7 +97,6 @@ def _send(conn, event_key, content, *, actor="A", private=False, mention=True, o
         conn, BINDING, BOT_TOPIC, data,
         authorization_enabled=True, profile_enabled=True,
         model_cipher=QUESTION_CIPHER,
-        private_members={"A", "B"},
         group_interaction_enabled=True,
     )
 

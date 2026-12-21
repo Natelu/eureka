@@ -9,7 +9,7 @@ from uuid import UUID
 
 from psycopg import Connection
 
-from eureka.identity.admission import actor_admitted
+from eureka.identity.admission import Admission, actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import TEMPLATE_AUTHORIZE_TODO_MCP
 from eureka.identity.vault import CredentialCipher
@@ -70,18 +70,18 @@ class DeliveryContext:
     todo_mcp_invite: Callable[..., DeliveryResult] | None
     profile_enabled: bool
     calendar_confirmation_cipher: CredentialCipher | None
-    calendar_pilot_actor: str | None
+    calendar_pilot_actor: Admission
     todo_confirmation_cipher: CredentialCipher | None
-    todo_pilot_actor: str | None
-    todo_mcp_actor: str | None
-    dws_mcp_actors: Collection[str] | None
+    todo_pilot_actor: Admission
+    todo_mcp_actor: Admission
+    dws_mcp_actors: Admission
     oauth: OAuthSettings | None
-    calendar_read_actor: str | None
+    calendar_read_actor: Admission
     card_callback: CardCallbackSettings | None
     form_card_enabled: bool
-    group_search_actors: Collection[str]
-    group_messages_actors: Collection[str]
-    doc_search_actors: Collection[str]
+    group_search_actors: Admission
+    group_messages_actors: Admission
+    doc_search_actors: Admission
     doc_batch_cipher: CredentialCipher | None
     group_cipher: CredentialCipher | None
     public_groups: Collection[str]
@@ -205,7 +205,7 @@ def _deliver_calendar_read(ctx: DeliveryContext):
 
 def _deliver_todo_read(ctx: DeliveryContext):
     mcp_bound = ctx.template == TODO_MCP_READ_REPLY
-    admitted = ctx.destination == ctx.todo_mcp_actor or (not mcp_bound and (
+    admitted = actor_admitted(ctx.destination, ctx.todo_mcp_actor) or (not mcp_bound and (
         actor_admitted(ctx.destination, ctx.todo_pilot_actor)
         or actor_admitted(ctx.destination, ctx.dws_mcp_actors)
     ))
@@ -216,7 +216,7 @@ def _deliver_todo_read(ctx: DeliveryContext):
 
 
 def _deliver_contact_read(ctx: DeliveryContext):
-    if ctx.oauth is None or ctx.dws_mcp_actors is None or ctx.destination not in ctx.dws_mcp_actors:
+    if ctx.oauth is None or ctx.dws_mcp_actors is None or not actor_admitted(ctx.destination, ctx.dws_mcp_actors):
         return FAILED
     return _deliver_read(ctx, take_contact_reply, "send_contact_read_result", ctx.oauth.cipher)
 
@@ -225,9 +225,9 @@ def _deliver_group_read(ctx: DeliveryContext):
     if ctx.oauth is None:
         return FAILED
     return _deliver_read(ctx, take_group_reply, "send_group_read_result", ctx.oauth.cipher,
-                         directory_allowed=ctx.destination in ctx.group_search_actors,
-                         messages_allowed=ctx.destination in ctx.group_messages_actors,
-                         documents_allowed=ctx.destination in ctx.doc_search_actors,
+                         directory_allowed=actor_admitted(ctx.destination, ctx.group_search_actors),
+                         messages_allowed=actor_admitted(ctx.destination, ctx.group_messages_actors),
+                         documents_allowed=actor_admitted(ctx.destination, ctx.doc_search_actors),
                          contacts_allowed=actor_admitted(ctx.destination, ctx.dws_mcp_actors))
 
 
@@ -265,7 +265,7 @@ def _take_batch_payload(ctx: DeliveryContext, take):
             (ctx.calendar_confirmation_cipher if ctx.calendar_pilot_actor is None or
              actor_admitted(ctx.destination, ctx.calendar_pilot_actor) else None),
             todo_cipher=ctx.todo_confirmation_cipher if actor_admitted(ctx.destination, ctx.todo_pilot_actor) else None,
-            doc_cipher=ctx.doc_batch_cipher if ctx.destination in ctx.doc_search_actors else None,
+            doc_cipher=ctx.doc_batch_cipher if actor_admitted(ctx.destination, ctx.doc_search_actors) else None,
         )
     except ValueError:
         return None
@@ -276,7 +276,7 @@ def _deliver_batch_selection(ctx: DeliveryContext):
     if entry is None:
         return FAILED
     batch_id, spec = entry
-    if is_doc_batch_kind(spec.kind) and (ctx.oauth is None or ctx.destination not in ctx.doc_search_actors):
+    if is_doc_batch_kind(spec.kind) and (ctx.oauth is None or not actor_admitted(ctx.destination, ctx.doc_search_actors)):
         return FAILED
     if ctx.form_card_enabled and spec.revision:
         update = getattr(ctx.sender, "update_form_card", None)
@@ -312,7 +312,7 @@ def _deliver_batch_result(ctx: DeliveryContext):
         return FAILED
     batch_id, kind, summary = entry
     if is_doc_batch_kind(kind):
-        if ctx.oauth is None or ctx.destination not in ctx.doc_search_actors:
+        if ctx.oauth is None or not actor_admitted(ctx.destination, ctx.doc_search_actors):
             return FAILED
         card_summary = "已完成所选文档读取，结果已发送至下方。"
         body = summary

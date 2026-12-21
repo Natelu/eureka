@@ -211,8 +211,8 @@ def test_runtime_database_secret_is_independent_of_installation_secret():
     ], text=True, check=True, capture_output=True, timeout=15).stdout
     assert rendered.count('name: "fixture-runtime-database"') == 3
     assert rendered.count('key: DATABASE_URL') == 3
-    assert rendered.count('name: "fixture-install"') == 16
-    assert rendered.count('key: EUREKA_PRIVATE_MEMBERS') == 1
+    assert rendered.count('name: "fixture-install"') == 15
+    assert "EUREKA_PRIVATE_MEMBERS" not in rendered
 
 
 @pytest.mark.parametrize("kind", ["calendar", "todo"])
@@ -238,7 +238,7 @@ def test_office_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot(kind):
     for workload in (bot, worker):
         assert 'name: "fixture-pilot"' in workload
         assert f"key: EUREKA_{kind.upper()}_PILOT_KEY" in workload
-        assert f"key: EUREKA_{kind.upper()}_PILOT_ACTOR" in workload
+        assert f"key: EUREKA_{kind.upper()}_PILOT_ACTOR" not in workload
 
 
 def test_failed_release_preview_prevents_upgrade(tmp_path):
@@ -269,7 +269,7 @@ def test_dws_mcp_is_opt_in_and_worker_only():
                                 text=True, capture_output=True, timeout=15)
     assert incomplete.returncode and "dwsMcp.enabled requires oauth.enabled" in incomplete.stderr
     rendered = _run(render + [
-        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true,dwsMcp.enabled=true",
+        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true,oauth.calendarRead=true,dwsMcp.enabled=true",
         "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth",
         "--set-string", "dwsMcp.secretName=fixture-dws-mcp",
     ], text=True, check=True, capture_output=True, timeout=15).stdout
@@ -281,7 +281,8 @@ def test_dws_mcp_is_opt_in_and_worker_only():
     assert "EUREKA_DWS_MCP" not in bot
     assert "EUREKA_DWS_MCP_ENABLED" in worker
     assert 'name: "fixture-dws-mcp"' in worker
-    assert "key: EUREKA_DWS_MCP_ACTORS" in worker
+    assert "key: EUREKA_DWS_MCP_ACTOR" not in worker
+    assert "EUREKA_CALENDAR_READ_ENABLED" in worker and "EUREKA_CALENDAR_READ_ACTOR" not in rendered
     assert "key: EUREKA_DWS_MCP_TODO_URL" in worker
 
 

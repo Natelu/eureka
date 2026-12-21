@@ -269,7 +269,7 @@ def test_legacy_grant_defaults_to_expired_even_with_valid_access(conn):
 def test_ab_employee_isolation_cross_token_rejection_and_selective_revoke(conn, database, monkeypatch):
     cipher = _cipher()
     oauth = _oauth(database, cipher)
-    dws_mcp = DwsMcpSettings(oauth.binding, frozenset({"A", "B"}))
+    dws_mcp = DwsMcpSettings(oauth.binding)
 
     ref_a = _grant_employee(conn, ACTOR_A, cipher, access="tok-A", refresh="ref-A")
     ref_b = _grant_employee(conn, ACTOR_B, cipher, access="tok-B", refresh="ref-B")

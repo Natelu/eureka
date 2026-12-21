@@ -23,7 +23,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("group", help="Approved test group name (must resolve uniquely)")
     parser.add_argument("--days", type=int, default=1, help="Number of days ending today (1..14)")
-    parser.add_argument("--actor", help="Admitted test employee ID, required if multiple employees are configured")
+    parser.add_argument("--actor", required=True, help="Approved test employee ID")
     parser.add_argument(
         "--expect", choices=("ok", "no_match", "partial", "clarify_group", "group_not_found"),
         help="Optional expected outcome status for exit-code assertion",
@@ -39,9 +39,7 @@ def main():
     settings = DwsMcpSettings.from_env()
     if oauth is None or settings is None or not settings.group_messages_enabled:
         raise SystemExit("OAuth, DWS MCP, and C07 (EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED=1) must be enabled")
-    if args.actor is None and len(settings.actors) != 1:
-        parser.error("--actor is required for a multi-employee test runtime")
-    actor = args.actor or next(iter(settings.actors))
+    actor = args.actor
     principal = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, actor)
     if not settings.allows_group_messages(principal):
         raise SystemExit("employee is not admitted for the C07 pilot")

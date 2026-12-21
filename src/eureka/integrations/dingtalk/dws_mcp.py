@@ -9,6 +9,7 @@ from uuid import UUID
 
 import requests
 
+from eureka.identity.admission import INSTALLATION, FeatureScope, actor_admitted, valid_employee
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import MAX_LIST_PAGES, TodoItem, TodoListResult, TodoPageResults
 from eureka.integrations.dingtalk.todo_mcp import MCP_TOOL_LIST_ORG, _parse_mcp_todo_card
@@ -73,32 +74,10 @@ def _validate_dingtalk_https_url(value: str, label: str) -> None:
         raise ValueError(f"invalid {label}: must be an https *.dingtalk.com URL")
 
 
-def _parse_admitted_actors(raw_actors: str | None, single_actor: str | None) -> frozenset[str]:
-    actors: set[str] = set()
-    if raw_actors is not None and raw_actors.strip():
-        try:
-            parsed = json.loads(raw_actors)
-        except ValueError:
-            raise ValueError("EUREKA_DWS_MCP_ACTORS must be a JSON list of staff IDs") from None
-        if not isinstance(parsed, list) or not all(
-            isinstance(a, str) and a.strip() and not any(c.isspace() for c in a)
-            for a in parsed
-        ):
-            raise ValueError("EUREKA_DWS_MCP_ACTORS must be a JSON list of staff IDs")
-        actors.update(parsed)
-    if single_actor is not None and single_actor.strip():
-        if any(c.isspace() for c in single_actor):
-            raise ValueError("invalid EUREKA_DWS_MCP_ACTOR")
-        actors.add(single_actor)
-    if not actors:
-        raise ValueError("at least one admitted DWS MCP actor is required")
-    return frozenset(actors)
-
-
 @dataclass(frozen=True)
 class DwsMcpSettings:
     binding: object
-    actors: frozenset[str]
+    actors: FeatureScope | frozenset[str] = INSTALLATION
     admission_url: str = DEFAULT_ADMISSION_URL
     contact_url: str = DEFAULT_CONTACT_MCP_URL
     todo_url: str = DEFAULT_TODO_MCP_URL
@@ -119,10 +98,6 @@ class DwsMcpSettings:
             return None
         from eureka.integrations.dingtalk.inbound import StreamBinding
 
-        actors = _parse_admitted_actors(
-            os.getenv("EUREKA_DWS_MCP_ACTORS"),
-            os.getenv("EUREKA_DWS_MCP_ACTOR"),
-        )
         composed = os.getenv("EUREKA_COMPOSED_READ_ENABLED") == "1"
         group_ref = os.getenv("EUREKA_COMPOSED_GROUP_REF")
         if composed and (not group_ref or not group_ref.isprintable() or any(c.isspace() for c in group_ref)):
@@ -133,7 +108,6 @@ class DwsMcpSettings:
                 os.environ["DINGTALK_INSTALLATION_ID"],
                 os.environ["DINGTALK_ROBOT_CODE"],
             ),
-            actors=actors,
             admission_url=os.getenv("EUREKA_DWS_MCP_ADMISSION_URL") or DEFAULT_ADMISSION_URL,
             contact_url=os.getenv("EUREKA_DWS_MCP_CONTACT_URL") or DEFAULT_CONTACT_MCP_URL,
             todo_url=os.getenv("EUREKA_DWS_MCP_TODO_URL") or DEFAULT_TODO_MCP_URL,
@@ -149,11 +123,10 @@ class DwsMcpSettings:
         )
 
     def __post_init__(self):
-        if not isinstance(self.actors, frozenset) or not self.actors or not all(
-            isinstance(a, str) and a.strip() and not any(c.isspace() for c in a)
-            for a in self.actors
+        if self.actors is not INSTALLATION and (
+            not isinstance(self.actors, frozenset) or not self.actors or not all(map(valid_employee, self.actors))
         ):
-            raise ValueError("invalid DWS MCP actors allowlist")
+            raise ValueError("invalid DWS MCP subject restriction")
         _validate_dingtalk_https_url(self.admission_url, "DWS MCP admission_url")
         _validate_dingtalk_https_url(self.contact_url, "DWS MCP contact_url")
         _validate_dingtalk_https_url(self.todo_url, "DWS MCP todo_url")
@@ -170,7 +143,7 @@ class DwsMcpSettings:
         return (
             principal.tenant == self.binding.tenant_id
             and principal.installation == self.binding.installation_id
-            and principal.actor in self.actors
+            and actor_admitted(principal.actor, self.actors)
         )
 
     def server_url(self, server_key: str) -> str | None:

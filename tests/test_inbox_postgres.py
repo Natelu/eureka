@@ -238,7 +238,6 @@ def test_stream_callback_contract(conn):
     fallback = accept_callback(conn, binding, BOT_TOPIC, ordinary)
     assert fallback is not None
     assert accept_callback(conn, binding, BOT_TOPIC, ordinary) == fallback
-    assert accept_callback(conn, binding, BOT_TOPIC, ordinary, private_members={"B"}) is None
     assert accept_callback(conn, binding, BOT_TOPIC, dict(message, senderId="robot")) is None
     for key in ("senderCorpId", "chatbotCorpId", "robotCode"):
         with pytest.raises(PermissionError):
@@ -264,7 +263,6 @@ def test_unsupported_stream_messages_queue_help(conn):
                    senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="dm",
                    conversationType="1", msgtype="picture")
     group = dict(private, msgId="group-image", conversationId="group", conversationType="2")
-    assert accept_callback(conn, binding, BOT_TOPIC, private, private_members={"B"}) is None
     assert accept_callback(conn, binding, BOT_TOPIC, group) is None
     for message in (private, dict(group, isInAtList=True)):
         task = accept_callback(conn, binding, BOT_TOPIC, message)
@@ -1621,13 +1619,14 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
                            datetime.now(timezone.utc) + timedelta(minutes=30),
                            sealed_token=vault.seal(principal, ref, "fixture-dingtalk-token"))
 
+    from eureka.identity.admission import INSTALLATION
     mcp_settings = TodoMcpSettings(
-        binding=binding, actor="A", client_id="mcp-cid", client_secret="mcp-csec",
+        binding=binding, actor=INSTALLATION, client_id="mcp-cid", client_secret="mcp-csec",
         redirect_uri="https://test.invalid/alpha/callbacks/mcp-todo/oauth",
         dsn=database, cipher=mcp_vault, callback_path="/alpha/callbacks/mcp-todo/oauth",
     )
     oauth = SimpleNamespace(binding=binding, cipher=vault, client_id="app", client_secret="secret")
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key", runtime_turns=True)
 
     # 1. Non-admitted actor B and group chat cannot initiate /authorize-todo.
     for bad_msg in (
@@ -1647,9 +1646,9 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
                       conversationId="private", msgtype="text", text={"content": "我有什么待办？"})
     t_before = accept_callback(conn, binding, BOT_TOPIC, ask_before,
                                authorization_enabled=True, profile_enabled=True,
-                               model_cipher=prompt_vault, todo_mcp_actor="A")
+                               model_cipher=prompt_vault, todo_mcp_actor=INSTALLATION)
     model_reply = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
-        {"type": "function", "function": {"name": TODO_LIST_FUNCTION, "arguments": json.dumps({"status": "undone"})}},
+        {"type": "function", "function": {"name": TODO_LIST_FUNCTION, "arguments": json.dumps({"status": "undone", "remaining": []})}},
     ]}}]}
     monkeypatch.setattr("requests.post", Mock(return_value=streamed(Mock(status_code=200, json=lambda: model_reply))))
     assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
@@ -1657,13 +1656,13 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
     sender = Mock()
     sender.send_todo_read_result.return_value = ("ACCEPTED", "r-before")
     sender.send_todo_mcp_authorization.return_value = ("ACCEPTED", "r-invite")
-    assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_mcp_actor="A")
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_mcp_actor=INSTALLATION)
     assert "/authorize-todo" in sender.send_todo_read_result.call_args.args[1]
 
     # 3. /authorize-todo issues PKCE S256 invite and FastAPI callback completes once (replay rejected).
     auth_cmd = dict(ask_before, msgId="mcp-auth-1", text={"content": "/authorize-todo"})
     mcp_task = accept_callback(conn, binding, BOT_TOPIC, auth_cmd,
-                               authorization_enabled=True, todo_mcp_actor="A")
+                               authorization_enabled=True, todo_mcp_actor=INSTALLATION)
     assert issue_next_mcp_authorization(
         conn, "T", "I", provider=PROVIDER_TODO_MCP,
         redirect_uri=mcp_settings.redirect_uri, cipher=mcp_vault,
@@ -1702,7 +1701,7 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
     ask_ok = dict(ask_before, msgId="mcp-ask-ok", text={"content": "我有什么未完成的待办？"})
     t_ok = accept_callback(conn, binding, BOT_TOPIC, ask_ok,
                            authorization_enabled=True, profile_enabled=True,
-                           model_cipher=prompt_vault, todo_mcp_actor="A")
+                           model_cipher=prompt_vault, todo_mcp_actor=INSTALLATION)
     ref_ok = Mock(status_code=200, json=lambda: {
         "access_token": "mcp-acc-2", "refresh_token": "mcp-ref-2", "expires_in": 6900, "token_type": "Bearer",
     })
@@ -1744,14 +1743,14 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
         with psycopg.connect(database, autocommit=True) as resumed:
             assert run(resumed) == t_ok
     elif grant_change == "before_card":
-        from eureka.tasks.model_query import execute_todo_read
+        from eureka.tasks.agent_execution import execute_todo_read
 
         def lookup_then_remove_grant(*args, **kwargs):
             outcome = execute_todo_read(*args, **kwargs)
             remove_mcp_grant()
             return outcome
 
-        monkeypatch.setattr("eureka.tasks.model_query.execute_todo_read", lookup_then_remove_grant)
+        monkeypatch.setattr("eureka.tasks.agent_execution.execute_todo_read", lookup_then_remove_grant)
         assert run(conn) == t_ok
     else:
         assert run(conn) == t_ok
@@ -1765,12 +1764,15 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
                          "WHERE tenant_id='T' AND installation_id='I' AND actor_ref='A' AND provider='todo_mcp'")
     assert query_requests.call_count == 5
     sender.send_todo_read_result.reset_mock()
-    delivered = deliver_one(conn, "T", "I", sender, oauth=oauth, todo_mcp_actor="A")
+    delivered = deliver_one(conn, "T", "I", sender, oauth=oauth, todo_mcp_actor=INSTALLATION)
     if grant_change == "before_card":
         assert not delivered
         sender.finish_ai_card.assert_called_once()
         final = sender.finish_ai_card.call_args.kwargs
-        assert final["failed"] and "请稍后重试" in final["content"] and "手建个人待办" not in final["content"]
+        # A business error is rendered in the card body over a successful transport.
+        assert not final["failed"] and "待办查询未完成" in final["content"]
+        assert "请稍后重试" in final["content"] and "手建个人待办" not in final["content"]
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t_ok,)).fetchone() == ("FAILED",)
         sender.send_todo_read_result.assert_not_called()
     else:
         assert delivered
@@ -2668,7 +2670,8 @@ def test_todo_private_confirmation_is_scoped_to_employee_conversation_and_comman
     actor, _, _ = _stage_write(conn)
     oauth_cipher = CredentialCipher(b64encode(bytes(32)).decode())
     todo_cipher = CredentialCipher(b64encode(b"T" * 32).decode())
-    pilot = WritePilot(actor.actor, todo_cipher)
+    from eureka.identity.admission import INSTALLATION
+    pilot = WritePilot(INSTALLATION, todo_cipher)
     binding = StreamBinding("T", "I", "bot")
     oauth = SimpleNamespace(binding=binding, cipher=oauth_cipher, client_id="app", client_secret="synthetic")
     handler = InboxHandler(binding, database, authorization_enabled=True, todo_pilot=pilot, calendar_pilot=pilot)
@@ -2687,7 +2690,7 @@ def test_todo_private_confirmation_is_scoped_to_employee_conversation_and_comman
     sender = Mock()
     sender.send_todo_confirmation.return_value = ("ACCEPTED", "fixture-receipt")
     assert not deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_cipher, todo_pilot_actor="B")
-    assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_cipher, todo_pilot_actor="A")
+    assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_cipher, todo_pilot_actor=INSTALLATION)
     recipient, preview = sender.send_todo_confirmation.call_args.args
     assert recipient == "A" and "synthetic marker" in preview
     command, = [line for line in preview.splitlines() if line.startswith("/confirm-todo ")]
@@ -2971,24 +2974,20 @@ def test_concurrent_queue_load_with_runtime_role(conn, database):
     print(metrics)
 
 
-def test_private_members_gate_keeps_group_rules(conn):
-    from eureka.apps.bot import parse_private_members
+def test_installation_employees_keep_group_rules(conn):
     from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 
     callback = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
                     senderId="user", chatbotUserId="bot-user", senderStaffId="A", msgId="allowlist-private",
                     conversationId="private", msgtype="text", text={"content": "/help"})
     binding = StreamBinding("T", "I", "bot")
-    members = parse_private_members('["A"]')
-    with pytest.raises(ValueError):
-        parse_private_members('[""]')
-    for actor in ("B", None, []):
-        assert accept_callback(conn, binding, BOT_TOPIC, dict(callback, senderStaffId=actor),
-                               private_members=members) is None
-    assert accept_callback(conn, binding, BOT_TOPIC, callback, private_members=frozenset()) is None
-    assert accept_callback(conn, binding, BOT_TOPIC, callback, private_members=members) is not None
+    for actor in (None, [], "", "A B"):
+        with pytest.raises(ValueError):
+            accept_callback(conn, binding, BOT_TOPIC, dict(callback, senderStaffId=actor))
+    for actor in ("A", "B"):
+        assert accept_callback(conn, binding, BOT_TOPIC, dict(callback, senderStaffId=actor, msgId=actor)) is not None
     group = dict(callback, conversationType="2", isInAtList=True, msgId="allowlist-group", senderStaffId="B")
-    assert accept_callback(conn, binding, BOT_TOPIC, group, private_members=members) is not None
+    assert accept_callback(conn, binding, BOT_TOPIC, group) is not None
 
 
 def test_interactive_confirmation_card_lifecycle_and_security(conn, database):
@@ -3577,7 +3576,7 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
     from uuid import uuid4
 
     from eureka.agent.planner import ChatPlanner
-    from eureka.identity.admission import calendar_read_admission
+    from eureka.identity.admission import INSTALLATION
     from eureka.identity.authorization import Principal, begin_authorization, complete_authorization, revoke
     from eureka.identity.vault import CredentialCipher
     from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
@@ -3589,7 +3588,7 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
     vault = CredentialCipher(b64encode(bytes(32)).decode())
     prompt_vault = CredentialCipher(b64encode(b"q" * 32).decode())
     oauth = SimpleNamespace(binding=binding, cipher=vault, client_id="fixture", client_secret="fixture")
-    admitted = calendar_read_admission(None, '["A", "B"]')
+    admitted = INSTALLATION
     ask_tasks = set()
     for actor in ("A", "B"):
         principal = Principal("T", "I", actor)
@@ -3605,9 +3604,13 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
                        msgId=f"ask-{actor}", conversationId=f"private-{actor}", msgtype="text",
                        text={"content": "我今天有什么日程？"})
         ask_tasks.add(accept_callback(conn, binding, BOT_TOPIC, message, authorization_enabled=True,
-                                     profile_enabled=True, model_cipher=prompt_vault, private_members=admitted))
+                                     profile_enabled=True, model_cipher=prompt_vault))
 
-    call = {"type": "function", "function": {"name": "list_my_calendar_today", "arguments": "{}"}}
+    import json
+    day = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    call = {"type": "function", "function": {"name": "list_my_calendar_events", "arguments": json.dumps({
+        "start_date": day, "end_date": day, "remaining": [],
+    })}}
     candidate = {"finish_reason": "tool_calls", "message": {"tool_calls": [call]}}
     monkeypatch.setattr("requests.post", Mock(return_value=streamed(Mock(
         status_code=200, json=Mock(return_value={"choices": [candidate]}),
@@ -3633,7 +3636,7 @@ def test_shared_robot_isolates_concurrent_calendar_reads(conn, database, monkeyp
         return SimpleNamespace(list_events=list_events)
 
     monkeypatch.setattr("eureka.tools.gateway.resolve_own_calendar", resolve)
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-token")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-token", runtime_turns=True)
 
     sender = Mock()
     sender.start_ai_card.return_value = "ACCEPTED"
@@ -4339,14 +4342,15 @@ def test_private_query_receipt_only_for_first_accepted_message(conn):
     binding = StreamBinding("T", "I", "bot")
     options = dict(authorization_enabled=True, profile_enabled=True,
                    model_cipher=CredentialCipher(b64encode(bytes(32)).decode()),
-                   private_members={"A"}, on_received=lambda *key: receipts.append(key))
+                   on_received=lambda *key: receipts.append(key))
     message = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId="private-msg",
                    senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="dm",
                    conversationType="1", msgtype="text", text={"content": "我今天有什么日程？"})
     task = accept_callback(conn, binding, BOT_TOPIC, message, **options)
     assert task is not None
     assert accept_callback(conn, binding, BOT_TOPIC, message, **options) == task
-    assert accept_callback(conn, binding, BOT_TOPIC, dict(message, senderStaffId="B"), **options) is None
+    with pytest.raises(ValueError, match="conflicting event replay"):
+        accept_callback(conn, binding, BOT_TOPIC, dict(message, senderStaffId="B"), **options)
     assert receipts == [("dm", "private-msg")]
 
 

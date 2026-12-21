@@ -10,6 +10,7 @@ from uuid import UUID
 
 import requests
 
+from eureka.identity.admission import INSTALLATION, FeatureScope, actor_admitted, valid_employee
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import PROVIDER_TODO_MCP, read_pending_mcp_invitation
 from eureka.identity.vault import CredentialCipher
@@ -39,7 +40,7 @@ def _validate_https_url(value: str, label: str) -> None:
 @dataclass(frozen=True)
 class TodoMcpSettings:
     binding: object
-    actor: str
+    actor: FeatureScope | str
     client_id: str
     client_secret: str = field(repr=False)
     redirect_uri: str = field(repr=False)
@@ -62,7 +63,7 @@ class TodoMcpSettings:
                 os.environ["DINGTALK_INSTALLATION_ID"],
                 os.environ["DINGTALK_ROBOT_CODE"],
             ),
-            actor=os.environ["EUREKA_TODO_MCP_ACTOR"],
+            actor=INSTALLATION,
             client_id=os.environ["EUREKA_TODO_MCP_CLIENT_ID"],
             client_secret=os.environ["EUREKA_TODO_MCP_CLIENT_SECRET"],
             redirect_uri=os.environ["EUREKA_TODO_MCP_REDIRECT_URI"],
@@ -74,8 +75,12 @@ class TodoMcpSettings:
             callback_path=os.getenv("EUREKA_TODO_MCP_CALLBACK_PATH") or CALLBACK_PATH,
         )
 
+    def allows(self, principal):
+        return (principal.scope[:2] == (self.binding.tenant_id, self.binding.installation_id)
+                and actor_admitted(principal.actor, self.actor))
+
     def __post_init__(self):
-        if not isinstance(self.actor, str) or not self.actor.strip() or any(c.isspace() for c in self.actor):
+        if self.actor is not INSTALLATION and not valid_employee(self.actor):
             raise ValueError("invalid Todo MCP actor")
         if not isinstance(self.client_id, str) or not self.client_id.strip():
             raise ValueError("invalid Todo MCP client_id")
@@ -219,7 +224,7 @@ def refresh_todo_mcp_token(settings: TodoMcpSettings, refresh_token: str) -> Ver
 
 def send_todo_mcp_invitation(conn, principal: Principal, task_id: UUID, *,
                              settings: TodoMcpSettings, sender):
-    if principal.actor != settings.actor:
+    if not settings.allows(principal):
         raise PermissionError("Todo MCP authorization is restricted to the admitted actor")
     state, challenge = read_pending_mcp_invitation(
         conn, principal, task_id,

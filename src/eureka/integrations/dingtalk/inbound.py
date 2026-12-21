@@ -4,7 +4,7 @@ from uuid import UUID
 
 from psycopg import Connection
 
-from eureka.identity.admission import actor_admitted
+from eureka.identity.admission import actor_admitted, valid_employee
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.tasks.calendar_confirmation import CONFIRM_COMMAND, accept_calendar_confirmation
@@ -56,7 +56,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
                     calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                     todo_confirmation_cipher=None, todo_pilot_actor=None,
-                    todo_mcp_actor=None, private_members=None, group_interaction_enabled=False, on_received=None) -> UUID | None:
+                    todo_mcp_actor=None, group_interaction_enabled=False, on_received=None) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -78,10 +78,9 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
     if conversation_type not in ("1", "2"):
         raise ValueError("unsupported conversation type")
     kind = "private" if conversation_type == "1" else "group"
-    if kind == "private" and private_members is not None:
-        actor = data.get("senderStaffId")
-        if not isinstance(actor, str) or actor not in private_members:
-            return None
+    staff = data.get("senderStaffId")
+    if not valid_employee(staff):
+        raise ValueError("missing or invalid employee identity")
     if kind == "group" and data.get("isInAtList") is not True:
         return None
     bot_user_ref = data["chatbotUserId"]
@@ -112,8 +111,6 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         if kind == "group":
             if not command or HELP_CMD.fullmatch(command):
                 request = parse_group_request(command, data, conversation)
-            elif private_members is not None and actor not in private_members:
-                return None
             elif command.startswith("/") and not command.startswith("/ask "):
                 request = GroupRequest("private_command", conversation)
             else:
@@ -173,7 +170,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
             return None
         command = "authorize"
     elif authorization_enabled and todo_mcp_actor and command in {"/authorize-todo", "待办授权"}:
-        if kind != "private" or data.get("senderStaffId") != todo_mcp_actor:
+        if kind != "private" or not actor_admitted(staff, todo_mcp_actor):
             return None
         command = "authorize_todo_mcp"
     elif authorization_enabled and command in {"/revoke", "撤销授权"}:

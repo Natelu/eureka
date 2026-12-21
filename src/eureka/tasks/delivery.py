@@ -5,7 +5,7 @@ from time import monotonic
 from psycopg.pq import TransactionStatus
 
 from eureka.agent.telemetry import log_fields
-from eureka.identity.admission import actor_list
+from eureka.identity.admission import INSTALLATION, actor_list
 from eureka.tasks.leases import EARLIER_PRIVATE_REPLY
 from eureka.tasks.ai_card_stream import DEFAULT_AI_CARD_CONTENT_KEY, close_cancelled_progress_card
 from eureka.tasks.batch_selection import TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION
@@ -56,17 +56,17 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
               AND (o.template <> %s OR (%s AND (%s::text[] IS NULL OR o.destination_ref=ANY(%s::text[]))))
               AND (o.template NOT IN (%s, %s)
                    OR (%s AND (%s::text[] IS NULL OR o.destination_ref=ANY(%s::text[])))
-                   OR (%s AND o.destination_ref=ANY(%s::text[]))
-                   OR (%s AND o.destination_ref = ANY(%s)))
-              AND (o.template<>%s OR (%s AND o.destination_ref=ANY(%s::text[])))
+                   OR (%s AND (%s OR o.destination_ref=ANY(%s::text[])))
+                   OR (%s AND (%s OR o.destination_ref = ANY(%s::text[]))))
+              AND (o.template<>%s OR (%s AND (%s OR o.destination_ref=ANY(%s::text[]))))
             ORDER BY o.created_at, o.task_id, o.template LIMIT 1 FOR UPDATE OF o SKIP LOCKED
         """, (*scope, CALENDAR_CONFIRMATION,
               calendar_confirmation_cipher is not None, actor_list(calendar_pilot_actor), actor_list(calendar_pilot_actor),
               BATCH_SELECTION, BATCH_RESULT,
               calendar_confirmation_cipher is not None, actor_list(calendar_pilot_actor), actor_list(calendar_pilot_actor),
-              todo_confirmation_cipher is not None, actor_list(todo_pilot_actor),
-              doc_batch_cipher is not None and bool(list(doc_search_actors)), list(doc_search_actors),
-              TODO_CONFIRMATION, todo_confirmation_cipher is not None, actor_list(todo_pilot_actor))).fetchone()
+              todo_confirmation_cipher is not None, todo_pilot_actor is INSTALLATION, actor_list(todo_pilot_actor),
+              doc_batch_cipher is not None, doc_search_actors is INSTALLATION, actor_list(doc_search_actors),
+              TODO_CONFIRMATION, todo_confirmation_cipher is not None, todo_pilot_actor is INSTALLATION, actor_list(todo_pilot_actor))).fetchone()
         if row is not None:
             key = (*scope, *row[:2])
             conn.execute("""
