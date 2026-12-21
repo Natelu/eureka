@@ -162,11 +162,16 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
                         conn, settings.binding, token, onboarding_click, settings.cipher,
                         model_cipher=model_cipher or group_cipher,
                     )
-            except PermissionError:
+            except PermissionError as exc:
+                logger.warning("onboarding card callback outcome=rejected reason=%s shape=%s",
+                               exc, _safe_payload_shape(payload))
                 return _json_response({"error": "forbidden"}, 403)
-            except ValueError:
+            except ValueError as exc:
+                logger.warning("onboarding card callback outcome=invalid reason=%s shape=%s",
+                               exc, _safe_payload_shape(payload))
                 return _json_response({"error": "bad_request"}, 400)
             except psycopg.Error:
+                logger.warning("onboarding card callback outcome=db_unavailable")
                 return _json_response({"error": "unavailable"}, 503)
             updated = False
             if onboarding_click.action == ACTION_START_AUTHORIZE and onboarding_click.card_kind == "welcome":
@@ -174,8 +179,8 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
                     card_biz_id=str(onboarding_click.card_biz_id),
                     card_data=build_welcome_auth_sent_card(),
                 ) == "ACCEPTED"
-            logger.info("onboarding card callback action=%s outcome=%s card_updated=%s",
-                        onboarding_click.action, status, updated)
+            logger.warning("onboarding card callback action=%s outcome=%s card_updated=%s",
+                           onboarding_click.action, status, updated)
             return _json_response({"status": status}, 200)
         try:
             parsed = parse_dingtalk_card_callback(payload)

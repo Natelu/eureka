@@ -1018,6 +1018,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         request_ctx = replace(request_ctx, question=question)
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
+                if not suspended and is_onboarding_greeting(question):
+                    return ReadResult(ProfileCheck("Unsupported")), None
                 if not suspended and caps.contact_search_enabled:
                     chosen = resolve_recent_contact_disambiguation(question, session, principal)
                     if chosen is not None:

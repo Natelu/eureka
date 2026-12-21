@@ -47,7 +47,7 @@ def test_welcome_and_help_cards_render_expected_sections_and_buttons():
     welcome = oc.build_welcome_card(sender, "A")
     assert welcome["header"]["title"]["text"] == "👋 欢迎使用 Eureka 个人办公助手"
     body = welcome["contents"][0]["text"]
-    assert "安全边界" in body and "开启个人授权" in body
+    assert "确认卡" in body and "个人授权" in body
     actions = [a["params"]["onboarding_action"] for a in welcome["contents"][2]["actions"]]
     assert actions == [oc.ACTION_START_AUTHORIZE, oc.ACTION_OPEN_HELP]
 
@@ -58,7 +58,8 @@ def test_welcome_and_help_cards_render_expected_sections_and_buttons():
 
     help_auth = oc.build_help_card(sender, "A", authorized=True)
     help_body = help_auth["contents"][0]["text"]
-    assert "视频会议" in help_body and "高优先级" in help_body and "/clear" in help_body
+    assert "视频会议" in help_body and "/clear" in help_body
+    assert len(help_body) < 260
     assert [a["params"]["onboarding_action"] for a in help_auth["contents"][2]["actions"]] == [
         oc.ACTION_TRY_CALENDAR,
         oc.ACTION_TRY_TODOS,
@@ -77,6 +78,7 @@ def test_signed_onboarding_token_and_click_parsing():
     cipher = _cipher(b"5")
     card_id = uuid4()
     token = oc.sign_onboarding_token(cipher, "T", "I", "A", card_id, now=1_700_000_000)
+    assert "." not in token
     verified = oc.verify_onboarding_token(cipher, token, tenant_id="T", installation_id="I", now=1_700_000_100)
     assert verified is not None and verified.actor == "A" and verified.card_id == card_id
 
@@ -89,18 +91,31 @@ def test_signed_onboarding_token_and_click_parsing():
     with pytest.raises(PermissionError):
         oc.verify_onboarding_token(cipher, token[:-1] + ("A" if token[-1] != "A" else "B"), tenant_id="T", installation_id="I", now=1_700_000_100)
 
-    payload = {
-        "corpId": "T",
-        "userId": "A",
-        "outTrackId": str(card_id),
-        "content": json.dumps({
-            "cardPrivateData": {
-                "params": {"onboarding_action": oc.ACTION_TRY_CALENDAR, "card_kind": "help"},
-            },
-        }),
-    }
-    parsed = oc.parse_onboarding_click(payload)
-    assert parsed is not None and parsed.action == oc.ACTION_TRY_CALENDAR and parsed.card_biz_id == card_id
+    # Works both with params and with DingTalk actionIds-only + senderStaffId payloads
+    for payload in (
+        {
+            "corpId": "T",
+            "userId": "A",
+            "outTrackId": str(card_id),
+            "content": json.dumps({
+                "cardPrivateData": {
+                    "params": {"onboarding_action": oc.ACTION_TRY_CALENDAR, "card_kind": "help"},
+                },
+            }),
+        },
+        {
+            "corpId": "T",
+            "senderStaffId": "A",
+            "cardBizId": str(card_id),
+            "content": json.dumps({
+                "cardPrivateData": {
+                    "actionIds": [f"{oc.ONBOARDING_ACTION_PREFIX}{oc.ACTION_TRY_CALENDAR}"],
+                },
+            }),
+        },
+    ):
+        parsed = oc.parse_onboarding_click(payload)
+        assert parsed is not None and parsed.action == oc.ACTION_TRY_CALENDAR and parsed.card_biz_id == card_id
 
     # Regular confirmation card payload returns None
     assert oc.parse_onboarding_click({

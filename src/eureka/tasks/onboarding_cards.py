@@ -15,7 +15,8 @@ from eureka.tasks.inbox import InboundEvent, receive
 
 AI_SIGNATURE = "由 AI 代发"
 ONBOARDING_ACTION_PREFIX = "eureka_onboarding_"
-ONBOARDING_TOKEN_PREFIX = "ob1."
+ONBOARDING_TOKEN_PREFIX = "ob1"
+ONBOARDING_MAC_LEN = 32  # 16-byte HMAC-SHA256 encoded as 32 lowercase hex chars
 ONBOARDING_TOKEN_TTL_SECONDS = 24 * 3600
 
 ACTION_START_AUTHORIZE = "start_authorize"
@@ -53,7 +54,7 @@ def is_onboarding_greeting(text: str | None) -> bool:
 
 
 def _card_capabilities(sender, actor: str) -> tuple[str, ...]:
-    """Build grouped, scannable capability lines strictly from the employee's admitted permissions."""
+    """Build ultra-concise capability bullets strictly from the employee's admitted permissions."""
     nl_ready = bool(
         getattr(sender, "authorization_enabled", False)
         and getattr(sender, "profile_enabled", False)
@@ -66,39 +67,35 @@ def _card_capabilities(sender, actor: str) -> tuple[str, ...]:
     can_cal_write = actor_admitted(actor, getattr(sender, "calendar_write_actor", None))
     can_contact = actor_admitted(actor, getattr(sender, "contact_search_actors", ()))
     if can_cal_read or can_cal_write:
-        parts = []
+        items = []
         if can_cal_read:
-            parts.append("查日程/空闲时段、查钉钉视频会议与入会链接")
+            items.append("查日程/视频会议")
         if can_cal_write:
-            parts.append("约同事开会、批量改删与选人卡原地改时间" if can_contact else "创建/修改/取消本人日程")
-        sections.append(f"📅 **日程与视频会议**：{'；'.join(parts)}（如「我今天有什么日程」「看第一场视频会议的入会信息」）")
+            items.append("约会/改删日程" if can_contact else "建/改/删日程")
+        sections.append(f"📅 **日程**：{'、'.join(items)}")
 
     can_todo_read = actor_admitted(actor, getattr(sender, "todo_read_actors", ()))
     can_todo_write = actor_admitted(actor, getattr(sender, "todo_write_actor", None))
     if can_todo_read or can_todo_write:
-        parts = []
-        if can_todo_read or can_todo_write:
-            parts.append("按状态/截止日期/高优先级查待办")
+        items = ["查待办"]
         if can_todo_write:
-            parts.append("新建、指派同事、完成/修改/删除及批量操作" if can_contact else "新建/修改/完成个人待办")
-        sections.append(f"✅ **待办管理**：{'；'.join(parts)}（如「查明天的高优先级待办」「周五前提交周报」）")
+            items.append("建/派/管待办" if can_contact else "建/管待办")
+        sections.append(f"✅ **待办**：{'、'.join(items)}")
 
     can_group_search = actor_admitted(actor, getattr(sender, "group_search_actors", ()))
     can_group_msgs = actor_admitted(actor, getattr(sender, "group_messages_actors", ()))
     if can_contact or can_group_search or can_group_msgs:
-        parts = []
+        items = []
         if can_contact:
-            parts.append("找同事")
+            items.append("找同事")
         if can_group_search:
-            parts.append("找群与成员")
+            items.append("找群")
         if can_group_msgs:
-            parts.append("搜消息、总结群讨论、查 @我 与未读会话")
-        sections.append(f"💬 **群聊与通讯录**：{'、'.join(parts)}（如「今天谁@了我」「总结项目群今天的讨论」；群内 `@Eureka` 可总结本群或引用消息建待办）")
+            items.append("搜消息/总结群/查@我")
+        sections.append(f"💬 **群聊与人**：{'、'.join(items)}")
 
     if actor_admitted(actor, getattr(sender, "doc_search_actors", ())):
-        sections.append(
-            "📄 **文档与文件**：搜/读钉钉文档、PDF/Word/PPT/Excel、粘贴链接直读与指定文件夹检索（如「帮我找周报文档」「在 测试1 文件夹里找概念漂移」）"
-        )
+        sections.append("📄 **文档**：搜/读钉钉文档与文件夹")
     return tuple(sections)
 
 
@@ -122,21 +119,14 @@ def _action_button(action: str, label: str, *, primary: bool = False, welcome: b
 
 def build_welcome_card(sender, actor: str) -> dict:
     """Build a compact 3-second DingTalk StandardCard for first-time / unauthenticated users."""
-    caps = _card_capabilities(sender, actor)
     body_lines = [
-        "我是你的钉钉个人办公助手，直接说人话就能帮你查日程、管待办、找消息、读文档。",
+        "直接说人话就能帮你查日程与视频会议、管待办、搜群消息、读文档。",
+        "🔒 仅按个人权限读取，新增/修改均先弹确认卡再执行。",
         "",
-    ]
-    if caps:
-        body_lines.extend(f"- {line}" for line in caps[:3])
-        body_lines.append("")
-    body_lines.extend([
-        "🔒 **安全边界**：所有数据仅按你的个人权限读取，涉及新增、修改或取消都会先弹确认卡片，经你确认后才执行。",
-        "",
-        "点击下方 **「开启个人授权」** 完成一次钉钉授权（5 分钟内有效），之后直接发送需求即可。",
+        "点击下方完成个人授权（5 分钟内有效）即可开始使用。",
         "",
         AI_SIGNATURE,
-    ])
+    ]
     return {
         "config": {
             "autoLayout": True,
@@ -162,7 +152,7 @@ def build_welcome_card(sender, actor: str) -> dict:
                 "type": "action",
                 "actions": [
                     _action_button(ACTION_START_AUTHORIZE, "🔐 开启个人授权", primary=True, welcome=True),
-                    _action_button(ACTION_OPEN_HELP, "📖 查看完整功能", welcome=True),
+                    _action_button(ACTION_OPEN_HELP, "📖 使用指南", welcome=True),
                 ],
                 "actionOrientation": "HORIZONTAL",
                 "id": "actions_welcome",
@@ -172,7 +162,7 @@ def build_welcome_card(sender, actor: str) -> dict:
 
 
 def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
-    """Build a categorized, scannable DingTalk StandardCard for /help with quick-start buttons."""
+    """Build a short, scannable DingTalk StandardCard for /help with quick-start buttons."""
     caps = _card_capabilities(sender, actor)
     nl_ready = bool(
         getattr(sender, "authorization_enabled", False)
@@ -184,25 +174,21 @@ def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
         actor_admitted(actor, getattr(sender, "todo_read_actors", ()))
         or actor_admitted(actor, getattr(sender, "todo_write_actor", None))
     )
-    can_clear = nl_ready
 
     lines: list[str] = []
     if caps:
         lines.append("**直接说话就能办**")
         lines.extend(f"- {line}" for line in caps)
         lines.append("")
-        lines.append("🔒 所有新增、修改或取消均会先弹确认卡片，经你确认后才执行。")
-        lines.append("")
+        lines.append("🔒 涉及新增、修改或取消均会先弹确认卡再执行。")
 
-    cmd_items = ["`/help` 查看帮助"]
+    cmd_items = ["`/help` 帮助"]
     if getattr(sender, "authorization_enabled", False):
-        cmd_items = ["`/authorize` 开启授权", "`/revoke` 撤销授权"]
-        if getattr(sender, "profile_enabled", False) and getattr(sender, "model_enabled", False):
-            cmd_items.append("`/clear` 重置对话")
-        cmd_items.append("`/help` 查看帮助")
-    lines.append("**常用命令**：" + " · ".join(cmd_items))
-    if nl_ready:
-        lines.append("长任务控制：`/pause-request` 暂停 · `/resume-request` 继续 · `/cancel-request` 撤回")
+        cmd_items = ["`/authorize` 授权", "`/revoke` 撤销"]
+        if nl_ready:
+            cmd_items.append("`/clear` 清空上下文")
+        cmd_items.append("`/help` 帮助")
+    lines.append("**命令**：" + " · ".join(cmd_items))
     lines.append("")
     lines.append(AI_SIGNATURE)
 
@@ -214,7 +200,7 @@ def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
             buttons.append(_action_button(ACTION_TRY_CALENDAR, "📅 查今天日程", primary=True))
         if can_todo:
             buttons.append(_action_button(ACTION_TRY_TODOS, "✅ 查未完成待办", primary=not buttons))
-        if can_clear and len(buttons) < 3:
+        if nl_ready and len(buttons) < 3:
             buttons.append(_action_button(ACTION_CLEAR_MEMORY, "🧹 重置对话"))
 
     contents: list[dict] = [
@@ -245,7 +231,7 @@ def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
         "header": {
             "title": {
                 "type": "text",
-                "text": "Eureka 个人办公助手 · 使用指南",
+                "text": "Eureka 个人办公助手",
             },
         },
         "contents": contents,
@@ -269,8 +255,7 @@ def build_welcome_auth_sent_card() -> dict:
             {
                 "type": "markdown",
                 "text": "\n\n".join([
-                    "✅ **已为你生成个人授权链接**，请在下方私聊消息中点击完成授权（5 分钟内有效）。",
-                    "授权完成后，直接发送「我今天有什么日程」「我有什么未完成待办」即可开始体验。",
+                    "✅ **已发送个人授权链接**，请在下方私聊消息中点击完成授权（5 分钟内有效）。",
                     AI_SIGNATURE,
                 ]),
                 "id": "markdown_welcome",
@@ -281,16 +266,16 @@ def build_welcome_auth_sent_card() -> dict:
 
 def sign_onboarding_token(cipher, tenant_id: str, installation_id: str, actor: str,
                           card_id: UUID, *, now: int | None = None) -> str:
-    """Create a compact URL-safe HMAC-signed token bound to one employee and card instance."""
+    """Create a compact, dot-free URL-safe HMAC-signed token bound to one employee and card instance."""
     exp = int(time() if now is None else now) + ONBOARDING_TOKEN_TTL_SECONDS
     payload = json.dumps(
-        {"t": tenant_id, "i": installation_id, "a": actor, "c": str(card_id), "e": exp},
+        {"t": tenant_id, "i": installation_id, "a": actor, "c": card_id.hex, "e": exp},
         separators=(",", ":"),
         ensure_ascii=False,
     ).encode("utf-8")
     body = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
     mac = cipher.onboarding_card_mac(body.encode("ascii"))
-    return f"{ONBOARDING_TOKEN_PREFIX}{body}.{mac}"
+    return f"{ONBOARDING_TOKEN_PREFIX}{mac}{body}"
 
 
 @dataclass(frozen=True)
@@ -308,9 +293,9 @@ def verify_onboarding_token(cipher, token: str, *, tenant_id: str, installation_
     if not isinstance(token, str) or not token.startswith(ONBOARDING_TOKEN_PREFIX):
         return None
     rest = token[len(ONBOARDING_TOKEN_PREFIX):]
-    if "." not in rest:
+    if len(rest) <= ONBOARDING_MAC_LEN:
         raise PermissionError("malformed onboarding token")
-    body, mac = rest.rsplit(".", 1)
+    mac, body = rest[:ONBOARDING_MAC_LEN], rest[ONBOARDING_MAC_LEN:]
     expected = cipher.onboarding_card_mac(body.encode("ascii"))
     if not hmac.compare_digest(mac, expected):
         raise PermissionError("invalid onboarding token signature")
@@ -354,20 +339,39 @@ def parse_onboarding_click(payload: dict) -> ParsedOnboardingClick | None:
         return None
     if not isinstance(content, dict):
         return None
-    card_private = content.get("cardPrivateData")
-    params = card_private.get("params") if isinstance(card_private, dict) else content.get("params")
-    if not isinstance(params, dict) or "onboarding_action" not in params:
-        return None
+    private_data = content.get("cardPrivateData")
+    if not isinstance(private_data, dict):
+        private_data = content
+    params = private_data.get("params") if isinstance(private_data.get("params"), dict) else {}
+
     action = params.get("onboarding_action")
+    if action is None:
+        # DingTalk StandardCard may report only actionIds / actionId on request buttons.
+        candidates: list[str] = []
+        action_ids = private_data.get("actionIds")
+        if isinstance(action_ids, list):
+            candidates.extend(item for item in action_ids if isinstance(item, str))
+        single_id = private_data.get("actionId") or payload.get("actionId")
+        if isinstance(single_id, str):
+            candidates.append(single_id)
+        for item in candidates:
+            if item.startswith(ONBOARDING_ACTION_PREFIX):
+                action = item[len(ONBOARDING_ACTION_PREFIX):]
+                break
+    if action is None:
+        return None
     if not isinstance(action, str) or action not in ALLOWED_ACTIONS:
         raise ValueError("unsupported onboarding action")
-    card_kind = params.get("card_kind") if params.get("card_kind") in ("welcome", "help") else "help"
-    user_id = payload.get("userId")
+
+    card_kind = params.get("card_kind") if params.get("card_kind") in ("welcome", "help") else (
+        "welcome" if action in (ACTION_START_AUTHORIZE, ACTION_OPEN_HELP) else "help"
+    )
+    user_id = payload.get("userId") or payload.get("senderStaffId")
     if not valid_employee(user_id):
         raise ValueError("missing callback userId")
     raw_biz_id = payload.get("outTrackId") or payload.get("cardBizId")
     try:
-        card_biz_id = UUID(str(raw_biz_id))
+        card_biz_id = UUID(str(raw_biz_id).strip())
     except (ValueError, TypeError):
         raise ValueError("invalid onboarding cardBizId") from None
     corp_id = payload.get("corpId")
