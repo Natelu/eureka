@@ -1453,3 +1453,9 @@ $testFiles = @(
 - python -m pytest -q tests/test_deferred_tools.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_agent_runtime.py tests/test_unified_agent_loop_postgres.py tests/test_agent_message_search.py --basetemp=.dev/optional-04，阶段回归 138 通过。补充无计划待办过滤和前置查询不完整时的写入限制后，test_deferred_tools.py 28 通过，上述六文件以 -k "cross_domain_and_write_progress or direct or simple or no_hint or legacy_resume or deferred or goal_review or runtime or discovery" 筛选，50 通过。结果有重叠，不累加。临时 PostgreSQL 与合成接口覆盖单读一次决策、无计划双读、恢复、目录发现与写入仅到确认。
 - 核实无运行任务及在途目标。Git 归档 src 覆盖 74 运行层，docker buildx build、离线导入检查、docker push 后以 helm upgrade --reuse-values --atomic --wait --wait-for-jobs 发布到 kubernetes-admin@kubernetes / alpha-eureka-dev，alpha-eureka-v2 版本 75，镜像 sha256:c95bfeec28414f3b1c9abb095c5cc524f846acfee161912c29b07ca4944a4fa7。API、Bot、Worker 均 Ready，live 和 ready 返回 200。必要时排空新任务及中断目标后 helm rollback alpha-eureka-v2 74 -n alpha-eureka-dev --wait。
 - Worker 内真实模型与合成证据复测先查今日再列未完成待办。首轮直接选择 workplace.calendar.list_events，remaining 为 todos_undone，续步选择 workplace.todo.list_tasks，最终核对一次修复后通过。共四次模型请求，无 plan_task。没有执行真实办公接口或钉钉收发。客户端显示、真实延时和真实写入仍未验证。
+
+### 2026-12-21 · E-005 / C11 / C14 单聊按需查询 · IN_PROGRESS
+
+- 6de2964 修改 agent/turn、skills、planner、tasks/agent_execution、tools/domain_tools 和以下两个测试文件。全能力合成配置下，对比 495342d 首轮工具定义的紧凑 UTF-8 JSON，12 个降至 6 个，17480 字节降至 8586 字节。未变更平台权限、依赖、数据库或能力矩阵状态。
+- .venv/Scripts/python.exe -m pytest -q tests/test_deferred_tools.py tests/test_unified_agent_loop_postgres.py -k "deferred or cross_domain_and_write_progress or direct or simple or no_hint" --tb=short --basetemp=.dev/compact-02，36 通过，45 未选。临时 PostgreSQL 和模拟接口覆盖多目标、权限收回、目录范围、进度查询及待办确认前无写入。模拟未读群消息转待办的无计划路径从 4 次模型调用增至 6 次。
+- 未部署，未验证真实模型、钉钉与端到端耗时。回退可撤销 6de2964，无迁移。
