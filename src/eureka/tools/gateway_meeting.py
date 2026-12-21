@@ -153,7 +153,9 @@ def resolve_solo_calendar_proposal(
         return base_request_json
     if req.get("freebusy_note") or req.get("action", "create") != "create":
         return base_request_json
-    actor = profile_subject(conn, lease)
+    subject_fn = gateway_dep("profile_subject", profile_subject)
+    with conn.transaction():
+        actor = subject_fn(conn, lease)
     if not actor or not actor_admitted(actor, pilot_actor):
         return base_request_json
     principal = Principal(lease.tenant, lease.installation, actor)

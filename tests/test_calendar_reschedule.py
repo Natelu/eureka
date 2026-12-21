@@ -277,3 +277,53 @@ def test_assemble_turn_keeps_write_tools_after_contact_read_completes():
     pending_names = {tool.name for tool in pending_turn.tools}
     assert "propose_my_calendar_event" not in pending_names
     assert "list_my_calendar_events" in pending_names
+
+
+def test_resolve_solo_calendar_proposal_opens_transaction_for_profile_subject(monkeypatch):
+    from contextlib import contextmanager
+    from eureka.tools import gateway, gateway_meeting
+    from eureka.tools.gateway_meeting import resolve_solo_calendar_proposal
+
+    in_tx = {"active": False}
+
+    class _FakeConn:
+        @contextmanager
+        def transaction(self):
+            in_tx["active"] = True
+            try:
+                yield
+            finally:
+                in_tx["active"] = False
+
+    def _fake_subject(_conn, _lease):
+        assert in_tx["active"] is True
+        return "u1"
+
+    fake_source = SimpleNamespace(
+        credential_ref="cred-1",
+        access_token="tok",
+        grant_is_current=lambda: True,
+    )
+    monkeypatch.setattr(gateway, "profile_subject", _fake_subject)
+    monkeypatch.setattr(gateway, "resolve_own_calendar", lambda *a, **k: fake_source)
+    monkeypatch.setattr(
+        gateway,
+        "query_freebusy_dws_mcp",
+        lambda **kw: FreebusyResult("ok", (
+            AttendeeFreebusy("u1", "本人", "busy", (
+                BusyInterval(datetime(2026, 12, 22, 17, 0, tzinfo=SHANGHAI),
+                             datetime(2026, 12, 22, 17, 30, tzinfo=SHANGHAI)),
+            )),
+        )),
+    )
+    req_text = "2026-12-22T17:00:00+08:00 2026-12-22T18:00:00+08:00 Asia/Shanghai 测试会"
+    lease = SimpleNamespace(tenant="t1", installation="i1")
+    oauth = SimpleNamespace(cipher=object(), client_id="cid", client_secret="csec")
+    dws_mcp = SimpleNamespace(allows=lambda _p: True)
+
+    out = resolve_solo_calendar_proposal(
+        _FakeConn(), oauth, lease, req_text,
+        pilot_actor="u1", dws_mcp=dws_mcp, expected_ref="cred-1",
+    )
+    parsed = parse_calendar_request(out)
+    assert parsed["freebusy_note"].startswith("存在冲突：本人")
