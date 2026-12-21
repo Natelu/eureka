@@ -1492,3 +1492,10 @@ $testFiles = @(
 - 临时 PostgreSQL 与合成接口执行 .venv/Scripts/python.exe -m pytest -q --disable-warnings --tb=short --basetemp=<独立临时目录> tests/test_ai_card_stream.py tests/test_calendar_reschedule.py tests/test_todo_write_lifecycle.py tests/test_deferred_tools.py tests/test_ask_user_question.py tests/test_inbox_postgres.py tests/test_dws_messages_postgres.py tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py -k "ai_card or repair or validation_feedback or cancellation_closes_progress or interrupted_model_retry or progress_recovery or calendar_feedback or checkpoint_pause or paused_request or cancel_latest_agent_request"，49 通过，1 失败，415 未选。覆盖中途退出、接管时原卡只收尾一次、租约失效、撤回、未知最终投递、恢复后 Outbox 收件人及参数脱敏和工具限制。
 - tests/test_dws_messages_postgres.py 的 test_group_messages_ai_card_single_replace_outbox_fallback_disambiguation_and_isolation 在第 426 行期待已读取群历史消息，实际任务中断。独立导出 a52c727 在临时库复现同一失败，旧模拟规划器只提供 plan_tool，缺少完成核对，未绕过断言。另两个旧日程卡用例已补齐安装绑定并使用当前日期范围工具，通过。
 - 本次未部署、未发起实际模型请求或钉钉交互。需在批准的测试环境验收原卡终态、恢复后的单次回复和真实模型修复率。无迁移，回滚使用本次变更前已验证的完整 Worker 镜像，勿单独部署 20a0c58。
+
+### 2026-12-21 · E-005 普通消息因待确认日程查询崩溃 · DONE
+
+- 修复 cfc7c90。src/eureka/tasks/meeting_draft.py 移除不存在的 write_operations.tool 及对应绑定参数。沿用本人、会话、授权、有效期和确认模板限制，解密且核对摘要后按 WritePlan.tool 校验。没有数据库迁移或新增权限。
+- .venv/Scripts/python.exe -m pytest -q --tb=short tests/test_unified_agent_loop_postgres.py tests/test_calendar_reschedule.py -k 'pending_calendar_confirmation or test_calendar_reschedule' --basetemp=<独立临时目录>，19 通过。临时 PostgreSQL 覆盖无卡、创建卡、其他工具、其他会话。git diff --check 及离线容器导入通过。
+- docker build --platform linux/amd64、docker push fix-cfc7c90，镜像 sha256:589c719565ed5e973fb86b34ea810508483df89e9eb0bd93aed9eca1bfd6ab4b。kubernetes-admin@kubernetes / alpha-eureka-dev 通过 kubectl set image 更新 Worker、API、Bot，三项 rollout status 成功。沿用实时配置，Helm v81 早于现网，未用其覆盖部署。回退可对三项恢复发布前摘要 sha256:69725f22fd67a2cc326ba087b87d4de500b9bf902a8be014c757ffa228b7c3ba，该版本含原故障。
+- 运行时身份只读执行修复后的查询成功，/health/live 与 /health/ready 均 200。17:39:24 文档搜索与 17:39:55 消息搜索均获工具 ok，完成核对各经一次修复，任务 SUCCEEDED，最终卡片 ACCEPTED。17:39:06 另有一条 FAILED 并返回帮助。未重放旧任务，未验收客户端展示或真实日程写入。
