@@ -635,6 +635,21 @@ def test_group_messages_ai_card_single_replace_outbox_fallback_disambiguation_an
     assert len(delivered) == 2
 
 
+def _message_observations(payload):
+    content = payload["messages"][-1]["content"]
+    return json.loads(content).get("observations", {}) if content.startswith("{") else {}
+
+
+def _message_review(obs, expected_kind):
+    """Only review server-issued evidence for the requested read."""
+    if not obs.get("goal_evidence"):
+        return None
+    items = obs["goal_items"]
+    assert items and all(item["kind"] == expected_kind and item["step"] is not None for item in items.values())
+    review = {"completed": list(items), "remaining": []}
+    return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(review)}}]})
+
+
 @pytest.mark.parametrize("restart_after_followup_selection", [False, True])
 def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_revocation(
     conn, database, monkeypatch, restart_after_followup_selection,
@@ -665,16 +680,26 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
             model_calls.append(json)
-            response_args = model_response_args
-            if followup_args is not None and "zero results" in json["messages"][0]["content"]:
-                response_args = followup_args
+            obs = _message_observations(json)
             tool_names = {t["function"]["name"] for t in json["tools"]}
-            assert MESSAGE_SEARCH.name in tool_names
-            assert GROUP_MESSAGES.name not in tool_names
+            name = MESSAGE_SEARCH.name
+            if obs.get("step_1_status") == "clarify_group":
+                refs = [key for key, label in obs["verified_candidates"].items() if "重名群" in label]
+                assert len(refs) == 2
+                name = "ask_user_question"
+                response_args = {"questions": [{"question": "请选择目标群", "candidate_refs": refs}]}
+            elif followup_args and obs.get("step_1_status") == "no_match" and "step_2_status" not in obs:
+                response_args = followup_args
+            elif review := _message_review(obs, "messages"):
+                return review
+            else:
+                assert GROUP_MESSAGES.name not in tool_names
+                response_args = model_response_args
+            assert name in tool_names
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function",
                 "function": {
-                    "name": MESSAGE_SEARCH.name,
+                    "name": name,
                     "arguments": __import__("json").dumps(response_args, ensure_ascii=False),
                 },
             }]}}]})
@@ -700,8 +725,9 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
             args = json["params"]["arguments"]
             search_calls.append((token, args))
             now_sh = datetime.now(SHANGHAI)
-            t_hit1 = (now_sh - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
-            t_hit2 = (now_sh - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+            midnight = now_sh.replace(hour=0, minute=0, second=0, microsecond=0)
+            t_hit1 = max(midnight, now_sh - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+            t_hit2 = max(midnight, now_sh - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
             if args["keyword"] == "评审定稿":
                 return _mcp_resp(json["id"], {"success": True, "result": {"hasMore": False}})
             return _mcp_resp(json["id"], {"success": True, "result": {
@@ -760,9 +786,12 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
     )
     conn.execute("UPDATE event_inbox SET received_at=%s WHERE event_key='c08-cross-midnight'",
                  (datetime.combine(received_day, datetime.min.time(), SHANGHAI),))
-    assert process_model_query(
-        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
-    ) == deferred
+    # Simulate a delayed but still active goal without changing the database clock or grant.
+    with monkeypatch.context() as patch:
+        patch.setattr("eureka.tasks.model_query.PENDING_QUESTION_TTL", timedelta(days=2))
+        assert process_model_query(
+            conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+        ) == deferred
     expected_end = datetime.combine(received_day + timedelta(days=1), datetime.min.time(), SHANGHAI)
     assert search_calls[-1][1]["endTime"] == int(expected_end.timestamp() * 1000)
     assert "没有找到" in ai_cards.updates[-1][1]
@@ -795,14 +824,19 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
 
     # 4. Ambiguous group -> clarify_group and ZERO calls to IM_MESSAGES_MCP_URL
     model_response_args = {"keyword": "算力方案", "group_name": "重名群"}
-    t4 = receive(conn, InboundEvent("T", "I", "c08-a-clarify", "A", "dm-A", "private", "model_query"),
+    t4 = receive(conn, InboundEvent("T", "I", "c08-a-clarify", "A", "dm-A-clarify", "private", "model_query"),
                  question="找一下重名群里的算力方案", cipher=question_cipher)
     assert process_model_query(
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == t4
     assert len(search_calls) == before
-    assert "重名群一部（4 人）" in ai_cards.updates[-1][1]
+    clarification = Mock()
+    clarification.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", clarification, oauth=oauth)
+    recipient, body = clarification.send_calendar_read_result.call_args.args
+    assert recipient == "A" and "cid-1" not in body and "cid-2" not in body
+    assert "重名群一部 (4 人)" in body and "重名群二部 (6 人)" in body
 
     # The loop retries a complete empty result in the same group with a new keyword.
     model_response_args = {"keyword": "评审定稿", "group_name": "项目评审群"}
@@ -822,10 +856,10 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
 
         original_checkpoint_search = agent_message_search._checkpoint_search
 
-        def interrupt(connection, lease, principal, vault, credential_ref, step_no, call):
+        def interrupt(connection, lease, principal, vault, credential_ref, step_no, call, **kwargs):
             if step_no == 2:
                 raise RuntimeError("fixture worker stopped before the second search")
-            return original_checkpoint_search(connection, lease, principal, vault, credential_ref, step_no, call)
+            return original_checkpoint_search(connection, lease, principal, vault, credential_ref, step_no, call, **kwargs)
 
         with monkeypatch.context() as patch:
             patch.setattr(agent_message_search, "_checkpoint_search", interrupt)
@@ -838,7 +872,9 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
             assert process_loop(resumed) == task
     else:
         assert process_loop(conn) == task
-    assert len(model_calls) - before_model == 2
+    # Two selections (including any checkpoint replay) and exactly one final review.
+    assert len(model_calls) - before_model == 3
+    assert _message_observations(model_calls[-1])["step_2_status"] == "ok"
     calls = search_calls[before:]
     assert [args["keyword"] for _, args in calls] == ["评审定稿", "算力方案"]
     assert all(token == "token-A" and args["openConversationId"] == "cid-review" for token, args in calls)
@@ -889,6 +925,8 @@ def test_c16_mentions_private_stream_personal_scope_and_revocation(conn, databas
 
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
+            if review := _message_review(_message_observations(json), "mentions"):
+                return review
             assert CHAT_INBOX.name in {schema["function"]["name"] for schema in json["tools"]}
             return model_response(json["messages"][-1]["content"])
         actor = headers["x-user-access-token"].removeprefix("token-")
@@ -963,6 +1001,8 @@ def test_c16_unread_chats_ai_card_isolation_exclude_muted_and_revocation(conn, d
 
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
+            if review := _message_review(_message_observations(json), "unread"):
+                return review
             assert CHAT_INBOX.name in {schema["function"]["name"] for schema in json["tools"]}
             q = json["messages"][-1]["content"]
             args = {"kind": "unread", "exclude_muted": True} if "免打扰" in q else {"kind": "unread"}
