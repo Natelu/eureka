@@ -541,3 +541,8 @@ React/TypeScript/Vite/Ant Design 作为内网运维工具，复用同镜像 Fast
 - 以任务 ID 定位原进度卡。更换执行者时重新校验安装、任务和租约，在事务中消费进度卡收尾资格，事务外只发送固定中断提示。恢复任务通过已有 Outbox 交付，不新建进度卡。撤回、主动暂停和已预留最终投递的任务沿用各自路径。异常仍向上抛出，保留原有检查点。没有新增表、依赖或权限。
 - 收尾请求响应未知时不盲重试。事务提交后进程若在发送前退出，或钉钉未接受更新，客户端仍可能显示旧占位卡。已结束的历史任务不会自动补发。
 - 同一决策最多三次请求。优先反馈已提供字段的问题，再列缺失的必填键（含可空键），最多五项。仅使用可信字段名和固定提示。单条日程参数连续两次校验报告相同时，最后一轮仅保留原已准入的日程创建和澄清工具，并拒绝范围外调用。目标冲突和权限失败不走该分支。
+
+### 2026-12-21 · E-005 换时间卡重置（本地实现，钉钉待验）
+
+- 公有表单沿用 MULTI_CHECKBOX_GROUP 提供重置选项。独立按钮版使用 scripts/build_reschedule_template.py，在钉钉搭建器导入生成的 JSON，预览并发布后仅给 Worker 配置 formCard.rescheduleTemplateId（EUREKA_RESCHEDULE_TEMPLATE_ID）。基于 https://github.com/soimy/openclaw-channel-dingtalk/blob/main/docs/assets/dingtalk-ask-user-card-template.json 的 MIT 授权设计，分发时保留上游许可。
+- 模板关闭外层点击回调，复用确定和取消事件，新增重置请求携带 reset_time。服务端核验原卡、当前委托及专用签名。原卡一次性消费，沿用原草稿、推荐时段和绝对到期时间，经已有私聊 Outbox 发出空白选择卡，不依赖客户端重置本地控件的能力。重置不授权任何日程写入。

@@ -1499,3 +1499,9 @@ $testFiles = @(
 - .venv/Scripts/python.exe -m pytest -q --tb=short tests/test_unified_agent_loop_postgres.py tests/test_calendar_reschedule.py -k 'pending_calendar_confirmation or test_calendar_reschedule' --basetemp=<独立临时目录>，19 通过。临时 PostgreSQL 覆盖无卡、创建卡、其他工具、其他会话。git diff --check 及离线容器导入通过。
 - docker build --platform linux/amd64、docker push fix-cfc7c90，镜像 sha256:589c719565ed5e973fb86b34ea810508483df89e9eb0bd93aed9eca1bfd6ab4b。kubernetes-admin@kubernetes / alpha-eureka-dev 通过 kubectl set image 更新 Worker、API、Bot，三项 rollout status 成功。沿用实时配置，Helm v81 早于现网，未用其覆盖部署。回退可对三项恢复发布前摘要 sha256:69725f22fd67a2cc326ba087b87d4de500b9bf902a8be014c757ffa228b7c3ba，该版本含原故障。
 - 运行时身份只读执行修复后的查询成功，/health/live 与 /health/ready 均 200。17:39:24 文档搜索与 17:39:55 消息搜索均获工具 ok，完成核对各经一次修复，任务 SUCCEEDED，最终卡片 ACCEPTED。17:39:06 另有一条 FAILED 并返回帮助。未重放旧任务，未验收客户端展示或真实日程写入。
+
+### 2026-12-21 · E-005 换时间卡重置 · IN_PROGRESS
+
+- d327158 涉及 bot、batch_selection、question_card、model_query、delivery_handlers、Helm、模板生成脚本与测试。17:42:55 记录 ignored，17:43:02 记录 submitted 和 ACCEPTED。旧日志不能确认两条回调来自同一张卡。新增回调分类只记录结构类型。
+- .venv/Scripts/python.exe -m pytest -q --tb=short --basetemp=<独立临时目录> tests/test_unified_agent_loop_postgres.py tests/test_calendar_reschedule.py tests/test_batch_selection.py -k "reschedule_reset or native_in_place or native_cancel or test_calendar_reschedule or test_batch_selection"，35 通过，2 失败。两个失败均在 0ba31d3 独立复现，分别是批量修改候选数量及已拆分的批量创建工具。临时 PostgreSQL 与模拟接口验证了按钮和勾选重置、旧值隔离、伪造令牌拒绝、重复提交、无写入、保留选项与有效期。Helm 合成参数渲染及模板 JSON 结构检查通过。
+- 仅本地。模板未发布，Alpha 未部署。上线后用新卡分别核验日期弹窗、卡片提交、重置和重复点击。移除自定义模板配置可恢复勾选重置，代码回滚前先排空在途重置任务。
