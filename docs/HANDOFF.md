@@ -1,6 +1,22 @@
 # Eureka 每日开发交接
 
-## 当前停点
+## 2026-12-21
+
+### 下次先做
+
+1. E-004 / E-005 发布前检查 README.md 与 deploy/helm/eureka/values.yaml，核对应用范围和写入开关。整合并行改动后经授权在 Alpha 用两名员工验证独立授权、私有文档隔离、撤权和本人确认。由用户操作钉钉，不发送真实消息。
+2. 保留视频会议、优先级和已取消日程的真机回归。
+
+### 当前状态
+
+- 员工名单移除已本地提交 ebc4aba，未推送或部署。上次记录为 Alpha 81，本次未查询集群。authorization.py、model_query.py 和 test_unified_agent_loop_postgres.py 有其他并行工作，未纳入本次提交。
+- 本地单元、临时 PostgreSQL 和 Helm 定向验证见 [WBS](WBS.md)。真实双员工可见性及写入仍待验证。
+
+### 本日记录
+
+- 10:08 · E-004 / E-005 完成安装内自主授权改造及本地定向回归。核实 goal_policy.py 磁盘内容与提交一致，导入和关联测试通过。
+
+## 合并记录（此前停点）
 
 - 日期：2026-12-21
 - 分支：`codex/merge-agent-loop`

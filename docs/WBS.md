@@ -1459,3 +1459,10 @@ $testFiles = @(
 - 6de2964 修改 agent/turn、skills、planner、tasks/agent_execution、tools/domain_tools 和以下两个测试文件。全能力合成配置下，对比 495342d 首轮工具定义的紧凑 UTF-8 JSON，12 个降至 6 个，17480 字节降至 8586 字节。未变更平台权限、依赖、数据库或能力矩阵状态。
 - .venv/Scripts/python.exe -m pytest -q tests/test_deferred_tools.py tests/test_unified_agent_loop_postgres.py -k "deferred or cross_domain_and_write_progress or direct or simple or no_hint" --tb=short --basetemp=.dev/compact-02，36 通过，45 未选。临时 PostgreSQL 和模拟接口覆盖多目标、权限收回、目录范围、进度查询及待办确认前无写入。模拟未读群消息转待办的无计划路径从 4 次模型调用增至 6 次。
 - 未部署，未验证真实模型、钉钉与端到端耗时。回退可撤销 6de2964，无迁移。
+
+### 2026-12-21 · E-004 / E-005 / C04 / C09–C15 安装内员工自主授权 · IN_PROGRESS
+
+- ebc4aba 修改 API、Bot、Worker、identity/admission、钉钉适配器、工具准入、任务和投递、Helm、示例配置、探测脚本、README 及回归测试。取消员工名单配置，保留企业安装范围、个人凭据和写入确认。工具发现不再掩盖首次业务查询的具体失败。无新增依赖和迁移。
+- 运行 .venv/Scripts/python.exe -m pytest -q --tb=short，按批使用 .dev/installation-01 至 07。首次回归 112 通过、7 失败，更新旧模拟模型的完成核对和撤权注入位置，按业务状态、提示及无泄漏校验卡片。03 合并检查中 Helm 和 OAuth 共 26 通过，强制 UTF-8 使 Windows initdb 输出解码失败，去除覆盖后 04 数据库检查 15 通过、2 失败。修正新员工群准入测试、文档模拟工具发现与业务错误提示，05 单独重跑 test_dws_docs_postgres 的 C09/C10 隔离撤权与 test_group_interaction_postgres 的私聊交接，2 通过。
+- 06 在 tests/test_inbox_postgres.py 使用 -k "stream_callback_contract or todo_private_confirmation or batch_selection_form_card or installation_employees or shared_robot or private_query_receipt or read_card_preflight or todo_mcp_oauth_pkce or write_confirmation_is_bound"，16 通过。07 运行 tests 下 test_deferred_tools、test_todo_read_filters、test_video_meetings、test_dws_mcp、test_dingtalk_oauth、test_todo_mcp、test_batch_selection 共 82 通过。各批有重叠。Helm 3.15.3 模板验证包含名单移除、日程开关、凭据隔离。使用临时数据库和合成接口，非真实钉钉验收。测试期间工作区另有授权和模型查询并行改动，未纳入本提交。
+- 本轮未推送、未部署。发布前核对应用范围和功能开关，同步升级镜像与 Chart，保留 DWS Secret 和写入密钥。真实双员工文档可见性、撤权、未授权引导和写入确认待测，能力矩阵状态未提升。若回滚，先排空在途请求，再恢复旧版镜像、Chart 和名单 Secret。
