@@ -54,6 +54,17 @@ def test_calendar_propose_normalizes_flexible_iso_and_default_end():
     assert parsed_default["start"] == datetime(2026, 12, 22, 15, 0, tzinfo=SHANGHAI)
     assert parsed_default["end"] == datetime(2026, 12, 22, 15, 30, tzinfo=SHANGHAI)
 
+    # Fractional seconds, compact offset +0800, single-digit hour, slash date
+    variants = CALENDAR_MEETING_PROPOSE_WITH_BATCH.parse_arguments({
+        "summary": "兼容格式测试",
+        "is_all_day": False,
+        "start_at": "2026/12/22 9:00:00.000 +0800",
+        "end_at": "2026-12-22T10:00:00.000+0800",
+    })
+    parsed_v = parse_calendar_request(variants.calendar_request)
+    assert parsed_v["start"] == datetime(2026, 12, 22, 9, 0, tzinfo=SHANGHAI)
+    assert parsed_v["end"] == datetime(2026, 12, 22, 10, 0, tzinfo=SHANGHAI)
+
 
 def test_calendar_validation_feedback_reports_specific_fields():
     cases = [

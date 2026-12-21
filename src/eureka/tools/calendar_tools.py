@@ -31,7 +31,7 @@ CALENDAR_MANAGE_TOOL = "workplace.calendar.manage_events"
 DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TIME_HM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
 FLEXIBLE_TIMESTAMP = re.compile(
-    r"^([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}:[0-9]{2})(?::([0-9]{2}))?(Z|[+-][0-9]{2}:[0-9]{2})?$"
+    r"^([0-9]{4})[-/]([0-9]{1,2})[-/]([0-9]{1,2})[T ]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,6})?)?\s*(Z|[+-][0-9]{2}:?[0-9]{2})?$"
 )
 SHANGHAI_ZONE = ZoneInfo("Asia/Shanghai")
 DEFAULT_EVENT_DURATION = timedelta(minutes=30)
@@ -97,8 +97,14 @@ def _parse_calendar_datetime(raw, *, field_name: str) -> datetime:
     match = FLEXIBLE_TIMESTAMP.fullmatch(raw.strip())
     if not match:
         raise ValueError(f"invalid calendar {field_name} format")
-    day_part, hm_part, sec_part, offset_part = match.groups()
-    iso_text = f"{day_part}T{hm_part}:{sec_part or '00'}{offset_part or '+08:00'}"
+    year_s, month_s, day_s, hour_s, min_s, sec_s, offset_part = match.groups()
+    if offset_part and offset_part != "Z" and ":" not in offset_part:
+        offset_part = f"{offset_part[:3]}:{offset_part[3:]}"
+    iso_text = (
+        f"{int(year_s):04d}-{int(month_s):02d}-{int(day_s):02d}"
+        f"T{int(hour_s):02d}:{int(min_s):02d}:{int(sec_s or 0):02d}"
+        f"{offset_part or '+08:00'}"
+    )
     try:
         dt = datetime.fromisoformat(iso_text).astimezone(SHANGHAI_ZONE)
     except (ValueError, OverflowError):

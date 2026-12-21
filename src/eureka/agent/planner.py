@@ -20,7 +20,7 @@ from eureka.agent.turn import assemble_turn
 from eureka.agent.loop_memory import LoopMemory
 from eureka.agent.goal_policy import READ_KINDS, goal_conflict, goal_items, read_identity
 from eureka.agent.telemetry import log_fields
-from eureka.agent.tool_feedback import repair_instruction, validation_feedback
+from eureka.agent.tool_feedback import _HINTS as _VALIDATION_HINTS, repair_instruction, validation_feedback
 from eureka.agent.tool_availability import (
     WRITE_TOOL_IDS,
     disclose_deferred_step0_tools,
@@ -1534,16 +1534,22 @@ def parse_tool_proposal(body, allowed_tools=None, *, require_exact_tool=False, d
             issue = feedback["errors"][0]
             detail = f"{issue['field']}:{issue['reason']}"
         tool_name = tool.name if tool else None
+        known_code = str(exc) if str(exc) in _VALIDATION_HINTS else None
+        provided = feedback.get("provided_fields") if feedback else None
+        log_detail = (
+            f"{detail}|{known_code}|{','.join(provided or ())}"
+            if known_code else detail
+        )
         logger.warning(
             "planner_proposal_rejected finish_reason=%s call_count=%s tool=%s reason=%s detail=%s",
-            finish_reason, call_count, tool_name, type(exc).__name__, detail,
+            finish_reason, call_count, tool_name, type(exc).__name__, log_detail,
             extra=log_fields(
                 "planner_proposal_rejected",
                 tool_id=tool_name,
                 finish_reason=finish_reason,
                 call_count=call_count,
                 error_type=type(exc).__name__,
-                error_detail=detail,
+                error_detail=log_detail,
             ),
         )
         rejected = InvalidToolProposal("invalid model tool proposal", tool_name=tool_name, detail=detail)
