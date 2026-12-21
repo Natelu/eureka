@@ -16,6 +16,7 @@ from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.tasks.batch_selection import handle_batch_form_callback, parse_stream_form_callback
+from eureka.tasks.question_card import handle_question_form_callback
 
 logger = logging.getLogger(__name__)
 
@@ -97,18 +98,23 @@ class FormCardCallbackHandler(CallbackHandler):
             if allowed_actors and not any(actor_admitted(parsed.user_id, actors) for actors in allowed_actors):
                 raise PermissionError("actor does not match admitted form card pilot")
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:
-            outcome = handle_batch_form_callback(
-                connection, self.binding, parsed,
-                self.calendar_pilot.cipher if self.calendar_pilot is not None else None,
-                todo_cipher=self.todo_pilot.cipher if self.todo_pilot is not None else None,
-                doc_cipher=self.doc_cipher,
-                calendar_actor=self.calendar_pilot.actor if self.calendar_pilot is not None else None,
-                todo_actor=self.todo_pilot.actor if self.todo_pilot is not None else None,
-            )
-        if outcome.status.startswith("already_"):
+            if parsed.question_proof is not None:
+                if self.doc_cipher is None:
+                    raise PermissionError("question card key unavailable")
+                outcome = handle_question_form_callback(connection, self.binding, parsed, self.doc_cipher)
+            else:
+                outcome = handle_batch_form_callback(
+                    connection, self.binding, parsed,
+                    self.calendar_pilot.cipher if self.calendar_pilot is not None else None,
+                    todo_cipher=self.todo_pilot.cipher if self.todo_pilot is not None else None,
+                    doc_cipher=self.doc_cipher,
+                    calendar_actor=self.calendar_pilot.actor if self.calendar_pilot is not None else None,
+                    todo_actor=self.todo_pilot.actor if self.todo_pilot is not None else None,
+                )
+        if outcome.status.startswith("already_") or not outcome.card_params:
             return outcome.status, "SKIPPED"
         updated = self.sender.update_form_card(
-            out_track_id=str(outcome.batch_id),
+            out_track_id=parsed.out_track_id or str(outcome.batch_id),
             card_param_map=outcome.card_params,
         )
         return outcome.status, updated

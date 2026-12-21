@@ -119,6 +119,10 @@ class CredentialCipher:
         digest = hmac.digest(self._group_card_key, _binding("group-card-click", principal, task_id), "sha256")
         return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
+    def question_card_token(self, principal, task_id, purpose):
+        digest = hmac.digest(self._group_card_key, _binding(f"private-question-card:{purpose}", principal, task_id), "sha256")
+        return base64.urlsafe_b64encode(digest[:16]).decode("ascii").rstrip("=")
+
     def seal_group_payload(self, principal, task_id, part, value):
         return self._seal(f"group-interaction-{part}", principal, task_id, value)
 

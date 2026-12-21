@@ -118,6 +118,11 @@ class AICardStreamReporter:
             and callable(getattr(self._sender, "finish_ai_card", None))
         )
 
+    def silence_unstarted(self) -> None:
+        # Reuse the existing interaction; never abandon a card already shown.
+        if not self._attempted:
+            self._disabled = True
+
     @property
     def started(self) -> bool:
         return self._started

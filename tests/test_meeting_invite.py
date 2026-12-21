@@ -420,3 +420,16 @@ def test_meeting_time_clarification_keeps_original_relative_day_after_midnight()
     assert context["requested_at"] == "2026-12-10T23:59:00+08:00"
     assert context["current"]["answered_at"] == "2026-12-11T00:01:00+08:00"
     assert context["current"]["answer"] == "2 点半"
+
+
+def test_meeting_selection_time_formats_cross_day_and_all_day():
+    from eureka.tasks.calendar_request import meeting_card_time, parse_calendar_request
+
+    crossing = parse_calendar_request(
+        "2099-12-22T23:30:00+08:00 2099-12-23T00:30:00+08:00 Asia/Shanghai 夜班交接"
+    )
+    assert meeting_card_time(crossing) == "待建会议：12-22 23:30 至 12-23 00:30（北京时间）"
+    all_day = parse_calendar_request(
+        '{"summary":"交接","is_all_day":true,"start_date":"2099-12-22","end_date":"2099-12-24"}'
+    )
+    assert meeting_card_time(all_day) == "待建会议：12-22 至 12-23 全天"

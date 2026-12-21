@@ -225,3 +225,21 @@ def _parse_json_request(request):
     if not valid_offset or start >= end:
         raise ValueError("invalid calendar request")
     return dict(is_all_day=False, start=start, end=end, time_zone=zone.key, **base)
+
+
+def meeting_card_time(req: dict) -> str:
+    """Compact first line of the meeting form; render local times from the draft."""
+    if req.get("is_all_day"):
+        start, last = req["start"], req["end"] - timedelta(days=1)
+        span = start.strftime("%m-%d")
+        if last != start:
+            span += f" 至 {last:%m-%d}"
+        return f"待建会议：{span} 全天"
+    zone = ZoneInfo(req["time_zone"])
+    start, end = req["start"].astimezone(zone), req["end"].astimezone(zone)
+    if start.date() == end.date():
+        span = f"{start:%m-%d %H:%M}–{end:%H:%M}"
+    else:
+        span = f"{start:%m-%d %H:%M} 至 {end:%m-%d %H:%M}"
+    zone_label = "北京时间" if zone.key == "Asia/Shanghai" else zone.key
+    return f"待建会议：{span}（{zone_label}）"

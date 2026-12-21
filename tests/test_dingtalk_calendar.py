@@ -70,6 +70,17 @@ def test_empty_denied_and_unverifiable_results_remain_distinct(monkeypatch, page
     assert result.status == status and not result.events
 
 
+def test_cancelled_instances_do_not_hide_live_meetings_or_block_free_time(monkeypatch):
+    live = event("2026-11-28T11:00:00+08:00", "2026-11-28T12:00:00+08:00")
+    cancelled = dict(live, status="cancelled", id="cancelled-instance")
+    http = Mock(side_effect=[response([cancelled]), response([cancelled], cursor="next"), response([live])])
+    monkeypatch.setattr("requests.get", http)
+    empty = SOURCE.list_events(ACTOR, DATES)
+    assert empty.status == "no_match" and not empty.events
+    result = SOURCE.list_events(ACTOR, DATES)
+    assert result.status == "ok" and [item.ref for item in result.events] == ["event"]
+
+
 def test_repeated_cursor_is_partial(monkeypatch):
     monkeypatch.setattr("requests.get", Mock(return_value=response([], cursor="repeat")))
     assert SOURCE.list_events(ACTOR, DATES).status == "partial"

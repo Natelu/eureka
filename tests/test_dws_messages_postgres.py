@@ -2478,3 +2478,59 @@ def test_document_first_combines_with_directory_in_worker(conn, database, monkey
     assert "EMP-" not in reply and "运营部" not in reply
     assert ("研发部" in reply) == (case == "resolved")
     assert "节点 handover-doc" in reply
+
+
+def test_numbered_history_followup_rechecks_delivered_scope_and_day(conn, database, monkeypatch):
+    from eureka.tasks.group_history_summary import GroupHistoryOutcome
+    from eureka.tools.gateway_messages import GroupMessagesOutcome
+
+    cipher, question_cipher = _cipher(b"z"), _cipher(b"y")
+    oauth = _oauth(database, cipher)
+    dws = DwsMcpSettings(
+        StreamBinding("T", "I", "bot"), frozenset({"A"}),
+        group_search_enabled=False, group_messages_enabled=True,
+    )
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    day = datetime.now(SHANGHAI).date() - timedelta(days=1)
+    origin = datetime(day.year, day.month, day.day, 9, 0, tzinfo=SHANGHAI)
+    scope = SearchScope("T", "I", "message", "cid-review")
+    messages = tuple(Evidence(scope, f"m-{i}", origin + timedelta(minutes=i), "成员", f"原文{i:02d}")
+                     for i in range(12))
+    history = GroupMessagesOutcome("ok", "项目评审群", messages=messages, date_range=(day, day))
+    def initial_history(_conn, _lease, execution, *_args, stream, **_kwargs):
+        stream.start_step("已读取历史消息")
+        return GroupHistoryOutcome(history, execution.credential_ref), stream
+
+    monkeypatch.setattr("eureka.tasks.model_query.execute_unified_agent_loop", initial_history)
+    planned = []
+
+    def plan_tool(question, **kw):
+        planned.append(question)
+        return ToolProposal(GROUP_MESSAGES_TOOL, group_query="项目评审群", start_date=day, end_date=day)
+
+    planner = SimpleNamespace(plan_tool=plan_tool)
+    cards = _FakeAICardSender()
+    checks = []
+
+    def reread(_conn, _lease, _execution, proposal, **kwargs):
+        checks.append((proposal.group_query, proposal.start_date, proposal.end_date, kwargs["expected_group_ref"]))
+        return history
+
+    monkeypatch.setattr("eureka.tasks.message_neighbors.read_group_history", reread)
+
+    def run(event, question, dm="dm-A"):
+        task = receive(conn, InboundEvent("T", "I", event, "A", dm, "private", "model_query"),
+                       question=question, cipher=question_cipher)
+        assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws,
+                                   ai_card_sender=cards) == task
+
+    run("neighbors-initial", "显示昨日群历史")
+    assert any("〔6〕" in body for _, body, final in cards.updates if final), (cards.updates, planned)
+    run("neighbors-other-chat", "第6条消息的上下文", dm="dm-other-A")
+    assert not checks
+    run("neighbors-bound-chat", "第6条消息的上下文")
+    assert planned == ["显示昨日群历史"]
+    assert checks == [("项目评审群", day, day, "cid-review")]
+    assert any("所选消息" in body and "原文05" in body and "原文01" not in body
+               for _, body, final in cards.updates if final)
+    assert conn.execute("SELECT task_id FROM eureka_secrets.todo_requests").fetchall() == []

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from eureka.identity.admission import actor_admitted
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
@@ -21,6 +22,7 @@ from eureka.tasks.todo_read_reply import TEMPLATE as TODO_REPLY
 from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE_TOOL, CALENDAR_CANCEL_TOOL, CALENDAR_PROPOSE_TOOL, CALENDAR_UPDATE_TOOL,
 )
+from eureka.tasks.todo_filters import filter_todos
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
     CALENDAR_TODAY_TOOL,
@@ -149,6 +151,7 @@ class ToolContext:
     question_cipher: CredentialCipher | None = None
     recent_node_id: str | None = None
     selected_staff: dict = field(default_factory=dict, repr=False)
+    received_at: datetime | None = None
 
 
 from eureka.tasks.agent_outcomes import BatchHandoff, WriteDomain, WriteHandoff
@@ -254,7 +257,8 @@ def _exec_todo_list(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
         dws_mcp=ctx.dws_mcp if ctx.caps.dws_mcp_enabled else None,
         **extra,
     )
-    return todo_outcome(todo_res, ctx.credential_ref, proposal.todo_is_done, due_range=due_range), ctx.stream
+    todo_res, label = filter_todos(todo_res, proposal, ctx.received_at)
+    return todo_outcome(todo_res, ctx.credential_ref, proposal.todo_is_done, label, due_range=due_range), ctx.stream
 
 
 def _exec_todo_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:

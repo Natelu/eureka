@@ -2,10 +2,20 @@
 
 import json
 from dataclasses import replace
+from datetime import datetime
 
-from eureka.tasks.group_messages_reply import SHANGHAI, displayed_history_sections, displayed_message_sections
+from eureka.tasks.group_messages_reply import (
+    MAX_DISPLAYED_MESSAGES, SHANGHAI, displayed_history_sections, displayed_message_sections,
+)
 from eureka.tasks.group_read_reply import TEMPLATE
 from eureka.tasks.leases import _require_owner
+from eureka.tasks import memory_clear
+
+
+def _beijing_day(timestamp):
+    if isinstance(timestamp, datetime) and timestamp.utcoffset() is not None:
+        return timestamp.astimezone(SHANGHAI).date().isoformat()
+    return None
 
 
 def reference_scope(outcome):
@@ -42,6 +52,7 @@ def store_message_context(conn, lease, principal, outcome, credential_ref, ciphe
     _store_context(conn, lease, principal, credential_ref, cipher, {
         "arguments": arguments, "group_ref": outcome.group_ref,
         "message_ids": [hit.open_message_id for hit in hits],
+        "hit_dates": [_beijing_day(hit.occurred_at) for hit in hits],
         "implicit_allowed": not todo_selection and len(outcome.hits) == 1,
         "todo_selection": todo_selection,
         "followup_keyword": outcome.followup_keyword,
@@ -50,19 +61,24 @@ def store_message_context(conn, lease, principal, outcome, credential_ref, ciphe
     }, card_accepted=card_accepted)
 
 
-def store_history_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False):
+def store_history_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False,
+                          summarize=True):
     if outcome.status != "ok" or not outcome.group_name or not outcome.messages:
         return
-    displayed = tuple(item for section in displayed_history_sections(outcome).values() for item in section)
+    displayed = (tuple(item for section in displayed_history_sections(outcome).values() for item in section)
+                 if summarize else outcome.messages[-MAX_DISPLAYED_MESSAGES:])
+    if not displayed:
+        return
     scope = displayed[0].scope
     if (scope.kind != "message" or (scope.tenant, scope.installation) != principal.scope[:2]
-            or any(item.scope != scope or item.occurred_at is None for item in displayed)):
+            or any(item.scope != scope or not _beijing_day(item.occurred_at) for item in displayed)):
         return
     _store_context(conn, lease, principal, credential_ref, cipher, {
         "arguments": {"group_name": outcome.group_name},
         "group_ref": scope.container_ref,
         "message_ids": [item.resource_ref for item in displayed],
-        "history_dates": [item.occurred_at.astimezone(SHANGHAI).date().isoformat() for item in displayed],
+        "history_dates": [_beijing_day(item.occurred_at) for item in displayed],
+        "neighbors_only": not summarize,
         "implicit_allowed": len(outcome.messages) == 1,
     }, card_accepted=card_accepted)
 
@@ -81,7 +97,8 @@ def _store_context(conn, lease, principal, credential_ref, cipher, context, *, c
     """, (*lease.key, credential_ref, sealed, card_accepted))
 
 
-def read_message_context(conn, lease, execution, cipher, *, position, require_todo_selection=False, source_task=None):
+def read_message_context(conn, lease, execution, cipher, *, position, require_todo_selection=False, source_task=None,
+                         for_neighbors=False):
     principal = execution.principal
     with conn.transaction():
         actor, conversation, kind, command = _require_owner(conn, lease)
@@ -89,12 +106,13 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
             raise PermissionError("message context requires the original private requester")
         if not cipher.credential_is_current(conn, principal, execution.credential_ref):
             return None
-        row = conn.execute("""
+        row = conn.execute(f"""
             WITH previous AS (
                 SELECT t.tenant_id,t.installation_id,t.task_id
                 FROM tasks t JOIN event_inbox e USING (tenant_id,installation_id,event_key)
                 WHERE (t.tenant_id,t.installation_id,e.actor_ref)=(%s,%s,%s) AND e.conversation_ref=%s
                   AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
+                  AND {memory_clear.after_latest_clear("e")}
                 AND (%s::uuid IS NULL OR t.task_id=%s)
                 ORDER BY e.received_at DESC,t.task_id DESC LIMIT 1
             )
@@ -113,8 +131,10 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
         context = json.loads(cipher.open_message_context(principal, task_id, encrypted))
         if require_todo_selection and not context.get("todo_selection"):
             return None
+        if context.get("neighbors_only") and not for_neighbors:
+            return None
         if "message_id" in context:
-            return context if position in (0, 1) else None
+            return context if not for_neighbors and position in (0, 1) else None
         if position == 0 and not context["implicit_allowed"]:
             return None
         index = max(position, 1) - 1
@@ -122,6 +142,16 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
             return None
         message_id = context["message_ids"][index]
         arguments = context["arguments"]
+        if for_neighbors:
+            days = context.get("history_dates", context.get("hit_dates", ()))
+            if (position < 1 or len(days) != len(context["message_ids"]) or not days[index]
+                    or context["message_ids"].count(message_id) != 1):
+                return None
+            day = days[index]
+            return {
+                "arguments": {"group_name": arguments["group_name"], "start_date": day, "end_date": day},
+                "group_ref": context["group_ref"], "message_id": message_id,
+            }
         if "history_dates" in context:
             day = context["history_dates"][index]
             return {

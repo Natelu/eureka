@@ -5,6 +5,7 @@ import json
 from eureka.agent.session import MAX_LOOKBACK, ReadTurn, SessionView
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.leases import _require_owner
+from eureka.tasks import memory_clear
 
 
 def store_turn(conn, lease, principal, cipher, credential_ref, turn, template, *, card=False):
@@ -46,12 +47,13 @@ def load_session(conn, lease, execution, cipher, caps):
         # delegation change, expiry, unknown state, or tampering; skip intermediate
         # non-memorized turns (e.g. clarifications/greetings) without dropping earlier
         # context, while strictly gating document `position` on `latest_is_contiguous`.
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             WITH recent AS (
                 SELECT t.tenant_id,t.installation_id,t.task_id,t.status,e.received_at
                 FROM event_inbox e JOIN tasks t USING (tenant_id,installation_id,event_key)
                 WHERE (e.tenant_id,e.installation_id,e.actor_ref,e.conversation_ref)=(%s,%s,%s,%s)
                   AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
+                  AND {memory_clear.after_latest_clear("e")}
                 ORDER BY e.received_at DESC,t.task_id DESC LIMIT %s
             )
             SELECT r.task_id, r.status, s.ciphertext, s.credential_ref,

@@ -1,7 +1,9 @@
 """Stage and consume a short-lived calendar result for the original private task."""
 from datetime import date, datetime, time
+import re
 from zoneinfo import ZoneInfo
 
+from eureka.tasks.ai_card_stream import escape_card_markdown
 from eureka.tasks.leases import finish_with_reply
 
 TEMPLATE = "calendar_read_v1"
@@ -29,8 +31,27 @@ def _event_sort_key(event):
     return datetime.combine(event.start, time.min, ZONE), 0
 
 
+
+def literal_calendar_card_text(text):
+    # Escape explicit markup and neutralize URL/email autolinking for provider values.
+    safe = re.sub(r"(?i)\bwww\.", "www．", text.replace("://", "：//").replace("@", "＠"))
+    return escape_card_markdown(safe)
+
+
+def ordered_calendar_events(result, date_range):
+    multi_day = date_range is not None and date_range[0] != date_range[1]
+    return sorted(result.events, key=_event_sort_key) if multi_day else result.events
+
+
+def displayed_calendar_refs(result, date_range):
+    if result.status != "ok" or not 1 <= len(result.events) <= 10:
+        return []
+    refs = [event.ref for event in ordered_calendar_events(result, date_range)]
+    return refs if all(refs) and len(set(refs)) == len(refs) else []
+
+
 def format_calendar_reply(result, *, authorized: bool,
-                          date_range: tuple[date, date] | None = None, today: date | None = None) -> str:
+                          date_range: tuple[date, date] | None = None, today: date | None = None, card: bool = False) -> str:
     label, multi_day = _range_label(date_range, today)
     subject = f"{label}" if label == "今天" else f"{label} "
     if authorized:
@@ -40,15 +61,19 @@ def format_calendar_reply(result, *, authorized: bool,
             lines = [f"{subject}主日历没有日程（北京时间）。"]
         else:
             lines = [f"{subject}主日历的日程（北京时间）。"]
-            ordered = sorted(result.events, key=_event_sort_key) if multi_day else result.events
-            for event in ordered[:10]:
+            ordered = ordered_calendar_events(result, date_range)
+            numbered = date_range is not None and bool(displayed_calendar_refs(result, date_range))
+            for position, event in enumerate(ordered[:10], 1):
                 if isinstance(event.start, datetime):
                     local = event.start.astimezone(ZONE)
                     when = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
                 else:
                     when = f"{event.start.strftime('%m-%d')} 全天" if multi_day else "全天"
                 title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
-                lines.append(f"• {when} {title or '未命名日程'}")
+                if card:
+                    title = literal_calendar_card_text(title)
+                marker = f"{position}）" if numbered else "• "
+                lines.append(f"{marker}{when} {title or '未命名日程'}")
             if result.status == "partial" or len(result.events) > 10:
                 lines.append("这里只显示部分结果，完整日程请查看钉钉日历。")
     elif result.status == "denied":

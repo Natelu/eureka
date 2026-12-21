@@ -31,6 +31,8 @@ class BatchHandoff:
     credential_ref: UUID = field(repr=False)
     pilot: object | None = field(default=None, repr=False)
     cipher: object | None = field(default=None, repr=False)
+    replaces: UUID | None = field(default=None, repr=False)
+    refresh_from: str | None = field(default=None, repr=False)
 
     @property
     def active_cipher(self) -> object:

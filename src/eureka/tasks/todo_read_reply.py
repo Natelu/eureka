@@ -31,8 +31,9 @@ def _due_range_label(due_range) -> str:
     return f" {due_before.isoformat()} 及之前截止的"
 
 
-def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False, due_range=None) -> str:
-    label = _status_label(is_done)
+def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False,
+                      due_range=None, filter_label: str = "") -> str:
+    label = _status_label(is_done) + filter_label
     date_label = _due_range_label(due_range)
     coverage = getattr(result, "coverage", "org_only")
     personal_org = coverage in {"personal_org", "personal_org_delegated"}
@@ -92,9 +93,10 @@ def todo_result_is_authorized(conn, principal, result, credential_ref, cipher):
 
 
 def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *,
-                     is_done: bool | None = False, due_range=None):
+                     is_done: bool | None = False, due_range=None, filter_label: str = ""):
     authorized = todo_result_is_authorized(conn, principal, result, credential_ref, cipher)
-    message = format_todo_reply(result, authorized=authorized, is_done=is_done, due_range=due_range)
+    message = format_todo_reply(result, authorized=authorized, is_done=is_done,
+                                due_range=due_range, filter_label=filter_label)
     template = TEMPLATE
     if authorized and result.coverage == "personal_org":
         template = MCP_TEMPLATE

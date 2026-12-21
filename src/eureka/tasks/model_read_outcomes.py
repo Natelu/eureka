@@ -8,7 +8,7 @@ from eureka.agent.session import ReadTurn
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, format_calendar_reply
 from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_REPLY, format_contact_reply
-from eureka.tasks.doc_read_reply import MAX_DISPLAYED_DOCS, format_doc_read_reply, format_doc_search_reply
+from eureka.tasks.doc_read_reply import MAX_DISPLAYED_DOCS, format_doc_read_card_reply, format_doc_read_reply, format_doc_search_reply
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply, format_message_search_reply, format_unread_chats_reply,
 )
@@ -34,6 +34,7 @@ class ReadOutcome:
     group_kind: str | None = None
     turn: ReadTurn | None = None
     raw: object | None = field(default=None, repr=False)
+    render_card_body: Callable[[bool], str] | None = field(default=None, repr=False)
 
     def is_authorized(self, conn, principal, cipher) -> bool:
         return (self.status in self.ok_statuses
@@ -41,12 +42,12 @@ class ReadOutcome:
                 and cipher.credential_is_current(conn, principal, self.credential_ref))
 
 
-def _formatted(status, credential_ref, template, ok_statuses, body, summaries, *, group_kind=None, turn=None, raw=None):
+def _formatted(status, credential_ref, template, ok_statuses, body, summaries, *, group_kind=None, turn=None, raw=None, card_body=None):
     def render(authorized):
         success, failure = summaries
         return (success if authorized else failure), body(authorized=authorized)
 
-    return ReadOutcome(status, ok_statuses, credential_ref, template, render, group_kind, turn, raw)
+    return ReadOutcome(status, ok_statuses, credential_ref, template, render, group_kind, turn, raw, card_body)
 
 
 def calendar_outcome(result, credential_ref, date_range):
@@ -55,9 +56,10 @@ def calendar_outcome(result, credential_ref, date_range):
                       ("已查询日程", "日程查询未完成"))
 
 
-def todo_outcome(result, credential_ref, is_done, *, due_range=None):
+def todo_outcome(result, credential_ref, is_done, filter_label="", *, due_range=None):
     return _formatted(result.status, credential_ref, TODO_REPLY, _QUERY_OK,
-                      partial(format_todo_reply, result, is_done=is_done, due_range=due_range),
+                      partial(format_todo_reply, result, is_done=is_done,
+                              due_range=due_range, filter_label=filter_label),
                       ("已查询待办", "待办查询未完成"))
 
 
@@ -121,7 +123,8 @@ def doc_read_outcome(result, credential_ref):
         summary = "已定位文档"
     return _formatted(result.status, credential_ref, GROUP_REPLY, _DOC_READ_OK,
                       partial(format_doc_read_reply, result), (summary, "文档读取未完成"), group_kind="documents",
-                      turn=ReadTurn("documents", nodes=(result.doc.node_id,) if result.doc else ()), raw=result)
+                      turn=ReadTurn("documents", nodes=(result.doc.node_id,) if result.doc else ()), raw=result,
+                      card_body=lambda authorized: format_doc_read_card_reply(result, authorized=authorized))
 
 
 def notice_outcome(status, message, credential_ref, *, template):

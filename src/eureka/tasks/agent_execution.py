@@ -20,7 +20,14 @@ from time import monotonic
 
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.loop_memory import LoopMemory
-from eureka.agent.goal_policy import READ_KINDS as _READ_KINDS, goal_items, next_objective, prerequisite, read_identity as _read_identity
+from eureka.agent.goal_policy import (
+    READ_KINDS as _READ_KINDS,
+    goal_conflict,
+    goal_items,
+    next_objective,
+    prerequisite,
+    read_identity as _read_identity,
+)
 from eureka.tools.group_tools import is_group_reference
 from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed, validate_completion
 from eureka.agent.runtime import (
@@ -63,8 +70,10 @@ from eureka.tasks.group_messages_reply import format_group_messages_reply, forma
 from eureka.tasks.group_read_reply import format_group_reply
 from eureka.tasks.model_read_outcomes import ReadOutcome, group_detail_outcome
 from eureka.tasks.request_context import RequestContext
+from eureka.tasks.selection_routing import explicit_meeting_choice, prefer_verified_choice
 from eureka.tasks.todo_read_reply import format_todo_reply
-from eureka.tools.ask_user_question import ASK
+from eureka.tools.ask_user_question import ASK, ask_user_question
+from eureka.tools.calendar_tools import CALENDAR_PROPOSE_TOOL
 from eureka.tools.context_tools import PROGRESS
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLAN_TOOL, SEARCH_TOOL, LOCAL_TOOLS, admitted_domains, loaded_tool_status
 from eureka.agent.turn import assemble_turn
@@ -137,7 +146,10 @@ def _format_step_text(outcome) -> str | None:
     if isinstance(outcome, CalendarReadOutcome):
         return format_calendar_reply(outcome.result, authorized=True, date_range=outcome.date_range)
     if isinstance(outcome, TodoReadOutcome):
-        return format_todo_reply(outcome.result, authorized=True, is_done=outcome.is_done, due_range=outcome.due_range)
+        return format_todo_reply(
+            outcome.result, authorized=True, is_done=outcome.is_done,
+            due_range=outcome.due_range, filter_label=outcome.filter_label,
+        )
     if isinstance(outcome, ContactReadOutcome):
         return format_contact_reply(outcome.result, authorized=True, query_name=outcome.query_name)
     if isinstance(outcome, GroupReadOutcome):
@@ -638,8 +650,11 @@ def execute_unified_agent_loop(
         projected_steps[f"step_{prior_steps + step}_tool"] = "list_my_todos"
         projected_steps[f"step_{prior_steps + step}_todo_filter"] = {
             "is_done": decision.action.todo_is_done,
+            "due": decision.action.todo_due,
+            "priority": decision.action.todo_priority,
             "due_after": str(decision.action.todo_due_after) if decision.action.todo_due_after else None,
             "due_before": str(decision.action.todo_due_before) if decision.action.todo_due_before else None,
+            **({"label": outcome.filter_label} if isinstance(outcome, TodoReadOutcome) and outcome.filter_label else {}),
         }
         projected_steps[f"step_{prior_steps + step}_status"] = status
         if isinstance(outcome, TodoReadOutcome) and outcome.due_range is not None:
@@ -770,6 +785,31 @@ def execute_unified_agent_loop(
     if original_goal is not None:
         read_handlers = {key: cached(fn) if key in _READ_KINDS else fn for key, fn in read_handlers.items()}
 
+    def observed_contact_choices(state):
+        # Only the last authorized directory read may provide these choices.
+        if not caps.form_card_enabled or not state.observations:
+            return None, {}
+        tool, outcome = state.observations[-1].payload
+        if tool != CONTACT_SEARCH_TOOL or not isinstance(outcome, ContactReadOutcome):
+            return None, {}
+        resolution = outcome.result.resolution
+        if resolution.status != "clarify":
+            return None, {}
+        verified = {c.ref for c in resolution.candidates[:8]}
+        labels = memory.labels()
+        choices = {key: labels[key] for key, row in memory.contacts.items() if row[0] in verified}
+        return (outcome, choices) if 2 <= len(choices) <= 8 else (None, {})
+
+    def recover_contact_selection(state):
+        _, choices = observed_contact_choices(state)
+        if not choices:
+            return None
+        proposal = ask_user_question(candidates=choices).parse_arguments({
+            "questions": [{"question": "通讯录中有多位匹配的同事，请选择一位。",
+                           "candidate_refs": list(choices)}],
+        })
+        return ModelDecision("CLARIFY", proposal=proposal)
+
     def decide_next(state: AgentState) -> ModelDecision:
         next_step = _step_no(state)
         if next_step > step_limit:
@@ -822,8 +862,11 @@ def execute_unified_agent_loop(
                 " When asking the user to pick from verified_candidates (people/groups/docs), pass ONLY bare ref keys "
                 "(e.g. ['C1','C2'] or ['G1','G2']) in candidate_refs and OMIT options on that question—never combine "
                 "candidate_refs and options on the same question. "
-                "If names collide and a follow-up action (messages, calendar, todo) requires a single person or group, "
-                "ask via ask_user_question before proceeding; if the user ONLY asked to look up contacts in the "
+                "For an explicitly requested meeting with a complete title and time, call propose_my_calendar_event "
+                "with the original attendee names, even if they are ambiguous: the meeting tool presents its native "
+                "attendee card. Do not ask the user to reconfirm a time they already provided. "
+                "For other actions requiring one of multiple verified candidates, use candidate_refs on one question "
+                "and defer unrelated missing fields until the choice is made. If the user ONLY asked to look up contacts in the "
                 "directory, STOP and call NO tool so all matched colleagues are shown. "
                 "Use current-step G1-style candidates as group_name. Put historical G- or M- keys only in "
                 "context_ref. For a todo based on a previous message, prefer propose_todo_from_previous_message "
@@ -836,6 +879,17 @@ def execute_unified_agent_loop(
             return ModelDecision("FINISH")
 
         last_tool, last_result = state.observations[-1].payload
+        contact, _ = observed_contact_choices(state)
+        if (contact and step_offset == 0 and request_ctx.is_private and caps.meeting_invite_enabled
+                and request_ctx.source_group_id is None
+                and any(tool.tool_id == CALENDAR_PROPOSE_TOOL for tool in followup_tools)):
+            draft = explicit_meeting_choice(state.goal, contact.query_name, now_local)
+            if draft and not goal_conflict(draft, facts, today):
+                logger.info("verified_meeting_selection", extra=log_fields(
+                    "agent_tool_decision", tool_id=draft.tool_id, step_id=next_step,
+                    decision_source="workflow", outcome="verified_meeting_selection",
+                ))
+                return ModelDecision("PROPOSE_WRITE", proposal=draft)
         search = getattr(last_result, "outcome", None)
         if (original_goal is not None and last_tool == MESSAGE_SEARCH_TOOL and search and not restored
                 and tuple(facts.get("objectives", ())) == ("messages",)
@@ -894,16 +948,23 @@ def execute_unified_agent_loop(
                 decision = choose(guidance + f" Your prior stop lacked evidence ({error}). Check goal_items for null steps. "
                                   "Continue with the next missing tool, clarify, or submit a valid read review.")
         except IncompleteGoal:
+            if (recovered := recover_contact_selection(state)) is not None:
+                memory.remaining = state.remaining_steps
+                return recovered
             # A scoped partial result has its own typed warning. Preserve it without certifying success.
             if state.observations[-1].status == "partial" and "folder_search" in projected_steps:
                 return ModelDecision("FINISH", reason="partial")
             memory.remaining = state.remaining_steps
             raise ModelCallFailed("incomplete_goal", "goal_review") from None
-        except ModelCallFailed as error:
-            if (error.outcome == "incomplete_goal" and state.observations[-1].status == "partial"
+        except ModelCallFailed as exc:
+            if (exc.outcome == "incomplete_goal" and state.observations
+                    and state.observations[-1].status == "partial"
                     and "folder_search" in projected_steps):
                 return ModelDecision("FINISH", reason="partial")
             memory.remaining = state.remaining_steps
+            if exc.outcome in {"incomplete_goal", "goal_conflict", "invalid_proposal"}:
+                if (recovered := recover_contact_selection(state)) is not None:
+                    return recovered
             raise
         except InvalidToolProposal as exc:
             memory.remaining = state.remaining_steps
@@ -931,6 +992,8 @@ def execute_unified_agent_loop(
                     return retry
             except InvalidToolProposal:
                 logger.warning("agent_clarification_retry_failed")
+            if exc.tool_name == ASK and (recovered := recover_contact_selection(state)) is not None:
+                return recovered
             raise ModelCallFailed("invalid_proposal", "repair_question")
         if decision.kind != "FINISH":
             logger.info("unified_loop_decision", extra=log_fields(
@@ -964,7 +1027,11 @@ def execute_unified_agent_loop(
             return dispatch(action)
         if outcome.terminal_decision.kind == "CLARIFY" and outcome.terminal_decision.proposal is not None:
             memory.remaining = outcome.state.remaining_steps
-            return ask(outcome.terminal_decision.proposal)
+            proposal = outcome.terminal_decision.proposal
+            if caps.form_card_enabled:
+                _, choices = observed_contact_choices(outcome.state)
+                proposal = prefer_verified_choice(proposal, choices)
+            return ask(proposal)
 
     reviewed = outcome.terminal_decision and outcome.terminal_decision.review
     if outcome.terminal_decision and outcome.terminal_decision.reason == "SELECT_MESSAGE_FOR_TODO":

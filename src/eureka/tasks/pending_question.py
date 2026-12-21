@@ -10,6 +10,7 @@ from eureka.agent.telemetry import log_fields
 from eureka.tasks.calendar_read_reply import TEMPLATE, PRIVATE_NOTICE
 from eureka.tasks import goal_controller
 from eureka.tasks.leases import _require_owner
+from eureka.tasks import memory_clear
 from eureka.tools.ask_user_question import ASK, UserQuestions
 
 logger = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ def store_pending_question(conn, lease, principal, credential_ref, cipher, pendi
 MAX_SUSPENDED = 3
 
 
-def load_pending(conn, lease, execution, cipher):
+def load_pending(conn, lease, execution, cipher, *, source_task=None):
     """Return recent delivered prompts, newest first. A picker is valid for one immediate reply."""
     principal = execution.principal
     with conn.transaction():
@@ -112,7 +113,7 @@ def load_pending(conn, lease, execution, cipher):
             raise PermissionError("private owner required")
         if not cipher.credential_is_current(conn, principal, execution.credential_ref):
             return (), None
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             WITH recent AS (
                 SELECT t.tenant_id,t.installation_id,t.task_id,
                        row_number() OVER (ORDER BY e.received_at DESC,t.task_id DESC) AS seq
@@ -120,22 +121,25 @@ def load_pending(conn, lease, execution, cipher):
                 WHERE (e.tenant_id,e.installation_id,e.actor_ref,e.conversation_ref)=(%s,%s,%s,%s)
                   AND e.command='model_query' AND e.conversation_kind='private'
                   AND e.received_at<%s AND e.received_at >= %s
+                  AND {memory_clear.after_latest_clear("e")}
             )
             SELECT c.task_id,c.ciphertext,c.expires_at,r.seq,g.goal_id,g.ciphertext
             FROM recent r JOIN eureka_secrets.meeting_clarifications c USING (tenant_id,installation_id,task_id)
             JOIN reply_outbox o USING (tenant_id,installation_id,task_id)
             LEFT JOIN eureka_secrets.agent_goals g
-              ON (g.tenant_id,g.installation_id,g.current_task,g.credential_ref)=
-                 (c.tenant_id,c.installation_id,COALESCE(c.resumed_by,c.task_id),c.credential_ref)
+              ON (g.tenant_id,g.installation_id,g.credential_ref)=
+                 (c.tenant_id,c.installation_id,c.credential_ref)
+             AND g.current_task IN (c.task_id,c.resumed_by)
              AND g.expires_at=c.expires_at AND g.state IN ('WAITING_INPUT','INTERRUPTED','ACTIVE')
             WHERE c.credential_ref=%s AND c.expires_at>%s
               AND (c.resumed_by IS NULL OR c.resumed_by=%s)
+              AND (%s::uuid IS NULL OR (c.task_id=%s AND c.resumed_by=%s))
               AND o.template IN (%s,%s) AND o.destination_ref=%s AND o.conversation_kind='private'
               AND o.delivery_status IN ('ACCEPTED','DELIVERED') AND o.accepted_at<%s
             ORDER BY r.seq LIMIT 20
         """, (*principal.scope, chat, execution.received_at, execution.received_at - PENDING_QUESTION_TTL,
               execution.credential_ref,
-              execution.received_at, lease.task_id, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchall()
+              execution.received_at, lease.task_id, source_task, source_task, lease.task_id, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchall()
     tasks, picker = [], None
     for task_id, sealed, expires_at, seq, goal_id, objective in rows:
         payload = cipher.open_meeting_clarification(principal, task_id, sealed)
@@ -172,9 +176,12 @@ def load_pending(conn, lease, execution, cipher):
 def claim_pending(conn, lease, execution, cipher, pending):
     """A new topic leaves the original prompt available. A real answer consumes it once."""
     with conn.transaction():
-        actor, _, kind, command = _require_owner(conn, lease)
+        actor, chat, kind, command = _require_owner(conn, lease)
         if (execution.principal.scope != (*lease.key[:2], actor) or (kind, command) != ("private", "model_query")
                 or not cipher.credential_is_current(conn, execution.principal, execution.credential_ref)):
+            return False
+        scope = (*execution.principal.scope, chat)
+        if not memory_clear.context_task_current(conn, scope, pending.call_id):
             return False
         row = conn.execute("""
             UPDATE eureka_secrets.meeting_clarifications SET resumed_by=%s

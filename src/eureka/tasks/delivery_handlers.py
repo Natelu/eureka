@@ -20,7 +20,7 @@ from eureka.integrations.dingtalk.reply import (
 from eureka.tasks.batch_selection import (
     FORM_CARD_TEMPLATE_ID, TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION,
     build_form_card_params, build_form_card_update, is_doc_batch_kind, take_batch_result_entry,
-    take_batch_selection_card,
+    take_batch_selection_card, expire_undelivered_meeting_selection,
 )
 from eureka.tasks.calendar_read_reply import MESSAGE_TODO_NOTICE, TEMPLATE as CALENDAR_READ_REPLY, take_calendar_reply
 from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION
@@ -34,6 +34,7 @@ from eureka.tasks.group_interaction import (
 )
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.private_confirmation import take_confirmation_entry
+from eureka.tasks.question_card import question_card_params, question_result_track
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_READ_REPLY, TEMPLATE as TODO_READ_REPLY, take_todo_reply
 
@@ -84,6 +85,7 @@ class DeliveryContext:
     doc_batch_cipher: CredentialCipher | None
     group_cipher: CredentialCipher | None
     public_groups: Collection[str]
+    question_card_cipher: CredentialCipher | None = None
 
     @property
     def principal(self) -> Principal:
@@ -160,7 +162,26 @@ def _deliver_invite(ctx: DeliveryContext):
 
 def _deliver_read(ctx: DeliveryContext, take, method: str, *args, **kwargs):
     message = _read_payload(take, ctx.conn, ctx.principal, ctx.task_id, *args, **kwargs)
-    return getattr(ctx.sender, method)(ctx.destination, message) if message is not None else FAILED
+    if message is None:
+        return FAILED
+    if (ctx.form_card_enabled and ctx.question_card_cipher is not None and ctx.kind == "private"
+            and len(message.encode()) <= 1200 and callable(getattr(ctx.sender, "update_form_card", None))):
+        track = _read_payload(question_result_track, ctx.conn, ctx.principal, ctx.task_id,
+                              ctx.question_card_cipher)
+        if track is not None:
+            try:
+                status = ctx.sender.update_form_card(
+                    out_track_id=track,
+                    card_param_map=build_form_card_update(
+                        card_status="submitted", description=message, button_text="查看结果",
+                    ),
+                )
+            except Exception:
+                # The update may already have reached DingTalk. Do not send a duplicate.
+                return "UNKNOWN", None
+            if status != "FAILED":
+                return status, None
+    return getattr(ctx.sender, method)(ctx.destination, message)
 
 
 def _deliver_calendar_read(ctx: DeliveryContext):
@@ -169,6 +190,16 @@ def _deliver_calendar_read(ctx: DeliveryContext):
         or actor_admitted(ctx.destination, ctx.calendar_pilot_actor)
     ):
         return FAILED
+    if ctx.template == MESSAGE_TODO_NOTICE and ctx.form_card_enabled and ctx.question_card_cipher is not None:
+        params = _read_payload(question_card_params, ctx.conn, ctx.principal, ctx.task_id,
+                               ctx.oauth.cipher, ctx.question_card_cipher)
+        if params is not None:
+            result = ctx.sender.send_form_card(ctx.destination, out_track_id=params["question_id"],
+                                               template_id=FORM_CARD_TEMPLATE_ID, card_param_map=params)
+            if result[0] != "FAILED":
+                # Consume the fallback text only once native delivery was accepted or became uncertain.
+                _read_payload(take_calendar_reply, ctx.conn, ctx.principal, ctx.task_id, ctx.oauth.cipher)
+                return result
     return _deliver_read(ctx, take_calendar_reply, "send_calendar_read_result", ctx.oauth.cipher)
 
 
@@ -247,13 +278,31 @@ def _deliver_batch_selection(ctx: DeliveryContext):
     batch_id, spec = entry
     if is_doc_batch_kind(spec.kind) and (ctx.oauth is None or ctx.destination not in ctx.doc_search_actors):
         return FAILED
-    if ctx.form_card_enabled:
+    if ctx.form_card_enabled and spec.revision:
+        update = getattr(ctx.sender, "update_form_card", None)
+        status = "FAILED"
+        if callable(update):
+            try:
+                status = update(out_track_id=str(batch_id), card_param_map=build_form_card_params(batch_id, spec))
+            except Exception:
+                status = "UNKNOWN"
+        if status in ("ACCEPTED", "DELIVERED", "UNKNOWN"):
+            return status, None
+    elif ctx.form_card_enabled:
         result = ctx.sender.send_form_card(
             ctx.destination, out_track_id=str(batch_id), template_id=FORM_CARD_TEMPLATE_ID,
             card_param_map=build_form_card_params(batch_id, spec),
         )
         if result[0] != "FAILED":
             return result
+    if spec.kind == "meeting_attendees":
+        if not expire_undelivered_meeting_selection(ctx.conn, ctx.task_key, batch_id):
+            return FAILED
+        prefix = ("选人卡刷新失败，旧选择已失效。" if spec.revision else
+                  "新选人卡未送达，旧卡已失效。" if spec.replacement else "选人卡未送达。")
+        return ctx.sender.send_batch_result_text(
+            ctx.destination, prefix + "请核对姓名或部门后重新发起会议；本轮未创建会议。",
+        )
     return ctx.sender.send_batch_result_text(ctx.destination, spec.to_fallback_text())
 
 
@@ -287,11 +336,16 @@ def _deliver_batch_result(ctx: DeliveryContext):
                 pass
         return ctx.sender.send_group_read_result(ctx.destination, body)
     if ctx.form_card_enabled:
-        first_line = summary.splitlines()[0].rstrip("：:")
+        lines = summary.splitlines()
+        first_line = lines[0].rstrip("：:")
+        description = (
+            "\n".join(lines[:2]) if kind == "meeting_attendees" and first_line.startswith("待建会议：")
+            else f"{first_line}。"
+        )
         status = ctx.sender.update_form_card(
             out_track_id=str(batch_id),
             card_param_map=build_form_card_update(
-                card_status="submitted", description=f"{first_line}。", button_text="已完成",
+                card_status="submitted", description=description, button_text="已完成",
             ),
         )
         if status != "FAILED":

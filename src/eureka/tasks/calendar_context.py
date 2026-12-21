@@ -1,7 +1,9 @@
 """Resolve explicit references to the latest delivered calendar query in this private chat."""
 import json
 
+from eureka.tasks.calendar_read_reply import displayed_calendar_refs
 from eureka.tasks.leases import _require_owner
+from eureka.tasks import memory_clear
 
 def store_calendar_context(conn, lease, principal, result, credential_ref, cipher, date_range):
     actor, _, kind, command = _require_owner(conn, lease)
@@ -11,7 +13,10 @@ def store_calendar_context(conn, lease, principal, result, credential_ref, ciphe
         return
     # An empty snapshot prevents a newer empty or incomplete result from reviving older candidates.
     refs = [event.ref for event in result.events] if result.status == "ok" and len(result.events) <= 10 else []
-    payload = json.dumps({"refs": refs, "dates": [day.isoformat() for day in date_range]})
+    payload = json.dumps({
+        "refs": refs, "dates": [day.isoformat() for day in date_range],
+        "displayed_refs": displayed_calendar_refs(result, date_range),
+    })
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_context
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
@@ -29,7 +34,7 @@ def read_calendar_context(conn, lease, principal, credential_ref, cipher):
             raise PermissionError("calendar context requires the original private requester")
         if not cipher.credential_is_current(conn, principal, credential_ref):
             return None
-        row = conn.execute("""
+        row = conn.execute(f"""
             SELECT c.task_id, c.ciphertext, c.credential_ref=%s AND c.expires_at>clock_timestamp(),
                    CASE WHEN o.task_id IS NULL THEN c.stored_at < current_event.received_at
                         ELSE o.delivery_status IN ('ACCEPTED', 'DELIVERED')
@@ -49,6 +54,7 @@ def read_calendar_context(conn, lease, principal, credential_ref, cipher):
             WHERE c.tenant_id=%s AND c.installation_id=%s AND e.actor_ref=%s AND e.conversation_ref=%s
               AND e.conversation_kind='private' AND e.command='model_query'
               AND e.received_at < current_event.received_at
+              AND {memory_clear.after_latest_clear("e")}
               AND (s.calendar_context_task_id IS NULL OR s.calendar_context_task_id=c.task_id)
             ORDER BY e.received_at DESC, c.task_id DESC LIMIT 1
         """, (credential_ref, lease.task_id, *principal.scope, conversation)).fetchone()

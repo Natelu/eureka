@@ -653,7 +653,8 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
 
 
-def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch):
+@pytest.mark.parametrize("transport", ["text", "native", "native_repair", "native_goal_conflict", "native_fallback", "native_cancel", "native_clear", "native_without_refs", "native_mixed", "native_in_place", "native_update_failed", "native_update_unknown"])
+def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, database, monkeypatch, transport):
     from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
     from eureka.workplace.entities import Candidate, Resolution
 
@@ -690,26 +691,125 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
         {"choices": [{"finish_reason": "stop", "message": {"content": "您要查的第一位是熊关越（2组 · 测试）。"}}]},
         {"choices": [{"finish_reason": "stop", "message": {"content": "DONE C1"}}]},
     ])
-    monkeypatch.setattr(planner, "_request_selection", lambda *a, **kw: next(calls))
+    def select(*args, **kwargs):
+        phase = kwargs.get("phase")
+        if transport == "native_repair" and phase == "repair_question":
+            return broken_question
+        result = next(calls)
+        message = result["choices"][0]["message"]
+        if transport in {"native_without_refs", "native_mixed"} and any(
+            tool["function"]["name"] == "ask_user_question" for tool in message.get("tool_calls", ())
+        ):
+            rows = [{"question": "需要找哪一位？", "candidate_refs": ["C1", "C2"]}]
+            if transport == "native_without_refs":
+                rows[0].pop("candidate_refs")
+            else:
+                rows.append({"question": "你希望哪天？", "parameter": "date"})
+            message["tool_calls"][0]["function"]["arguments"] = json.dumps({"questions": rows})
+        if transport in {"native_repair", "native_goal_conflict"} and any(
+            tool["function"]["name"] == "ask_user_question" for tool in message.get("tool_calls", ())
+        ):
+            if transport == "native_goal_conflict":
+                from eureka.agent.planner import ModelCallFailed
+                raise ModelCallFailed("goal_conflict", "repair_goal")
+            return broken_question
+        return result
+
+    broken_question = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        "type": "function", "function": {"name": "ask_user_question", "arguments": json.dumps({
+            "questions": [{"question": "选择", "options": ["未在目录中的选项"]}],
+        })},
+    }]}}]}
+    monkeypatch.setattr(planner, "_request_selection", select)
 
     t1 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
                  question="查一下通讯录里的熊关越", cipher=questions)
-    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == t1
+    form_enabled = transport != "text"
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
+                               form_card_enabled=form_enabled) == t1
     sender = Mock()
+    sender.send_form_card.return_value = ("FAILED" if transport == "native_fallback" else "ACCEPTED", None)
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
     sender.send_contact_read_result.return_value = ("ACCEPTED", None)
-    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
-    asked_msg = sender.send_calendar_read_result.call_args.args[1]
-    assert "请问要查哪一位" in asked_msg and "C1 · 熊关越" in asked_msg
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors,
+                       form_card_enabled=form_enabled, question_card_cipher=questions)
+    if transport in {"text", "native_fallback"}:
+        asked_msg = sender.send_calendar_read_result.call_args.args[1]
+        assert "请问要查哪一位" in asked_msg and "C1 · 熊关越" in asked_msg
+        t2 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
+                     question="我要查第一位", cipher=questions)
+    else:
+        from eureka.tasks.batch_selection import parse_stream_form_callback
+        from eureka.tasks.question_card import handle_question_form_callback
+        sender.send_calendar_read_result.assert_not_called()
+        sent = sender.send_form_card.call_args.kwargs
+        track = sent["out_track_id"]
+        assert track.startswith("q" + t1.hex + "-")
+        options = json.loads(sent["card_param_map"]["form"])["fields"][0]["options"]
+        first, second = [option["value"] for option in options]
+        assert first.startswith("S0-") and second.startswith("S1-")
+        assert "2组 · 测试" in options[0]["text"] and "人事专员" in options[1]["text"]
+        assert "staff-1" not in str(sent["card_param_map"])
 
-    # User replies with Chinese ordinal "我要查第一位" -> must deterministically finish with verified C1, not loop!
-    t2 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
-                 question="我要查第一位", cipher=questions)
-    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == t2
-    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+        def click(values, *, actor="A", cancel=False, card_track=track):
+            callback = parse_stream_form_callback({
+                "corpId": "T", "userId": actor, "outTrackId": card_track,
+                "content": {"params": {"user_cancel": cancel, "form": {"selected_items": values}}},
+            })
+            return handle_question_form_callback(conn, StreamBinding("T", "I", "bot"), callback, questions)
+
+        with pytest.raises(PermissionError, match="actor mismatch"):
+            click([first], actor="B")
+        with pytest.raises(PermissionError, match="signature mismatch"):
+            click([first], card_track=track[:-1] + ("B" if track[-1] == "A" else "A"))
+        assert click([first, second]).status == "invalid_selection"
+        assert click(["S1-" + first[3:]]).status == "invalid_selection"
+        if transport == "native_clear":
+            from eureka.tasks import memory_clear
+
+            receive(conn, InboundEvent("T", "I", "clear-before-click", "A", "dm-A", "private",
+                                       memory_clear.COMMAND))
+            assert click([first]).status == "expired"
+            assert conn.execute("SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                                (t1,)).fetchone() == (None,)
+            assert not conn.execute("SELECT 1 FROM jobs").fetchone()
+            assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+            return
+        cancel = transport == "native_cancel"
+        assert click([first], cancel=cancel).status == ("cancelled" if cancel else "submitted")
+        assert click([second]).status == "already_submitted"
+        t2, = conn.execute("SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                           (t1,)).fetchone()
+
+    in_place = transport in {"native_in_place", "native_update_failed", "native_update_unknown"}
+    progress = Mock() if in_place else None
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws,
+                               form_card_enabled=form_enabled, ai_card_sender=progress) == t2
+    if in_place:
+        progress.start_ai_card.assert_not_called()
+    if transport == "native_cancel":
+        assert conn.execute("SELECT current_task,state FROM eureka_secrets.agent_goals WHERE goal_id=%s",
+                            (t1,)).fetchone() == (t2, "CANCELLED")
+        sender.send_contact_read_result.assert_not_called()
+        assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+        return
+    if in_place:
+        sender.update_form_card.return_value = {
+            "native_in_place": "ACCEPTED", "native_update_failed": "FAILED", "native_update_unknown": "UNKNOWN",
+        }[transport]
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors,
+                       form_card_enabled=in_place, question_card_cipher=questions if in_place else None)
     assert conn.execute("SELECT current_task,state,review_step FROM eureka_secrets.agent_goals WHERE goal_id=%s",
                         (t1,)).fetchone() == (t2, "COMPLETED", 1)
-    final_msg = sender.send_contact_read_result.call_args.args[1]
+    if in_place:
+        args = sender.update_form_card.call_args.kwargs
+        assert args["out_track_id"] == track
+        assert sender.send_form_card.call_count == 1
+        if transport != "native_update_failed":
+            sender.send_contact_read_result.assert_not_called()
+        final_msg = args["card_param_map"]["question_desc"]
+    else:
+        final_msg = sender.send_contact_read_result.call_args.args[1]
     assert "找到唯一匹配同事" in final_msg and "熊关越（2组 · 测试）" in final_msg
     assert "人事专员" not in final_msg
     # Pending question is consumed and no longer lingers
@@ -898,6 +998,7 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
 @pytest.mark.parametrize("case", [
     "meeting", "another_todo", "duplicate", "unknown", "revoked", "read", "clarify",
     "deferred", "cancel", "expired", "interrupted", "readback_retry", "live_shape", "repair", "resume_repair", "semantic",
+    "clear_before_confirm", "clear_after_enqueue",
 ])
 def test_verified_write_continues_original_goal(conn, database, monkeypatch, case):
     import requests
@@ -1081,6 +1182,18 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
             assert cancel_write(conn, ACTOR_A, "dm-A", WriteConfirmation(UUID(operation), nonce))
         assert step() is None and state()[0] == "CANCELLED" and model.call_count == before
         return
+    def clear():
+        from eureka.tasks import memory_clear
+
+        receive(conn, InboundEvent("T", "I", "clear-before-followup", "A", "dm-A", "private",
+                                   memory_clear.COMMAND))
+
+    if case == "clear_before_confirm":
+        clear()
+        # /clear must not change the already-issued card or the delegated credential.
+        assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (child,)).fetchone() == ("WAITING",)
+        assert cipher.credential_is_current(conn, ACTOR_A, ref)
+
     assert accept_todo_confirmation(conn, ACTOR_A, "other", confirm, pilot_cipher) is None
     assert accept_todo_confirmation(conn, ACTOR_A, "dm-A", confirm, pilot_cipher) == child
     assert accept_todo_confirmation(conn, ACTOR_A, "dm-A", confirm, pilot_cipher) is None
@@ -1114,7 +1227,21 @@ def test_verified_write_continues_original_goal(conn, database, monkeypatch, cas
     expiry, = conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone()
     queued = enqueue_verified(conn, "T", "I", cipher, questions)
     assert conn.execute("SELECT idle_expires_at FROM personal_grants").fetchone() == (expiry,)
+    if case == "clear_before_confirm":
+        assert queued is None and state() == ("BLOCKED", child)
+        assert step() is None and model.call_count == before
+        assert conn.execute("SELECT status FROM write_operations").fetchall() == [("VERIFIED",)]
+        assert not conn.execute("SELECT 1 FROM eureka_secrets.calendar_requests").fetchone()
+        post.assert_called_once()
+        return
     assert queued and enqueue_verified(conn, "T", "I", cipher, questions) is None
+    if case == "clear_after_enqueue":
+        clear()
+        assert step() == queued and model.call_count == before
+        assert conn.execute("SELECT status FROM write_operations").fetchall() == [("VERIFIED",)]
+        assert not conn.execute("SELECT 1 FROM eureka_secrets.calendar_requests").fetchone()
+        post.assert_called_once()
+        return
     if case == "revoked":
         revoke(conn, ACTOR_A)
         _grant(conn, ACTOR_A, cipher)

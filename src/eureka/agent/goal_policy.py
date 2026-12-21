@@ -36,6 +36,8 @@ def read_identity(action, today):
     elif action.tool_id == TODO_LIST_TOOL:
         scope = {True: "todos_done", False: "todos_undone", None: "todos_all"}[action.todo_is_done]
         data = [scope, action.todo_due_after, action.todo_due_before]
+        if (action.todo_due, action.todo_priority) != ("any", "any"):
+            data.extend((action.todo_due, action.todo_priority))
     else:
         scope = None
         data = asdict(action)

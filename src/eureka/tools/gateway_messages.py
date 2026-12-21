@@ -63,6 +63,7 @@ class GroupMessagesOutcome:
     messages: tuple[Evidence, ...] = field(default=(), repr=False)
     date_range: tuple[date, date] | None = None
     summary_labels: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    context_anchor: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

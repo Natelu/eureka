@@ -140,15 +140,18 @@ def format_group_messages_reply(outcome, *, authorized: bool, today: date | None
     shown = outcome.messages[-MAX_DISPLAYED_MESSAGES:]
     total = len(outcome.messages)
     count_hint = f"共 {total} 条" if outcome.status == "ok" else f"已拉取 {total} 条"
-    lines = [f"群「{group_title}」{label} 的历史消息（北京时间，{count_hint}）："]
-    for ev in shown:
+    anchor = getattr(outcome, "context_anchor", None)
+    lines = ([f"群「{group_title}」{label} 的消息上下文（北京时间，最多前后各 3 条）："]
+             if anchor else [f"群「{group_title}」{label} 的历史消息（北京时间，{count_hint}）："])
+    for number, ev in enumerate(shown, 1):
         if isinstance(ev.occurred_at, datetime):
             local = ev.occurred_at.astimezone(SHANGHAI)
             ts = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
         else:
             ts = "--:--"
         sender = ev.title or "成员"
-        lines.append(f"• {ts} {sender}：{ev.snippet}")
+        marker = "（所选消息）" if anchor and ev.resource_ref == anchor else ""
+        lines.append(f"• 〔{number}〕{ts} {sender}{marker}：{ev.snippet}")
 
     if outcome.status == "partial":
         lines.append("当前仅显示部分历史消息（超出单次分页上限或上游未返回完整标记），完整记录请查看钉钉群聊。")

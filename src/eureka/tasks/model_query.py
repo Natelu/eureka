@@ -13,6 +13,7 @@ from eureka.agent.planner import (
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
 from eureka.agent.session import ReadTurn
 from eureka.agent.conversation import ConversationContext
+from eureka.agent.goal_policy import goal_conflict
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
@@ -37,6 +38,8 @@ from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, exe
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
+from eureka.tasks.question_card import question_choice_source
+from eureka.tasks.selection_routing import explicit_meeting_choice, selected_meeting_proposal
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
 from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop, saved_reply
@@ -46,21 +49,26 @@ from eureka.tasks.agent_runtime import AgentContextError, open_agent_context, re
 from eureka.tasks.agent_todo import TodoReadOutcome
 from eureka.tasks.request_cancellation import CheckpointPaused, expire_paused_requests
 from eureka.tasks.message_context import read_message_context, reference_scope, store_history_context, store_message_context
+from eureka.tasks.message_neighbors import read_message_neighbors, requested_position
 from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
-from eureka.tasks import goal_controller, goal_continuation
+from eureka.tasks import goal_controller, goal_continuation, memory_clear
 from eureka.tasks.pending_question import (
     PENDING_QUESTION_TTL,
     PendingQuestion, discard_expired_pending_questions, load_pending, claim_pending, store_pending_question,
 )
+from eureka.tasks.meeting_draft import DRAFT_NOT_EDIT, handle_meeting_draft_edit
 from eureka.tasks.message_todo import draft_history_todo, draft_message_todo
 from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
-from eureka.tasks.batch_selection import CALENDAR_BATCH_KINDS, TODO_BATCH_KINDS, stage_batch_selection
+from eureka.tasks.batch_selection import (
+    CALENDAR_BATCH_KINDS, TODO_BATCH_KINDS, MeetingSelectionAlreadyOpen, stage_batch_selection,
+)
 from eureka.tasks.calendar_context import read_calendar_context, store_calendar_context
+from eureka.tasks.calendar_read_scenes import CalendarSceneNotice, read_calendar_scene
 from eureka.tasks.calendar_read_reply import (
-    PRIVATE_NOTICE, format_calendar_reply, stage_calendar_notice,
+    PRIVATE_NOTICE, format_calendar_reply, literal_calendar_card_text, stage_calendar_notice,
     stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, bind_calendar_request
@@ -177,7 +185,8 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
         turn = ReadTurn(f"{domain}_write", summary="已提议批量确认卡")
         store_turn(conn, lease, principal, cipher, result.credential_ref, turn, template, card=True)
         return
-    elif isinstance(result, OfficeNoticeOutcome) and result.ok and result.pending_question is None and result.message:
+    elif isinstance(result, OfficeNoticeOutcome) and not isinstance(result, CalendarSceneNotice) \
+            and result.ok and result.pending_question is None and result.message:
         template = result.template
         turn = ReadTurn("messages", summary=_short_text(result.message))
     else:
@@ -365,6 +374,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             authorized = result.is_authorized(conn, principal, cipher)
         summary, body = result.render(authorized)
+        if result.render_card_body is not None:
+            body = result.render_card_body(authorized)
         completed = authorized and result.status != "group_not_found"
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=not completed):
             return False
@@ -377,6 +388,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             current = cipher.credential_is_current(conn, principal, result.credential_ref)
         body = result.message if current else "个人授权已失效，请重新授权后再试。"
+        if isinstance(result, CalendarSceneNotice):
+            body = literal_calendar_card_text(body)
         ok = result.ok and current
         card_title = "已完成查询" if ok and result.pending_question is None else "日程与待办"
         if not _dispatch_final_card(conn, lease, stream, card_title, body, failed=not ok):
@@ -392,7 +405,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             _reserve_final_card(conn, lease)
             authorized = todo_result_is_authorized(conn, principal, result.result, result.credential_ref, cipher)
         body = escape_card_markdown(format_todo_reply(
-            result.result, authorized=authorized, is_done=result.is_done, due_range=result.due_range,
+            result.result, authorized=authorized, is_done=result.is_done,
+            due_range=result.due_range, filter_label=result.filter_label,
         ))
         if authorized:
             summary = "待办查询结果不完整" if result.result.status == "partial" else "已查询待办"
@@ -450,9 +464,9 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
-            if result.summarize and authorized and not stream.final_delivery_unknown:
+            if authorized and not stream.final_delivery_unknown:
                 store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
-                                      card_accepted=True)
+                                      card_accepted=True, summarize=result.summarize)
             remember_card(authorized)
             _finish_task_without_outbox(conn, lease, stream, status="SUCCEEDED" if authorized else "FAILED", command=command)
         return True
@@ -487,7 +501,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             authorized = (calendar.status in {"ok", "no_match", "partial"}
                           and cipher.credential_is_current(conn, principal, credential_ref))
-        body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range)
+        body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range, card=True)
         if authorized:
             summary = "日程查询结果不完整" if calendar.status == "partial" else "已查询日程"
         else:
@@ -597,21 +611,45 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 _finish_task_without_outbox(conn, lease, None, status="SUCCEEDED" if ok else "FAILED",
                                             command=command)
                 return lease.task_id
-            if command == "model_query":
+            if command == "model_query" and not (isinstance(result, BatchHandoff) and result.replaces):
+                # A draft replacement is scoped by its delivered, encrypted batch, not session memory.
                 _remember_read(conn, lease, principal, cipher, result)
             if isinstance(result, ReadOutcome):
                 _finish_read(conn, lease, principal, cipher, result,
                              authorized=result.is_authorized(conn, principal, cipher))
                 return lease.task_id
+            if isinstance(result, (WriteHandoff, BatchHandoff)) and not memory_clear.handoff_context_current(
+                conn, lease.key,
+            ):
+                result = OfficeNoticeOutcome(
+                    "原任务的短期上下文已重置，未生成新的确认卡。此前已发出的业务确认卡和已执行的操作不受影响。",
+                    result.credential_ref, ok=False, template=PRIVATE_NOTICE,
+                )
             if isinstance(result, WriteHandoff):
                 if _handoff_write_proposal(conn, lease, principal, result, cipher):
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, BatchHandoff):
-                if stage_batch_selection(conn, lease, principal, result.credential_ref,
-                                         result.spec, result.active_cipher):
-                    return lease.task_id
-                result = ReadResult(ProfileCheck("CredentialRevoked"))
+                blocked_by_open_card = False
+                try:
+                    if stage_batch_selection(conn, lease, principal, result.credential_ref,
+                                             result.spec, result.active_cipher, replaces=result.replaces,
+                                             refresh_from=result.refresh_from):
+                        return lease.task_id
+                except MeetingSelectionAlreadyOpen:
+                    blocked_by_open_card = True
+                if blocked_by_open_card:
+                    result = OfficeNoticeOutcome(
+                        "当前私聊已有一张待选人的会议卡，请先在原卡选人或取消。这次没有另开一张。",
+                        result.credential_ref, ok=False, template=PRIVATE_NOTICE,
+                    )
+                elif result.replaces is not None:
+                    result = OfficeNoticeOutcome(
+                        "这张选人卡已被提交、替换或失效，本次未修改。请查看最新卡片。",
+                        result.credential_ref, ok=False, template=PRIVATE_NOTICE,
+                    )
+                else:
+                    result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, OfficeNoticeOutcome):
                 if result.cancelled:
                     goal_controller.transition(conn, lease, "CANCELLED")
@@ -643,7 +681,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 return lease.task_id
             if isinstance(result, TodoReadOutcome):
                 stage_todo_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
-                                 is_done=result.is_done, due_range=result.due_range)
+                                 is_done=result.is_done, due_range=result.due_range, filter_label=result.filter_label)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -666,8 +704,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 """, lease.key)
                 return lease.task_id
             if isinstance(result, GroupHistoryOutcome):
-                if result.summarize:
-                    store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher)
+                store_history_context(conn, lease, principal, result.outcome, result.credential_ref, cipher,
+                                      summarize=result.summarize)
                 stage_group_messages_reply(conn, lease, principal, result.outcome, result.credential_ref, cipher,
                                            summarize=result.summarize)
                 conn.execute("""
@@ -857,17 +895,52 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 question, quote = decode_question(question)
             except ValueError:
                 return ReadResult(ProfileCheck("InvalidArgument")), None
-            resumed = goal_continuation.load_verified(conn, lease, execution, cipher)
+            card_source = question_choice_source(execution.event_key)
+            if card_source and (quote is not None or not checkpoint):
+                return ReadResult(ProfileCheck("InvalidArgument")), None
+            resumed = None if card_source else goal_continuation.load_verified(conn, lease, execution, cipher)
+            draft_step_offset = 0
+            if not (card_source or quote or resumed):
+                edited_draft = handle_meeting_draft_edit(
+                    conn, lease, execution, cipher, question, caps=caps, pilot=calendar_pilot,
+                    oauth=oauth, dws_mcp=dws_mcp, planner=planner, checkpoint=checkpoint,
+                )
+                if edited_draft is DRAFT_NOT_EDIT:
+                    draft_step_offset = 1
+                    checkpoint = take_followup(
+                        conn, lease, principal, question_cipher, credential_ref,
+                        step_no=2, step_limit=MAX_UNIFIED_LOOP_STEPS, enforce_token_budget=False,
+                    )
+                    if not checkpoint:
+                        raise PlanningFailed("draft interpretation checkpoint unavailable")
+                    execution = replace(execution, checkpoint=checkpoint)
+                elif edited_draft is not None:
+                    return edited_draft
             if resumed:
                 question = resumed.goal
+            position = requested_position(question) if not (quote or card_source or resumed) else None
+            if position is not None:
+                return read_message_neighbors(
+                    conn, lease, execution, cipher, position=position, enabled=caps.group_messages_enabled,
+                    oauth=oauth, dws_mcp=dws_mcp, question_cipher=question_cipher, stream=stream,
+                )
             request_ctx = RequestContext.from_private(
                 lease, principal, question,
                 received_at=execution.received_at, quoted_write=quote,
             )
 
+            if checkpoint and quote is None and not card_source and not resumed:
+                scene = read_calendar_scene(
+                    conn, lease, replace(execution, question=question), oauth=oauth, cipher=cipher,
+                    question_cipher=question_cipher, calendar_actor=calendar_actor,
+                    calendar_enabled=caps.calendar_enabled, stream=stream,
+                )
+                if scene is not None:
+                    return scene
+
             session = conversation = None
             suspended = ()
-            step_offset = 0
+            step_offset = draft_step_offset
             if quote is not None:
                 if quote.credential_ref is not None and quote.credential_ref != credential_ref:
                     return ReadResult(ProfileCheck("CredentialRevoked")), None
@@ -875,13 +948,16 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return ReadResult(ProfileCheck("PermissionDenied")), None
             elif checkpoint and not resumed:
                 session = load_session(conn, lease, execution, cipher, caps)
-                tasks, picker = load_pending(conn, lease, execution, cipher)
+                tasks, picker = load_pending(conn, lease, execution, cipher, source_task=card_source)
                 enabled = {k for k, v in caps.to_planner_kwargs().items() if v}
                 suspended = tuple(t for t in tasks if set((t.loop_state or {}).get("permissions", ())) <= enabled
                                   and (t.business_tool == "agent" or
                                        (t.business_tool == CALENDAR_PROPOSE_TOOL and caps.calendar_write_enabled) or
                                        (t.business_tool == TODO_PROPOSE_TOOL and caps.todo_write_enabled)))
                 previous = suspended[0] if suspended else None
+                if card_source and not previous:
+                    return OfficeNoticeOutcome("所选任务已过期或不可用。", credential_ref,
+                                               ok=False, template=PRIVATE_NOTICE), None
                 if picker:
                     choice = picker.asked.selection(question)
                     if choice and len(choice) == 1:
@@ -896,6 +972,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         request_ctx = replace(request_ctx, question=question)
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
+                if stream is not None and (card_source or (previous and caps.form_card_enabled)):
+                    # A follow-up already has a visible reply or selection card.
+                    # Do not create another AI progress card just for this turn.
+                    stream.silence_unstarted()
             memory = LoopMemory.restore(resumed.loop_state if resumed else None, caps)
             if resumed:
                 request_ctx = replace(request_ctx, source_group_id=resumed.source_group)
@@ -908,7 +988,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             def tool_context():
                 return ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                    calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
-                                   previous.source_group if previous else request_ctx.source_group_id, question_cipher)
+                                   previous.source_group if previous else request_ctx.source_group_id, question_cipher,
+                                   received_at=execution.received_at)
 
             def dispatch(proposal, *, recent_node_id=None, message_step=None):
                 result, reporter = run_tool(proposal, recent_node_id=recent_node_id, message_step=message_step)
@@ -1051,16 +1132,33 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if previous:
                 for attempt in range(2):
                     memory = LoopMemory.restore(previous.loop_state, caps)
-                    if previous.interruption and question.strip() == "取消":
+                    if (card_source or previous.interruption) and question.strip() == "取消":
                         claimed = claim_pending(conn, lease, execution, cipher, previous)
                         return OfficeNoticeOutcome("已取消本次请求。" if claimed else "该任务已处理或不可用。",
                                                    credential_ref, ok=claimed, cancelled=claimed, template=PRIVATE_NOTICE), None
                     if previous.asked:
                         memory.select(previous.asked, question)
+                    if (card_source and caps.calendar_write_enabled and caps.meeting_invite_enabled
+                            and previous.business_tool == "agent"):
+                        draft = selected_meeting_proposal(previous, question, memory, execution.received_at)
+                        if draft and not goal_conflict(
+                            draft, {**memory.facts, "goal_evidence": memory.evidence()},
+                            execution.received_at.astimezone(CALENDAR_ZONE).date(),
+                        ):
+                            if not claim_pending(conn, lease, execution, cipher, previous):
+                                return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
+                                                           ok=False, template=PRIVATE_NOTICE), None
+                            logging.getLogger(__name__).info("selected_meeting_resumed", extra=log_fields(
+                                "selected_meeting_resumed", tool_id=CALENDAR_PROPOSE_TOOL,
+                                outcome="verified_selection", decision_source="workflow",
+                            ))
+                            return dispatch(draft)
                     if stream is not None:
                         stream.start_step("恢复中断任务" if previous.interruption else "处理补充信息")
                     decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
                                               pending_question=previous, loop_memory=memory)
+                    if card_source and (decision.reason == "NEW_REQUEST" or decision.reason.startswith("SWITCH ")):
+                        raise PlanningFailed("card selection cannot change the bound goal")
                     if not decision.reason.startswith("SWITCH "):
                         break
                     if attempt:
@@ -1121,6 +1219,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         previous.context(question, execution.received_at), ensure_ascii=False,
                     ), source_group_id=previous.source_group)
             if decision is None:
+                if (checkpoint and previous is None and not (card_source or quote or resumed)
+                        and caps.calendar_write_enabled and caps.meeting_invite_enabled and caps.form_card_enabled):
+                    draft = explicit_meeting_choice(question, None, execution.received_at.astimezone(CALENDAR_ZONE))
+                    if draft:
+                        # The meeting Gateway revalidates access, looks up the named attendees,
+                        # and emits a real selection/confirmation card. No interim AI card.
+                        return dispatch(draft)
                 if conversation and session.turns:
                     checkpoint = partial(checkpoint, observation_key=conversation.evidence_key)
                 if callable(getattr(type(planner), "decide", None)):

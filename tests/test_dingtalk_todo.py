@@ -318,7 +318,8 @@ def test_todo_list_supports_beijing_due_date_filtering_and_partial_preservation(
     from eureka.tools.todo_tools import TODO_LIST
 
     # 1. Schema & argument parsing (single day, range, nulls, invalid inverted range)
-    assert TODO_LIST.parameters["required"] == ["status", "due_after", "due_before"]
+    assert TODO_LIST.parameters["required"] == ["status"]
+    assert {"due", "priority", "due_after", "due_before"} <= set(TODO_LIST.parameters["properties"])
     p_day = TODO_LIST.parse_arguments({"status": "undone", "due_after": "2026-12-18", "due_before": "2026-12-18"})
     assert p_day.todo_due_after == date(2026, 12, 18) and p_day.todo_due_before == date(2026, 12, 18)
     p_null = TODO_LIST.parse_arguments({"status": "undone", "due_after": None, "due_before": None})

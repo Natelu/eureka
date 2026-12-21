@@ -25,6 +25,8 @@ TODO_PROPOSE_TOOL = "workplace.todo.propose_task"
 TODO_MANAGE_FUNCTION = "manage_my_todos"
 TODO_MANAGE_TOOL = "workplace.todo.manage_tasks"
 TODO_STATUS_FILTER = {"undone": False, "done": True, "all": None}
+TODO_DUE_FILTERS = ("any", "today", "tomorrow", "week", "overdue", "unknown")
+TODO_PRIORITY_FILTERS = ("any", "high")
 
 _DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _TITLE_QUOTES = "《》「」『』“”\"'‘’"
@@ -48,7 +50,7 @@ def _strip_quotes(value: str) -> str:
     return unquoted or stripped
 
 
-_ALLOWED_LIST_KEYS = frozenset({"status", "due_after", "due_before"})
+_ALLOWED_LIST_KEYS = frozenset({"status", "due", "priority", "due_after", "due_before"})
 
 
 def _parse_optional_iso_date(raw, label: str) -> date | None:
@@ -63,6 +65,14 @@ def _parse_todo_list_args(arguments) -> ToolProposal:
     status = arguments["status"]
     if not isinstance(status, str) or status not in TODO_STATUS_FILTER:
         raise ValueError("invalid todo list status")
+    due = "any" if arguments.get("due") is None else arguments.get("due")
+    priority = "any" if arguments.get("priority") is None else arguments.get("priority")
+    if not isinstance(due, str) or due not in TODO_DUE_FILTERS:
+        raise ValueError("invalid todo list filter")
+    if not isinstance(priority, str) or priority not in TODO_PRIORITY_FILTERS:
+        raise ValueError("invalid todo list filter")
+    if due == "overdue" and status != "undone":
+        raise ValueError("overdue requires unfinished todos")
     due_after = _parse_optional_iso_date(arguments.get("due_after"), "due_after")
     due_before = _parse_optional_iso_date(arguments.get("due_before"), "due_before")
     if due_after is not None and due_before is not None and due_after > due_before:
@@ -72,6 +82,8 @@ def _parse_todo_list_args(arguments) -> ToolProposal:
         todo_is_done=TODO_STATUS_FILTER[status],
         todo_due_after=due_after,
         todo_due_before=due_before,
+        todo_due=due,
+        todo_priority=priority,
     )
 
 
@@ -79,16 +91,19 @@ TODO_LIST = ModelTool(
     TODO_LIST_FUNCTION,
     TODO_LIST_TOOL,
     "List requester's todos (status='undone' default, 'done', or 'all'). "
-    "For due-date queries, set inclusive Beijing YYYY-MM-DD due_after/due_before (same date for one day); else null. "
-    "Read-only; call manage_my_todos directly for changes.",
+    "Use due (any/today/tomorrow/week/overdue/unknown) and priority (any/high) for relative deadline or urgent filters, "
+    "or inclusive Beijing YYYY-MM-DD due_after/due_before for explicit dates. "
+    "overdue requires status='undone'. Read-only; call manage_my_todos directly for changes.",
     {
         "type": "object",
         "properties": {
             "status": {"type": "string", "enum": ["undone", "done", "all"]},
+            "due": {"type": "string", "enum": list(TODO_DUE_FILTERS)},
+            "priority": {"type": "string", "enum": list(TODO_PRIORITY_FILTERS)},
             "due_after": {"type": ["string", "null"], "description": "Inclusive Beijing due date start (YYYY-MM-DD), or null."},
             "due_before": {"type": ["string", "null"], "description": "Inclusive Beijing due date end (YYYY-MM-DD), or null."},
         },
-        "required": ["status", "due_after", "due_before"],
+        "required": ["status"],
         "additionalProperties": False,
     },
     strict=False,
