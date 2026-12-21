@@ -213,3 +213,42 @@ def test_selected_reschedule_proposal_picks_slot_or_falls_through_for_custom_tex
 
     # Custom text returns None so it falls through to LLM resume
     assert selected_reschedule_proposal(previous, "后天上午10点", memory) is None
+
+
+def test_assemble_turn_keeps_write_tools_after_contact_read_completes():
+    from eureka.agent.turn import assemble_turn
+
+    caps = SimpleNamespace(
+        calendar_enabled=True,
+        calendar_write_enabled=True,
+        todo_read_enabled=True,
+        todo_write_enabled=True,
+        todo_manage_enabled=True,
+        contact_search_enabled=True,
+        group_search_enabled=True,
+        group_messages_enabled=True,
+        doc_search_enabled=True,
+        meeting_invite_enabled=True,
+        form_card_enabled=True,
+    )
+    # After search_org_contacts finished with objectives=["contacts"], pending_outcomes() is ().
+    # Write tools must remain available so post-disambiguation meeting creation can proceed.
+    facts = {
+        "objectives": ["contacts"],
+        "goal_evidence": {"2": "contacts"},
+        "discovered_tools": ["search_org_contacts"],
+    }
+    turn = assemble_turn(caps, facts, initial=True)
+    tool_names = {tool.name for tool in turn.tools}
+    assert "propose_my_calendar_event" in tool_names
+    assert "propose_my_todo" in tool_names
+
+    # When a declared read is still pending ahead of a write, writes still wait.
+    pending_facts = {
+        "objectives": ["calendar", "calendar_write"],
+        "goal_evidence": {},
+    }
+    pending_turn = assemble_turn(caps, pending_facts, initial=False)
+    pending_names = {tool.name for tool in pending_turn.tools}
+    assert "propose_my_calendar_event" not in pending_names
+    assert "list_my_calendar_events" in pending_names

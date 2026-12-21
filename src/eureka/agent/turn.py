@@ -64,10 +64,10 @@ class Handler:
             return initial and pending is None
         if constraints.kind is None:
             # A previous lookup is evidence, never a domain allowlist.
-            if spec.category == "read" or pending is None:
+            if spec.category == "read" or not pending:
                 return True
             # Do not offer a write until preceding declared reads have complete evidence.
-            return bool(pending) and pending[0] in spec.goals
+            return pending[0] in spec.goals
         if constraints.requires:
             return spec.category == "read" and any(g in constraints.requires for g in spec.goals)
         if spec.category == "read":

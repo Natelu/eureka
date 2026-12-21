@@ -56,10 +56,8 @@ CALENDAR_RANGE = ModelTool(
     CALENDAR_RANGE_FUNCTION,
     CALENDAR_RANGE_TOOL,
     "Read-only query: list events in the current employee's main calendar for an inclusive Beijing date range "
-    f"(YYYY-MM-DD, up to {MAX_CALENDAR_DAYS} days). Use the same start_date and end_date for a single day. "
-    "Use ONLY to view/check schedule; NEVER call this before creating, modifying, or cancelling events "
-    "(propose_my_calendar_event checks freebusy/conflicts automatically on the server; "
-    "manage_my_calendar_events resolves targets directly).",
+    f"(YYYY-MM-DD, up to {MAX_CALENDAR_DAYS} days). Same date for one day. "
+    "View schedule ONLY; NEVER call before creating/modifying/cancelling events.",
     {
         "type": "object",
         "properties": {
@@ -375,11 +373,10 @@ CALENDAR_PROPOSE_WITH_BATCH = ModelTool(
 CALENDAR_MEETING_PROPOSE_WITH_BATCH = ModelTool(
     CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL,
-    "Prepare a confirmation card to create ONE event (optionally inviting organization colleagues via `attendee_names`) "
-    f"or a native multi-select card to batch-create 2 to {MAX_BATCH_ITEMS} single-person events on the requester's main calendar. "
-    "For ONE event/meeting: fill top-level `summary` + `is_all_day` + time/date (and optional `attendee_names`) and OMIT `events`. "
-    "For MULTIPLE single-person events in one message: fill ONLY `events` and OMIT top-level fields. "
-    "Default 30 min duration if end time is omitted. STRICT NO-GUESSING RULE for optional fields.",
+    "Prepare a confirmation card for ONE event (optionally with `attendee_names`; server resolves names & freebusy directly — "
+    f"do NOT call search_org_contacts or list_my_calendar_events first) or batch-create 2-{MAX_BATCH_ITEMS} single-person events. "
+    "ONE event: top-level `summary`+`is_all_day`+time/date (omit `events`). "
+    "MULTIPLE events: ONLY `events`. Default 30m if `end_at` omitted. STRICT NO-GUESSING for optional fields.",
     {
         "type": "object",
         "properties": {
