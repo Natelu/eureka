@@ -63,7 +63,7 @@ from eureka.tasks.meeting_draft import DRAFT_NOT_EDIT, handle_meeting_draft_edit
 from eureka.tasks.message_todo import draft_history_todo, draft_message_todo
 from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
-    interruption_notice, query_summary,
+    close_interrupted_progress_card, interruption_notice, query_summary,
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
 from eureka.tasks.batch_selection import (
@@ -409,6 +409,18 @@ def _reserve_progress_step(conn, lease, *, first):
             """, lease.key)
 
 
+def _take_pending_progress(conn, lease):
+    """Fence the last progress update before I/O, including ambiguous transport outcomes."""
+    with conn.transaction():
+        _require_owner(conn, lease)
+        return conn.execute("""
+            UPDATE tasks SET ai_progress_reserved=false
+            WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
+              AND ai_progress_reserved AND NOT read_card_dispatched AND NOT checkpoint_paused
+            RETURNING task_id
+        """, lease.key).fetchone() is not None
+
+
 def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AICardStreamReporter | None,
                               *, command: str) -> bool:
     """For pure read outcomes with an active AI card, overwrite the card in place after re-checking grant."""
@@ -602,6 +614,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         lease = claim(conn, tenant, installation, command=command, seconds=120)
         if lease is None:
             return None
+        cleanup_sender = ai_card_sender
         if ai_card_sender and command == "model_query" and has_earlier_reply(conn, lease):
             # Keep the final reply behind an earlier pending text instead of overtaking it via a card.
             ai_card_sender = None
@@ -613,21 +626,28 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             _finish_task_without_outbox(conn, lease, None, status="UNKNOWN", command=command)
             return lease.task_id
     progress = AICardStreamReporter(
-        None if checkpoint_paused and previous_progress else ai_card_sender, lease.actor, lease.task_id,
+        None if previous_progress or lease.reclaimed else ai_card_sender, lease.actor, lease.task_id,
         template_id=ai_card_template_id, content_key=ai_card_content_key,
         before_step=lambda *, first: _reserve_progress_step(conn, lease, first=first),
     )
+
+    def close_pending():
+        if cleanup_sender is not None and _take_pending_progress(conn, lease):
+            close_interrupted_progress_card(cleanup_sender, lease.task_id, ai_card_content_key)
+
     try:
+        if previous_progress and not checkpoint_paused:
+            close_pending()
         with task_log_context(lease):
             result, stream = _read(
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                 form_card_enabled=form_card_enabled, stream=progress,
             )
-        if progress.started and (stream is None or isinstance(result, (WriteHandoff, BatchHandoff))):
-            # A cancellation during tool execution may have revoked the lease.
-            with conn.transaction():
-                _require_owner(conn, lease)
+        if progress.attempted and not progress.started:
+            close_pending()
+        if (progress.started and (stream is None or isinstance(result, (WriteHandoff, BatchHandoff)))
+                and _take_pending_progress(conn, lease)):
             if isinstance(result, (WriteHandoff, BatchHandoff)):
                 progress.finish_with_result("已生成提议", "尚未执行写入，请查看后续确认消息。")
             elif isinstance(result, OfficeNoticeOutcome) and result.pending_question:
@@ -826,6 +846,17 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             progress.cancel()
         # A replacement worker or disabled installation owns the next transition.
         return None
+    except Exception:
+        # Keep the original error and checkpoint recovery semantics. Cancellation,
+        # a replacement worker or an unavailable DB must not be bypassed.
+        if progress.attempted:
+            try:
+                close_pending()
+            except PermissionError:
+                pass  # The current owner (or cancellation outbox) handles cleanup.
+            except Exception as cleanup_error:
+                logging.getLogger(__name__).warning("Progress cleanup deferred (%s)", type(cleanup_error).__name__)
+        raise
     return lease.task_id
 
 
@@ -1202,7 +1233,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         return OfficeNoticeOutcome("已取消本次请求。" if claimed else "该任务已处理或不可用。",
                                                    credential_ref, ok=claimed, cancelled=claimed, template=PRIVATE_NOTICE), None
                     if caps.calendar_write_enabled and previous.business_tool == "agent":
-                        rescheduled = selected_reschedule_proposal(previous, question, memory)
+                        rescheduled = selected_reschedule_proposal(
+                            previous, question, memory, now=execution.received_at,
+                        )
                         if rescheduled is not None:
                             if not claim_pending(conn, lease, execution, cipher, previous):
                                 return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,

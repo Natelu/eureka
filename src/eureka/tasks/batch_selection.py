@@ -1,8 +1,10 @@
 """Reusable DingTalk native form-card multi-selection and bounded batch execution."""
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 import json
 import re
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import requests
 from psycopg.pq import TransactionStatus
@@ -161,12 +163,14 @@ def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str
     # DingTalk's MULTI_CHECKBOX_GROUP widget mishandles falsy/numeric "0" option values and
     # object-shaped defaultValue payloads; always use non-numeric values and no defaultValue.
     custom_label = getattr(spec, "custom_text_label", None)
+    field_type = getattr(spec, "field_type", None) or "MULTI_CHECKBOX_GROUP"
+    custom_field_type = getattr(spec, "custom_field_type", None) or "TEXT"
     fields: list[dict] = []
     if spec.items:
         fields.append({
             "name": FORM_FIELD_NAME,
             "label": spec.field_label,
-            "type": "MULTI_CHECKBOX_GROUP",
+            "type": field_type,
             "required": not bool(custom_label),
             "options": [{"value": item.index, "text": item.label} for item in spec.items],
         })
@@ -174,7 +178,7 @@ def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str
         fields.append({
             "name": CUSTOM_TIME_FIELD_NAME,
             "label": custom_label,
-            "type": "TEXT",
+            "type": custom_field_type,
             "placeholder": getattr(spec, "custom_text_placeholder", None) or "如：明天 16:00 或 12-23 10:00",
             "required": not bool(spec.items),
         })
@@ -227,16 +231,37 @@ def _read_selected_values(value) -> list[str]:
     return [text]
 
 
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
 def _read_custom_text(value) -> str | None:
     if value is None:
         return None
     if isinstance(value, dict):
-        value = value.get("value")
+        value = value.get("value") if "value" in value else (
+            value.get("timestamp") if "timestamp" in value else value.get("text")
+        )
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        if ts > 1e11:
+            ts /= 1000.0
+        try:
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(_SHANGHAI)
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return None
     if not isinstance(value, str):
         return None
     cleaned = " ".join(value.split()).strip()
     if not cleaned or len(cleaned) > 120 or not all(ch.isprintable() for ch in cleaned):
         return None
+    if cleaned.isdigit() and len(cleaned) in (10, 13):
+        ts = int(cleaned) / (1000.0 if len(cleaned) == 13 else 1.0)
+        try:
+            dt = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(_SHANGHAI)
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return None
     return cleaned
 
 

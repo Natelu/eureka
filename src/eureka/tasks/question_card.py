@@ -80,11 +80,13 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher):
     if is_reschedule:
         spec = SimpleNamespace(
             title="请选择新的会议时间",
-            description="已自动排除忙碌时间；请勾选一个空闲时段，或在下方直接输入其他时间。",
-            field_label=item["question"],
+            description="已自动排除忙碌时间；可单选推荐空闲时段，或在下方点选其他日期时间。",
+            field_label="推荐空闲时段（单选）",
+            field_type="SELECT",
             items=tuple(options),
-            custom_text_label="或直接输入其他时间（选填）",
-            custom_text_placeholder="如：明天 16:00 或 12-23 10:00",
+            custom_text_label="或点选其他时间（选填）",
+            custom_text_placeholder="点击选择日期和时间",
+            custom_field_type="DATETIME",
         )
     else:
         spec = SimpleNamespace(

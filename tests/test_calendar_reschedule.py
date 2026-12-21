@@ -66,6 +66,47 @@ def test_calendar_propose_normalizes_flexible_iso_and_default_end():
     assert parsed_v["end"] == datetime(2026, 12, 22, 10, 0, tzinfo=SHANGHAI)
 
 
+@pytest.mark.parametrize("off_menu", [False, True])
+def test_calendar_feedback_repeated_missing_fields_limits_final_repair(monkeypatch, off_menu):
+    from eureka.agent import planner
+    from eureka.tools.ask_user_question import ASK_USER_QUESTION
+    from eureka.tools.calendar_tools import CALENDAR_RANGE
+
+    engine = planner.ChatPlanner("https://model.invalid/chat/completions", "fixture", "fixture", runtime_turns=True)
+    tools = [CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, ASK_USER_QUESTION]
+    seen = []
+
+    def respond(question, prompt, offered, **kwargs):
+        seen.append((prompt, offered))
+        name = CALENDAR_MEETING_PROPOSE.name
+        args = {"summary": "private-fixture"}
+        if len(seen) == 3:
+            args.update(is_all_day=False, start_at="2026-12-22T17:00:00+08:00",
+                        end_at="2026-12-22T18:00:00+08:00", online_meeting=None, attendee_names=None)
+            if off_menu:
+                name, args = CALENDAR_RANGE.name, {"start_date": "2026-12-22", "end_date": "2026-12-22"}
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+        ]}}]}
+
+    monkeypatch.setattr(engine, "_request_selection", respond)
+    def run():
+        return engine._validated_selection("测试", "base", tools,
+            lambda body: planner.parse_tool_proposal(body, planner.admitted_tools(*tools)), None)
+
+    if off_menu:
+        with pytest.raises(planner.ModelCallFailed):
+            run()
+    else:
+        assert run().calendar_request
+    assert len(seen) == 3 and seen[1][1] == tools and seen[2][1] == tools[1:]
+    for prompt, _ in seen[1:]:
+        assert "private-fixture" not in prompt and "personal todo" not in prompt
+        errors = json.loads(prompt.split("Validation report: ")[-1])["errors"]
+        assert {e["field"] for e in errors} == {"is_all_day", "start_at", "end_at", "online_meeting", "attendee_names"}
+        assert "ISO 8601" in next(e["hint"] for e in errors if e["field"] == "start_at")
+
+
 def test_calendar_validation_feedback_reports_specific_fields():
     cases = [
         ({"is_all_day": False, "start_at": "2026-12-22T15:00:00+08:00"}, "summary"),
@@ -150,22 +191,25 @@ def test_conflict_confirmation_card_shows_three_buttons_and_parses_reschedule():
     assert cb.operation_id == op_id
 
 
-def test_reschedule_form_card_renders_inline_text_and_parses_custom_time():
+def test_reschedule_form_card_renders_select_and_datetime_picker():
     batch_id = uuid4()
     spec = SimpleNamespace(
         title="请选择新的会议时间",
         description="已自动排除忙碌时间",
-        field_label="空闲时段（勾选一项）",
+        field_label="推荐空闲时段（单选）",
+        field_type="SELECT",
         items=(BatchOption("S0-token", "12-22 14:00–15:00（全员空闲）", "S0"),),
-        custom_text_label="或直接输入其他时间（选填）",
-        custom_text_placeholder="如：明天 16:00",
+        custom_text_label="或点选其他时间（选填）",
+        custom_text_placeholder="点击选择日期和时间",
+        custom_field_type="DATETIME",
     )
     params = build_form_card_params(batch_id, spec)
     fields = json.loads(params["form"])["fields"]
     assert len(fields) == 2
-    assert fields[0]["name"] == FORM_FIELD_NAME and fields[0]["required"] is False
-    assert fields[1]["name"] == CUSTOM_TIME_FIELD_NAME and fields[1]["type"] == "TEXT" and fields[1]["required"] is False
+    assert fields[0]["name"] == FORM_FIELD_NAME and fields[0]["type"] == "SELECT" and fields[0]["required"] is False
+    assert fields[1]["name"] == CUSTOM_TIME_FIELD_NAME and fields[1]["type"] == "DATETIME" and fields[1]["required"] is False
 
+    # String datetime callback
     parsed = parse_stream_form_callback({
         "corpId": "corp1",
         "userId": "u1",
@@ -174,8 +218,8 @@ def test_reschedule_form_card_renders_inline_text_and_parses_custom_time():
             "cardPrivateData": {
                 "params": {
                     "form": {
-                        FORM_FIELD_NAME: [],
-                        CUSTOM_TIME_FIELD_NAME: "后天上午 10 点",
+                        FORM_FIELD_NAME: "",
+                        CUSTOM_TIME_FIELD_NAME: "2026-12-23 10:00",
                     },
                 },
             },
@@ -183,10 +227,25 @@ def test_reschedule_form_card_renders_inline_text_and_parses_custom_time():
     })
     assert parsed is not None
     assert parsed.selected_indices == ()
-    assert parsed.custom_text == "后天上午 10 点"
+    assert parsed.custom_text == "2026-12-23 10:00"
+
+    # Epoch-ms datetime callback (2026-12-23 10:00:00 +08:00)
+    epoch_ms = int(datetime(2026, 12, 23, 10, 0, tzinfo=SHANGHAI).timestamp() * 1000)
+    parsed_ms = parse_stream_form_callback({
+        "corpId": "corp1",
+        "userId": "u1",
+        "outTrackId": str(batch_id),
+        "content": json.dumps({
+            "cardPrivateData": {
+                "params": {"form": {CUSTOM_TIME_FIELD_NAME: epoch_ms}},
+            },
+        }),
+    })
+    assert parsed_ms is not None
+    assert parsed_ms.custom_text == "2026-12-23 10:00"
 
 
-def test_selected_reschedule_proposal_picks_slot_or_falls_through_for_custom_text():
+def test_selected_reschedule_proposal_picks_slot_datetime_or_falls_through():
     asked = UserQuestions(
         known=[{"label": "主题", "value": "Eureka会议测试"}],
         questions=[{
@@ -209,12 +268,13 @@ def test_selected_reschedule_proposal_picks_slot_or_falls_through_for_custom_tex
             {"start": "2026-12-22T16:30:00+08:00", "end": "2026-12-22T17:30:00+08:00"},
         ],
     }
+    now = datetime(2026, 12, 21, 15, 30, tzinfo=SHANGHAI)
     previous = PendingQuestion.start(
-        "创建日程「Eureka会议测试」", datetime(2026, 12, 21, 15, 30, tzinfo=SHANGHAI),
+        "创建日程「Eureka会议测试」", now,
         uuid4(), asked, business_tool="agent",
     )
 
-    picked = selected_reschedule_proposal(previous, "B", memory)
+    picked = selected_reschedule_proposal(previous, "B", memory, now=now)
     assert picked is not None
     req = parse_calendar_request(picked.calendar_request)
     assert req["start"] == datetime(2026, 12, 22, 16, 30, tzinfo=SHANGHAI)
@@ -222,8 +282,16 @@ def test_selected_reschedule_proposal_picks_slot_or_falls_through_for_custom_tex
     assert req["online_meeting"] is True
     assert picked.calendar_attendee_names == ("熊关越",)
 
-    # Custom text returns None so it falls through to LLM resume
-    assert selected_reschedule_proposal(previous, "后天上午10点", memory) is None
+    # Concrete DATETIME picker value rebuilds deterministically
+    picked_dt = selected_reschedule_proposal(previous, "2026-12-23 10:00", memory, now=now)
+    assert picked_dt is not None
+    req_dt = parse_calendar_request(picked_dt.calendar_request)
+    assert req_dt["start"] == datetime(2026, 12, 23, 10, 0, tzinfo=SHANGHAI)
+    assert req_dt["end"] == datetime(2026, 12, 23, 11, 0, tzinfo=SHANGHAI)
+
+    # Past time or free-form natural language falls through to LLM
+    assert selected_reschedule_proposal(previous, "2026-12-21 10:00", memory, now=now) is None
+    assert selected_reschedule_proposal(previous, "后天上午10点", memory, now=now) is None
 
 
 def test_assemble_turn_keeps_write_tools_after_contact_read_completes():

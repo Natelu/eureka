@@ -1,7 +1,8 @@
 """Conflict-reschedule workflow: compute all-free slots and rebuild proposals cleanly."""
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timedelta
 import json
+from zoneinfo import ZoneInfo
 
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tasks.agent_outcomes import OfficeNoticeOutcome
@@ -10,7 +11,7 @@ from eureka.tasks.calendar_request import serialize_calendar_request
 from eureka.tasks.confirmation_card import RESCHEDULE_EVENT_PREFIX, RESCHEDULE_PAYLOAD_PREFIX
 from eureka.tasks.pending_question import PendingQuestion
 from eureka.tools.ask_user_question import UserQuestions
-from eureka.tools.calendar_tools import CALENDAR_PROPOSE_TOOL
+from eureka.tools.calendar_tools import CALENDAR_PROPOSE_TOOL, _parse_calendar_datetime
 from eureka.tools.gateway_meeting import query_reschedule_free_slots
 from eureka.tools.proposals import ToolProposal
 
@@ -146,30 +147,44 @@ def build_reschedule_question(
     ), None
 
 
-def selected_reschedule_proposal(previous: PendingQuestion, reply: str, memory: LoopMemory) -> ToolProposal | None:
-    """Deterministically build a calendar proposal when the user picks a recommended free slot."""
+def selected_reschedule_proposal(
+    previous: PendingQuestion, reply: str, memory: LoopMemory, *, now: datetime | None = None,
+) -> ToolProposal | None:
+    """Deterministically build a calendar proposal from a chosen free slot or DATETIME picker value."""
     draft = memory.facts.get("reschedule_draft") if isinstance(memory.facts, dict) else None
     if not isinstance(draft, dict) or not previous.asked:
         return None
+    tz_name = draft.get("time_zone") or "Asia/Shanghai"
+    start_iso = end_iso = None
     slots = draft.get("slots")
-    if not isinstance(slots, list) or not slots:
-        return None
     choices = previous.asked.selection(reply)
-    if not choices or len(choices) != 1:
+    if choices and len(choices) == 1 and isinstance(slots, list):
+        ref = choices[0].get("ref")
+        if isinstance(ref, str) and ref.startswith("T") and ref[1:].isdigit():
+            idx = int(ref[1:]) - 1
+            if 0 <= idx < len(slots):
+                start_iso = slots[idx]["start"]
+                end_iso = slots[idx]["end"]
+    if start_iso is None and isinstance(reply, str) and reply.strip():
+        try:
+            picked_start = _parse_calendar_datetime(reply.strip(), field_name="start_at")
+        except ValueError:
+            picked_start = None
+        if picked_start is not None:
+            if now is not None and picked_start <= now.astimezone(ZoneInfo(tz_name)):
+                return None
+            duration = max(15, int(draft.get("duration_minutes") or 30))
+            picked_end = picked_start + timedelta(minutes=duration)
+            start_iso = picked_start.isoformat(timespec="seconds")
+            end_iso = picked_end.isoformat(timespec="seconds")
+    if start_iso is None or end_iso is None:
         return None
-    ref = choices[0].get("ref")
-    if not isinstance(ref, str) or not ref.startswith("T") or not ref[1:].isdigit():
-        return None
-    idx = int(ref[1:]) - 1
-    if not 0 <= idx < len(slots):
-        return None
-    chosen = slots[idx]
     payload: dict = {
         "summary": draft["summary"],
         "is_all_day": False,
-        "start": chosen["start"],
-        "end": chosen["end"],
-        "time_zone": draft.get("time_zone") or "Asia/Shanghai",
+        "start": start_iso,
+        "end": end_iso,
+        "time_zone": tz_name,
     }
     if draft.get("online_meeting"):
         payload["online_meeting"] = True
