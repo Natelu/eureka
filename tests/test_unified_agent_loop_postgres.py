@@ -65,6 +65,52 @@ def _cipher(byte=b"u"):
     return CredentialCipher(b64encode(byte * 32).decode())
 
 
+@pytest.mark.parametrize("failure", ["exception", "kill", "lost_lease"])
+def test_progress_recovery_closes_once_and_falls_back_to_outbox(conn, monkeypatch, failure):
+    from eureka.tasks import model_query
+
+    questions = _cipher(b"q")
+    task = receive(conn, InboundEvent("T", "I", "progress", "A", "dm-A", "private", "model_query"),
+                   question="测试", cipher=questions)
+    sender = Mock()
+    sender.start_ai_card.return_value = "ACCEPTED"
+    sender.finish_ai_card.return_value = "UNKNOWN"
+
+    def run():
+        return process_model_query(conn, "T", "I", _cipher(), None, questions,
+                                   ai_card_sender=sender, ai_card_content_key="custom")
+
+    def interrupt(*args, stream, **kwargs):
+        stream.start_step("测试")
+        if failure == "kill":
+            raise SystemExit()
+        if failure == "lost_lease":
+            conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
+        raise RuntimeError("private-fixture")
+
+    monkeypatch.setattr(model_query, "_read", interrupt)
+    with pytest.raises(SystemExit if failure == "kill" else RuntimeError):
+        run()
+    assert sender.finish_ai_card.call_count == int(failure == "exception")
+
+    def resume(*args, stream, **kwargs):
+        stream.start_step("恢复")
+        assert not stream.started
+        return model_query.ReadResult(model_query.ProfileCheck("PermissionDenied")), None
+
+    monkeypatch.setattr(model_query, "_read", resume)
+    conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
+    assert run() == task
+    sender.start_ai_card.assert_called_once()
+    sender.finish_ai_card.assert_called_once()
+    closed = sender.finish_ai_card.call_args.kwargs
+    assert closed["out_track_id"] == f"ai-{task}" and closed["content_key"] == "custom"
+    assert "中断" in closed["content"] and "private-fixture" not in closed["content"]
+    assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (
+        "profile_denied_v1",)
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
 def _oauth(dsn, cipher):
     return OAuthSettings(
         StreamBinding("T", "I", "bot"), REDIRECT, "app-id", "app-secret", dsn, cipher,

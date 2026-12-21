@@ -881,7 +881,18 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
     assert {key: value for key, value in calls[0][1].items() if key != "keyword"} == {
         key: value for key, value in calls[1][1].items() if key != "keyword"
     }
-    assert "算力方案最终版已发文档" in ai_cards.updates[-1][1]
+    if restart_after_followup_selection:
+        assert sum(track == f"ai-{task}" for _, track, _, _ in ai_cards.created) == 1
+        assert len([1 for track, _, final in ai_cards.updates if track == f"ai-{task}" and final]) == 1
+        assert "进度更新已中断" in ai_cards.updates[-1][1]
+        recovered = Mock()
+        recovered.send_group_read_result.return_value = ("ACCEPTED", "rcpt")
+        assert deliver_one(conn, "T", "I", recovered, oauth=oauth, group_messages_actors=dws.actors)
+        recovered.send_group_read_result.assert_called_once()
+        actor, body = recovered.send_group_read_result.call_args.args
+        assert actor == "A" and "算力方案最终版已发文档" in body
+    else:
+        assert "算力方案最终版已发文档" in ai_cards.updates[-1][1]
     assert conn.execute("SELECT count(*) FROM eureka_secrets.agent_model_steps WHERE task_id=%s",
                         (task,)).fetchone() == (0,)
     followup_args = None

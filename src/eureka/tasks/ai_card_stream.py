@@ -20,12 +20,20 @@ def close_cancelled_progress_card(sender, task_id, content_key):
     _close_progress_card(sender, f"ai-{task_id}", content_key, CANCELLED_CARD_TEXT, failed=True)
 
 
+def close_interrupted_progress_card(sender, task_id, content_key):
+    # A recovered job can still produce a result. Never imply a business outcome here.
+    content = f"进度更新已中断。请以本次请求的后续回复为准。\n\n{AI_SIGNATURE}"
+    _close_progress_card(sender, f"ai-{task_id}", content_key, content, failed=False)
+
+
 def _close_progress_card(sender, out_track_id, content_key, content, *, failed):
     finish = getattr(sender, "finish_ai_card", None)
     if not callable(finish):
         return
     try:
-        finish(out_track_id=out_track_id, content_key=content_key, content=content, failed=failed)
+        status = finish(out_track_id=out_track_id, content_key=content_key, content=content, failed=failed)
+        if status != "ACCEPTED":
+            logger.warning("Progress card close not confirmed")
     except Exception as exc:
         logger.warning("Stopped AI card update failed (%s)", type(exc).__name__)
 
@@ -171,6 +179,10 @@ class AICardStreamReporter:
             self._disabled = True
 
     @property
+    def attempted(self) -> bool:
+        return self._attempted
+
+    @property
     def started(self) -> bool:
         return self._started
 
@@ -195,7 +207,8 @@ class AICardStreamReporter:
                 )
                 if status == "ACCEPTED":
                     self._started = True
-                elif status == "FAILED":
+                else:
+                    # An ambiguous create may already have delivered the placeholder.
                     self._disabled = True
             else:
                 status = self._sender.stream_ai_card(
@@ -215,7 +228,7 @@ class AICardStreamReporter:
         if self._closed:
             return False
         self._closed = True
-        if not self._started or self._disabled:
+        if not self._started:
             return False
         elapsed_s = max(0.0, self._clock() - self._origin)
         content = render_result_markdown(

@@ -763,10 +763,26 @@ class ChatPlanner:
         for attempt in range(3):
             def dispatch():
                 instruction = prompt + (repair_instruction(feedback, repeated=repeated) if feedback else "")
-                return self._request_selection(
-                    payload, instruction, tools, phase="repair_tool" if feedback else phase,
+                offered = tools
+                if (repeated and feedback and not feedback.get("category")
+                        and feedback.get("tool") == CALENDAR_PROPOSE_FUNCTION
+                        and any(t.name == CALENDAR_PROPOSE_FUNCTION and "events" not in t.parameters["properties"]
+                                for t in tools)):
+                    # Only constrain repeated single-event argument failures, never goal review.
+                    offered = [t for t in tools if t.name in (CALENDAR_PROPOSE_FUNCTION, ASK)]
+                body = self._request_selection(
+                    payload, instruction, offered, phase="repair_tool" if feedback else phase,
                     **({"session": session} if session else {}),
                 )
+                if offered is not tools:
+                    # The outer parser knows the full turn. Reject off-menu calls before checkpointing.
+                    try:
+                        calls = body["choices"][0]["message"].get("tool_calls") or []
+                        if any(call["function"]["name"] not in {t.name for t in offered} for call in calls):
+                            raise InvalidToolProposal("tool not offered for repair")
+                    except (AttributeError, KeyError, IndexError, TypeError):
+                        raise InvalidToolProposal("invalid repair response") from None
+                return body
 
             try:
                 if checkpoint is None:

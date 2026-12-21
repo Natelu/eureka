@@ -2,6 +2,8 @@
 
 import json
 
+from eureka.tools.calendar_tools import CALENDAR_PROPOSE_FUNCTION
+
 
 # Parser messages are not generally safe to echo. Map known cross-field failures to static hints.
 _HINTS = {
@@ -77,17 +79,16 @@ def validation_feedback(tool, arguments, error):
             fields = schema.get("properties", {})
             if value.keys() - fields.keys() and schema.get("additionalProperties") is False:
                 issues.append(dict(field=path, reason="unexpected_fields", allowed=list(fields)))
-            for key, child in fields.items():
+            # Diagnose invalid supplied values before spending the issue budget on absent keys.
+            if path == "arguments":
+                present.extend(key for key in fields if key in value)
+            for key, child in sorted(fields.items(), key=lambda item: item[0] not in value):
                 if len(issues) >= 5:
                     break
                 field = f"{path}.{key}" if path != "arguments" else key
                 if key in value:
-                    if path == "arguments":
-                        present.append(key)
                     check(child, value[key], field)
-                elif key in schema.get("required", []) and not (
-                    isinstance(child.get("type"), list) and "null" in child["type"]
-                ):
+                elif key in schema.get("required", []):
                     issues.append(dict(field=field, reason="missing", expected=constraints(child, field)))
         elif isinstance(value, list):
             if not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value)):
@@ -115,6 +116,15 @@ def validation_feedback(tool, arguments, error):
                 field = "end_date" if "start_date" in item else "start_date"
                 issues.append(dict(field=f"objectives[{i}].{field}", reason="required",
                                    hint="Provide both inclusive dates, equal for a single day."))
+    # Keep the parser's actionable condition even when other schema keys are missing.
+    if tool.name == CALENDAR_PROPOSE_FUNCTION and str(error) in _HINTS:
+        field, hint = _HINTS[str(error)]
+        matching = next((item for item in issues if item["field"] == field), None)
+        if matching is not None:
+            matching["hint"] = hint
+        else:
+            issues.insert(0, dict(field=field, reason="invalid_arguments", hint=hint))
+            del issues[5:]
     if not issues:
         field, hint = _HINTS.get(str(error), ("arguments", "Check formats, field combinations and verified references."))
         issues.append(dict(field=field, reason="invalid_arguments", hint=hint))
@@ -144,8 +154,18 @@ def repair_instruction(feedback, *, repeated=False):
         )
     action = ("The same error recurred. Rebuild from the original request using only required fields and "
               "explicitly requested details. Do not repeat the rejected call. " if repeated else "")
+    guidance = ""
+    if feedback.get("tool") == CALENDAR_PROPOSE_FUNCTION and not feedback.get("category"):
+        guidance = (
+            "Return the complete event, preserving the requested title, attendees and video setting. "
+            "For timed events set is_all_day=false, resolve start_at against the supplied local date "
+            "with +08:00, and calculate end_at from any stated duration. For all-day events use "
+            "inclusive start_date/end_date and null for nullable timestamps. Never copy example dates. "
+        )
+    elif feedback.get("tool") == "propose_my_todo":
+        guidance = "Preserve requested recipients and deadlines. Do not turn an assignment into a personal todo. "
     return (" No operation was performed by the rejected call. " + action +
             "Correct the call using this validation report and the admitted tool schemas. "
-            "Preserve requested recipients and deadlines. Do not turn an assignment into a personal todo. "
+            "Include every required key. Use null only where allowed and no value applies. " + guidance +
             "Ask for clarification only for genuinely missing business details. Validation report: "
             + json.dumps(feedback, ensure_ascii=True, separators=(",", ":")))

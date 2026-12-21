@@ -982,7 +982,8 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         revoke(conn, principal)
 
     call = {"type": "function", "function": {"name": FUNCTION, "arguments": "{}"}}
-    range_query = outcome in {"calendar_range", "calendar_observation_restart"}
+    range_query = outcome in {"calendar_range", "calendar_observation_restart",
+                              "calendar_ai_card", "calendar_ai_card_crash"}
     if range_query:
         call["function"]["name"] = "list_my_calendar_events"
         call["function"]["arguments"] = '{"start_date":"2026-12-02","end_date":"2026-12-04"}'
@@ -1058,7 +1059,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         else:
             read = Mock(return_value=CalendarResult("no_match"))
             monkeypatch.setattr("eureka.tasks.agent_calendar.read_today_calendar", read)
-        oauth = SimpleNamespace(cipher=vault)
+        oauth = SimpleNamespace(cipher=vault, binding=binding)
         if outcome == "calendar_checkpoint_restart":
             with monkeypatch.context() as interrupted:
                 interrupted.setattr("eureka.tasks.agent_calendar.checkpoint_observation",

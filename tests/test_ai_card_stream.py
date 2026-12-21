@@ -48,6 +48,24 @@ def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_resul
     assert final_md.endswith("由 AI 代发")
 
 
+def test_ai_card_unknown_create_is_not_repeated_and_failed_update_still_finalizes():
+    sender = Mock()
+    sender.start_ai_card.return_value = "UNKNOWN"
+    progress = AICardStreamReporter(sender, "emp", uuid4())
+    progress.start_step("step 1")
+    progress.start_step("step 2")
+    sender.start_ai_card.assert_called_once()
+    assert not progress.started
+    sender.start_ai_card.return_value = "ACCEPTED"
+    sender.stream_ai_card.return_value = "FAILED"
+    sender.finish_ai_card.return_value = "ACCEPTED"
+    progress = AICardStreamReporter(sender, "emp", uuid4())
+    progress.start_step("step 1")
+    progress.start_step("step 2")
+    assert progress.finish_with_result("完成", "结果")
+    sender.finish_ai_card.assert_called_once()
+
+
 def test_ai_card_stream_reporter_handles_failures_fallback_and_noop():
     # 1. finish_ai_card returns FAILED -> returns False so caller falls back to Outbox text
     sender = Mock()
