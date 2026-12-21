@@ -33,8 +33,13 @@ def test_calendar_numbers_reject_partial_or_ambiguous_lists():
     events = (CalendarEvent("b", late, late + timedelta(hours=1), "稍晚"),
               CalendarEvent("a", early, early + timedelta(hours=1), "较早"))
     assert displayed_calendar_refs(CalendarResult("ok", events), dates) == ["a", "b"]
-    assert "1）12-02 10:00 较早" in format_calendar_reply(
+    assert "〔1〕12-02 10:00 较早" in format_calendar_reply(
         CalendarResult("ok", events), authorized=True, date_range=dates)
+    partial = format_calendar_reply(CalendarResult("partial", events), authorized=True, date_range=dates)
+    assert "已查到 2 项，部分结果" in partial and "共 2 项" not in partial and "〔1〕" not in partial
+    many = tuple(CalendarEvent(str(i), early, late, f"会议{i}") for i in range(11))
+    truncated = format_calendar_reply(CalendarResult("ok", many), authorized=True, date_range=dates)
+    assert "共 11 项" in truncated and "仅展示前 10 项" in truncated and "会议10" not in truncated
     assert not displayed_calendar_refs(CalendarResult("partial", events), dates)
     assert not displayed_calendar_refs(CalendarResult("ok", (events[0], events[0])), dates)
 

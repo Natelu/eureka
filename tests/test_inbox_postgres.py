@@ -1159,11 +1159,11 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
             sender.send_calendar_read_result.assert_not_called()
         elif outcome == "calendar_range":
             sender.send_calendar_read_result.assert_called_once_with(
-                "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间）。\n1）12-02 10:00 项目周会",
+                "A", "2026-12-02 至 2026-12-04 主日历的日程（北京时间，共 1 项）：\n〔1〕12-02 10:00 项目周会",
             )
         elif outcome == "calendar_observation_restart":
             assert sender.send_calendar_read_result.call_args.args[1].endswith(
-                "1）12-02 10:00 项目周会\n2）12-03 全天 全天测试",
+                "〔1〕12-02 10:00 项目周会\n〔2〕12-03 全天 全天测试",
             )
         elif outcome == "calendar_read_interrupted":
             sender.send_calendar_read_result.assert_called_once_with("A", "暂时无法读取今天的日程，请稍后重试。")
@@ -1783,7 +1783,7 @@ def test_todo_mcp_oauth_pkce_query_refresh_and_revoke(conn, database, monkeypatc
             if grant_change == "before_resume":
                 assert "请稍后重试" in reply_text and "手建个人待办" not in reply_text
             else:
-                assert reply_text.startswith("你在本组织的未完成待办：")
+                assert reply_text.startswith("你在本组织的未完成待办（共 2 项）：")
                 assert "手建个人待办" in reply_text and "测试待办1" in reply_text and "优先级：紧急" in reply_text
 
     # 5. /revoke wipes both DingTalk OAuth and MCP grants/tokens cleanly.
@@ -4453,13 +4453,13 @@ def test_displayed_calendar_detail_uses_only_verified_private_number(conn, monke
     listed = enqueue("list", "查12月2日至4日的日程")
     assert process() == listed
     if variant == "card":
-        assert "1）12-02 10:00 较早" in sender.finish_ai_card.call_args.kwargs["content"]
+        assert "〔1〕12-02 10:00 较早" in sender.finish_ai_card.call_args.kwargs["content"]
     elif variant != "not_delivered":
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
         if variant == "partial":
-            assert "1）" not in sender.send_calendar_read_result.call_args.args[1]
+            assert "〔1〕" not in sender.send_calendar_read_result.call_args.args[1]
         else:
-            assert "1）12-02 10:00 较早" in sender.send_calendar_read_result.call_args.args[1]
+            assert "〔1〕12-02 10:00 较早" in sender.send_calendar_read_result.call_args.args[1]
     if variant == "stale":
         conn.execute("UPDATE eureka_secrets.calendar_context SET expires_at=clock_timestamp() WHERE task_id=%s",
                      (listed,))

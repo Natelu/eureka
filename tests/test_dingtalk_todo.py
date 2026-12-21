@@ -354,7 +354,8 @@ def test_todo_list_supports_beijing_due_date_filtering_and_partial_preservation(
 
     reply = format_todo_reply(filtered, authorized=True, is_done=False,
                               due_range=(date(2026, 12, 18), date(2026, 12, 18)))
-    assert "你在本组织 2026-12-18 截止的未完成待办：" in reply
+    assert "你在本组织 2026-12-18 截止的未完成待办（共 2 项）：" in reply
+    assert reply.index("〔1〕") < reply.index("〔2〕")
     assert "联调测试清理" in reply and "今天任务" not in reply
 
     empty = gateway_todo.filter_todos_by_due_date(raw, due_after=date(2026, 12, 20), due_before=date(2026, 12, 20))

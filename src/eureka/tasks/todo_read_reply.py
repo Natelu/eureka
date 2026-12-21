@@ -1,6 +1,7 @@
 """Stage and consume a short-lived todo list result for the original private task."""
 from uuid import UUID
 
+from eureka.tasks.ai_card_stream import numbered, result_count
 from eureka.identity.mcp_authorization import PROVIDER_TODO_MCP, mcp_grant_is_current
 from eureka.integrations.dingtalk.todo import PRIORITY_LABELS, format_due_time_beijing
 from eureka.tasks.leases import finish_with_reply
@@ -48,12 +49,13 @@ def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False,
             else:
                 lines = [f"当前未查到你的{date_label}{label}企业待办（{SCOPE_NOTE}）。"]
         else:
+            count = result_count(len(result.items), "项", partial=result.status == "partial")
             if personal_org:
                 prefix = f"你在本组织{date_label}" if date_label else "你在本组织的"
-                lines = [f"{prefix}{label}待办："]
+                lines = [f"{prefix}{label}待办（{count}）："]
             else:
-                lines = [f"你的{date_label}{label}企业待办（{SCOPE_NOTE}）："]
-            for item in result.items[:15]:
+                lines = [f"你的{date_label}{label}企业待办（{SCOPE_NOTE}，{count}）："]
+            for position, item in enumerate(result.items[:15], 1):
                 title = "".join(c if c.isprintable() else " " for c in item.subject)[:100].strip() or "未命名待办"
                 state = "已完成" if item.done else "未完成"
                 extras = []
@@ -62,8 +64,10 @@ def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False,
                 if item.priority is not None:
                     extras.append(f"优先级：{PRIORITY_LABELS[item.priority]}")
                 suffix = f"（{'，'.join(extras)}）" if extras else ""
-                lines.append(f"• [{state}] {title}{suffix}")
-            if result.status == "partial" or len(result.items) > 15:
+                lines.append(numbered(position, f"[{state}] {title}{suffix}"))
+            if len(result.items) > 15:
+                lines.append("仅展示前 15 项，完整待办请查看钉钉待办。")
+            elif result.status == "partial":
                 lines.append("这里只显示部分结果，完整待办请查看钉钉待办。")
     elif result.status == "denied":
         if coverage == "personal_org":

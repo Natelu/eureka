@@ -3,7 +3,7 @@ from datetime import date, datetime, time
 import re
 from zoneinfo import ZoneInfo
 
-from eureka.tasks.ai_card_stream import escape_card_markdown
+from eureka.tasks.ai_card_stream import escape_card_markdown, numbered, result_count
 from eureka.tasks.leases import finish_with_reply
 
 TEMPLATE = "calendar_read_v1"
@@ -29,7 +29,6 @@ def _event_sort_key(event):
     if isinstance(event.start, datetime):
         return event.start.astimezone(ZONE), 1
     return datetime.combine(event.start, time.min, ZONE), 0
-
 
 
 def literal_calendar_card_text(text):
@@ -64,36 +63,27 @@ def format_calendar_reply(result, *, authorized: bool,
             else:
                 lines = [f"{subject}主日历没有日程（北京时间）。"]
         else:
-            if video_only:
-                lines = [f"{subject}主日历中标记为钉钉视频会议的日程（北京时间）。"]
-                ordered = ordered_calendar_events(result, date_range)
-                for idx, event in enumerate(ordered[:10], 1):
-                    if isinstance(event.start, datetime):
-                        when = event.start.astimezone(ZONE).strftime("%m-%d %H:%M")
-                    else:
-                        when = f"{event.start.strftime('%m-%d')} 全天"
-                    title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
-                    if card:
-                        title = literal_calendar_card_text(title)
-                    lines.append(f"〔{idx}〕{when} {title or '未命名视频会议'}")
-                lines.append("如需入会信息，可说「查看第一场视频会议的入会信息」。")
-            else:
-                lines = [f"{subject}主日历的日程（北京时间）。"]
-                ordered = ordered_calendar_events(result, date_range)
-                numbered = date_range is not None and bool(displayed_calendar_refs(result, date_range))
-                for position, event in enumerate(ordered[:10], 1):
-                    if isinstance(event.start, datetime):
-                        local = event.start.astimezone(ZONE)
-                        when = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
-                    else:
-                        when = f"{event.start.strftime('%m-%d')} 全天" if multi_day else "全天"
-                    title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
-                    if card:
-                        title = literal_calendar_card_text(title)
-                    marker = f"{position}）" if numbered else "• "
-                    lines.append(f"{marker}{when} {title or '未命名日程'}")
-            if result.status == "partial" or len(result.events) > 10:
+            ordered = ordered_calendar_events(result, date_range)
+            count = result_count(len(ordered), "场" if video_only else "项", partial=result.status == "partial")
+            heading = "主日历中标记为钉钉视频会议的日程" if video_only else "主日历的日程"
+            lines = [f"{subject}{heading}（北京时间，{count}）："]
+            selectable = date_range is not None and bool(displayed_calendar_refs(result, date_range))
+            for position, event in enumerate(ordered[:10], 1):
+                if isinstance(event.start, datetime):
+                    local = event.start.astimezone(ZONE)
+                    when = local.strftime("%m-%d %H:%M") if multi_day or video_only else local.strftime("%H:%M")
+                else:
+                    when = f"{event.start.strftime('%m-%d')} 全天" if multi_day or video_only else "全天"
+                title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
+                title = title or ("未命名视频会议" if video_only else "未命名日程")
+                text = f"{when} {literal_calendar_card_text(title) if card else title}"
+                lines.append(numbered(position, text) if selectable else f"• {text}")
+            if len(ordered) > 10:
+                lines.append(f"仅展示前 10 {'场' if video_only else '项'}，完整日程请查看钉钉日历。")
+            elif result.status == "partial":
                 lines.append("这里只显示部分结果，完整日程请查看钉钉日历。")
+            if video_only and selectable:
+                lines.append("如需入会信息，可说「查看第一场视频会议的入会信息」。")
     elif result.status == "denied":
         lines = [f"{label}的{'视频会议' if video_only else '日程'}读取缺少有效授权，请检查权限或发送 /authorize。"]
     else:

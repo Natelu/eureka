@@ -5,12 +5,13 @@ from functools import partial
 from uuid import UUID
 
 from eureka.agent.session import ReadTurn
+from eureka.tasks.ai_card_stream import query_summary
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, format_calendar_reply
 from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_REPLY, format_contact_reply
 from eureka.tasks.doc_read_reply import MAX_DISPLAYED_DOCS, format_doc_read_card_reply, format_doc_read_reply, format_doc_search_reply
 from eureka.tasks.group_messages_reply import (
-    format_group_messages_reply, format_message_search_reply, format_unread_chats_reply,
+    format_group_messages_reply, format_message_search_reply, format_unread_chats_reply, group_card_summary,
 )
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_REPLY, format_group_detail_reply, format_group_reply
 from eureka.tasks.profile_check import profile_reply_template
@@ -51,9 +52,10 @@ def _formatted(status, credential_ref, template, ok_statuses, body, summaries, *
 
 
 def calendar_outcome(result, credential_ref, date_range):
+    subject = "视频会议" if getattr(result, "video_only", False) else "日程"
     return _formatted(result.status, credential_ref, CALENDAR_REPLY, _QUERY_OK,
                       partial(format_calendar_reply, result, date_range=date_range),
-                      ("已查询日程", "日程查询未完成"))
+                      (query_summary(subject, result.status, True), f"{subject}查询未完成"))
 
 
 def video_join_outcome(detail, credential_ref):
@@ -71,36 +73,39 @@ def todo_outcome(result, credential_ref, is_done, filter_label="", *, due_range=
     return _formatted(result.status, credential_ref, TODO_REPLY, _QUERY_OK,
                       partial(format_todo_reply, result, is_done=is_done,
                               due_range=due_range, filter_label=filter_label),
-                      ("已查询待办", "待办查询未完成"))
+                      (query_summary("待办", result.status, True), "待办查询未完成"))
 
 
 def contact_outcome(result, credential_ref, query_name):
     return _formatted(result.status, credential_ref, CONTACT_REPLY, _LOOKUP_OK,
                       partial(format_contact_reply, result, query_name=query_name),
-                      ("已查询通讯录", "通讯录查询未完成"))
+                      (query_summary("通讯录", result.status, True), "通讯录查询未完成"))
 
 
 def group_outcome(result, credential_ref, *, enabled=True):
     return _formatted(result.status, credential_ref, GROUP_REPLY, _LOOKUP_OK if enabled else frozenset(),
                       partial(format_group_reply, result, enabled=enabled),
-                      ("已查询群聊", "群聊查询未完成"), group_kind="directory")
+                      (query_summary("群聊", result.status, True), "群聊查询未完成"), group_kind="directory")
 
 
 def group_detail_outcome(result, credential_ref):
+    label = query_summary("群", result.status, True, success="已查询群详情与成员")
     return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_DETAIL_OK,
                       partial(format_group_detail_reply, result),
-                      ("未找到目标群" if result.status == "group_not_found" else "已查询群详情与成员", "群详情查询未完成"), group_kind="directory", raw=result)
+                      (label, "群详情查询未完成"), group_kind="directory", raw=result)
 
 
 def group_messages_outcome(result, credential_ref):
     return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_MESSAGE_OK,
                       partial(format_group_messages_reply, result),
-                      ("已读取群历史消息", "群历史消息读取未完成"), group_kind="messages", raw=result)
+                      (group_card_summary(result.status, result.messages, "已读取群历史消息"), "群历史消息读取未完成"),
+                      group_kind="messages", raw=result)
 
 
 def message_search_outcome(result, credential_ref):
-    summaries = (("已查询 @ 你的消息", "未完成 @ 提及查询") if result.keyword is None
-                 else ("已定位相关消息", "消息搜索未完成"))
+    success, failure = (("已查询 @ 你的消息", "未完成 @ 提及查询") if result.keyword is None
+                        else ("已定位相关消息", "消息搜索未完成"))
+    summaries = group_card_summary(result.status, result.hits, success), failure
     return _formatted(result.status, credential_ref, GROUP_REPLY, _GROUP_MESSAGE_OK,
                       partial(format_message_search_reply, result), summaries, group_kind="messages", raw=result)
 
@@ -108,11 +113,12 @@ def message_search_outcome(result, credential_ref):
 def unread_chats_outcome(result, credential_ref):
     return _formatted(result.status, credential_ref, GROUP_REPLY, frozenset({"ok", "no_match"}),
                       partial(format_unread_chats_reply, result),
-                      ("已查询未读会话", "未读会话查询未完成"), group_kind="messages", raw=result)
+                      (query_summary("未读会话", result.status, True), "未读会话查询未完成"), group_kind="messages", raw=result)
 
 
 def doc_search_outcome(result, credential_ref):
     label = "已检索文件夹" if result.folder else "已搜索文档"
+    label = query_summary("文档", result.status, True, success=label)
     if result.folder_issue:
         label = "未能定位文件夹"
     return _formatted(result.status, credential_ref, GROUP_REPLY, _QUERY_OK,

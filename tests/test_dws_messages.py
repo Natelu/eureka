@@ -795,7 +795,7 @@ def test_c08_message_search_tool_parser_and_formatting():
         MessageSearchOutcome("ok", keyword="部署", hits=hits, date_range=(date(2026, 12, 1), today)),
         authorized=True, today=today,
     )
-    assert "命中 14 条" in text and "[项目评审群]" in text and "[单聊·李四]" in text
+    assert "共 14 条" in text and "[项目评审群]" in text and "[单聊·李四]" in text
     assert f"仅展示最新的 {MAX_DISPLAYED_HITS} 条" in text
     assert "〔1〕2026-12-08 10:00:00 [项目评审群] 张三：部署说明0" in text
     assert "cid-1" not in text and "m-0" not in text
@@ -806,8 +806,9 @@ def test_c08_message_search_tool_parser_and_formatting():
         hits=(*hits[:-1], dissent), summary_kind="review",
     )
     summary = format_message_search_reply(review, authorized=True, today=today)
-    assert "原文标注的异议\n• 〔1〕2026-12-08 10:13:00 赵五：异议：需要补充验证" in summary
+    assert "原文标注的异议\n〔1〕2026-12-08 10:13:00 赵五：异议：需要补充验证" in summary
     assert "本次检索的消息中未找到原文标注的评审结论" in summary
+    assert "已查到 14 条，部分结果" in summary and "共 14 条" not in summary
     assert "本次展示 5/14 条" in summary
     assert "赵五" not in format_message_search_reply(review, authorized=False, today=today)
 
@@ -915,6 +916,9 @@ def test_mentions_dws_contract_pagination_and_authorization(monkeypatch, failure
     )
     assert "@ 你的消息" in text
     assert ("请核对验收" in text) is (failure in (None, "stalled"))
+    if failure in (None, "stalled"):
+        assert "〔1〕" in text and "〔2〕" in text
+        assert ("已查到 2 条，部分结果" if failure else "共 2 条") in text
     if failure == "stalled":
         assert "部分搜索结果" in text
 
@@ -1065,7 +1069,8 @@ def test_c16_unread_chats_tool_parser_planner_gating_and_reply_formatting(monkey
                             last_message_at=datetime(2026, 12, 8, 6, 30, tzinfo=timezone.utc))
     c2 = UnreadConversation("cid-secret-2", "李明", single_chat=True, unread_count=3, muted=True)
     ok_text = format_unread_chats_reply(UnreadChatsOutcome("ok", (c1, c2)), authorized=True, today=date(2026, 12, 8))
-    assert "[群聊] 研发讨论群" in ok_text and "条未读" not in ok_text.splitlines()[1]
+    assert "共 2 个" in ok_text and "〔2〕[单聊]" in ok_text
+    assert "〔1〕[群聊] 研发讨论群" in ok_text and "条未读" not in ok_text.splitlines()[1]
     assert "[单聊] 李明（3 条未读 · 免打扰）" in ok_text
     assert "cid-secret" not in ok_text and "不会将消息标记为已读" in ok_text
 

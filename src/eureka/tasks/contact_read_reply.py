@@ -1,4 +1,5 @@
 """Stage and consume a short-lived organization contact search reply for the original private task."""
+from eureka.tasks.ai_card_stream import numbered, result_count
 from eureka.tasks.leases import finish_with_reply
 from eureka.workplace.entities import Candidate
 
@@ -19,8 +20,8 @@ def _format_candidate_line(candidate: Candidate) -> str:
     label = _sanitize(candidate.label, max_len=60) or "未命名成员"
     hint = _sanitize(candidate.hint, max_len=100)
     if hint:
-        return f"• {label}（{hint}）"
-    return f"• {label}（未显示部门信息）"
+        return f"{label}（{hint}）"
+    return f"{label}（未显示部门信息）"
 
 
 def format_contact_reply(result, *, authorized: bool, query_name: str) -> str:
@@ -28,22 +29,26 @@ def format_contact_reply(result, *, authorized: bool, query_name: str) -> str:
     if authorized:
         if result.status == "resolved" and len(result.candidates) == 1:
             lines = [
-                "在本组织通讯录中找到唯一匹配同事：",
-                _format_candidate_line(result.candidates[0]),
+                "在本组织通讯录中找到唯一匹配同事（共 1 位）：",
+                numbered(1, _format_candidate_line(result.candidates[0])),
             ]
         elif result.status == "clarify":
-            lines = [f"在本组织通讯录中找到多位与「{safe_query}」相关的同事，请按部门确认："]
-            for candidate in result.candidates[:MAX_DISPLAYED_CANDIDATES]:
-                lines.append(_format_candidate_line(candidate))
+            count = result_count(len(result.candidates), "位")
+            lines = [f"在本组织通讯录中找到多位与「{safe_query}」相关的同事（{count}），请按部门确认："]
+            for i, candidate in enumerate(result.candidates[:MAX_DISPLAYED_CANDIDATES], 1):
+                lines.append(numbered(i, _format_candidate_line(candidate)))
             if len(result.candidates) > MAX_DISPLAYED_CANDIDATES:
-                lines.append("当前仅显示部分候选，请补充完整姓名或部门缩小范围。")
+                lines.append(f"仅展示前 {MAX_DISPLAYED_CANDIDATES} 位，请补充完整姓名或部门缩小范围。")
             else:
                 lines.append("如需精确定位，请补充完整姓名或部门信息。")
         elif result.status == "partial":
             if result.candidates:
-                lines = [f"在本组织通讯录中找到以下与「{safe_query}」相关的同事（结果未完全展示，可能还有其他匹配人员）："]
-                for candidate in result.candidates[:MAX_DISPLAYED_CANDIDATES]:
-                    lines.append(_format_candidate_line(candidate))
+                count = result_count(len(result.candidates), "位", partial=True)
+                lines = [f"在本组织通讯录中找到以下与「{safe_query}」相关的同事（{count}）："]
+                for i, candidate in enumerate(result.candidates[:MAX_DISPLAYED_CANDIDATES], 1):
+                    lines.append(numbered(i, _format_candidate_line(candidate)))
+                if len(result.candidates) > MAX_DISPLAYED_CANDIDATES:
+                    lines.append(f"仅展示前 {MAX_DISPLAYED_CANDIDATES} 位。")
                 lines.append("请补充更精确的姓名或部门缩小范围。")
             else:
                 lines = [f"「{safe_query}」的通讯录查询结果不完整，请补充更精确的姓名或部门重试。"]

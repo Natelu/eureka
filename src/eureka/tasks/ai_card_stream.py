@@ -51,6 +51,53 @@ def escape_card_markdown(text: str) -> str:
     return text.translate(_MARKDOWN_ESCAPES)
 
 
+def result_count(total: int, unit: str, *, partial: bool = False) -> str:
+    """A partial page cannot establish the total number of matches."""
+    return f"已查到 {total} {unit}，部分结果" if partial else f"共 {total} {unit}"
+
+
+def numbered(position: int, text: str) -> str:
+    return f"〔{position}〕{text}"
+
+
+def query_summary(subject, status, authorized, *, success=None):
+    if not authorized:
+        return f"{subject}查询未完成"
+    if status in {"partial", "group_partial"}:
+        return f"{subject}查询结果不完整"
+    if status == "group_not_found":
+        return "未找到目标群"
+    if status == "no_match":
+        return "未找到匹配同事" if subject == "通讯录" else f"未找到匹配{subject}"
+    if status in {"clarify", "clarify_group"}:
+        return "请确认目标同事" if subject == "通讯录" else f"请确认目标{subject}"
+    return success or f"已查询{subject}"
+
+
+def interruption_notice(reason, *, saved_results="", verified_writes=0):
+    """Keep diagnostic codes in the checkpoint, never in the user's recovery message."""
+    detail = {
+        "incomplete_goal": "还有部分要求未能核实。",
+        "goal_conflict": "下一步操作与原请求不符，已暂停。",
+        "repeated_write": "为避免重复操作，已暂停提交。",
+        "continuation_limit": "本次请求较长，建议分成几步处理。",
+        "timeout": "处理超时，请稍后再试。",
+        "response_deadline_exceeded": "处理超时，请稍后再试。",
+        "transport_error": "服务连接失败，请稍后再试。",
+        "rate_limited": "服务繁忙，请稍后再试。",
+        "access_denied": "当前服务无法访问，请联系管理员。",
+        "invalid_proposal": "暂时无法确认下一步需要的信息。",
+    }.get(reason, "服务暂时不可用，请稍后再试。")
+    parts = []
+    if verified_writes:
+        parts.append(f"此前已确认完成 {verified_writes} 项写入。")
+    if saved_results:
+        parts.append("已查到的结果如下。\n" + saved_results)
+    parts.append(detail + "本轮未执行写入。")
+    parts.append("已保存进度。回复“继续”重试，或回复“取消”结束任务。")
+    return "\n\n".join(parts)
+
+
 def render_result_markdown(*, summary_label: str, elapsed_s: float, body: str, failed: bool = False) -> str:
     icon = "✕" if failed else "✓"
     header = f"{icon} {summary_label.strip()} · {format_duration(elapsed_s)}"

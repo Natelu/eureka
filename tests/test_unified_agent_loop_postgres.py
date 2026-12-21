@@ -904,8 +904,8 @@ def test_interrupted_model_retry_and_cancel(conn, database, monkeypatch):
     assert "理解请求" in cards.start_ai_card.call_args.kwargs["initial_content"]
     assert "选择工具" in cards.stream_ai_card.call_args.kwargs["content"]
     assert "任务中断" in cards.finish_ai_card.call_args.kwargs["content"]
-    assert "已加载通讯录工具" in first
-    assert "选择工具" in first and "超时" in first and "耗时" in first and post.call_count == 2
+    assert "已加载通讯录工具" not in first and "已保存进度" in first
+    assert "继续" in first and "超时" in first and "取消" in first and post.call_count == 2
     retry = turn("继续")
     assert "连接失败" in retry and "A / B" not in retry and post.call_count == 3
     assert "请提供部门名称" in turn("继续")
@@ -915,7 +915,7 @@ def test_interrupted_model_retry_and_cancel(conn, database, monkeypatch):
     context = json.loads(post.call_args.kwargs["json"]["messages"][-1]["content"])
     assert context["request"] == goal and context["current"]["kind"] == "resume_interrupted"
     assert [h["answer"] for h in context["history"]] == ["测试部"]
-    assert "理解请求" in turn("继续", actor="B")
+    assert "已保存进度" in turn("继续", actor="B")
     assert goal not in json.dumps(post.call_args.kwargs["json"], ensure_ascii=False)
     assert "已取消" in turn("取消") and post.call_count == 7
     assert conn.execute(
@@ -991,7 +991,7 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
     sender = Mock()
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
-    expected = "工具选择与当前目标不一致" if invalid_stop == "repeated" else "尚无足够证据"
+    expected = "下一步操作与原请求不符" if invalid_stop == "repeated" else "还有部分要求未能核实"
     assert expected in sender.send_calendar_read_result.call_args.args[1]
 
 

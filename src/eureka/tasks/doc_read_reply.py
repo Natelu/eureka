@@ -4,7 +4,7 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from eureka.tasks.ai_card_stream import escape_card_markdown
+from eureka.tasks.ai_card_stream import escape_card_markdown, numbered, result_count
 
 
 MAX_DISPLAYED_DOCS = 10
@@ -38,7 +38,7 @@ def _format_doc_line(item) -> str:
     if isinstance(item.updated_at, datetime):
         meta.append(item.updated_at.astimezone(SHANGHAI).strftime("%Y-%m-%d"))
     suffix = f"（{' · '.join(meta)}）" if meta else ""
-    return f"• {label}{suffix}"
+    return f"{label}{suffix}"
 
 
 def format_doc_search_reply(outcome, *, authorized: bool) -> str:
@@ -55,8 +55,9 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
                       "incomplete": "文件夹搜索结果不完整"}[outcome.folder_issue]
             return f"{scope}：{reason}，无法确定检索范围。可用钉钉文件夹链接精确定位。"
         title = f"{scope} 内名称或正文包含「{keyword}」的文件" if keyword else f"{scope} 的内容"
-        lines = [title + "（仅当前层）"]
-        lines.extend(_format_doc_line(item) for item in outcome.items[:MAX_DISPLAYED_DOCS])
+        count = result_count(len(outcome.items), "项", partial=outcome.status == "partial" or bool(outcome.unchecked))
+        lines = [f"{title}（仅当前层） · {count}"]
+        lines.extend(numbered(i, _format_doc_line(item)) for i, item in enumerate(outcome.items[:MAX_DISPLAYED_DOCS], 1))
         if not outcome.items:
             lines.append("已检查的范围内没有匹配文件。" if keyword else "暂未列出符合条件的项目。")
         if len(outcome.items) > MAX_DISPLAYED_DOCS:
@@ -80,7 +81,7 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
 
     shown = outcome.items[:MAX_DISPLAYED_DOCS]
     total = len(outcome.items)
-    count_hint = f"共 {total} 篇" if outcome.status == "ok" else f"已拉取 {total} 篇（部分结果）"
+    count_hint = result_count(total, "篇", partial=outcome.status == "partial")
     if keyword:
         header = f"找到与「{keyword}」相关的可见文档（{count_hint}）："
     elif recent_mode == "edited":
@@ -92,12 +93,11 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
 
     lines = [header]
     for number, item in enumerate(shown, 1):
-        line = _format_doc_line(item)
-        lines.append(f"{number}. {line.removeprefix('• ')}" if outcome.status == "ok" else line)
+        lines.append(numbered(number, _format_doc_line(item)))
 
     if outcome.status == "partial":
-        lines.append("当前仅显示部分搜索结果（超出单次分页上限），可补充更精确的关键词缩小范围。")
-    elif total > MAX_DISPLAYED_DOCS:
+        lines.append("当前仅显示部分搜索结果，可补充更精确的关键词缩小范围。")
+    if total > MAX_DISPLAYED_DOCS:
         lines.append(f"仅展示前 {MAX_DISPLAYED_DOCS} 篇，如需查找其余文档请补充更具体的关键词。")
 
     if any(item.is_readable_markdown for item in shown):
@@ -133,11 +133,12 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
         else:
             count = "多篇" if len(outcome.candidates) > 1 else "一篇"
             heading = f"找到{count}与「{query}」标题相近的可见文档。"
-        lines = [heading]
+        count = result_count(len(outcome.candidates), "篇", partial=outcome.search_incomplete)
+        lines = [f"{heading}（{count}）"]
         if outcome.search_incomplete:
             lines.append("目前仅查看了部分搜索结果。")
-        for item in outcome.candidates[:MAX_DISPLAYED_DOCS]:
-            lines.append(_format_doc_line(item))
+        for i, item in enumerate(outcome.candidates[:MAX_DISPLAYED_DOCS], 1):
+            lines.append(numbered(i, _format_doc_line(item)))
         if len(outcome.candidates) > MAX_DISPLAYED_DOCS:
             lines.append(f"仅展示前 {MAX_DISPLAYED_DOCS} 篇候选文档。")
         lines.append("请把目标文档的链接发给我，或补充更完整的标题。")

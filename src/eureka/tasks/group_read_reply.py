@@ -1,4 +1,5 @@
 """Format authorized group candidates for the original private requester."""
+from eureka.tasks.ai_card_stream import numbered, result_count
 from eureka.tasks.contact_read_reply import GROUP_DIRECTORY, stage_lookup_reply
 
 TEMPLATE = "group_read_v1"
@@ -19,12 +20,19 @@ def format_group_reply(result, *, authorized: bool, enabled: bool = True) -> str
         "clarify": "找到了以下候选群，请根据群名和人数核对：",
         "partial": "群查询结果不完整。请用更准确的群名重试：",
     }[result.status]
-    lines = [header]
-    for candidate in result.candidates[:MAX_DISPLAYED_GROUPS]:
+    return format_group_candidates(header, result.candidates, partial=result.status == "partial")
+
+
+def format_group_candidates(header, candidates, *, partial):
+    if not candidates:
+        return header.rstrip("：") + "。"
+    count = result_count(len(candidates), "个", partial=partial)
+    lines = [f"{header.rstrip('：')}（{count}）："]
+    for i, candidate in enumerate(candidates[:MAX_DISPLAYED_GROUPS], 1):
         hint = f"（{candidate.hint}）" if candidate.hint else ""
-        lines.append(f"• {candidate.label}{hint}")
-    if len(result.candidates) > MAX_DISPLAYED_GROUPS:
-        lines.append("此处仅显示部分候选，请补充更准确的群名缩小范围。")
+        lines.append(numbered(i, f"{candidate.label}{hint}"))
+    if len(candidates) > MAX_DISPLAYED_GROUPS:
+        lines.append(f"仅展示前 {MAX_DISPLAYED_GROUPS} 个候选群，请补充更准确的群名。")
     return "\n".join(lines)
 
 
@@ -41,11 +49,7 @@ def format_group_detail_reply(outcome, *, authorized: bool) -> str:
             if outcome.status == "clarify_group"
             else f"「{label}」群搜索结果不完整，请用更准确的群名重试："
         )
-        lines = [prefix]
-        for candidate in outcome.group_candidates[:MAX_DISPLAYED_GROUPS]:
-            hint = f"（{candidate.hint}）" if candidate.hint else ""
-            lines.append(f"• {candidate.label}{hint}")
-        return "\n".join(lines)
+        return format_group_candidates(prefix, outcome.group_candidates, partial=outcome.status == "group_partial")
 
     info = outcome.info
     if info is None:
@@ -63,15 +67,16 @@ def format_group_detail_reply(outcome, *, authorized: bool) -> str:
 
     members = outcome.members
     if members:
-        lines.append(f"\n群成员（已读取 {len(members)} 人）：")
-        for member in members[:MAX_DISPLAYED_MEMBERS]:
+        count = result_count(len(members), "人", partial=not outcome.members_complete or outcome.status == "partial")
+        lines.append(f"\n群成员（{count}）：")
+        for i, member in enumerate(members[:MAX_DISPLAYED_MEMBERS], 1):
             tags: list[str] = []
             if member.role_desc and member.role_desc != "普通成员":
                 tags.append(member.role_desc)
             if member.is_self:
                 tags.append("本人")
             suffix = f"（{' · '.join(tags)}）" if tags else ""
-            lines.append(f"• {member.display_name}{suffix}")
+            lines.append(numbered(i, f"{member.display_name}{suffix}"))
         if len(members) > MAX_DISPLAYED_MEMBERS:
             lines.append(f"… 仅展示前 {MAX_DISPLAYED_MEMBERS} 位成员。")
     else:

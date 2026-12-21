@@ -1,7 +1,6 @@
 """Run an admitted model query and hand off verified replies and write proposals."""
 from dataclasses import dataclass, field, replace
 from functools import partial
-from time import monotonic
 import logging
 import json
 from uuid import UUID, uuid4
@@ -17,7 +16,7 @@ from eureka.agent.goal_policy import goal_conflict
 from eureka.agent.loop_memory import LoopMemory
 from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
-from eureka.tools.domain_tools import LOCAL_TOOLS, loaded_tool_status
+from eureka.tools.domain_tools import LOCAL_TOOLS
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
@@ -60,6 +59,7 @@ from eureka.tasks.meeting_draft import DRAFT_NOT_EDIT, handle_meeting_draft_edit
 from eureka.tasks.message_todo import draft_history_todo, draft_message_todo
 from eureka.tasks.todo_jobs import bind_agent_todo_request
 from eureka.tasks.ai_card_stream import (
+    interruption_notice, query_summary,
     AICardStreamReporter, DEFAULT_AI_CARD_CONTENT_KEY, DEFAULT_AI_CARD_TEMPLATE_ID, escape_card_markdown,
 )
 from eureka.tasks.batch_selection import (
@@ -68,7 +68,7 @@ from eureka.tasks.batch_selection import (
 from eureka.tasks.calendar_context import read_calendar_context, store_calendar_context
 from eureka.tasks.calendar_read_scenes import CalendarSceneNotice, read_calendar_scene
 from eureka.tasks.calendar_read_reply import (
-    PRIVATE_NOTICE, format_calendar_reply, literal_calendar_card_text, stage_calendar_notice,
+    PRIVATE_NOTICE, format_calendar_reply, literal_calendar_card_text, ordered_calendar_events, stage_calendar_notice,
     stage_calendar_reply,
 )
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, bind_calendar_request
@@ -109,7 +109,8 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
     elif isinstance(result, CalendarReadOutcome) and result.result.status in {"ok", "no_match"}:
         template = CALENDAR_REPLY
         turn = ReadTurn("calendar", dates=tuple(day.isoformat() for day in result.date_range or ()),
-                        references=tuple(("E", ev.ref, f"{ev.start} {ev.summary}") for ev in result.result.events[:10]))
+                        references=tuple(("E", ev.ref, f"{ev.start} {ev.summary}") for ev in
+                                         ordered_calendar_events(result.result, result.date_range)[:10]))
     elif isinstance(result, TodoReadOutcome) and result.result.status in {"ok", "no_match"}:
         template = TODO_MCP_REPLY if result.result.coverage == "personal_org" else TODO_REPLY
         todo_dates = tuple(day.isoformat() for day in (result.due_range or ()) if day is not None)
@@ -391,7 +392,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if isinstance(result, CalendarSceneNotice):
             body = literal_calendar_card_text(body)
         ok = result.ok and current
-        card_title = "已完成查询" if ok and result.pending_question is None else "日程与待办"
+        card_title = "查询未完成" if not ok else ("等待补充" if result.pending_question else "已完成查询")
         if not _dispatch_final_card(conn, lease, stream, card_title, body, failed=not ok):
             return False
         with conn.transaction():
@@ -408,10 +409,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             result.result, authorized=authorized, is_done=result.is_done,
             due_range=result.due_range, filter_label=result.filter_label,
         ))
-        if authorized:
-            summary = "待办查询结果不完整" if result.result.status == "partial" else "已查询待办"
-        else:
-            summary = "待办查询未完成"
+        summary = query_summary("待办", result.result.status, authorized)
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
@@ -427,7 +425,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             authorized = (result.result.status in {"resolved", "clarify", "no_match", "partial"}
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = format_contact_reply(result.result, authorized=authorized, query_name=result.query_name)
-        summary = "已查询通讯录" if authorized else "通讯录查询未完成"
+        summary = query_summary("通讯录", result.result.status, authorized)
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
@@ -441,7 +439,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
                           and result.result.status in {"resolved", "clarify", "no_match", "partial"}
                           and cipher.credential_is_current(conn, principal, result.credential_ref))
         body = format_group_reply(result.result, authorized=authorized, enabled=result.enabled)
-        summary = "已查询群聊" if authorized else "群聊查询未完成"
+        summary = query_summary("群聊", result.result.status, authorized)
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
@@ -461,6 +459,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             summary = "已整理群讨论要点" if authorized else "群讨论整理未完成"
         else:
             summary = "已读取群历史消息" if authorized else "群历史消息读取未完成"
+        if authorized:
+            summary = group_card_summary(result.outcome.status, result.outcome.messages, summary)
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=(not authorized)):
             return False
         with conn.transaction():
@@ -502,10 +502,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
             authorized = (calendar.status in {"ok", "no_match", "partial"}
                           and cipher.credential_is_current(conn, principal, credential_ref))
         body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range, card=True)
-        if authorized:
-            summary = "日程查询结果不完整" if calendar.status == "partial" else "已查询日程"
-        else:
-            summary = "日程查询未完成"
+        summary = query_summary("视频会议" if getattr(calendar, "video_only", False) else "日程", calendar.status, authorized)
         def reserve_calendar_context():
             if command == "model_query" and date_range is not None:
                 store_calendar_context(conn, lease, principal, CalendarResult("partial"), credential_ref, cipher, date_range)
@@ -587,7 +584,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 progress.finish_with_result("已生成提议", "尚未执行写入，请查看后续确认消息。")
             elif isinstance(result, OfficeNoticeOutcome) and result.pending_question:
                 if result.pending_question.interruption:
-                    progress.finish_with_result("任务中断", "本轮未执行写入，请查看后续恢复提示。", failed=True)
+                    progress.finish_with_result("任务中断", "本轮未执行写入。请查看下一条消息中的进度和恢复方式。", failed=True)
                 else:
                     progress.finish_with_result("等待补充", "请在私聊中回答接下来的问题。")
             else:
@@ -885,7 +882,6 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
         credential_ref = execution.credential_ref
         question, checkpoint = execution.question, execution.checkpoint
         previous = resumed = None
-        started = monotonic()
         try:
             caps = ToolCapabilities.for_request(
                 principal, oauth, calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
@@ -1275,33 +1271,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             )
             phase = getattr(exc, "phase", fallback_phase)
             reason = getattr(exc, "outcome", "invalid_proposal")
-            has_results = any(k.startswith("step_") for k in memory.facts)
-            stage = {
-                "goal_review": "核对任务完成情况", "after_write": "继续处理剩余事项",
-                "initial": "理解请求", "resume_question": "处理补充信息",
-                "resume_interrupted": "恢复任务", "repair_question": "校正工具参数",
-                "repair_tool": "校正工具参数", "repair_goal": "核对工具选择",
-            }.get(phase, "核对查询结果" if has_results else "选择工具")
-            detail = {
-                "incomplete_goal": "尚无足够证据确认全部要求已完成",
-                "goal_conflict": "工具选择与当前目标不一致，已阻止该次调用",
-                "repeated_write": "已拦截重复或超出上限的写入提议",
-                "continuation_limit": "本次请求的上下文已达上限",
-                "timeout": "模型响应超时", "response_deadline_exceeded": "模型响应超时",
-                "transport_error": "模型连接失败", "rate_limited": "模型服务限流",
-                "access_denied": "模型服务拒绝访问", "invalid_proposal": "工具参数未通过校验",
-                "invalid_json": "模型返回格式异常",
-            }.get(reason, "模型服务暂时不可用")
-            elapsed = monotonic() - started
-            loaded = loaded_tool_status(memory.unlocked_domains)
-            progress_text = f"{loaded}。" if loaded else ""
-            if memory.write_keys:
-                progress_text += f"此前已有 {len(memory.write_keys)} 项写入回查成功。"
-            partial_results = saved_reply(memory)
-            if partial_results:
-                progress_text += "已查到的结果如下，其他要求仍待核对。\n" + partial_results + "\n\n"
-            notice = (f"{progress_text}在“{stage}”阶段中断，本轮耗时 {elapsed:.1f} 秒，{detail}。本轮未执行写入。"
-                      "已保存进度。回复“继续”重试，或回复“取消”结束任务。")
+            notice = interruption_notice(
+                reason, saved_results=saved_reply(memory), verified_writes=len(memory.write_keys),
+            )
             interruption = {"phase": phase, "reason": reason}
             if feedback := getattr(exc, "feedback", None):
                 interruption["feedback"] = feedback

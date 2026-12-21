@@ -228,7 +228,7 @@ def test_history_model_classifies_only_verified_excerpts_and_recovers_once(conn,
     delivered = json.loads(cipher.open_message_context(ACTOR_A, task, sealed))
     if model_result == "valid":
         assert delivered["message_ids"][:2] == ["decision-id", "action-id"]
-        assert "• 〔2〕" in body and body.index(original) < body.index("其他线索")
+        assert "〔2〕" in body and body.index(original) < body.index("其他线索")
 
 
 @pytest.mark.parametrize("scenario", ["classify", "after_followup", "unscoped"])
@@ -547,9 +547,9 @@ def test_group_messages_ai_card_single_replace_outbox_fallback_disambiguation_an
         ) == first
     assert msg_calls[before_msg_calls:] == [("token-A", "cid-review")]
     digest = ai_cards.updates[-1][1]
-    assert "讨论结论相关原话\n• 〔1〕" in digest
+    assert "讨论结论相关原话\n〔1〕" in digest
     assert "14:20:00 李四：经讨论，大家一致决定延后压测。" in digest
-    assert "其他线索\n• 〔2〕" in digest and "cid-review" not in digest
+    assert "其他线索\n〔2〕" in digest and "cid-review" not in digest
 
     task_b_summary = receive(
         conn, InboundEvent("T", "I", "c07-summary-b", "B", "dm-B", "private", "model_query"),
@@ -1262,11 +1262,11 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                     assert len(model_calls) == len(tool_calls) == 1
                     key_points, other = result.split("其他线索\n", 1)
                     correct = all(fragment in key_points for fragment in (
-                        "讨论结论相关原话\n• 〔1〕",
+                        "讨论结论相关原话\n〔1〕",
                         "11:20:00 测试员工0：大家一致决定分批压测。",
-                        "异议相关原话\n• 〔2〕",
+                        "异议相关原话\n〔2〕",
                         "11:21:00 测试员工1：我反对只测低峰期。",
-                        "后续事项相关原话\n• 〔3〕",
+                        "后续事项相关原话\n〔3〕",
                         "11:22:00 测试员工2：我会在周五前提交压测数据。",
                     )) and all(fragment in other and fragment not in key_points for fragment in (
                         "最终决定一次性压测了吗？", "我不反对分批压测。", "我来过压测现场。",
@@ -1277,11 +1277,11 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                     assert len(model_calls) == len(tool_calls) == 1
                     assert "群「试点群」" in result
                     correct = all(fragment in result for fragment in (
-                        "原文标注的讨论结论\n• 〔1〕",
+                        "原文标注的讨论结论\n〔1〕",
                         "11:20:00 测试员工0：讨论结论：沿用现有压测方案",
-                        "原文标注的异议\n• 〔2〕",
+                        "原文标注的异议\n〔2〕",
                         "11:22:00 测试员工2：异议：先核验样本",
-                        "原文标注的后续事项\n• 〔3〕",
+                        "原文标注的后续事项\n〔3〕",
                         "11:21:00 测试员工1：行动项：补齐指标采样",
                     ))
                     assert correct
@@ -1291,8 +1291,8 @@ def test_e005_three_way_message_search_comparison(conn, database, monkeypatch, c
                     if case == "D02" and mode != "single":
                         assert "待确认讨论编号 DEC-4821" in result
                         assert "按引用「DEC-4821」续查" in result
-                        assert "原文标注的评审结论\n• 〔" in result
-                        assert "原文标注的异议\n• 〔" in result
+                        assert "原文标注的评审结论\n〔" in result
+                        assert "原文标注的异议\n〔" in result
                     if case in {"D02", "D06"} and mode == "single":
                         assert "评审结论和异议仍待核实" in result
                         assert "本次检索的消息中未找到原文标注的异议" in result

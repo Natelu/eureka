@@ -8,6 +8,7 @@ import requests
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.tasks.ai_card_stream import (
     AICardStreamReporter,
+    interruption_notice, query_summary,
     DEFAULT_AI_CARD_CONTENT_KEY,
     DEFAULT_AI_CARD_TEMPLATE_ID,
 )
@@ -27,7 +28,7 @@ def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_resul
     rep.start_step("查询本人主日历（2026-12-08）")
     ok = rep.finish_with_result(
         "已查询日程",
-        "2026-12-08 主日历的日程（北京时间）。\n• 15:00 周会",
+        "2026-12-08 主日历的日程（北京时间，共 1 项）：\n• 15:00 周会",
         failed=False,
     )
     assert ok is True
@@ -43,7 +44,7 @@ def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_resul
     assert events[1][0] == "finish"
     assert events[1][1]["failed"] is False
     final_md = events[1][1]["content"]
-    assert final_md.startswith("2026-12-08 主日历的日程（北京时间）。\n• 15:00 周会")
+    assert final_md.startswith("2026-12-08 主日历的日程（北京时间，共 1 项）：\n• 15:00 周会")
     assert final_md.endswith("由 AI 代发")
 
 
@@ -159,3 +160,17 @@ def test_final_update_controls_text_fallback_even_if_stream_was_accepted():
     assert replies.finish_ai_card(**args) == "FAILED"
     assert replies.finish_ai_card(**args) == "UNKNOWN"
     assert replies.finish_ai_card(**args) == "ACCEPTED"
+
+
+def test_query_summary_distinguishes_partial_empty_and_denied():
+    assert query_summary("日程", "partial", True) == "日程查询结果不完整"
+    assert query_summary("待办", "no_match", True) == "未找到匹配待办"
+    assert query_summary("文档", "partial", False) == "文档查询未完成"
+
+
+def test_interruption_retains_results_without_internal_diagnostics():
+    notice = interruption_notice("incomplete_goal", saved_results="今天没有日程。", verified_writes=1)
+    assert "此前已确认完成 1 项写入" in notice and "本轮未执行写入" in notice
+    assert "今天没有日程。" in notice and "部分要求未能核实" in notice
+    assert "继续" in notice and "取消" in notice and "incomplete_goal" not in notice
+    assert "internal_failure" not in interruption_notice("internal_failure")
