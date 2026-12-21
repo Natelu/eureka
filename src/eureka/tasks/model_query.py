@@ -39,7 +39,7 @@ from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, exe
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
-from eureka.tasks.question_card import question_choice_source
+from eureka.tasks.question_card import RESET_TIME_ANSWER, question_choice_source
 from eureka.tasks.selection_routing import (
     explicit_meeting_choice, resolve_recent_contact_disambiguation, selected_meeting_proposal,
 )
@@ -1054,6 +1054,19 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if card_source and not previous:
                     return OfficeNoticeOutcome("所选任务已过期或不可用。", credential_ref,
                                                ok=False, template=PRIVATE_NOTICE), None
+                if card_source and question == RESET_TIME_ANSWER:
+                    # Reissue with fresh signed controls. Never extend the draft's deadline,
+                    # pass stale picker values to the planner or dispatch a calendar tool.
+                    if (not caps.calendar_write_enabled or previous.business_tool != "agent"
+                            or not previous.asked or len(previous.asked.questions) != 1
+                            or previous.asked.questions[0].get("parameter") != "reschedule_time"
+                            or not claim_pending(conn, lease, execution, cipher, previous)):
+                        return OfficeNoticeOutcome("换时间请求已失效。", credential_ref,
+                                                   ok=False, template=PRIVATE_NOTICE), None
+                    return OfficeNoticeOutcome(
+                        "已清空时间。请重新选择，或直接回复新的日期和时间。", credential_ref,
+                        template=PRIVATE_NOTICE, pending_question=replace(previous, call_id=str(lease.task_id)),
+                    ), None
                 if picker:
                     choice = picker.asked.selection(question)
                     if choice and len(choice) == 1:

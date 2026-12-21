@@ -69,6 +69,8 @@ confirmationCard:
 formCard:
   # Enable DingTalk native multi-select form cards over Stream callback (requires Card.Instance.Write).
   enabled: false
+  # Optional published template built by scripts/build_reschedule_template.py.
+  rescheduleTemplateId: ""
 
 edgeNginx:
   enabled: false

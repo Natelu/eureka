@@ -191,6 +191,31 @@ def test_conflict_confirmation_card_shows_three_buttons_and_parses_reschedule():
     assert cb.operation_id == op_id
 
 
+@pytest.mark.parametrize("params,reason", [
+    ({"fromConfig": "private-fixture"}, "card_surface"),
+    ({"form": "form_update"}, "form_update_marker"),
+    ({}, "missing_form"),
+])
+def test_reschedule_non_submit_clicks_are_classified_without_values(params, reason):
+    ignored = []
+    assert parse_stream_form_callback({
+        "userId": "A", "outTrackId": f"q{uuid4().hex}-{'A' * 22}", "content": {"params": params},
+    }, on_ignored=ignored.append) is None
+    assert ignored == [reason]
+
+
+@pytest.mark.parametrize("cleared", [None, "", 0, {"value": "0"}])
+def test_reschedule_cleared_picker_leaves_recommendation_selected(cleared):
+    selected = "S0-" + "B" * 22
+    callback = parse_stream_form_callback({
+        "userId": "A", "outTrackId": f"q{uuid4().hex}-{'A' * 22}",
+        "content": {"params": {"form": json.dumps({
+            FORM_FIELD_NAME: selected, CUSTOM_TIME_FIELD_NAME: cleared,
+        })}},
+    })
+    assert callback.custom_text is None and callback.selected_indices == (selected,)
+
+
 def test_reschedule_form_card_renders_select_and_datetime_picker():
     batch_id = uuid4()
     spec = SimpleNamespace(

@@ -37,6 +37,7 @@ TEMPLATE_RESULT = "batch_result_v1"
 FORM_CARD_TEMPLATE_ID = "c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema"
 FORM_FIELD_NAME = "selected_items"
 CUSTOM_TIME_FIELD_NAME = "custom_time"
+RESET_TIME_FIELD = "reset_time"
 MAX_BATCH_ITEMS = 10
 AI_SIGNATURE = "由 AI 代发"
 CALENDAR_BATCH_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees", "calendar_target"})
@@ -149,6 +150,7 @@ class ParsedFormCallback:
     question_proof: str | None = None
     out_track_id: str | None = None
     custom_text: str | None = None
+    reset_token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -241,6 +243,8 @@ def _read_custom_text(value) -> str | None:
         value = value.get("value") if "value" in value else (
             value.get("timestamp") if "timestamp" in value else value.get("text")
         )
+    if value in (0, "0"):
+        return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         ts = float(value)
         if ts > 1e11:
@@ -265,7 +269,7 @@ def _read_custom_text(value) -> str | None:
     return cleaned
 
 
-def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
+def parse_stream_form_callback(payload: dict, *, on_ignored=None) -> ParsedFormCallback | None:
     """Parse DingTalk Stream /v1.0/card/instances/callback for a native form card submission.
 
     Returns None for non-business card callbacks (neither form submission nor cancellation).
@@ -319,8 +323,30 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
     cancel_flag = params.get("user_cancel")
     cancelled = cancel_flag is True or (isinstance(cancel_flag, str) and cancel_flag.lower() in ("true", "1", "yes"))
     form = params.get("form")
+    if question_track and not cancelled and isinstance(form, str) and form.lstrip().startswith("{"):
+        try:
+            form = json.loads(form)
+        except ValueError:
+            raise ValueError("invalid form JSON") from None
+    # A click on the card background (fromConfig) or a form_update marker
+    # without submitted values is not permission to act on a selection.
+    reset = params.get(RESET_TIME_FIELD) if question_track and not cancelled else None
+    if reset and not isinstance(form, dict):
+        form = {}
     if not cancelled and not isinstance(form, dict):
+        if on_ignored:
+            reason = ("card_surface" if "fromConfig" in params else
+                      "form_update_marker" if form == "form_update" else
+                      "missing_form" if form is None else "unsupported_form")
+            on_ignored(reason)
         return None
+    if question_track and not cancelled and not reset:
+        tokens = _read_selected_values(form.get(RESET_TIME_FIELD))
+        if len(tokens) > 1:
+            raise ValueError("multiple time reset options")
+        reset = tokens[0] if tokens else None
+    if reset is not None and (not isinstance(reset, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22}", reset)):
+        raise ValueError("invalid time reset proof")
     selected = [] if cancelled else _read_selected_values(form.get(FORM_FIELD_NAME))
     custom_text = None if cancelled else _read_custom_text(form.get(CUSTOM_TIME_FIELD_NAME))
     return ParsedFormCallback(
@@ -332,6 +358,7 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
         question_proof=question_track[2] if question_track else None,
         out_track_id=raw_track if question_track else None,
         custom_text=custom_text,
+        reset_token=reset,
     )
 
 

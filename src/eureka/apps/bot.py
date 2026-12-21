@@ -83,9 +83,10 @@ class FormCardCallbackHandler(CallbackHandler):
         self.sender = sender
 
     def handle(self, data):
-        parsed = parse_stream_form_callback(data)
+        ignored = []
+        parsed = parse_stream_form_callback(data, on_ignored=ignored.append)
         if parsed is None:
-            return "ignored", "SKIPPED"
+            return "ignored_" + ignored[0], "SKIPPED"
         if not valid_employee(parsed.user_id):
             raise PermissionError("missing callback employee")
         with psycopg.connect(self.database_url, connect_timeout=5) as connection:

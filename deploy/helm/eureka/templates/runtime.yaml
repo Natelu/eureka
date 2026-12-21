@@ -86,6 +86,10 @@ spec:
             {{- if $.Values.formCard.enabled }}
             - name: EUREKA_FORM_CARD_ENABLED
               value: "1"
+            {{- if and (eq $component "worker") $.Values.formCard.rescheduleTemplateId }}
+            - name: EUREKA_RESCHEDULE_TEMPLATE_ID
+              value: {{ $.Values.formCard.rescheduleTemplateId | quote }}
+            {{- end }}
             {{- end }}
             {{- if eq $component "worker" }}
             {{- if $.Values.oauth.calendarRead }}

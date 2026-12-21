@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from uuid import UUID
 
 from eureka.identity.authorization import Principal
-from eureka.tasks.batch_selection import BatchCallbackOutcome, BatchOption, build_form_card_params, build_form_card_update
+from eureka.tasks.batch_selection import (
+    RESET_TIME_FIELD, BatchCallbackOutcome, BatchOption, build_form_card_params, build_form_card_update,
+)
 from eureka.tasks.calendar_read_reply import PRIVATE_NOTICE
 from eureka.tasks import memory_clear
 from eureka.tasks.inbox import InboundEvent, QUESTION_CHOICE_EVENT_PREFIX, _receive
@@ -56,7 +58,10 @@ def _row(conn, scope, task_id, *, locked=False):
         """ + (" FOR UPDATE OF c FOR SHARE OF o" if locked else ""), (*scope, task_id, PRIVATE_NOTICE)).fetchone()
 
 
-def question_card_params(conn, principal, task_id, cipher, model_cipher):
+RESET_TIME_ANSWER = "eureka-reset-reschedule-v1"
+
+
+def question_card_params(conn, principal, task_id, cipher, model_cipher, *, reset_button=False):
     row = _row(conn, principal.scope[:2], task_id)
     if row is None:
         return None
@@ -80,11 +85,11 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher):
     if is_reschedule:
         spec = SimpleNamespace(
             title="请选择新的会议时间",
-            description="已自动排除忙碌时间；可单选推荐空闲时段，或在下方点选其他时间（两项都选时以下方点选时间为准）。",
+            description="自选时间优先。选好后点卡片底部「确定」。" if options else "选好时间后点卡片底部「确定」。",
             field_label="推荐空闲时段（单选）",
             field_type="SELECT",
             items=tuple(options),
-            custom_text_label="或点选其他时间（选填）",
+            custom_text_label="自选时间（优先）" if options else "自选时间",
             custom_text_placeholder="点击选择日期和时间",
             custom_field_type="DATETIME",
         )
@@ -94,7 +99,21 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher):
             field_label=item["question"],
             items=tuple(options),
         )
-    return build_form_card_params(track, spec)
+    params = build_form_card_params(track, spec)
+    if is_reschedule:
+        token = model_cipher.question_card_token(principal, task_id, RESET_TIME_FIELD)
+        if reset_button:
+            params[RESET_TIME_FIELD] = token
+        else:
+            # Public template has fixed buttons. Use a supported form field instead.
+            form = json.loads(params["form"])
+            form["fields"][-1]["required"] = False
+            form["fields"].append({
+                "name": RESET_TIME_FIELD, "label": "重置", "type": "MULTI_CHECKBOX_GROUP", "required": False,
+                "options": [{"value": token, "text": "清空时间并重新选择（勾选后点确定）"}],
+            })
+            params["form"] = json.dumps(form, ensure_ascii=False, separators=(",", ":"))
+    return params
 
 
 def handle_question_form_callback(conn, binding, callback, model_cipher):
@@ -138,6 +157,12 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
         # The Worker signs displayed indices. The Bot never has to decrypt the prompt
         # with the Worker-only OAuth key.
         custom_text = getattr(callback, "custom_text", None)
+        reset = getattr(callback, "reset_token", None) if not callback.cancelled else None
+        if reset and not compare_digest(reset, model_cipher.question_card_token(
+                principal, callback.batch_id, RESET_TIME_FIELD)):
+            raise PermissionError("time reset signature mismatch")
+        if custom_text == RESET_TIME_ANSWER:
+            raise PermissionError("reserved time reset answer")
         keys = []
         for value in callback.selected_indices:
             match = re.fullmatch(r"([SM][0-7])-([A-Za-z0-9_-]{22})", value)
@@ -146,7 +171,7 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
             ):
                 break
             keys.append(match[1])
-        if not callback.cancelled:
+        if not callback.cancelled and not reset:
             if not custom_text and (
                 not keys or len(keys) != len(callback.selected_indices) or len(keys) != len(set(keys))
                 or (len(keys) > 1 and any(key[0] != "M" for key in keys))
@@ -154,6 +179,8 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
                 return result("invalid_selection", "pending", "请选择有效选项（或点选其他时间）后重新提交。", "待选择")
         if callback.cancelled:
             answer = "取消"
+        elif reset:
+            answer = RESET_TIME_ANSWER
         elif custom_text:
             answer = custom_text
         else:
@@ -167,6 +194,8 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
         """, (task, *scope, callback.batch_id))
         if callback.cancelled:
             return result("cancelled", "cancelled", "已取消，未执行写入。", "已取消")
+        if reset:
+            return result("reset", "submitted", "已申请重置，请在新卡片上重新选择时间。", "重新选择")
         if custom_text:
             return result("submitted", "submitted", f"已选时间：{custom_text}", "已选时间")
         return result("submitted", "submitted", "已选定，详见下方消息。", "已受理")

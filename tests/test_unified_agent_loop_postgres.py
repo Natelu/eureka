@@ -171,6 +171,69 @@ def test_pending_calendar_confirmation_lookup(conn, scenario):
         assert found is None
 
 
+@pytest.mark.parametrize("native_button", [False, True])
+def test_reschedule_reset_reissues_blank_form_once(conn, database, monkeypatch, native_button):
+    from eureka.integrations.dingtalk.calendar_freebusy import FreeSlot
+    from eureka.tasks.batch_selection import parse_stream_form_callback, FORM_CARD_TEMPLATE_ID
+    from eureka.tasks.confirmation_card import RESCHEDULE_EVENT_PREFIX, RESCHEDULE_PAYLOAD_PREFIX
+    from eureka.tasks.question_card import handle_question_form_callback
+
+    cipher, questions = _cipher(), _cipher(b"q")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/chat/completions", "test", "test")
+    monkeypatch.setattr(planner, "_request_selection", Mock(side_effect=AssertionError("unexpected model call")))
+    monkeypatch.setenv("EUREKA_RESCHEDULE_TEMPLATE_ID", "test.schema" if native_button else "")
+    start = datetime(2030, 1, 1, 9, tzinfo=SHANGHAI)
+    slots = [FreeSlot(start, start + timedelta(hours=1))] if native_button else []
+    lookup = Mock(return_value=(slots, [], True))
+    monkeypatch.setattr("eureka.tasks.calendar_reschedule.query_reschedule_free_slots", lookup)
+    sender = Mock()
+    sender.send_form_card.return_value = ("ACCEPTED", None)
+    receive(conn, InboundEvent("T", "I", RESCHEDULE_EVENT_PREFIX + str(uuid4()), "A", "dm-A",
+                               "private", "model_query"), cipher=questions,
+            question=RESCHEDULE_PAYLOAD_PREFIX + json.dumps({
+                "summary": "测试", "date": "2030-01-01", "duration_minutes": 60,
+            }))
+
+    def send():
+        task = process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                                   calendar_pilot=WritePilot("A", cipher), form_card_enabled=True)
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, form_card_enabled=True,
+                           question_card_cipher=questions, calendar_pilot_actor="A")
+        data = sender.send_form_card.call_args.kwargs
+        assert data["template_id"] == ("test.schema" if native_button else FORM_CARD_TEMPLATE_ID)
+        params = data["card_param_map"]
+        fields = json.loads(params["form"])["fields"]
+        assert not any("defaultValue" in field for field in fields)
+        if native_button:
+            assert fields[0]["options"][0]["text"] == slots[0].label(solo=True)
+        token = params["reset_time"] if native_button else fields[-1]["options"][0]["value"]
+        expiry, = conn.execute("SELECT expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                               (task,)).fetchone()
+        return data["out_track_id"], token, expiry
+
+    track, proof, deadline = send()
+
+    def click(value):
+        params = {"reset_time": value} if native_button else {"form": json.dumps({
+            "custom_time": "2030-01-01 16:00", "reset_time": [value],
+        })}
+        callback = parse_stream_form_callback({"userId": "A", "outTrackId": track, "content": {"params": params}})
+        return handle_question_form_callback(conn, oauth.binding, callback, questions)
+
+    with pytest.raises(PermissionError):
+        click("0" * 22)
+    assert click(proof).status == "reset"
+    assert click(proof).status == "already_submitted"
+    fresh_track, fresh_proof, expiry = send()
+    assert track != fresh_track and proof != fresh_proof and deadline == expiry
+    assert sender.send_form_card.call_count == 2
+    lookup.assert_called_once()
+    assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+    assert not conn.execute("SELECT 1 FROM jobs").fetchone()
+
+
 def _review(*ids):
     return {"choices": [{"finish_reason": "stop", "message": {
         "content": json.dumps({"completed": ids, "remaining": []}),

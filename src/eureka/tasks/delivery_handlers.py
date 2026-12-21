@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 import json
+import os
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -18,7 +19,7 @@ from eureka.integrations.dingtalk.reply import (
     TODO_VERIFIED_REPLY, RobotReplies,
 )
 from eureka.tasks.batch_selection import (
-    FORM_CARD_TEMPLATE_ID, TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION,
+    FORM_CARD_TEMPLATE_ID, RESET_TIME_FIELD, TEMPLATE_RESULT as BATCH_RESULT, TEMPLATE_SELECTION as BATCH_SELECTION,
     build_form_card_params, build_form_card_update, is_doc_batch_kind, take_batch_result_entry,
     take_batch_selection_card, expire_undelivered_meeting_selection,
 )
@@ -216,11 +217,13 @@ def _deliver_calendar_read(ctx: DeliveryContext):
     ):
         return FAILED
     if ctx.template == MESSAGE_TODO_NOTICE and ctx.form_card_enabled and ctx.question_card_cipher is not None:
+        template = os.getenv("EUREKA_RESCHEDULE_TEMPLATE_ID", "").strip()
         params = _read_payload(question_card_params, ctx.conn, ctx.principal, ctx.task_id,
-                               ctx.oauth.cipher, ctx.question_card_cipher)
+                               ctx.oauth.cipher, ctx.question_card_cipher, reset_button=bool(template))
         if params is not None:
             result = ctx.sender.send_form_card(ctx.destination, out_track_id=params["question_id"],
-                                               template_id=FORM_CARD_TEMPLATE_ID, card_param_map=params)
+                                               template_id=template if RESET_TIME_FIELD in params else FORM_CARD_TEMPLATE_ID,
+                                               card_param_map=params)
             if result[0] != "FAILED":
                 # Consume the fallback text only once native delivery was accepted or became uncertain.
                 _read_payload(take_calendar_reply, ctx.conn, ctx.principal, ctx.task_id, ctx.oauth.cipher)
