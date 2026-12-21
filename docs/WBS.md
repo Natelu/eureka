@@ -1505,3 +1505,9 @@ $testFiles = @(
 - d327158 涉及 bot、batch_selection、question_card、model_query、delivery_handlers、Helm、模板生成脚本与测试。17:42:55 记录 ignored，17:43:02 记录 submitted 和 ACCEPTED。旧日志不能确认两条回调来自同一张卡。新增回调分类只记录结构类型。
 - .venv/Scripts/python.exe -m pytest -q --tb=short --basetemp=<独立临时目录> tests/test_unified_agent_loop_postgres.py tests/test_calendar_reschedule.py tests/test_batch_selection.py -k "reschedule_reset or native_in_place or native_cancel or test_calendar_reschedule or test_batch_selection"，35 通过，2 失败。两个失败均在 0ba31d3 独立复现，分别是批量修改候选数量及已拆分的批量创建工具。临时 PostgreSQL 与模拟接口验证了按钮和勾选重置、旧值隔离、伪造令牌拒绝、重复提交、无写入、保留选项与有效期。Helm 合成参数渲染及模板 JSON 结构检查通过。
 - 仅本地。模板未发布，Alpha 未部署。上线后用新卡分别核验日期弹窗、卡片提交、重置和重复点击。移除自定义模板配置可恢复勾选重置，代码回滚前先排空在途重置任务。
+
+### 2026-12-21 · E-005 换时间卡 Alpha 发布 · IN_PROGRESS
+
+- 版本 0dfa717，包含 d327158。使用独立临时 PostgreSQL 执行 pytest -q tests/test_unified_agent_loop_postgres.py tests/test_calendar_reschedule.py -k "reschedule_reset or reschedule_non_submit or reschedule_cleared_picker or dual_selection or reschedule_form_card"，11 通过。docker build、容器离线导入和 docker push feat-0dfa717 通过。
+- kubernetes-admin@kubernetes / alpha-eureka-dev 通过 kubectl set image 仅更新 Worker、API、Bot，摘要 sha256:671688639bb4f2fea73179b5271115f2f437212dd9eb89370bc5673b57829e40。三项 rollout status 成功，检查时均零重启。live、ready 均 HTTP 200。新 Worker 中合成表单生成与重置解析、新 Bot 中外层点击及非提交事件分类均通过。
+- 公用模板勾选重置已部署，未配置独立按钮模板，外层点击禁用尚未上线。真实客户端回调待验。回滚前排空重置请求，三个服务可恢复至 sha256:60a71c55b983f5d22b5ac7235e184ef09d1187e8ed5946645872d3dc1a0a6f25，无迁移。
