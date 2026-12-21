@@ -133,6 +133,44 @@ def _grant(conn, principal: Principal, cipher: CredentialCipher, *, access="toke
     return ref
 
 
+@pytest.mark.parametrize("scenario", ["empty", "create", "other_tool", "other_chat"])
+def test_pending_calendar_confirmation_lookup(conn, scenario):
+    from types import SimpleNamespace
+    from eureka.tasks.leases import claim
+    from eureka.tasks.meeting_draft import pending_calendar_confirmation, CALENDAR_CONFIRMATION_TEMPLATE
+    from eureka.tasks.write_operations import offer_write, WritePlan
+    from eureka.integrations.dingtalk.calendar_write import CREATE_TOOL, UPDATE_TOOL
+
+    cipher = _cipher()
+    ref = _grant(conn, ACTOR_A, cipher)
+
+    def new_request(chat):
+        receive(conn, InboundEvent("T", "I", str(uuid4()), "A", chat, "private", "model_query"),
+                question="测试", cipher=cipher)
+        with conn.transaction():
+            return claim(conn, "T", "I", command="model_query", seconds=120)
+
+    if scenario != "empty":
+        original = new_request("dm-A")
+        plan = WritePlan(UPDATE_TOOL if scenario == "other_tool" else CREATE_TOOL, "fixture", "fixture", {
+            "summary": "测试", "start": "2030-01-01T10:00:00+08:00", "end": "2030-01-01T11:00:00+08:00",
+        })
+        with conn.transaction():
+            offer = offer_write(conn, original, plan, ref, cipher)
+            conn.execute("""
+                INSERT INTO reply_outbox (tenant_id, installation_id, task_id, destination_ref,
+                    conversation_kind, template, delivery_status, started_at, accepted_at)
+                VALUES ('T','I',%s,'A','private',%s,'ACCEPTED',clock_timestamp(),clock_timestamp())
+            """, (original.task_id, CALENDAR_CONFIRMATION_TEMPLATE))
+    lease = new_request("other" if scenario == "other_chat" else "dm-A")
+    execution = SimpleNamespace(principal=ACTOR_A, credential_ref=ref, received_at=datetime.now(timezone.utc))
+    found = pending_calendar_confirmation(conn, lease, execution, cipher)
+    if scenario == "create":
+        assert found["operation_id"] == offer.operation_id and found["task_id"] == original.task_id
+    else:
+        assert found is None
+
+
 def _review(*ids):
     return {"choices": [{"finish_reason": "stop", "message": {
         "content": json.dumps({"completed": ids, "remaining": []}),

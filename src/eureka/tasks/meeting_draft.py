@@ -207,7 +207,7 @@ def pending_calendar_confirmation(conn, lease, execution, pilot_cipher):
                                  = (w.tenant_id, w.installation_id, w.task_id)
             WHERE (w.tenant_id, w.installation_id, w.actor_ref, w.conversation_ref, w.credential_ref)
                   = (%s, %s, %s, %s, %s)
-              AND w.tool = %s AND w.status = 'WAITING' AND t.status = 'WAITING_CONFIRMATION'
+              AND w.status = 'WAITING' AND t.status = 'WAITING_CONFIRMATION'
               AND w.expires_at > clock_timestamp() AND p.expires_at > clock_timestamp()
               AND {memory_clear.after_latest_clear("origin")}
               AND o.destination_ref = w.actor_ref AND o.template = %s
@@ -215,7 +215,7 @@ def pending_calendar_confirmation(conn, lease, execution, pilot_cipher):
               AND o.accepted_at <= %s
             ORDER BY w.expires_at DESC LIMIT 2
         """, (*principal.scope, conversation, execution.credential_ref,
-              CREATE_TOOL, CALENDAR_CONFIRMATION_TEMPLATE, execution.received_at)).fetchall()
+              CALENDAR_CONFIRMATION_TEMPLATE, execution.received_at)).fetchall()
         if len(rows) != 1:
             return None
         operation_id, task_id, plan_hash, ciphertext, process_query_key = rows[0]
@@ -226,6 +226,7 @@ def pending_calendar_confirmation(conn, lease, execution, pilot_cipher):
             plan = WritePlan(*json.loads(plaintext))
         except (PermissionError, ValueError, TypeError):
             return None
+        # The tool exists only in the authenticated plan, not in write_operations.
         if plan.tool != CREATE_TOOL or not isinstance(plan.arguments, dict):
             return None
         raw_req = _plan_to_calendar_request(plan.arguments)
