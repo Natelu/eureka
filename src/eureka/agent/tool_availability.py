@@ -20,6 +20,7 @@ from eureka.tools.ask_user_question import ASK_USER_QUESTION
 from eureka.tools.context_tools import MESSAGE_TODO, READ_PROGRESS
 from eureka.tools.domain_tools import admitted_domains, enable_tools_tool
 from eureka.tools.calendar_tools import (
+    CALENDAR_BATCH_CREATE,
     CALENDAR_BATCH_CREATE_TOOL,
     CALENDAR_CANCEL_TOOL,
     CALENDAR_MANAGE,
@@ -183,10 +184,7 @@ def disclose_private_tools(
     if calendar_enabled:
         tools.append(CALENDAR_RANGE)
     if calendar_write_enabled:
-        if meeting_invite_enabled:
-            tools.append(CALENDAR_MEETING_PROPOSE_WITH_BATCH if form_card_enabled else CALENDAR_MEETING_PROPOSE)
-        else:
-            tools.append(CALENDAR_PROPOSE_WITH_BATCH if form_card_enabled else CALENDAR_PROPOSE)
+        tools.append(CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE)
         tools.append(CALENDAR_MANAGE)
     if todo_read_enabled:
         tools.append(TODO_LIST)
@@ -260,6 +258,7 @@ def disclose_loop_followup_tools(
     source_group_bound: bool = False,
     unlocked_domains=None,
     allow_enable_tools: bool = False,
+    split_calendar_batch: bool = False,
 ) -> list[ModelTool]:
     """Disclose admitted next-step tools for the unified Agent Loop (no hardcoded pairwise rules).
 
@@ -312,10 +311,10 @@ def disclose_loop_followup_tools(
         if domain_open("calendar") and caps.calendar_write_enabled:
             if source_group_bound:
                 add(quoted_calendar_tool(meeting_invite_enabled=caps.meeting_invite_enabled))
-            elif caps.meeting_invite_enabled:
-                add(CALENDAR_MEETING_PROPOSE_WITH_BATCH if caps.form_card_enabled else CALENDAR_MEETING_PROPOSE)
             else:
-                add(CALENDAR_PROPOSE_WITH_BATCH if caps.form_card_enabled else CALENDAR_PROPOSE)
+                add(CALENDAR_MEETING_PROPOSE if caps.meeting_invite_enabled else CALENDAR_PROPOSE)
+                if split_calendar_batch and caps.form_card_enabled:
+                    add(CALENDAR_BATCH_CREATE)
             add(CALENDAR_MANAGE)
         if domain_open("todo") and caps.todo_write_enabled:
             if source_group_bound:

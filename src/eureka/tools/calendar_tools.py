@@ -229,16 +229,16 @@ _CALENDAR_EVENT_ITEM_SCHEMA = {
     "properties": {
         "summary": {"type": "string", "description": "Concise single-line event title (1-120 chars)"},
         "is_all_day": {"type": "boolean", "description": "Set true ONLY if the user explicitly asks for an all-day event; otherwise false"},
-        "start_at": {"type": "string", "description": "Required when is_all_day=false: start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-02T10:00:00+08:00. Omit when is_all_day=true."},
-        "end_at": {"type": "string", "description": "Required when is_all_day=false: end datetime ISO 8601 with +08:00 offset, after start_at. Omit when is_all_day=true."},
-        "start_date": {"type": "string", "description": "Required when is_all_day=true: inclusive start date YYYY-MM-DD. Omit when is_all_day=false."},
-        "end_date": {"type": "string", "description": "Required when is_all_day=true: inclusive end date YYYY-MM-DD (same as start_date for one day). Omit when is_all_day=false."},
+        "start_at": {"type": ["string", "null"], "description": "Required when is_all_day=false: start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-22T15:00:00+08:00. Set null when is_all_day=true."},
+        "end_at": {"type": ["string", "null"], "description": "End datetime ISO 8601 with +08:00 offset after start_at (e.g. 2026-12-22T16:00:00+08:00) when is_all_day=false; null if omitted or is_all_day=true."},
+        "start_date": {"type": ["string", "null"], "description": "Required when is_all_day=true: inclusive start date YYYY-MM-DD. Omit/null when is_all_day=false."},
+        "end_date": {"type": ["string", "null"], "description": "Required when is_all_day=true: inclusive end date YYYY-MM-DD (same as start_date for one day). Omit/null when is_all_day=false."},
         "location": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly specifies a place/room/address; otherwise OMIT."},
         "description": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly provides agenda/notes/description; otherwise OMIT."},
         "reminder_minutes": {"type": "integer", "description": f"OPTIONAL. Fill ONLY if user explicitly requests a reminder (0-{MAX_REMINDER_MINUTES} minutes before start); otherwise OMIT."},
-        "online_meeting": {"type": "boolean", "description": "OPTIONAL. Set true ONLY if user explicitly asks for a DingTalk video/online meeting; otherwise OMIT."},
+        "online_meeting": {"type": ["boolean", "null"], "description": "Set true ONLY if user explicitly asks for a DingTalk video/online meeting; otherwise null."},
     },
-    "required": ["summary", "is_all_day"],
+    "required": ["summary", "is_all_day", "start_at", "end_at", "online_meeting"],
     "additionalProperties": False,
 }
 
@@ -247,23 +247,23 @@ _CALENDAR_MEETING_SCHEMA = {
     "properties": {
         **_CALENDAR_EVENT_ITEM_SCHEMA["properties"],
         "attendee_names": {
-            "type": "array",
+            "type": ["array", "null"],
             "maxItems": MAX_ATTENDEES,
             "items": {"type": "string", "description": "Colleague's name (e.g. '李明', '王芳')"},
             "description": (
-                "OPTIONAL. Fill ONLY when the user explicitly asks to invite specific colleagues to this meeting "
-                "(e.g. '约李明和王芳明天下午3点开评审会' -> ['李明', '王芳']); otherwise OMIT."
+                "Fill ONLY when the user explicitly asks to invite specific colleagues to this meeting "
+                "(e.g. '约李明和王芳明天下午3点开评审会' -> ['李明', '王芳']); otherwise null."
             ),
         },
         "attendee_group_name": {
-            "type": "string",
+            "type": ["string", "null"],
             "description": (
                 "OPTIONAL. Fill ONLY when the user explicitly asks to invite ALL members of a named internal group "
-                "(e.g. '明天下午3点给机器人测试群的所有人拉个交流会' -> '机器人测试群'); otherwise OMIT."
+                "(e.g. '明天下午3点给机器人测试群的所有人拉个交流会' -> '机器人测试群'); otherwise OMIT/null."
             ),
         },
     },
-    "required": ["summary", "is_all_day"],
+    "required": ["summary", "is_all_day", "start_at", "end_at", "online_meeting", "attendee_names"],
     "additionalProperties": False,
 }
 
@@ -292,13 +292,12 @@ CALENDAR_MEETING_PROPOSE = ModelTool(
     CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL,
     "Prepare a confirmation draft to create ONE calendar event on the requester's own main calendar, "
-    "optionally inviting organization colleagues via `attendee_names` (the server resolves names in the directory, "
-    "handles homonym selection, checks freebusy, and shows a confirmation card before sending invites). "
+    "optionally inviting organization colleagues via `attendee_names` (pass names directly without calling "
+    "search_org_contacts or list_my_calendar_events first; the server resolves names, homonyms, and freebusy). "
     "Call ONLY when the user wants to create a SINGLE event with a clear title and either "
     "(a) a timed date+start time (default 30 min duration if end time is omitted; do NOT call if start time is missing) or "
     "(b) an explicit all-day event (is_all_day=true with inclusive start_date and end_date). "
-    "STRICT NO-GUESSING RULE: OMIT optional fields (attendee_names, description, location, reminder_minutes, online_meeting) "
-    "unless the user EXPLICITLY mentions them.",
+    "STRICT NO-GUESSING RULE: set unmentioned optional fields to null or omit them.",
     _CALENDAR_MEETING_SCHEMA,
     strict=False,
     parse_arguments=_parse_calendar_proposal,

@@ -106,7 +106,7 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
     candidates = disclose_loop_followup_tools(
         caps, verified_group_count=group_count, verified_doc_count=doc_count,
         has_history_groups=history_groups, source_group_bound=source_group,
-        unlocked_domains=admitted_domains(caps),
+        unlocked_domains=admitted_domains(caps), split_calendar_batch=True,
     )
     discovered = facts.get("discovered_tools", ())
     pending = pending_outcomes(facts) if facts.get("objectives") else None

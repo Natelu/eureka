@@ -87,6 +87,7 @@ _TOOL_SPECS = {
     DOC_SEARCH.tool_id: ToolSpec("docs", "read", ("document_search",)),
     DOC_READ.tool_id: ToolSpec("docs", "read", ("document",)),
     CALENDAR_PROPOSE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",), ("create",)),
+    CALENDAR_BATCH_CREATE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",), ("create",)),
     CALENDAR_MANAGE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",), ("update", "delete")),
     TODO_PROPOSE.tool_id: ToolSpec("todo", "propose", ("todo_write",), ("create",)),
     MESSAGE_TODO.tool_id: ToolSpec("todo", "propose", ("todo_write",), ("create",)),

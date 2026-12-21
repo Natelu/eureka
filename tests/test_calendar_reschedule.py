@@ -23,7 +23,7 @@ from eureka.tasks.confirmation_card import (
 )
 from eureka.tasks.pending_question import PendingQuestion
 from eureka.tools.ask_user_question import UserQuestions
-from eureka.tools.calendar_tools import CALENDAR_MEETING_PROPOSE_WITH_BATCH
+from eureka.tools.calendar_tools import CALENDAR_MEETING_PROPOSE, CALENDAR_MEETING_PROPOSE_WITH_BATCH
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -253,6 +253,20 @@ def test_assemble_turn_keeps_write_tools_after_contact_read_completes():
     tool_names = {tool.name for tool in turn.tools}
     assert "propose_my_calendar_event" in tool_names
     assert "propose_my_todo" in tool_names
+    cal_tool = next(t for t in turn.tools if t.name == "propose_my_calendar_event")
+    req_fields = set(cal_tool.parameters.get("required", ()))
+    assert {"summary", "is_all_day", "start_at", "end_at", "online_meeting", "attendee_names"} <= req_fields
+    assert "events" not in cal_tool.parameters["properties"]
+    # Null optional fields pass cleanly on single-event proposal
+    null_ok = cal_tool.parse_arguments({
+        "summary": "纯单人会",
+        "is_all_day": False,
+        "start_at": "2026-12-22T15:00:00+08:00",
+        "end_at": "2026-12-22T16:00:00+08:00",
+        "online_meeting": None,
+        "attendee_names": None,
+    })
+    assert null_ok.calendar_attendee_names == ()
 
     # When a declared read is still pending ahead of a write, writes still wait.
     pending_facts = {
