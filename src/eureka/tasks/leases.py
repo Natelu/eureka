@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.admission import actor_list
+from eureka.ops.collector import task_event
 
 
 @dataclass(frozen=True)
@@ -171,7 +172,7 @@ def finish_with_reply(conn, lease, *, template, status="SUCCEEDED"):
     """Finish owned work and queue its reply in the caller's transaction."""
     if status not in ("SUCCEEDED", "FAILED", "UNKNOWN"):
         raise ValueError("invalid terminal status")
-    actor, conversation, kind, _ = _require_owner(conn, lease)
+    actor, conversation, kind, command = _require_owner(conn, lease)
     destination = actor if kind == "private" else conversation
     conn.execute("""
         INSERT INTO reply_outbox (tenant_id, installation_id, task_id, destination_ref,
@@ -182,6 +183,8 @@ def finish_with_reply(conn, lease, *, template, status="SUCCEEDED"):
         UPDATE tasks SET status=%s WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
     """, (status, *lease.key))
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
+    if command == "model_query":
+        task_event(lease, "ops_task_result", status)
 
 
 def _require_owner(conn, lease):

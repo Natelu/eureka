@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import json
 from uuid import UUID
 
+from eureka.ops.collector import verified_write
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_mcp import (
     DwsMcpClient, DwsMcpSettings, SERVER_TODO, _error_code, _unwrap_objects,
@@ -488,4 +489,5 @@ def verify_dws_todo_mutation(conn, lease, source: DwsTodoWriteSource, plan: Writ
                 or not record_write_readback(conn, lease, plan, operation, evidence)):
             return False
         finish_with_reply(conn, lease, template="todo_verified_v1")
-        return True
+    verified_write(lease, operation, plan.tool)
+    return True

@@ -1,5 +1,6 @@
 """Eureka API process. Process-health and optional DingTalk OAuth callback."""
 import os
+from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import FastAPI
@@ -10,8 +11,22 @@ from eureka.apps.mcp_oauth_callback import todo_mcp_oauth_router
 from eureka.apps.oauth_callback import OAuthSettings, oauth_router
 from eureka.identity.installations import is_active_installation
 from eureka.integrations.dingtalk.todo_mcp import TodoMcpSettings
+from eureka.ops.admin import mount_ops_admin
+from eureka.ops.collector import start_from_env, stop_collector
 
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+
+@asynccontextmanager
+async def lifespan(app):
+    tenant, installation = os.getenv("DINGTALK_TENANT_ID"), os.getenv("DINGTALK_INSTALLATION_ID")
+    if tenant and installation:
+        start_from_env(tenant, installation)
+    try:
+        yield
+    finally:
+        stop_collector()
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False, lifespan=lifespan)
 oauth_settings = OAuthSettings.from_env()
 if oauth_settings is not None:
     app.include_router(oauth_router(oauth_settings))
@@ -54,3 +69,7 @@ def ready():
         except psycopg.Error:
             return JSONResponse({"status": "unavailable"}, status_code=503)
     return {"status": "ready"}
+
+
+# Disabled by default. Admin requests cannot use business DB credentials implicitly.
+mount_ops_admin(app)

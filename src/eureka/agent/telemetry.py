@@ -8,9 +8,12 @@ import logging
 import os
 from uuid import NAMESPACE_OID, uuid5
 
+from eureka.ops.collector import emit as emit_ops
+
 
 _TASK = ContextVar("agent_task_log", default=None)
 _STEP = ContextVar("agent_step_log", default=None)
+_ACTOR = ContextVar("agent_ops_actor", default=None)
 
 
 @contextmanager
@@ -19,9 +22,11 @@ def task_log_context(lease):
     run_id = str(uuid5(NAMESPACE_OID, str(lease.token)))
     trace_id = str(lease.trace_id or lease.task_id)
     token = _TASK.set({"trace_id": trace_id, "task_id": task_id, "run_id": run_id})
+    actor = _ACTOR.set(getattr(lease, "actor", None))
     try:
         yield
     finally:
+        _ACTOR.reset(actor)
         _TASK.reset(token)
 
 
@@ -42,7 +47,10 @@ def log_fields(event, *, task_id=None, trace_id=None, **fields):
     step_id = _STEP.get()
     if step_id is not None and "step_id" not in fields:
         fields["step_id"] = step_id
-    return {"agent_event": {"event": event, **context, **fields}}
+    payload = {"event": event, **context, **fields}
+    if context:
+        emit_ops(payload, _ACTOR.get())
+    return {"agent_event": payload}
 
 
 class RuntimeJsonFormatter(logging.Formatter):

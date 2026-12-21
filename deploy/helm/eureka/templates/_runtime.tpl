@@ -89,3 +89,19 @@
       optional: true
 {{- end }}
 {{- end -}}
+
+{{- define "eureka.opsCaptureEnv" -}}
+- name: EUREKA_OPS_CAPTURE_ENABLED
+  value: "1"
+{{- range $key := list "EUREKA_OPS_WRITE_DSN" "EUREKA_OPS_IDENTITY_KEY" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ required "opsAdmin.collectorSecretName is required for capture" $.Values.opsAdmin.collectorSecretName | quote }}
+      key: {{ $key }}
+{{- end }}
+{{- with .Values.opsAdmin.buildSha }}
+- name: EUREKA_BUILD_SHA
+  value: {{ . | quote }}
+{{- end }}
+{{- end -}}

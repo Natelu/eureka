@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from eureka.ops.collector import verified_write
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.reply import ORIGIN
 from eureka.tasks.leases import _require_owner, finish_with_reply
@@ -510,4 +511,5 @@ def verify_personal_todo(conn, lease, source, plan, operation, *, admitted):
                 or not record_write_readback(conn, lease, plan, operation, evidence)):
             return False
         finish_with_reply(conn, lease, template="todo_verified_v1")
-        return True
+    verified_write(lease, operation, plan.tool)
+    return True

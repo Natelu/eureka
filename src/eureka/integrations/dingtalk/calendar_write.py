@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import requests
 
+from eureka.ops.collector import verified_write
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import _event
 from eureka.integrations.dingtalk.reply import ORIGIN
@@ -407,7 +408,8 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
             ):
                 return False
             finish_with_reply(conn, lease, template="calendar_verified_v1")
-            return True
+        verified_write(lease, operation_id, plan.tool)
+        return True
 
     body = fetch_calendar_event_detail(source, receipt)
     observed = observed_calendar_plan(source, plan, receipt, body)
@@ -419,7 +421,8 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
         ):
             return False
         finish_with_reply(conn, lease, template="calendar_verified_v1")
-        return True
+    verified_write(lease, operation_id, plan.tool)
+    return True
 
 
 def observed_calendar_plan(source, plan, receipt, body):

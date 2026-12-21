@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
+from eureka.ops.collector import ingress_event
 from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, parse_todo_request, serialize_todo_request
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
@@ -34,7 +35,10 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
         raise ValueError("receive requires its own transaction")
     if isinstance(event.event_key, str) and event.event_key.startswith(QUESTION_CHOICE_EVENT_PREFIX):
         raise ValueError("reserved inbox event key")
-    return _receive(connection, event, user_action=True, **payload)
+    task_id = _receive(connection, event, user_action=True, **payload)
+    if event.command in {"model_query", "group_interaction"}:
+        ingress_event(event, task_id)
+    return task_id
 
 
 def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None, todo_draft=None,
