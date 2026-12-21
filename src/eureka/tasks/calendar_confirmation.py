@@ -1,5 +1,5 @@
 """Prepare and consume an explicitly enabled private calendar confirmation."""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
@@ -118,8 +118,10 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         card_notice = "不会邀请其他人。请在 5 分钟内确认。"
     reschedule_draft = None
     if attention and not is_update and not body["isAllDay"]:
-        start_dt = plan.arguments["start"]
-        end_dt = plan.arguments["end"]
+        start_raw = body["start"]["dateTime"]
+        end_raw = body["end"]["dateTime"]
+        start_dt = datetime.fromisoformat(start_raw) if isinstance(start_raw, str) else start_raw
+        end_dt = datetime.fromisoformat(end_raw) if isinstance(end_raw, str) else end_raw
         tz_name = body["start"]["timeZone"]
         duration_minutes = max(15, int((end_dt - start_dt).total_seconds() // 60))
         reschedule_draft = {

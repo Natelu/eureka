@@ -327,3 +327,43 @@ def test_resolve_solo_calendar_proposal_opens_transaction_for_profile_subject(mo
     )
     parsed = parse_calendar_request(out)
     assert parsed["freebusy_note"].startswith("存在冲突：本人")
+
+
+def test_prepare_calendar_confirmation_builds_reschedule_draft_from_string_plan_times(monkeypatch):
+    from eureka.identity.authorization import Principal
+    from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
+    from eureka.tasks import calendar_confirmation
+
+    captured = {}
+    principal = Principal("t1", "i1", "u1")
+    source = SimpleNamespace(
+        principal=principal,
+        calendar_user_id="union-1",
+        primary_calendar_id="primary",
+        grant_is_current=lambda: True,
+    )
+    plan = calendar_write_plan(
+        source,
+        summary="测试会",
+        start=datetime(2026, 12, 22, 17, 0, tzinfo=SHANGHAI),
+        end=datetime(2026, 12, 22, 18, 0, tzinfo=SHANGHAI),
+        time_zone="Asia/Shanghai",
+    )
+    lease = SimpleNamespace(tenant="t1", installation="i1", task_id=uuid4())
+    monkeypatch.setattr(calendar_confirmation, "_require_owner", lambda *_a: ("u1", "conv1", "private", "calendar_write"))
+    monkeypatch.setattr(calendar_confirmation, "offer_write", lambda *_a: SimpleNamespace(operation_id=uuid4(), nonce="n"))
+    monkeypatch.setattr(
+        calendar_confirmation,
+        "store_confirmation_card_message",
+        lambda _conn, _lease, _p, _offer, spec, _cipher, *, template: captured.setdefault("spec", spec),
+    )
+
+    calendar_confirmation.prepare_calendar_confirmation(
+        object(), lease, source, plan, uuid4(), object(),
+        preview_context={"freebusy_note": "存在冲突：本人（17:00-17:30 忙碌）"},
+    )
+    spec = captured["spec"]
+    assert spec.attention == "⚠️ 本人在该时段存在时间冲突"
+    assert spec.reschedule_draft["summary"] == "测试会"
+    assert spec.reschedule_draft["date"] == "2026-12-22"
+    assert spec.reschedule_draft["duration_minutes"] == 60
