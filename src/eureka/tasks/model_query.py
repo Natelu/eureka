@@ -651,7 +651,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             result, stream = _read(
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
-                form_card_enabled=form_card_enabled, stream=progress,
+                form_card_enabled=form_card_enabled, stream=progress, card_sender=cleanup_sender,
             )
         if progress.attempted and not progress.started:
             close_pending()
@@ -963,7 +963,7 @@ def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
           calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
-          form_card_enabled=False, stream=None):
+          form_card_enabled=False, stream=None, card_sender=None):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         try:
@@ -999,6 +999,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 edited_draft = handle_meeting_draft_edit(
                     conn, lease, execution, cipher, question, caps=caps, pilot=calendar_pilot,
                     oauth=oauth, dws_mcp=dws_mcp, planner=planner, checkpoint=checkpoint,
+                    sender=card_sender,
                 )
                 if edited_draft is DRAFT_NOT_EDIT:
                     draft_step_offset = 1

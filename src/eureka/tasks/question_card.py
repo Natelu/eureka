@@ -80,7 +80,7 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher):
     if is_reschedule:
         spec = SimpleNamespace(
             title="请选择新的会议时间",
-            description="已自动排除忙碌时间；可单选推荐空闲时段，或在下方点选其他日期时间。",
+            description="已自动排除忙碌时间；可单选推荐空闲时段，或在下方点选其他时间（两项都选时以下方点选时间为准）。",
             field_label="推荐空闲时段（单选）",
             field_type="SELECT",
             items=tuple(options),
@@ -147,13 +147,11 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
                 break
             keys.append(match[1])
         if not callback.cancelled:
-            if custom_text and callback.selected_indices:
-                return result("invalid_selection", "pending", "请只勾选一个推荐时段，或仅输入自定义时间。", "待选择")
             if not custom_text and (
                 not keys or len(keys) != len(callback.selected_indices) or len(keys) != len(set(keys))
                 or (len(keys) > 1 and any(key[0] != "M" for key in keys))
             ):
-                return result("invalid_selection", "pending", "请选择有效选项（或输入自定义时间）后重新提交。", "待选择")
+                return result("invalid_selection", "pending", "请选择有效选项（或点选其他时间）后重新提交。", "待选择")
         if callback.cancelled:
             answer = "取消"
         elif custom_text:

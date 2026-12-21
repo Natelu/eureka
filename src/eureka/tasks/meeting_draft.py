@@ -3,18 +3,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, time
+import hashlib
 import json
 import re
 
 from eureka.agent.planner import PlanningFailed
 from eureka.agent.runtime import DecisionContext
-from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome
+from eureka.integrations.dingtalk.calendar_write import CREATE_TOOL
+from eureka.tasks import memory_clear
+from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff
 from eureka.tasks.agent_runtime import require_tool_dispatch
 from eureka.tasks.batch_selection import pending_meeting_selections
+from eureka.tasks.calendar_confirmation import TEMPLATE as CALENDAR_CONFIRMATION_TEMPLATE
 from eureka.tasks.calendar_read_reply import PRIVATE_NOTICE
-from eureka.tasks.calendar_request import parse_calendar_request
+from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
+from eureka.tasks.leases import _lock_active_installation, _require_owner
+from eureka.tasks.write_operations import WritePlan, _grant_current
 from eureka.tools.meeting_edits import NAME, meeting_edit_tool
-from eureka.tools.gateway_meeting import resolve_meeting_proposal, revise_meeting_draft_request
+from eureka.tools.gateway_meeting import (
+    resolve_meeting_proposal, resolve_solo_calendar_proposal, revise_meeting_draft_request,
+)
 
 
 PREFIX = re.compile(r"^(?:请|帮我)?(?:把)?(?:会议选人草稿|选人草稿|选人卡|待选人会议)\s*")
@@ -32,6 +40,8 @@ class DraftEdit:
     clock: time | None = None
     shift: int | None = None
     duration: int | None = None
+    summary: str | None = None
+    online_meeting: bool | None = None
 
 
 def parse_draft_edit(question):
@@ -73,7 +83,8 @@ _RELATIVE = re.compile(
 )
 _EDIT_CUE = re.compile(
     r"提前|提早|顺延|推迟|延后|推后|往[前后]挪|改[到为成]|换[到成]|挪到|改一下|"
-    r"时长|再加|加上|添[上加]|延长|缩短|move|postpone|reschedule|push back|bring forward", re.I,
+    r"时长|再加|加上|添[上加]|延长|缩短|额外邀请|再邀请|邀请|拉上|拉一下|加一下|视频会议|线上会议|标题|主题|"
+    r"move|postpone|reschedule|push back|bring forward", re.I,
 )
 _NOT_A_DRAFT_EDIT = re.compile(
     r"^(?:如果|假如|假设|不要|别|不能|不想|不用|取消|/)|"
@@ -126,11 +137,134 @@ def _interpret_edit(planner, checkpoint, question, raw, now):
         date=date.fromisoformat(data["date"]) if "date" in data else None,
         clock=time.fromisoformat(data["clock"]) if "clock" in data else None,
         shift=data.get("shift_minutes"), duration=data.get("duration_minutes"),
+        summary=data.get("summary"), online_meeting=data.get("online_meeting"),
     )
 
 
+def _plan_to_calendar_request(plan_args: dict) -> str | None:
+    if plan_args.get("is_all_day") or not plan_args.get("summary"):
+        return None
+    start, end = plan_args.get("start"), plan_args.get("end")
+    tz = plan_args.get("time_zone") or "Asia/Shanghai"
+    if not isinstance(start, str) or not isinstance(end, str):
+        return None
+    payload = {
+        "summary": plan_args["summary"],
+        "is_all_day": False,
+        "start": start,
+        "end": end,
+        "time_zone": tz,
+    }
+    for opt in ("description", "location", "reminder_minutes", "online_meeting"):
+        if plan_args.get(opt) not in (None, False):
+            payload[opt] = plan_args[opt]
+    try:
+        return serialize_calendar_request(payload)
+    except ValueError:
+        return None
+
+
+def _apply_extra_draft_fields(request_json: str, edit: DraftEdit) -> str:
+    if edit.summary is None and edit.online_meeting is None:
+        return request_json
+    req = parse_calendar_request(request_json)
+    payload: dict = {
+        "summary": edit.summary if edit.summary is not None else req["summary"],
+        "is_all_day": bool(req.get("is_all_day", False)),
+    }
+    if payload["is_all_day"]:
+        payload["start_date"] = req["start"].isoformat()
+        payload["end_date"] = req["end"].isoformat()
+    else:
+        payload["start"] = req["start"].isoformat(timespec="seconds")
+        payload["end"] = req["end"].isoformat(timespec="seconds")
+        payload["time_zone"] = req.get("time_zone") or "Asia/Shanghai"
+    for opt in ("description", "location", "reminder_minutes"):
+        if req.get(opt) is not None:
+            payload[opt] = req[opt]
+    online = edit.online_meeting if edit.online_meeting is not None else bool(req.get("online_meeting"))
+    if online:
+        payload["online_meeting"] = True
+    return serialize_calendar_request(payload)
+
+
+def pending_calendar_confirmation(conn, lease, execution, pilot_cipher):
+    """Find at most one active WAITING calendar.create confirmation card in this private chat."""
+    principal = execution.principal
+    with conn.transaction():
+        actor, conversation, kind, command = _require_owner(conn, lease)
+        if principal.scope != (*lease.key[:2], actor) or (kind, command) != ("private", "model_query"):
+            raise PermissionError("calendar draft edit requires the requester")
+        if not _grant_current(conn, principal, execution.credential_ref):
+            return None
+        rows = conn.execute(f"""
+            SELECT w.operation_id, w.task_id, w.plan_hash, p.ciphertext, o.process_query_key
+            FROM write_operations w
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
+            JOIN eureka_secrets.write_plans p USING (operation_id)
+            JOIN event_inbox origin USING (tenant_id, installation_id, event_key)
+            JOIN reply_outbox o ON (o.tenant_id, o.installation_id, o.task_id)
+                                 = (w.tenant_id, w.installation_id, w.task_id)
+            WHERE (w.tenant_id, w.installation_id, w.actor_ref, w.conversation_ref, w.credential_ref)
+                  = (%s, %s, %s, %s, %s)
+              AND w.tool = %s AND w.status = 'WAITING' AND t.status = 'WAITING_CONFIRMATION'
+              AND w.expires_at > clock_timestamp() AND p.expires_at > clock_timestamp()
+              AND {memory_clear.after_latest_clear("origin")}
+              AND o.destination_ref = w.actor_ref AND o.template = %s
+              AND o.delivery_status IN ('ACCEPTED', 'DELIVERED')
+              AND o.accepted_at <= %s
+            ORDER BY w.expires_at DESC LIMIT 2
+        """, (*principal.scope, conversation, execution.credential_ref,
+              CREATE_TOOL, CALENDAR_CONFIRMATION_TEMPLATE, execution.received_at)).fetchall()
+        if len(rows) != 1:
+            return None
+        operation_id, task_id, plan_hash, ciphertext, process_query_key = rows[0]
+        try:
+            plaintext = pilot_cipher.open_write_plan(principal, operation_id, ciphertext)
+            if hashlib.sha256(plaintext.encode()).digest() != bytes(plan_hash):
+                return None
+            plan = WritePlan(*json.loads(plaintext))
+        except (PermissionError, ValueError, TypeError):
+            return None
+        if plan.tool != CREATE_TOOL or not isinstance(plan.arguments, dict):
+            return None
+        raw_req = _plan_to_calendar_request(plan.arguments)
+        if not raw_req:
+            return None
+        return {
+            "operation_id": operation_id,
+            "task_id": task_id,
+            "conversation": conversation,
+            "raw_request": raw_req,
+            "attendees": list(plan.arguments.get("attendees") or []),
+            "process_query_key": process_query_key,
+        }
+
+
+def _cancel_superseded_confirmation(conn, principal, conversation, operation_id, task_id) -> bool:
+    with conn.transaction():
+        if not _lock_active_installation(conn, *principal.scope[:2]):
+            return False
+        marked = conn.execute("""
+            UPDATE write_operations SET status='CANCELLED'
+            WHERE operation_id=%s AND tenant_id=%s AND installation_id=%s
+              AND actor_ref=%s AND conversation_ref=%s AND status='WAITING'
+            RETURNING operation_id
+        """, (operation_id, *principal.scope, conversation)).fetchone()
+        if marked is None:
+            return False
+        conn.execute(
+            "UPDATE tasks SET status='CANCELLED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+            (*principal.scope[:2], task_id),
+        )
+        conn.execute("DELETE FROM eureka_secrets.write_plans WHERE operation_id=%s", (operation_id,))
+        conn.execute("DELETE FROM eureka_secrets.calendar_confirmation_messages WHERE operation_id=%s", (operation_id,))
+        conn.execute("DELETE FROM eureka_secrets.confirmation_cards WHERE operation_id=%s", (operation_id,))
+        return True
+
+
 def handle_meeting_draft_edit(conn, lease, execution, cipher, question, *, caps, pilot, oauth, dws_mcp,
-                              planner=None, checkpoint=None):
+                              planner=None, checkpoint=None, sender=None):
     ref = execution.credential_ref
 
     def notice(message):
@@ -144,20 +278,53 @@ def handle_meeting_draft_edit(conn, lease, execution, cipher, question, *, caps,
     plausible = not legacy and not _NOT_A_DRAFT_EDIT.search(question) and bool(_EDIT_CUE.search(question))
     if edit is None and not plausible:
         return None
-    if not (caps.meeting_invite_enabled and caps.form_card_enabled and pilot is not None):
-        return notice("当前无法修改会议选人卡。") if legacy else None
+    if pilot is None or not caps.calendar_write_enabled:
+        return notice("当前无法修改会议草稿。") if legacy else None
 
-    drafts = pending_meeting_selections(conn, lease, execution, pilot.cipher)
-    if not drafts:
-        return notice("没有待选人的会议卡；如果已提交选人，请核对最终确认卡。") if legacy else None
-    if len(drafts) != 1:
-        return notice("原有选人卡状态冲突，请取消旧卡后再试。本次未改时间。")
-    version, spec, protected = drafts[0]
-    if protected:
-        return notice("这张选人卡还关联其他任务步骤，请在原卡完成选人。本次未改时间。")
+    drafts = (
+        pending_meeting_selections(conn, lease, execution, pilot.cipher)
+        if caps.meeting_invite_enabled and caps.form_card_enabled else ()
+    )
+    if drafts:
+        if len(drafts) != 1:
+            return notice("原有选人卡状态冲突，请取消旧卡后再试。本次未改时间。")
+        version, spec, protected = drafts[0]
+        if protected:
+            return notice("这张选人卡还关联其他任务步骤，请在原卡完成选人。本次未改时间。")
+        require_tool_dispatch(conn, lease, execution, cipher)
+        try:
+            raw = json.loads(spec.items[0].request_json)["meeting_request"]
+            if edit is None:
+                if not checkpoint or not callable(getattr(planner, "select_read_tool", None)):
+                    return None
+                edit = _interpret_edit(planner, checkpoint, question, raw, execution.received_at)
+                if edit is None:
+                    return DRAFT_NOT_EDIT
+            revised = revise_meeting_draft_request(
+                raw, now=execution.received_at, date=edit.date, clock=edit.clock,
+                shift=edit.shift, duration=edit.duration,
+            )
+            revised = _apply_extra_draft_fields(revised, edit)
+        except (ValueError, KeyError, TypeError, OverflowError, PlanningFailed):
+            return notice("没能确定有效的新时间，原卡未变。请直接说哪天几点，或提前、推迟多久。")
+        status, content = resolve_meeting_proposal(
+            conn, oauth, lease, revised, edit.names, expected_ref=ref,
+            pilot_actor=pilot.actor, form_card_enabled=True, dws_mcp=dws_mcp, previous=spec,
+        )
+        if status != "batch":
+            return notice(content)
+        return BatchHandoff(content, ref, pilot, replaces=version,
+                            refresh_from=None if legacy else spec.revision), None
+
+    if legacy:
+        return notice("没有待选人的会议卡；如果已提交选人，请核对最终确认卡。")
+
+    pending_confirm = pending_calendar_confirmation(conn, lease, execution, pilot.cipher)
+    if not pending_confirm:
+        return None
     require_tool_dispatch(conn, lease, execution, cipher)
     try:
-        raw = json.loads(spec.items[0].request_json)["meeting_request"]
+        raw = pending_confirm["raw_request"]
         if edit is None:
             if not checkpoint or not callable(getattr(planner, "select_read_tool", None)):
                 return None
@@ -168,13 +335,37 @@ def handle_meeting_draft_edit(conn, lease, execution, cipher, question, *, caps,
             raw, now=execution.received_at, date=edit.date, clock=edit.clock,
             shift=edit.shift, duration=edit.duration,
         )
+        revised = _apply_extra_draft_fields(revised, edit)
     except (ValueError, KeyError, TypeError, OverflowError, PlanningFailed):
-        return notice("没能确定有效的新时间，原卡未变。请直接说哪天几点，或提前、推迟多久。")
-    status, content = resolve_meeting_proposal(
-        conn, oauth, lease, revised, edit.names, expected_ref=ref,
-        pilot_actor=pilot.actor, form_card_enabled=True, dws_mcp=dws_mcp, previous=spec,
-    )
-    if status != "batch":
+        return notice("没能确定有效的新时间或修改内容，原确认卡未变。")
+
+    existing_names = [a["name"] for a in pending_confirm["attendees"] if isinstance(a, dict) and a.get("name")]
+    merged_names = tuple(dict.fromkeys([*existing_names, *edit.names]))
+    if merged_names and not caps.meeting_invite_enabled:
+        return notice("当前缺少邀请他人参会的权限，原确认卡未变。")
+
+    if not _cancel_superseded_confirmation(
+        conn, execution.principal, pending_confirm["conversation"],
+        pending_confirm["operation_id"], pending_confirm["task_id"],
+    ):
+        return notice("原确认卡已处理或已失效，请重新发起会议请求。")
+    pqk = pending_confirm.get("process_query_key")
+    if pqk and sender is not None and callable(getattr(sender, "recall_private_messages", None)):
+        sender.recall_private_messages([pqk])
+
+    if merged_names:
+        status, content = resolve_meeting_proposal(
+            conn, oauth, lease, revised, merged_names, expected_ref=ref,
+            pilot_actor=pilot.actor, form_card_enabled=caps.form_card_enabled, dws_mcp=dws_mcp,
+        )
+        if status == "proposal":
+            return WriteHandoff("calendar", content, ref, pilot), None
+        if status == "batch":
+            return BatchHandoff(content, ref, pilot), None
         return notice(content)
-    return BatchHandoff(content, ref, pilot, replaces=version,
-                        refresh_from=None if legacy else spec.revision), None
+
+    checked = resolve_solo_calendar_proposal(
+        conn, oauth, lease, revised,
+        pilot_actor=pilot.actor, dws_mcp=dws_mcp, expected_ref=ref,
+    )
+    return WriteHandoff("calendar", checked, ref, pilot), None

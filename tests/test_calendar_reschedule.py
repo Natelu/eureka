@@ -466,3 +466,116 @@ def test_robot_replies_recall_private_messages(monkeypatch):
 
     monkeypatch.setattr(reply_mod.requests, "post", lambda *_a, **_k: _Resp(403, {}))
     assert client.recall_private_messages(["pqk-1"]) is False
+
+
+def test_meeting_draft_edit_supports_pending_confirmation_card_and_recalls_old(monkeypatch):
+    from eureka.identity.authorization import Principal
+    from eureka.tasks import meeting_draft
+    from eureka.tools.meeting_edits import meeting_edit_tool
+
+    # 1. meeting_edit_tool supports append_attendees + summary + online_meeting
+    tool = meeting_edit_tool("额外邀请熊关越，改成视频会议")
+    prop = tool.parse_arguments({"append_attendees": ["熊关越"], "online_meeting": True})
+    assert prop.calendar_modify == {"append_attendees": ["熊关越"], "online_meeting": True}
+
+    # 2. handle_meeting_draft_edit edits WAITING calendar.create confirmation card & recalls old card
+    op_id, task_id = uuid4(), uuid4()
+    recalled = []
+    cancelled = []
+    resolved_calls = []
+
+    monkeypatch.setattr(meeting_draft, "pending_meeting_selections", lambda *_a, **_k: ())
+    monkeypatch.setattr(meeting_draft, "require_tool_dispatch", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        meeting_draft,
+        "pending_calendar_confirmation",
+        lambda *_a, **_k: {
+            "operation_id": op_id,
+            "task_id": task_id,
+            "conversation": "conv-1",
+            "raw_request": "2026-12-22T17:00:00+08:00 2026-12-22T18:00:00+08:00 Asia/Shanghai 冲突测试",
+            "attendees": [],
+            "process_query_key": "pqk-old-1",
+        },
+    )
+    monkeypatch.setattr(
+        meeting_draft,
+        "_cancel_superseded_confirmation",
+        lambda _conn, _p, _conv, oid, tid: (cancelled.append((oid, tid)) or True),
+    )
+    monkeypatch.setattr(
+        meeting_draft,
+        "_interpret_edit",
+        lambda *_a, **_k: meeting_draft.DraftEdit(names=("熊关越",), online_meeting=True),
+    )
+    monkeypatch.setattr(
+        meeting_draft,
+        "resolve_meeting_proposal",
+        lambda _conn, _oauth, _lease, revised, names, **_k: (
+            resolved_calls.append((revised, names)),
+            ("proposal", revised),
+        )[1],
+    )
+
+    execution = SimpleNamespace(
+        principal=Principal("t1", "i1", "u1"),
+        credential_ref=uuid4(),
+        received_at=datetime(2026, 12, 21, 17, 20, tzinfo=SHANGHAI),
+    )
+    caps = SimpleNamespace(calendar_write_enabled=True, meeting_invite_enabled=True, form_card_enabled=True)
+    pilot = SimpleNamespace(actor="u1", cipher=object())
+    planner = SimpleNamespace(select_read_tool=lambda *a, **k: None)
+    sender = SimpleNamespace(recall_private_messages=lambda keys: recalled.extend(keys) or True)
+
+    outcome, _ = meeting_draft.handle_meeting_draft_edit(
+        object(), object(), execution, object(), "额外邀请熊关越",
+        caps=caps, pilot=pilot, oauth=object(), dws_mcp=object(),
+        planner=planner, checkpoint=object(), sender=sender,
+    )
+    assert outcome.kind == "calendar"
+    assert cancelled == [(op_id, task_id)]
+    assert recalled == ["pqk-old-1"]
+    assert resolved_calls[0][1] == ("熊关越",)
+    revised_parsed = parse_calendar_request(resolved_calls[0][0])
+    assert revised_parsed["summary"] == "冲突测试"
+    assert revised_parsed["online_meeting"] is True
+
+
+def test_question_card_dual_selection_prefers_datetime_picker(monkeypatch):
+    from contextlib import contextmanager
+    from eureka.tasks import question_card
+    from eureka.tasks.batch_selection import ParsedFormCallback
+
+    queued = []
+
+    class _FakeConn:
+        @contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, *_a, **_k):
+            return None
+
+    class _FakeCipher:
+        def question_card_token(self, _p, _tid, label):
+            return ("A" * 22)
+
+        def credential_is_current(self, *_a):
+            return True
+
+    batch_id = uuid4()
+    monkeypatch.setattr(question_card, "_row", lambda *_a, **_k: ("u1", "conv1", uuid4(), b"sealed", None, True, "ACCEPTED"))
+    monkeypatch.setattr(question_card, "_lock_active_installation", lambda *_a: True)
+    monkeypatch.setattr(question_card.memory_clear, "lock_context_scope", lambda *_a: None)
+    monkeypatch.setattr(question_card.memory_clear, "context_task_current", lambda *_a: True)
+    monkeypatch.setattr(question_card, "_receive", lambda _c, _ev, *, question, **_k: (queued.append(question), uuid4())[1])
+
+    cb = ParsedFormCallback(
+        corp_id="t1", batch_id=batch_id, user_id="u1", cancelled=False,
+        selected_indices=(f"S0-{'A'*22}",), question_proof="A" * 22,
+        out_track_id=f"q{batch_id.hex}-{'A'*22}", custom_text="2026-12-23 10:00",
+    )
+    binding = SimpleNamespace(tenant_id="t1", installation_id="i1")
+    outcome = question_card.handle_question_form_callback(_FakeConn(), binding, cb, _FakeCipher())
+    assert outcome.status == "submitted"
+    assert queued == ["2026-12-23 10:00"]
