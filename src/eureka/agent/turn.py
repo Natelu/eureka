@@ -12,7 +12,15 @@ from eureka.tools.proposals import ModelTool
 from eureka.tools.registry import ToolSpec, admitted_tools, tool_spec
 
 
-_DIRECT_READS = frozenset({CALENDAR_RANGE.tool_id, TODO_LIST.tool_id, MESSAGE_SEARCH.tool_id})
+_DIRECT_TOOLS = frozenset({
+    CALENDAR_RANGE.name,
+    TODO_LIST.name,
+    MESSAGE_SEARCH.name,
+    "propose_my_calendar_event",
+    "manage_my_calendar_events",
+    "propose_my_todo",
+    "manage_my_todos",
+})
 
 
 @dataclass(frozen=True)
@@ -112,7 +120,7 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
         goals.update(spec.goals)
         # A plan already selects an admitted goal and its prerequisites.
         if (constraints.kind is None and spec.category != "clarify"
-                and tool.tool_id not in _DIRECT_READS and tool.name not in discovered):
+                and tool.name not in _DIRECT_TOOLS and tool.name not in discovered):
             deferred.add(tool.name)
             continue
         tools.append(tool)

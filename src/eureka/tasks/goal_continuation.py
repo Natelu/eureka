@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 
 from eureka.agent.budget import MAX_UNIFIED_LOOP_STEPS
+from eureka.agent.goal_policy import goal_items
 from eureka.agent.planner import ModelCallFailed
 from eureka.identity.authorization import Principal
 from eureka.tasks import memory_clear
@@ -12,6 +13,19 @@ from eureka.tasks.leases import _require_owner
 from eureka.tasks.pending_question import PendingQuestion
 
 _PREFIX = "goal-resume:"
+
+
+def needs_continuation(memory, handoff) -> bool:
+    """Skip an extra after_write turn when an explicit goal_plan has no remaining objectives after this write."""
+    plan = memory.facts.get("goal_plan")
+    objectives = memory.facts.get("objectives")
+    if not plan or not objectives:
+        return True
+    evidence = dict(memory.evidence())
+    write_step = -(len(memory.facts.get("verified_writes", ())) + 1)
+    evidence[str(write_step)] = handoff.kind + "_write"
+    items = goal_items(evidence, objectives, memory.facts.get("read_scopes"))
+    return any(item["step"] is None for item in items.values())
 
 
 def snapshot(pending, memory, handoff):
@@ -27,7 +41,8 @@ def snapshot(pending, memory, handoff):
     if key in memory.write_keys or len(memory.write_keys) >= MAX_UNIFIED_LOOP_STEPS:
         raise ModelCallFailed("repeated_write", "goal_review")
     fields = {k: str(payload[k])[:160] for k in (
-        "subject", "summary", "original_summary", "due_time", "start", "end", "start_date", "end_date",
+        "subject", "summary", "original_summary", "due_time", "start", "end",
+        "start_date", "end_date", "location", "description", "online_meeting",
     ) if payload.get(k) is not None}
     action = {"kind": handoff.kind + "_write", "action": payload.get("action", "create"), **fields}
     data = asdict(pending)

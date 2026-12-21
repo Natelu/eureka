@@ -1051,7 +1051,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
 
             def dispatch(proposal, *, recent_node_id=None, message_step=None):
                 result, reporter = run_tool(proposal, recent_node_id=recent_node_id, message_step=message_step)
-                if checkpoint and isinstance(result, WriteHandoff):
+                if checkpoint and isinstance(result, WriteHandoff) and goal_continuation.needs_continuation(memory, result):
                     saved = goal_continuation.snapshot(continuation_context(None), memory, result)
                     result = replace(result, continuation=saved)
                 return result, reporter
@@ -1315,6 +1315,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     message_search_outcome_factory=_MessageSearchOutcome,
                     memory=memory, step_offset=step_offset,
                     original_goal=previous.goal if previous else question,
+                    resuming_question=previous is not None,
                     session_doc_count=session.document_count if session else 0, lookup=lookup,
                 )
             if proposal.tool_id != SELF_PROFILE_TOOL:

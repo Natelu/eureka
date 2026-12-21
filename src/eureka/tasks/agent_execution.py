@@ -248,6 +248,7 @@ def execute_unified_agent_loop(
     session_doc_count=0,
     lookup=None,
     original_goal=None,
+    resuming_question=False,
 ):
     """Run all admitted actions under one bounded read loop."""
     ref = execution.credential_ref
@@ -933,7 +934,7 @@ def execute_unified_agent_loop(
         # Only a complete, explicitly standalone direct lookup has a fixed finish.
         # Keep a real review checkpoint even when no second model call is needed.
         simple = (
-            runtime_turns and original_goal is not None and len(state.observations) == 1
+            runtime_turns and original_goal is not None and not resuming_question and len(state.observations) == 1
             and initial_proposal.remaining_outcomes == () and not restored and not memory.write_keys
             and not memory.facts.get("discovered_tools")
             and last_tool in {CALENDAR_RANGE_TOOL, TODO_LIST_TOOL} and bool(current_reads)

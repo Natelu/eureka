@@ -397,8 +397,8 @@ def test_runtime_initial_read_uses_exact_admitted_snapshot(monkeypatch):
     decision = planner.decide(ctx, caps=single)
     assert decision.kind == "CALL_TOOL" and len(captured) == 1
     names = {item["function"]["name"] for item in captured[0]["tools"]}
-    assert {"list_my_calendar_events", "plan_task", "ask_user_question"} <= names
-    assert "enable_tools" not in names and not any(n.startswith(("manage_", "propose_")) for n in names)
+    assert {"list_my_calendar_events", "propose_my_calendar_event", "manage_my_calendar_events", "plan_task", "ask_user_question"} <= names
+    assert "enable_tools" not in names and "list_my_video_meetings" not in names
     with pytest.raises(ModelCallFailed):
         planner.decide(ctx, caps=_caps(calendar_enabled=False))
     assert len(captured) == 4
@@ -562,8 +562,13 @@ def test_multi_domain_can_read_first_without_forcing_a_plan(monkeypatch):
     decision = planner.decide(_dm_ctx("先查我今天的日程，再列出我还没完成的待办。"), caps=_caps(),
                               checkpoint=checkpoint)
     names = {t.name for t in model.call_args.args[2]}
-    assert names == {"ask_user_question", "list_my_calendar_events", "list_my_todos",
-                     "search_group_messages", "plan_task", "tool_search"}
+    assert names == {
+        "ask_user_question",
+        "list_my_calendar_events", "list_my_todos", "search_group_messages",
+        "propose_my_calendar_event", "manage_my_calendar_events",
+        "propose_my_todo", "manage_my_todos",
+        "plan_task", "tool_search",
+    }
     assert saved == [decision.proposal] and model.call_count == 1
     assert decision.proposal.remaining_outcomes == ("todos_undone",)
 
@@ -575,15 +580,17 @@ def test_deferred_catalog_is_request_scoped_and_never_unlocks_permissions():
         return {t.name: t for t in assemble_turn(caps, facts).tools}
 
     initial = tools(_caps(), {})
-    assert "propose_my_todo" not in initial
+    assert "propose_my_calendar_event" in initial and "manage_my_calendar_events" in initial
+    assert "propose_my_todo" in initial and "manage_my_todos" in initial
+    assert "propose_assigned_todo" not in initial and "search_my_docs" not in initial
     search = initial["tool_search"]
-    proposal = search.parse_arguments({"name": "propose_my_todo"})
+    proposal = search.parse_arguments({"name": "propose_assigned_todo"})
     with pytest.raises(ValueError):
         search.parse_arguments({"name": "arbitrary"})
     facts = {"discovered_tools": [proposal.discovered_tool]}
     loaded = tools(_caps(), facts)
-    assert "propose_my_todo" in loaded and "manage_my_todos" not in loaded
-    assert "propose_my_todo" not in tools(_caps(todo_write_enabled=False), facts)
+    assert "propose_assigned_todo" in loaded and "search_my_docs" not in loaded
+    assert "propose_assigned_todo" not in tools(_caps(todo_write_enabled=False), facts)
     reads = _catalog(tools(_caps(), {"objectives": ["calendar_today", "todos_undone"]}))
     assert "search_my_docs" in reads and not any(n.startswith(("manage_", "propose_")) for n in reads)
 
@@ -653,8 +660,36 @@ def test_direct_outcome_guards_do_not_grant_writes_on_partial_results():
     assert goal_conflict(TODO_LIST.parse_arguments({"status": "undone"}), facts, None) is None
     facts["goal_evidence"]["2"] = "todos"
     facts["read_scopes"]["2"] = "todos_undone"
-    assert "propose_my_todo" in _catalog(tools()) and "propose_my_todo" not in tools()
-    facts["discovered_tools"] = ["propose_my_todo"]
-    assert "propose_my_todo" in tools()
+    assert "propose_my_todo" in tools() and "propose_assigned_todo" in _catalog(tools())
+    facts["discovered_tools"] = ["propose_assigned_todo"]
+    assert "propose_assigned_todo" in tools()
     facts["goal_evidence"].pop("1")
     assert "propose_my_todo" not in set(tools()) | _catalog(tools())
+
+
+def test_goal_continuation_snapshot_projects_online_meeting_and_skips_last_planned_write():
+    from types import SimpleNamespace
+    from eureka.tasks import goal_continuation as gc
+    from eureka.tasks.agent_outcomes import WriteHandoff
+    from eureka.tasks.pending_question import PendingQuestion
+
+    memory = LoopMemory(facts={
+        "objectives": ["calendar_write"],
+        "goal_plan": {"O1": {"kind": "calendar_write", "action": "update"}},
+    })
+    handoff = WriteHandoff(
+        "calendar",
+        json.dumps({"action": "update", "summary": "Eureka换卡验收", "online_meeting": True, "location": "会议室A"}),
+        uuid4(),
+        SimpleNamespace(actor="A"),
+    )
+    assert gc.needs_continuation(memory, handoff) is False
+
+    unplanned = LoopMemory()
+    assert gc.needs_continuation(unplanned, handoff) is True
+    pending = PendingQuestion.start(
+        "把明天的会议改成视频会议", datetime(2026, 12, 21, 15, 0, tzinfo=SHANGHAI), uuid4(), None, business_tool="agent",
+    )
+    snap = gc.snapshot(pending, unplanned, handoff)
+    assert snap["action"]["online_meeting"] == "True"
+    assert snap["action"]["location"] == "会议室A"
