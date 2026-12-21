@@ -391,7 +391,8 @@ ALLOWED_CALENDAR_CANCEL_KEYS = frozenset({
 })
 ALLOWED_CALENDAR_UPDATE_KEYS = ALLOWED_CALENDAR_CANCEL_KEYS | frozenset({
     "new_summary", "new_is_all_day", "new_start_at", "new_end_at",
-    "new_start_date", "new_end_date", "offset_minutes", "new_location", "new_description", "select_one",
+    "new_start_date", "new_end_date", "offset_minutes", "new_location", "new_description",
+    "new_online_meeting", "select_one",
 })
 
 
@@ -454,6 +455,11 @@ def _parse_calendar_update(arguments) -> ToolProposal:
         if not isinstance(desc, str) or not desc.strip() or len(desc.strip()) > 1000 or not all(ch.isprintable() or ch == "\n" for ch in desc):
             raise ValueError("invalid new_description")
         changes["new_description"] = desc.strip()
+    if arguments.get("new_online_meeting") is not None:
+        if type(arguments["new_online_meeting"]) is not bool:
+            raise ValueError("invalid new_online_meeting")
+        if arguments["new_online_meeting"] is True:
+            changes["new_online_meeting"] = True
 
     offset = arguments.get("offset_minutes")
     if offset is not None:
@@ -531,8 +537,18 @@ CALENDAR_UPDATE = ModelTool(
             "new_start_date": {"type": "string", "description": "OPTIONAL. New inclusive all-day start date YYYY-MM-DD (when new_is_all_day=true)"},
             "new_end_date": {"type": "string", "description": "OPTIONAL. New inclusive all-day end date YYYY-MM-DD (when new_is_all_day=true)"},
             "offset_minutes": {"type": "integer", "description": "OPTIONAL. Relative time shift in minutes for timed event(s) (positive=later e.g. 60 for 延后1小时, negative=earlier e.g. -30 for 提前30分钟). Do not combine with new_start_at/new_start_date."},
-            "new_location": {"type": "string", "description": "OPTIONAL. New location ONLY if explicitly requested"},
-            "new_description": {"type": "string", "description": "OPTIONAL. New description ONLY if explicitly requested"},
+            "new_location": {
+                "type": "string",
+                "description": "OPTIONAL. New location or third-party meeting URL (e.g. Tencent Meeting/Zoom/Feishu/Teams link <=120 chars) if explicitly requested",
+            },
+            "new_description": {
+                "type": "string",
+                "description": "OPTIONAL. New description or long third-party meeting invite/URL if explicitly requested",
+            },
+            "new_online_meeting": {
+                "type": "boolean",
+                "description": "OPTIONAL. Set true ONLY if user explicitly asks to enable/convert to a DingTalk video meeting",
+            },
         },
         "required": ["target_start_date", "target_end_date"],
         "additionalProperties": False,

@@ -388,8 +388,9 @@ def _build_modification_payload(source, match, detail: dict | None, spec: dict, 
         if meeting_guard is None or _event(detail) != match:
             return None
         if spec["action"] == "update" and (
-            not isinstance(match.start, datetime) or not ({"offset_minutes", "new_start_at"} & spec.keys())
-            or {"new_summary", "new_location", "new_description", "new_is_all_day"} & spec.keys()
+            not isinstance(match.start, datetime)
+            or not ({"offset_minutes", "new_start_at", "new_online_meeting", "new_location", "new_description"} & spec.keys())
+            or {"new_summary", "new_is_all_day"} & spec.keys()
         ):
             return None
 
@@ -483,6 +484,9 @@ def _build_modification_payload(source, match, detail: dict | None, spec: dict, 
     if "new_description" in spec:
         payload["description"] = spec["new_description"]
         change_notes.append("更新备注")
+    if spec.get("new_online_meeting") is True:
+        payload["online_meeting"] = True
+        change_notes.append("钉钉视频会议")
 
     suffix = f" → {' '.join(change_notes)}" if change_notes else ""
     label = f"{compact_time} {orig_summary[:24]}{meeting_label}{suffix}"

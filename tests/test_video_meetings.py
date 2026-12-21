@@ -143,3 +143,44 @@ def test_read_video_meeting_join_info_via_gateway(monkeypatch):
     assert detail["title"] == "青柠灰度评审"
     assert detail["join"]["conference_id"] == "conf_123"
     assert "videoConfFromCalendar" in detail["join"]["url"]
+
+
+def test_third_party_meeting_links_and_calendar_update_online_meeting():
+    from eureka.tools.calendar_tools import CALENDAR_MANAGE
+
+    # Tencent Meeting link in location or description is extracted and formatted cleanly
+    tm = join_information({
+        "summary": "跨公司评审",
+        "location": {"displayName": "https://meeting.tencent.com/dm/abcDEF123456"},
+    })
+    assert tm == {
+        "provider": "腾讯会议",
+        "conference_id": "",
+        "url": "https://meeting.tencent.com/dm/abcDEF123456",
+        "source": "calendar_field",
+    }
+    text = format_join_info({"status": "ok", "title": "跨公司评审", "time": "2026-12-21 19:00–19:30", "join": tm})
+    assert "腾讯会议" in text and "https://meeting.tencent.com/dm/abcDEF123456" in text and "来源：日程地点/备注" in text
+
+    # Arbitrary non-allowlisted URLs in location/description are never extracted
+    assert join_information({"location": {"displayName": "https://evil.example/meet/123"}}) is None
+
+    # manage_my_calendar_events supports converting an existing event to DingTalk video meeting
+    p_dt = CALENDAR_MANAGE.parse_arguments({
+        "action": "update",
+        "target_start_date": "2026-12-21",
+        "target_end_date": "2026-12-21",
+        "target_summary": "Eureka换卡验收",
+        "new_online_meeting": True,
+    })
+    assert p_dt.calendar_modify["new_online_meeting"] is True
+
+    # And supports adding a Tencent Meeting link via new_location
+    p_tm = CALENDAR_MANAGE.parse_arguments({
+        "action": "update",
+        "target_start_date": "2026-12-21",
+        "target_end_date": "2026-12-21",
+        "target_summary": "Eureka换卡验收",
+        "new_location": "https://meeting.tencent.com/dm/abcDEF123456",
+    })
+    assert p_tm.calendar_modify["new_location"] == "https://meeting.tencent.com/dm/abcDEF123456"
