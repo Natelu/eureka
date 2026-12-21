@@ -61,7 +61,13 @@ def main():
     group_enabled = question_cipher is not None and os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1"
     group_summarizer = GroupSummarizer.from_env() if group_enabled else None
     public_groups = parse_public_groups(os.getenv("EUREKA_GROUP_PUBLIC_CONVERSATIONS")) if group_enabled else ()
-    calendar_read_actor = INSTALLATION if os.getenv("EUREKA_CALENDAR_READ_ENABLED") == "1" else None
+    calendar_read_actor = (
+        INSTALLATION
+        if (os.getenv("EUREKA_CALENDAR_READ_ENABLED") == "1"
+            or os.getenv("EUREKA_CALENDAR_READ_ACTOR")
+            or os.getenv("EUREKA_CALENDAR_READ_ACTORS"))
+        else None
+    )
     todo_read_actors = INSTALLATION if dws_mcp or todo_mcp or todo_pilot else ()
     group_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_search_enabled else ()
     group_messages_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_messages_enabled else ()
