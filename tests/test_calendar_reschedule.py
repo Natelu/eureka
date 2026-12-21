@@ -639,3 +639,43 @@ def test_plan_to_calendar_request_converts_utc_plan_times_to_local_zone():
         "online_meeting": None,
     })
     assert prop.calendar_modify == {"append_attendees": ["熊关越"]}
+
+
+def test_parse_stream_form_callback_reads_latest_rotated_fields_after_in_place_reset():
+    from eureka.tasks.batch_selection import RESET_TIME_FIELD
+    from eureka.tasks.question_card import question_reset_source
+    from eureka.tasks.inbox import QUESTION_RESET_EVENT_PREFIX
+
+    selected_new = "S0-" + "B" * 22
+    reset_tok = "R" * 22
+    track = f"q{uuid4().hex}-{'A' * 22}"
+
+    # Highest generation field wins even if DingTalk retains stale old-generation keys
+    cb = parse_stream_form_callback({
+        "userId": "A",
+        "outTrackId": track,
+        "content": {"params": {"form": json.dumps({
+            FORM_FIELD_NAME: "S1-" + "C" * 22,
+            f"{FORM_FIELD_NAME}_r2": selected_new,
+            CUSTOM_TIME_FIELD_NAME: "2026-12-22 18:00",
+            f"{CUSTOM_TIME_FIELD_NAME}_r2": "",
+        })}},
+    })
+    assert cb.selected_indices == (selected_new,)
+    assert cb.custom_text is None
+    assert cb.reset_token is None
+
+    # Rotated reset checkbox also parses cleanly
+    cb_reset = parse_stream_form_callback({
+        "userId": "A",
+        "outTrackId": track,
+        "content": {"params": {"form": json.dumps({
+            f"{RESET_TIME_FIELD}_r10": [reset_tok],
+        })}},
+    })
+    assert cb_reset.reset_token == reset_tok
+
+    tid = uuid4()
+    assert question_reset_source(f"{QUESTION_RESET_EVENT_PREFIX}{tid}:abcdef123456") == tid
+    assert question_reset_source(f"{QUESTION_RESET_EVENT_PREFIX}{tid}:not-hex!") is None
+    assert question_reset_source("model-question-choice:" + str(tid)) is None

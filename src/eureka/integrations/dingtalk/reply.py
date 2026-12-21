@@ -280,7 +280,7 @@ class RobotReplies:
             pass
         return "UNKNOWN", None
 
-    def update_form_card(self, *, out_track_id, card_param_map) -> str:
+    def update_form_card(self, *, out_track_id, card_param_map, update_card_data_by_key: bool = True) -> str:
         """Update an existing DingTalk native form card in place via cardParamMap keys."""
         if not out_track_id or not isinstance(card_param_map, dict):
             raise ValueError("invalid form card update parameters")
@@ -292,7 +292,7 @@ class RobotReplies:
             "cardData": {
                 "cardParamMap": {str(k): str(v) for k, v in card_param_map.items()},
             },
-            "cardUpdateOptions": {"updateCardDataByKey": True},
+            "cardUpdateOptions": {"updateCardDataByKey": bool(update_card_data_by_key)},
         }
         try:
             response = requests.put(

@@ -130,6 +130,7 @@ def main():
                         calendar_pilot=calendar_pilot, todo_pilot=todo_pilot, todo_mcp=todo_mcp,
                         dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                         ai_card_sender=sender if ai_card_enabled else None,
+                        card_sender=sender,
                         ai_card_template_id=ai_card_template_id,
                         ai_card_content_key=ai_card_content_key,
                         auto_authorize=bool(oauth),

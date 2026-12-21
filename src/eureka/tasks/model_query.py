@@ -3,6 +3,8 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 import logging
 import json
+import os
+import time
 from uuid import UUID, uuid4
 
 from eureka.agent.planner import (
@@ -39,7 +41,9 @@ from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, exe
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
-from eureka.tasks.question_card import RESET_TIME_ANSWER, question_choice_source
+from eureka.tasks.question_card import (
+    RESET_TIME_ANSWER, question_card_params, question_choice_source, question_reset_source,
+)
 from eureka.tasks.selection_routing import (
     explicit_meeting_choice, resolve_recent_contact_disambiguation, selected_meeting_proposal,
 )
@@ -230,10 +234,21 @@ def _finish_read(conn, lease, principal, cipher, result: ReadOutcome, *, authori
     discard_model_question(conn, lease)
 
 
+_LAST_RESET_NS = 0
+
+
+def _next_reset_suffix() -> str:
+    global _LAST_RESET_NS
+    now_ns = time.time_ns()
+    _LAST_RESET_NS = now_ns if now_ns > _LAST_RESET_NS else _LAST_RESET_NS + 1
+    return f"_r{_LAST_RESET_NS:x}"
+
+
 def process_model_query(conn, tenant, installation, cipher, planner, question_cipher, *,
                         oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None,
                         todo_mcp=None, dws_mcp=None, form_card_enabled=False,
-                        ai_card_sender=None, ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
+                        ai_card_sender=None, card_sender=None,
+                        ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
                         ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False,
                         conditional_todo_mode=None, auto_authorize=False):
     if isinstance(planner, ChatPlanner):
@@ -242,7 +257,8 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                     planner=planner, question_cipher=question_cipher, oauth=oauth,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot, todo_pilot=todo_pilot,
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
-                    ai_card_sender=ai_card_sender, ai_card_template_id=ai_card_template_id,
+                    ai_card_sender=ai_card_sender, card_sender=card_sender,
+                    ai_card_template_id=ai_card_template_id,
                     ai_card_content_key=ai_card_content_key, auto_authorize=auto_authorize)
 
 
@@ -607,14 +623,14 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
 
 def _process(conn, tenant, installation, cipher, *, command, planner=None, question_cipher=None,
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
-             dws_mcp=None, form_card_enabled=False, ai_card_sender=None,
+             dws_mcp=None, form_card_enabled=False, ai_card_sender=None, card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
              ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, auto_authorize=False):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
         if lease is None:
             return None
-        cleanup_sender = ai_card_sender
+        cleanup_sender = card_sender or ai_card_sender
         if ai_card_sender and command == "model_query" and has_earlier_reply(conn, lease):
             # Keep the final reply behind an earlier pending text instead of overtaking it via a card.
             ai_card_sender = None
@@ -990,6 +1006,29 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return build_reschedule_question(
                     conn, lease, execution, question, oauth=oauth, dws_mcp=dws_mcp, caps=caps,
                 )
+            reset_source = question_reset_source(execution.event_key)
+            if reset_source is not None and quote is None:
+                if (question == RESET_TIME_ANSWER and caps.calendar_write_enabled
+                        and oauth is not None and question_cipher is not None):
+                    template = os.getenv("EUREKA_RESCHEDULE_TEMPLATE_ID", "").strip()
+                    suffix = _next_reset_suffix()
+                    with conn.transaction():
+                        params = question_card_params(
+                            conn, principal, reset_source, oauth.cipher, question_cipher,
+                            reset_button=bool(template), field_suffix=suffix,
+                        )
+                    if (params is not None and card_sender is not None
+                            and callable(getattr(card_sender, "update_form_card", None))):
+                        updated = card_sender.update_form_card(
+                            out_track_id=params["question_id"],
+                            card_param_map=params,
+                            update_card_data_by_key=False,
+                        )
+                        logging.getLogger(__name__).info(
+                            "reschedule_card_reset_in_place",
+                            extra=log_fields("reschedule_card_reset_in_place", outcome=updated),
+                        )
+                return VerifiedGoal(credential_ref), None
             card_source = question_choice_source(execution.event_key)
             if card_source and (quote is not None or not checkpoint):
                 return ReadResult(ProfileCheck("InvalidArgument")), None

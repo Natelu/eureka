@@ -160,7 +160,7 @@ class BatchCallbackOutcome:
     card_params: dict[str, str]
 
 
-def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str, str]:
+def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec, *, field_suffix: str = "") -> dict[str, str]:
     """Build stringified cardParamMap for DingTalk's native form template."""
     # DingTalk's MULTI_CHECKBOX_GROUP widget mishandles falsy/numeric "0" option values and
     # object-shaped defaultValue payloads; always use non-numeric values and no defaultValue.
@@ -170,7 +170,7 @@ def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str
     fields: list[dict] = []
     if spec.items:
         fields.append({
-            "name": FORM_FIELD_NAME,
+            "name": f"{FORM_FIELD_NAME}{field_suffix}",
             "label": spec.field_label,
             "type": field_type,
             "required": not bool(custom_label),
@@ -178,7 +178,7 @@ def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str
         })
     if custom_label:
         fields.append({
-            "name": CUSTOM_TIME_FIELD_NAME,
+            "name": f"{CUSTOM_TIME_FIELD_NAME}{field_suffix}",
             "label": custom_label,
             "type": custom_field_type,
             "placeholder": getattr(spec, "custom_text_placeholder", None) or "如：明天 16:00 或 12-23 10:00",
@@ -234,6 +234,29 @@ def _read_selected_values(value) -> list[str]:
 
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _read_versioned_form_field(form: dict, base_name: str):
+    """Read the highest-generation field matching base_name or base_name_r<hex>."""
+    best_gen = -1
+    best_key = None
+    prefix = f"{base_name}_r"
+    for key in form:
+        if not isinstance(key, str):
+            continue
+        if key == base_name:
+            gen = 0
+        elif key.startswith(prefix):
+            suffix = key[len(prefix):]
+            if not 1 <= len(suffix) <= 20 or not all(ch in "0123456789abcdef" for ch in suffix):
+                continue
+            gen = int(suffix, 16) + 1
+        else:
+            continue
+        if gen > best_gen:
+            best_gen = gen
+            best_key = key
+    return form.get(best_key) if best_key is not None else None
 
 
 def _read_custom_text(value) -> str | None:
@@ -341,14 +364,14 @@ def parse_stream_form_callback(payload: dict, *, on_ignored=None) -> ParsedFormC
             on_ignored(reason)
         return None
     if question_track and not cancelled and not reset:
-        tokens = _read_selected_values(form.get(RESET_TIME_FIELD))
+        tokens = _read_selected_values(_read_versioned_form_field(form, RESET_TIME_FIELD))
         if len(tokens) > 1:
             raise ValueError("multiple time reset options")
         reset = tokens[0] if tokens else None
     if reset is not None and (not isinstance(reset, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22}", reset)):
         raise ValueError("invalid time reset proof")
-    selected = [] if cancelled else _read_selected_values(form.get(FORM_FIELD_NAME))
-    custom_text = None if cancelled else _read_custom_text(form.get(CUSTOM_TIME_FIELD_NAME))
+    selected = [] if cancelled else _read_selected_values(_read_versioned_form_field(form, FORM_FIELD_NAME))
+    custom_text = None if cancelled else _read_custom_text(_read_versioned_form_field(form, CUSTOM_TIME_FIELD_NAME))
     return ParsedFormCallback(
         corp_id=corp_id.strip() if corp_id is not None else None,
         batch_id=batch_id,

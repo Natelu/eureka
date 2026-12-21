@@ -3,7 +3,7 @@ from hmac import compare_digest
 import json
 import re
 from types import SimpleNamespace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from eureka.identity.authorization import Principal
 from eureka.tasks.batch_selection import (
@@ -11,7 +11,9 @@ from eureka.tasks.batch_selection import (
 )
 from eureka.tasks.calendar_read_reply import PRIVATE_NOTICE
 from eureka.tasks import memory_clear
-from eureka.tasks.inbox import InboundEvent, QUESTION_CHOICE_EVENT_PREFIX, _receive
+from eureka.tasks.inbox import (
+    InboundEvent, QUESTION_CHOICE_EVENT_PREFIX, QUESTION_RESET_EVENT_PREFIX, _receive,
+)
 from eureka.tasks.leases import _lock_active_installation
 from eureka.tools.ask_user_question import UserQuestions
 
@@ -61,7 +63,7 @@ def _row(conn, scope, task_id, *, locked=False):
 RESET_TIME_ANSWER = "eureka-reset-reschedule-v1"
 
 
-def question_card_params(conn, principal, task_id, cipher, model_cipher, *, reset_button=False):
+def question_card_params(conn, principal, task_id, cipher, model_cipher, *, reset_button=False, field_suffix=""):
     row = _row(conn, principal.scope[:2], task_id)
     if row is None:
         return None
@@ -99,7 +101,7 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher, *, rese
             field_label=item["question"],
             items=tuple(options),
         )
-    params = build_form_card_params(track, spec)
+    params = build_form_card_params(track, spec, field_suffix=field_suffix)
     if is_reschedule:
         token = model_cipher.question_card_token(principal, task_id, RESET_TIME_FIELD)
         if reset_button:
@@ -109,7 +111,7 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher, *, rese
             form = json.loads(params["form"])
             form["fields"][-1]["required"] = False
             form["fields"].append({
-                "name": RESET_TIME_FIELD, "label": "重置", "type": "MULTI_CHECKBOX_GROUP", "required": False,
+                "name": f"{RESET_TIME_FIELD}{field_suffix}", "label": "重置", "type": "MULTI_CHECKBOX_GROUP", "required": False,
                 "options": [{"value": token, "text": "清空时间并重新选择（勾选后点确定）"}],
             })
             params["form"] = json.dumps(form, ensure_ascii=False, separators=(",", ":"))
@@ -177,10 +179,18 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
                 or (len(keys) > 1 and any(key[0] != "M" for key in keys))
             ):
                 return result("invalid_selection", "pending", "请选择有效选项（或点选其他时间）后重新提交。", "待选择")
+        if reset:
+            # Keep this card active (resumed_by stays NULL) and let Worker refresh the
+            # same card in-place with rotated field names so controls return to default.
+            _receive(
+                conn,
+                InboundEvent(*scope, f"{QUESTION_RESET_EVENT_PREFIX}{callback.batch_id}:{uuid4().hex[:12]}",
+                             actor, chat, "private", "model_query"),
+                question=RESET_TIME_ANSWER, cipher=model_cipher, user_action=True,
+            )
+            return BatchCallbackOutcome("reset", callback.batch_id, {})
         if callback.cancelled:
             answer = "取消"
-        elif reset:
-            answer = RESET_TIME_ANSWER
         elif custom_text:
             answer = custom_text
         else:
@@ -194,8 +204,6 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
         """, (task, *scope, callback.batch_id))
         if callback.cancelled:
             return result("cancelled", "cancelled", "已取消，未执行写入。", "已取消")
-        if reset:
-            return result("reset", "submitted", "已申请重置，请在新卡片上重新选择时间。", "重新选择")
         if custom_text:
             return result("submitted", "submitted", f"已选时间：{custom_text}", "已选时间")
         return result("submitted", "submitted", "已选定，详见下方消息。", "已受理")
@@ -234,3 +242,16 @@ def question_result_track(conn, principal, task_id, model_cipher):
 
 def question_choice_source(event_key):
     return UUID(event_key.removeprefix(QUESTION_CHOICE_EVENT_PREFIX)) if event_key.startswith(QUESTION_CHOICE_EVENT_PREFIX) else None
+
+
+def question_reset_source(event_key):
+    if not isinstance(event_key, str) or not event_key.startswith(QUESTION_RESET_EVENT_PREFIX):
+        return None
+    tail = event_key.removeprefix(QUESTION_RESET_EVENT_PREFIX)
+    task_part, sep, nonce = tail.partition(":")
+    if not sep or not re.fullmatch(r"[0-9a-f]{1,32}", nonce):
+        return None
+    try:
+        return UUID(task_part)
+    except ValueError:
+        return None

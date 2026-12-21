@@ -190,48 +190,81 @@ def test_reschedule_reset_reissues_blank_form_once(conn, database, monkeypatch, 
     monkeypatch.setattr("eureka.tasks.calendar_reschedule.query_reschedule_free_slots", lookup)
     sender = Mock()
     sender.send_form_card.return_value = ("ACCEPTED", None)
+    sender.update_form_card.return_value = "ACCEPTED"
     receive(conn, InboundEvent("T", "I", RESCHEDULE_EVENT_PREFIX + str(uuid4()), "A", "dm-A",
                                "private", "model_query"), cipher=questions,
             question=RESCHEDULE_PAYLOAD_PREFIX + json.dumps({
                 "summary": "测试", "date": "2030-01-01", "duration_minutes": 60,
             }))
 
-    def send():
-        task = process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
-                                   calendar_pilot=WritePilot("A", cipher), form_card_enabled=True)
-        assert deliver_one(conn, "T", "I", sender, oauth=oauth, form_card_enabled=True,
-                           question_card_cipher=questions, calendar_pilot_actor="A")
-        data = sender.send_form_card.call_args.kwargs
-        assert data["template_id"] == ("test.schema" if native_button else FORM_CARD_TEMPLATE_ID)
-        params = data["card_param_map"]
-        fields = json.loads(params["form"])["fields"]
-        assert not any("defaultValue" in field for field in fields)
-        if native_button:
-            assert fields[0]["options"][0]["text"] == slots[0].label(solo=True)
-        token = params["reset_time"] if native_button else fields[-1]["options"][0]["value"]
-        expiry, = conn.execute("SELECT expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
-                               (task,)).fetchone()
-        return data["out_track_id"], token, expiry
+    task = process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                               calendar_pilot=WritePilot("A", cipher), form_card_enabled=True,
+                               card_sender=sender)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, form_card_enabled=True,
+                       question_card_cipher=questions, calendar_pilot_actor="A")
+    data = sender.send_form_card.call_args.kwargs
+    assert data["template_id"] == ("test.schema" if native_button else FORM_CARD_TEMPLATE_ID)
+    params = data["card_param_map"]
+    fields = json.loads(params["form"])["fields"]
+    assert not any("defaultValue" in field for field in fields)
+    if native_button:
+        assert fields[0]["options"][0]["text"] == slots[0].label(solo=True)
+    token = params["reset_time"] if native_button else fields[-1]["options"][0]["value"]
+    expiry, = conn.execute("SELECT expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                           (task,)).fetchone()
+    track = data["out_track_id"]
 
-    track, proof, deadline = send()
-
-    def click(value):
+    def click(value, *, suffix=""):
         params = {"reset_time": value} if native_button else {"form": json.dumps({
-            "custom_time": "2030-01-01 16:00", "reset_time": [value],
+            f"custom_time{suffix}": "2030-01-01 16:00", f"reset_time{suffix}": [value],
         })}
         callback = parse_stream_form_callback({"userId": "A", "outTrackId": track, "content": {"params": params}})
         return handle_question_form_callback(conn, oauth.binding, callback, questions)
 
     with pytest.raises(PermissionError):
         click("0" * 22)
-    assert click(proof).status == "reset"
-    assert click(proof).status == "already_submitted"
-    fresh_track, fresh_proof, expiry = send()
-    assert track != fresh_track and proof != fresh_proof and deadline == expiry
-    assert sender.send_form_card.call_count == 2
+    reset_outcome = click(token)
+    assert reset_outcome.status == "reset"
+    assert reset_outcome.card_params == {}
+
+    # Worker refreshes the SAME card in place with rotated field names; no second card is sent.
+    reset_task = process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                                     calendar_pilot=WritePilot("A", cipher), form_card_enabled=True,
+                                     card_sender=sender)
+    assert reset_task is not None
+    assert sender.send_form_card.call_count == 1
+    assert sender.update_form_card.call_count == 1
+    upd = sender.update_form_card.call_args.kwargs
+    assert upd["out_track_id"] == track
+    assert upd["update_card_data_by_key"] is False
+    upd_params = upd["card_param_map"]
+    assert upd_params["card_status"] == "pending"
+    upd_fields = json.loads(upd_params["form"])["fields"]
+    assert not any("defaultValue" in field for field in upd_fields)
+    assert all("_r" in field["name"] for field in upd_fields)
+
+    # Original clarification stays active with unchanged expiry until user submits or cancels.
+    resumed_by, new_expiry = conn.execute(
+        "SELECT resumed_by, expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+        (task,),
+    ).fetchone()
+    assert resumed_by is None and new_expiry == expiry
+
+    # Submitting with rotated fields consumes the original card; subsequent reset is already_submitted.
+    custom_field = next(f["name"] for f in upd_fields if f["name"].startswith("custom_time_r"))
+    submit_cb = parse_stream_form_callback({
+        "userId": "A", "outTrackId": track,
+        "content": {"params": {"form": json.dumps({
+            "custom_time": "2030-01-01 16:00",
+            custom_field: "2030-01-01 15:00",
+        })}},
+    })
+    assert submit_cb.custom_text == "2030-01-01 15:00"
+    assert handle_question_form_callback(conn, oauth.binding, submit_cb, questions).status == "submitted"
+    assert click(token).status == "already_submitted"
+
     lookup.assert_called_once()
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
-    assert not conn.execute("SELECT 1 FROM jobs").fetchone()
 
 
 def _review(*ids):

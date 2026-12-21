@@ -15,6 +15,7 @@ from eureka.tasks.request_cancellation import COMMAND_WORDS, control_pending_req
 
 
 QUESTION_CHOICE_EVENT_PREFIX = "model-question-choice:"
+QUESTION_RESET_EVENT_PREFIX = "model-question-reset:"
 
 
 @dataclass(frozen=True)
@@ -33,7 +34,10 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
     """Commit before returning to an ACK sender. A replay returns its original task."""
     if connection.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("receive requires its own transaction")
-    if isinstance(event.event_key, str) and event.event_key.startswith(QUESTION_CHOICE_EVENT_PREFIX):
+    if isinstance(event.event_key, str) and (
+        event.event_key.startswith(QUESTION_CHOICE_EVENT_PREFIX)
+        or event.event_key.startswith(QUESTION_RESET_EVENT_PREFIX)
+    ):
         raise ValueError("reserved inbox event key")
     task_id = _receive(connection, event, user_action=True, **payload)
     if event.command in {"model_query", "group_interaction"}:
