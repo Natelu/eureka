@@ -1276,7 +1276,7 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
 
     monkeypatch.setattr("requests.post", Mock(side_effect=fake_model))
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
-    oauth = SimpleNamespace(cipher=vault)
+    oauth = SimpleNamespace(cipher=vault, binding=binding)
     cal_pilot = WritePilot("A", cal_vault)
     todo_pilot = WritePilot("A", todo_vault)
 
