@@ -4,9 +4,15 @@ from dataclasses import dataclass, replace
 from eureka.agent.goal_policy import next_objective, pending_outcomes, prerequisite
 from eureka.agent.skills import turn_guidance
 from eureka.agent.tool_availability import disclose_loop_followup_tools, domain_guidance
+from eureka.tools.calendar_tools import CALENDAR_RANGE
 from eureka.tools.domain_tools import admitted_domains, plan_task_tool, tool_search
+from eureka.tools.group_tools import MESSAGE_SEARCH
+from eureka.tools.todo_tools import TODO_LIST
 from eureka.tools.proposals import ModelTool
 from eureka.tools.registry import ToolSpec, admitted_tools, tool_spec
+
+
+_DIRECT_READS = frozenset({CALENDAR_RANGE.tool_id, TODO_LIST.tool_id, MESSAGE_SEARCH.tool_id})
 
 
 @dataclass(frozen=True)
@@ -104,7 +110,9 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
             continue
         tool, spec = handler.tool, handler.spec
         goals.update(spec.goals)
-        if spec.category == "propose" and constraints.kind is None and tool.name not in discovered:
+        # A plan already selects an admitted goal and its prerequisites.
+        if (constraints.kind is None and spec.category != "clarify"
+                and tool.tool_id not in _DIRECT_READS and tool.name not in discovered):
             deferred.add(tool.name)
             continue
         tools.append(tool)
@@ -118,9 +126,10 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
     if conversation is not None:
         tools = conversation.bind(tools, memory=memory, switching=switching)
     planning = bool(goals) and not facts.get("objectives") and not discovered
+    # Local discovery does not consume the first business read's coverage declaration.
+    if initial and not facts.get("objectives") and not facts.get("goal_evidence"):
+        tools = [_direct_read(t, goals) if tool_spec(t).category == "read" else t for t in tools]
     if planning:
-        if initial and not facts.get("goal_evidence"):
-            tools = [_direct_read(t, goals) if tool_spec(t).category == "read" else t for t in tools]
         tools.append(plan_task_tool(goals))
     if deferred:
         tools.append(tool_search(deferred))

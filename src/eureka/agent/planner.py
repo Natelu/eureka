@@ -158,7 +158,7 @@ _UNPLANNED_REVIEW = (
     " No ordered plan was chosen. Re-read EVERY clause of the original request. "
     "goal_items only describes verified operations. It does NOT specify the full request. "
     "Do not repeat a covered date range or filter. If any result is missing, call its tool now. "
-    "For an explicit write use tool_search to find the proposal. Never stop with unfinished work. "
+    "Use tool_search for a missing read or explicit write proposal. Never stop with unfinished work. "
     "Only once complete, return ONLY JSON, no prose or markdown. List requested kinds from goal_items.kind and IDs. "
     'Example: {"requested":["calendar","todos"],"completed":["R1","R2"],"remaining":[]}.'
 )

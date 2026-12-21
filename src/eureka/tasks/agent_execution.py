@@ -687,16 +687,27 @@ def execute_unified_agent_loop(
         goal_controller.register_plan(memory, decision.action)
         return Observation("ok", True, (PLAN_TOOL, None))
 
+    def runtime_turn(state, facts):
+        return assemble_turn(
+            caps, facts, memory=memory, conversation=conversation,
+            group_count=len(verified_groups), doc_count=len(verified_docs) or session_doc_count,
+            history_groups=bool(conversation and conversation.has_groups),
+            source_group=bool(getattr(request_ctx, "source_group_id", None)),
+            initial=not any(o.payload[0] not in LOCAL_TOOLS for o in state.observations)
+                    and not facts.get("goal_evidence") and not memory.write_keys,
+            folder_searched="folder_search" in projected_steps,
+        )
+
     def handle_search(decision, state):
-        # Reassemble against current capabilities on replay too. Never dispatch by name.
+        # Replay uses the same scoped catalog as selection, including verified entities.
+        facts = conversation.project(memory) if conversation else memory.project()
         evidence = {**memory.evidence(), **goal_evidence(state.observations, prior_steps + step_offset)}
-        turn = assemble_turn(caps, dict(memory.project(), goal_evidence=evidence),
-                             source_group=bool(request_ctx.source_group_id))
+        turn = runtime_turn(state, dict(facts, goal_evidence=evidence))
         search = next((t for t in turn.tools if t.tool_id == SEARCH_TOOL), None)
         name = decision.action.discovered_tool
         if not search or name not in search.parameters["properties"]["name"]["enum"]:
             return Observation("denied", True, (SEARCH_TOOL, None))
-        memory.facts["discovered_tools"] = [name]
+        memory.facts.setdefault("discovered_tools", []).append(name)
         return Observation("ok", True, (SEARCH_TOOL, None))
 
     read_handlers = bind_read_handlers({
@@ -770,13 +781,7 @@ def execute_unified_agent_loop(
         facts = dict(facts, goal_evidence={**memory.evidence(), **current_reads})
         runtime_turns = getattr(planner, "runtime_turns", False) is True
         if runtime_turns:
-            turn = assemble_turn(
-                caps, facts, memory=memory, conversation=conversation,
-                group_count=len(verified_groups), doc_count=len(verified_docs) or session_doc_count,
-                history_groups=bool(conversation and conversation.has_groups),
-                source_group=bool(getattr(request_ctx, "source_group_id", None)),
-                folder_searched="folder_search" in projected_steps,
-            )
+            turn = runtime_turn(state, facts)
             followup_tools, domain_hint = turn.tools, turn.guidance
         else:
             deferred_active = bool(

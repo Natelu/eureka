@@ -224,8 +224,8 @@ def tool_search(names):
 
     return ModelTool(
         "tool_search", SEARCH_TOOL,
-        "Load one listed proposal schema for an explicitly requested change. "
-        "No business action. Never use for read-only requests.",
+        "Load one listed tool by name, then call it separately. Use for deferred reads, "
+        "explicit write status checks or requested changes. Loading performs no business action.",
         {"type": "object", "required": ["name"], "additionalProperties": False,
          "properties": {"name": {"type": "string", "enum": list(catalog)}}},
         parse_arguments=parse,

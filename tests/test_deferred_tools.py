@@ -433,6 +433,36 @@ def test_runtime_registry_keeps_goal_evidence_and_variant_scoped():
     assert names() == {"ask_user_question"}
 
 
+def _catalog(tools):
+    search = tools.get("tool_search")
+    return set(search.parameters["properties"]["name"]["enum"]) if search else set()
+
+
+def test_read_discovery_preserves_objectives_and_rechecks_context():
+    from eureka.agent.turn import assemble_turn
+
+    def available(facts, caps=None, **context):
+        return {t.name: t for t in assemble_turn(caps or _caps(), facts, initial=True, **context).tools}
+
+    first = available({})
+    expected = {"search_org_contacts", "search_visible_groups", "search_my_docs",
+                "read_my_doc_content", "check_my_chat_inbox", "read_write_progress"}
+    assert expected <= _catalog(first) and not expected.intersection(first)
+    assert "read_group_detail" not in _catalog(first)
+    assert "read_group_detail" in _catalog(available({}, group_count=1))
+    facts = {"discovered_tools": ["check_my_chat_inbox", "search_my_docs"]}
+    loaded = available(facts)
+    assert not set(facts["discovered_tools"]).intersection(_catalog(loaded))
+    assert "search_my_docs" in loaded and "read_my_doc_content" in _catalog(loaded)
+    inbox = loaded["check_my_chat_inbox"]
+    assert "remaining" in inbox.parameters["required"]
+    assert inbox.parse_arguments({"kind": "unread", "remaining": ["todos_undone"]}).remaining_outcomes == (
+        "todos_undone",
+    )
+    for scoped in (available(facts, _caps(doc_search_enabled=False)), available(facts, folder_searched=True)):
+        assert not {"search_my_docs", "read_my_doc_content"}.intersection(set(scoped) | _catalog(scoped))
+
+
 def test_runtime_rejects_unadmitted_plan_and_scoped_folder_expansion():
     from eureka.agent.turn import assemble_turn
     from eureka.tasks.read_registry import bind_read_handlers
@@ -447,7 +477,9 @@ def test_runtime_rejects_unadmitted_plan_and_scoped_folder_expansion():
     turn = assemble_turn(caps, {"goal_evidence": {"1": "document_search"}}, folder_searched=True)
     names = {t.name for t in turn.tools}
     assert "ask_user_question" in names and "list_my_todos" in names
-    assert not names.intersection({"search_my_docs", "read_my_doc_content", "tool_search"})
+    catalog = _catalog({t.name: t for t in turn.tools})
+    assert "search_org_contacts" in catalog
+    assert not (names | catalog).intersection({"search_my_docs", "read_my_doc_content"})
     assert "document" not in next(t for t in turn.tools if t.name == "plan_task").parameters[
         "properties"]["objectives"]["items"]["properties"]["kind"]["enum"]
 
@@ -529,7 +561,8 @@ def test_multi_domain_can_read_first_without_forcing_a_plan(monkeypatch):
     decision = planner.decide(_dm_ctx("先查我今天的日程，再列出我还没完成的待办。"), caps=_caps(),
                               checkpoint=checkpoint)
     names = {t.name for t in model.call_args.args[2]}
-    assert {"ask_user_question", "list_my_calendar_events", "list_my_todos", "plan_task", "tool_search"} <= names
+    assert names == {"ask_user_question", "list_my_calendar_events", "list_my_todos",
+                     "search_group_messages", "plan_task", "tool_search"}
     assert saved == [decision.proposal] and model.call_count == 1
     assert decision.proposal.remaining_outcomes == ("todos_undone",)
 
@@ -550,7 +583,8 @@ def test_deferred_catalog_is_request_scoped_and_never_unlocks_permissions():
     loaded = tools(_caps(), facts)
     assert "propose_my_todo" in loaded and "manage_my_todos" not in loaded
     assert "propose_my_todo" not in tools(_caps(todo_write_enabled=False), facts)
-    assert "tool_search" not in tools(_caps(), {"objectives": ["calendar_today", "todos_undone"]})
+    reads = _catalog(tools(_caps(), {"objectives": ["calendar_today", "todos_undone"]}))
+    assert "search_my_docs" in reads and not any(n.startswith(("manage_", "propose_")) for n in reads)
 
 
 def test_duplicate_read_repaired_before_checkpoint_and_shared_limit(monkeypatch):
@@ -609,16 +643,17 @@ def test_direct_outcome_guards_do_not_grant_writes_on_partial_results():
 
     facts = {"objectives": ["calendar_today", "todos_undone", "todo_write"],
              "goal_evidence": {"1": "calendar"}, "read_scopes": {"1": "calendar_today"}}
-    def names():
-        return {t.name for t in assemble_turn(_caps(), facts).tools}
+    def tools():
+        return {t.name: t for t in assemble_turn(_caps(), facts).tools}
 
-    assert "list_my_todos" in names() and "tool_search" not in names()
+    assert "list_my_todos" in tools()
+    assert not any(n.startswith(("manage_", "propose_")) for n in set(tools()) | _catalog(tools()))
     assert goal_conflict(TODO_LIST.parse_arguments({"status": "all"}), facts, None)["reason"] == "wrong_todo_filter"
     assert goal_conflict(TODO_LIST.parse_arguments({"status": "undone"}), facts, None) is None
     facts["goal_evidence"]["2"] = "todos"
     facts["read_scopes"]["2"] = "todos_undone"
-    assert "tool_search" in names()
+    assert "propose_my_todo" in _catalog(tools()) and "propose_my_todo" not in tools()
     facts["discovered_tools"] = ["propose_my_todo"]
-    assert "propose_my_todo" in names()
+    assert "propose_my_todo" in tools()
     facts["goal_evidence"].pop("1")
-    assert "propose_my_todo" not in names() and "tool_search" not in names()
+    assert "propose_my_todo" not in set(tools()) | _catalog(tools())

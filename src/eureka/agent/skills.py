@@ -24,14 +24,16 @@ def turn_guidance(domains, *, planning=False, discovery=False):
     """Only repository-owned guidance can contribute to a model request."""
     parts = [body for key, body in SKILL_REGISTRY.items() if key in domains]
     if discovery:
-        parts.append("Use tool_search to load a listed proposal only for an explicit user request. "
+        parts.append("Use tool_search for missing reads (including inbox, groups, contacts, docs), "
+                     "explicit progress inquiries or requested changes. Call the loaded tool next. "
                      "Loading is not approval or completion.")
+    if planning or discovery:
+        parts.append("Check every clause. When a read accepts remaining, list all later requested outcomes, "
+                     'e.g. remaining=["todos_undone"] for calendar followed by unfinished todos. '
+                     "Use [] only for a standalone lookup.")
     if planning:
         parts.append(
             "Choose a business tool directly whenever possible. plan_task is optional for complex dependencies. "
-            "Check EVERY clause of the original request. On a direct read report remaining outcomes, "
-            "e.g. remaining=[\"todos_undone\"] when today's calendar is followed by unfinished todos. "
-            "Set remaining=[] only for a standalone lookup. Never drop a later write or read. "
             "If planning, include all outcomes in order, including reads already performed. "
             "Read objectives need only kind. Only calendar accepts start_date and end_date as a pair. "
             "Use requires only for prerequisite reads. For creation include audience, exact targets, "

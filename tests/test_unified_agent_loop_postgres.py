@@ -428,7 +428,17 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
         if url == "https://model.invalid/v1/chat/completions":
             turns.append(json)
             names = [t["function"]["name"] for t in json["tools"]]
+            def discover(name):
+                catalog = next(t["function"] for t in json["tools"] if t["function"]["name"] == "tool_search")
+                assert name not in names and name in catalog["parameters"]["properties"]["name"]["enum"]
+                return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "tool_search",
+                        "arguments": __import__("json").dumps({"name": name})},
+                }]}}]})
+
             if mode["case"] == "write_progress":
+                if len(turns) == 1 and runtime:
+                    return discover("read_write_progress")
                 if len(turns) == 1 and not runtime:
                     assert names == ["enable_tools", "ask_user_question"]
                     return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -441,17 +451,19 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
 
             if path == "discovery":
                 if len(turns) == 1:
-                    assert "plan_task" in names and CHAT_INBOX.name in names and TODO_PROPOSE.name not in names
+                    assert "plan_task" in names and TODO_PROPOSE.name not in names
+                    return discover(CHAT_INBOX.name)
+                if len(turns) == 2:
+                    assert CHAT_INBOX.name in names and TODO_PROPOSE.name not in names
                     return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                         "type": "function", "function": {"name": CHAT_INBOX.name,
                             "arguments": '{"kind":"unread","remaining":["messages","todo_write"]}'},
                     }]}}]})
                 if len(turns) == 3:
-                    assert "tool_search" in names and TODO_PROPOSE.name not in names
-                    return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-                        "type": "function", "function": {"name": "tool_search",
-                            "arguments": '{"name":"propose_my_todo"}'},
-                    }]}}]})
+                    assert TODO_PROPOSE.name not in names
+                    return discover(GROUP_MESSAGES.name)
+                if len(turns) == 5:
+                    return discover(TODO_PROPOSE.name)
             if len(turns) == 1 and runtime:
                 assert "plan_task" in names and "enable_tools" not in names and TODO_PROPOSE.name not in names
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -471,7 +483,7 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": CHAT_INBOX.name, "arguments": '{"kind":"unread"}'},
                 }]}}]})
-            if len(turns) == (2 if path == "discovery" else 3):
+            if len(turns) == (4 if path == "discovery" else 3):
                 assert GROUP_MESSAGES.name in names and TODO_PROPOSE.name not in names
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {
@@ -531,7 +543,7 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
     ) == t1
-    assert len(turns) == (4 if runtime else 5)
+    assert len(turns) == {"legacy": 5, "planned": 4, "discovery": 6}[path]
     child_id, ct = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchone()
     assert "提交鉴权文档" in cipher.open_todo_request(ACTOR_A, child_id, ct)
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
@@ -545,7 +557,7 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
     ) == t2
-    assert len(turns) == (1 if runtime else 2)
+    assert len(turns) == 2
     sender = Mock()
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
     assert deliver_one(conn, "T", "I", sender, oauth=oauth)
