@@ -8,3 +8,9 @@
 !migrations/
 !migrations/**
 **/__pycache__/
+
+!web/
+!web/admin/
+!web/admin/**
+web/admin/node_modules
+web/admin/dist

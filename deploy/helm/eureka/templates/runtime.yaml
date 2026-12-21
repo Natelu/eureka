@@ -67,6 +67,9 @@ spec:
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.{{ $component }}"]
           env:
             {{- include "eureka.installationEnv" $ | nindent 12 }}
+            {{- if $.Values.opsAdmin.captureEnabled }}
+            {{- include "eureka.opsCaptureEnv" $ | nindent 12 }}
+            {{- end }}
             {{- if eq $component "bot" }}
             {{- if $.Values.todoMcp.enabled }}
             - name: EUREKA_TODO_MCP_ENABLED

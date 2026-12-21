@@ -78,3 +78,11 @@ edgeNginx:
   nodeSelector:
     eureka-edge: "true"
   tlsHostPath: /opt/eureka/nginx/tls
+
+opsAdmin:
+  # Alpha: expose only via an approved private HTTPS route. Never publish through the bot ingress.
+  enabled: false
+  captureEnabled: false
+  adminSecretName: ""
+  collectorSecretName: ""
+  buildSha: ""

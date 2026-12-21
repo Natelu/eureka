@@ -18,6 +18,7 @@ from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
 from eureka.tools.domain_tools import LOCAL_TOOLS
 from eureka.agent.telemetry import log_fields, task_log_context
+from eureka.ops.collector import task_event
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
@@ -368,6 +369,7 @@ def _finish_task_without_outbox(conn, lease, stream, *, status: str, command: st
     """, (status, accepted_read_card, *lease.key))
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
     if command == "model_query":
+        task_event(lease, "ops_task_result", status)
         goal_controller.publish_result(conn, lease)
         conn.execute("""
             DELETE FROM eureka_secrets.model_questions

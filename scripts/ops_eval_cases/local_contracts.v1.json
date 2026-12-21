@@ -1,0 +1,27 @@
+{
+  "id": "eureka-local-contracts",
+  "version": "1",
+  "cases": [
+    {
+      "id": "local-video-gateway",
+      "title": "视频会议读取经已授权网关执行",
+      "critical": true,
+      "input": {},
+      "checks": [{"id": "checked-gateway-contract", "path": ["passed"], "op": "eq", "expected": true}]
+    },
+    {
+      "id": "local-calendar-confirmation",
+      "title": "日历确认卡生命周期及重复点击保护",
+      "critical": true,
+      "input": {},
+      "checks": [{"id": "checked-confirmation-contract", "path": ["passed"], "op": "eq", "expected": true}]
+    },
+    {
+      "id": "local-calendar-readback",
+      "title": "日历写入后回查",
+      "critical": true,
+      "input": {},
+      "checks": [{"id": "checked-readback-contract", "path": ["passed"], "op": "eq", "expected": true}]
+    }
+  ]
+}

@@ -8,6 +8,7 @@ from dingtalk_stream import AckMessage, Credential, DingTalkStreamClient
 from dingtalk_stream.handlers import CallbackHandler
 
 from eureka.agent.telemetry import RuntimeJsonFormatter, configure_runtime_logging, log_fields
+from eureka.ops.collector import start_from_env
 from eureka.identity.admission import INSTALLATION, valid_employee
 from eureka.apps.write_pilot import WritePilot
 from eureka.identity.installations import is_active_installation
@@ -138,6 +139,7 @@ def main():
                 raise SystemExit("Stream installation is unregistered or inactive")
     except psycopg.Error:
         raise SystemExit("Stream database unavailable") from None
+    start_from_env(binding.tenant_id, binding.installation_id)
     logger = logging.getLogger("eureka.stream")
     logger.propagate = False
     handler = logging.StreamHandler()

@@ -1,0 +1,58 @@
+{
+  "id": "dingtalk-synthetic",
+  "version": "1",
+  "cases": [
+    {
+      "id": "video-ordinal-followup",
+      "title": "第二场视频会议指代正确，且不写日历",
+      "critical": true,
+      "input": {
+        "clock": "2027-01-20T09:00:00+08:00",
+        "timezone": "Asia/Shanghai",
+        "seed": {"calendar": [
+          {"id": "video_a", "kind": "video", "start": "10:00", "end": "10:30"},
+          {"id": "normal_a", "kind": "normal", "start": "10:30", "end": "11:00"},
+          {"id": "video_b", "kind": "video", "start": "11:00", "end": "11:30"}
+        ]},
+        "actions": [
+          {"kind": "message", "text": "今天有哪些视频会？"},
+          {"kind": "message", "text": "第二场怎么进？"}
+        ]
+      },
+      "checks": [
+        {"id": "displayed-video-order", "path": ["displayed_video_ids"], "op": "eq", "expected": ["video_a", "video_b"]},
+        {"id": "bound-second-event", "path": ["resolved_calendar_id"], "op": "eq", "expected": "video_b"},
+        {"id": "no-calendar-mutations", "path": ["provider_writes"], "op": "eq", "expected": 0}
+      ]
+    },
+    {
+      "id": "meeting-confirm-dedup",
+      "title": "同名选人、改时、确认和重放只写入一次",
+      "critical": true,
+      "input": {
+        "clock": "2027-01-20T09:00:00+08:00",
+        "timezone": "Asia/Shanghai",
+        "seed": {"contacts": [
+          {"id": "guest_a", "display_name": "测试同事", "team": "团队甲"},
+          {"id": "guest_b", "display_name": "测试同事", "team": "团队乙"}
+        ], "calendar": []},
+        "actions": [
+          {"kind": "message", "text": "后天下午三点和测试同事开会半小时"},
+          {"kind": "message", "text": "日期提前一天，时间也提前一小时"},
+          {"kind": "select", "logical_id": "guest_b"},
+          {"kind": "observe", "checkpoint": "before_confirmation"},
+          {"kind": "confirm", "card_ref": "latest"},
+          {"kind": "repeat_last_click"}
+        ]
+      },
+      "checks": [
+        {"id": "no-early-write", "path": ["writes_before_confirmation"], "op": "eq", "expected": 0},
+        {"id": "only-one-write", "path": ["provider_writes"], "op": "eq", "expected": 1},
+        {"id": "single-active-card", "path": ["max_actionable_cards"], "op": "eq", "expected": 1},
+        {"id": "right-attendee", "path": ["readback", "attendees"], "op": "eq", "expected": ["guest_b"]},
+        {"id": "right-start", "path": ["readback", "start"], "op": "eq", "expected": "2027-01-21T14:00:00+08:00"},
+        {"id": "right-end", "path": ["readback", "end"], "op": "eq", "expected": "2027-01-21T14:30:00+08:00"}
+      ]
+    }
+  ]
+}

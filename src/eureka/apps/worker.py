@@ -10,6 +10,7 @@ from eureka.identity.admission import INSTALLATION
 from eureka.agent.planner import ChatPlanner
 from eureka.agent.group_summary import GroupSummarizer
 from eureka.agent.telemetry import configure_runtime_logging, log_fields
+from eureka.ops.collector import start_from_env
 from eureka.apps.card_callback import CardCallbackSettings
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
@@ -45,6 +46,7 @@ def main():
     tenant = os.environ["DINGTALK_TENANT_ID"]
     installation = os.environ["DINGTALK_INSTALLATION_ID"]
     database = os.environ["DATABASE_URL"]
+    start_from_env(tenant, installation)
     oauth = OAuthSettings.from_env()
     card_callback = CardCallbackSettings.from_env()
     form_card_enabled = os.getenv("EUREKA_FORM_CARD_ENABLED") == "1"
