@@ -38,22 +38,57 @@ def reference_scope(outcome):
 def store_message_context(conn, lease, principal, outcome, credential_ref, cipher, *, card_accepted=False,
                           todo_selection=False):
     outcome = reference_scope(outcome)
-    if (outcome.status != "ok" or not outcome.group_ref or not outcome.group_name
-            or outcome.date_range is None or not outcome.hits):
+    if outcome.status != "ok" or outcome.date_range is None or not outcome.hits:
         return
     hits = tuple(hit for section in displayed_message_sections(outcome).values() for hit in section)
-    if any(hit.open_conversation_id != outcome.group_ref or hit.single_chat for hit in hits):
+    if not hits:
         return
     start, end = outcome.date_range
-    arguments = {"group_name": outcome.group_name, "keyword": outcome.keyword,
-                 "start_date": start.isoformat(), "end_date": end.isoformat()}
+    if outcome.group_ref and outcome.group_name:
+        if any(hit.open_conversation_id != outcome.group_ref or hit.single_chat for hit in hits):
+            return
+        arguments = {"group_name": outcome.group_name, "keyword": outcome.keyword,
+                     "start_date": start.isoformat(), "end_date": end.isoformat()}
+        if outcome.sender_name:
+            arguments["sender_name"] = outcome.sender_name
+        _store_context(conn, lease, principal, credential_ref, cipher, {
+            "arguments": arguments, "group_ref": outcome.group_ref,
+            "message_ids": [hit.open_message_id for hit in hits],
+            "hit_dates": [_beijing_day(hit.occurred_at) for hit in hits],
+            "implicit_allowed": not todo_selection and len(outcome.hits) == 1,
+            "todo_selection": todo_selection,
+            "followup_keyword": outcome.followup_keyword,
+            "followup_message_ids": [hit.open_message_id for hit in hits
+                                     if hit.open_message_id in outcome.followup_message_ids],
+        }, card_accepted=card_accepted)
+        return
+    # Cross-group multi-hit search: bind each displayed group hit to its own verified group scope.
+    if not outcome.keyword:
+        return
+    group_refs: list[str | None] = []
+    group_names: list[str | None] = []
+    message_ids: list[str] = []
+    for hit in hits:
+        if not hit.single_chat and hit.open_conversation_id and hit.conversation_title and hit.open_message_id:
+            group_refs.append(hit.open_conversation_id)
+            group_names.append(hit.conversation_title)
+            message_ids.append(hit.open_message_id)
+        else:
+            group_refs.append(None)
+            group_names.append(None)
+            message_ids.append("")
+    if not any(group_refs):
+        return
+    arguments = {"keyword": outcome.keyword, "start_date": start.isoformat(), "end_date": end.isoformat()}
     if outcome.sender_name:
         arguments["sender_name"] = outcome.sender_name
     _store_context(conn, lease, principal, credential_ref, cipher, {
-        "arguments": arguments, "group_ref": outcome.group_ref,
-        "message_ids": [hit.open_message_id for hit in hits],
+        "arguments": arguments,
+        "group_refs": group_refs,
+        "group_names": group_names,
+        "message_ids": message_ids,
         "hit_dates": [_beijing_day(hit.occurred_at) for hit in hits],
-        "implicit_allowed": not todo_selection and len(outcome.hits) == 1,
+        "implicit_allowed": False,
         "todo_selection": todo_selection,
         "followup_keyword": outcome.followup_keyword,
         "followup_message_ids": [hit.open_message_id for hit in hits
@@ -141,7 +176,18 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
         if index >= len(context["message_ids"]):
             return None
         message_id = context["message_ids"][index]
+        if not message_id:
+            return None
         arguments = context["arguments"]
+        if "group_refs" in context:
+            group_refs = context["group_refs"]
+            group_names = context.get("group_names", ())
+            if index >= len(group_refs) or index >= len(group_names) or not group_refs[index] or not group_names[index]:
+                return None
+            group_ref = group_refs[index]
+            arguments = {**arguments, "group_name": group_names[index]}
+        else:
+            group_ref = context["group_ref"]
         if for_neighbors:
             days = context.get("history_dates", context.get("hit_dates", ()))
             if (position < 1 or len(days) != len(context["message_ids"]) or not days[index]
@@ -150,14 +196,14 @@ def read_message_context(conn, lease, execution, cipher, *, position, require_to
             day = days[index]
             return {
                 "arguments": {"group_name": arguments["group_name"], "start_date": day, "end_date": day},
-                "group_ref": context["group_ref"], "message_id": message_id,
+                "group_ref": group_ref, "message_id": message_id,
             }
         if "history_dates" in context:
             day = context["history_dates"][index]
             return {
                 "arguments": {**arguments, "start_date": day, "end_date": day},
-                "group_ref": context["group_ref"], "message_id": message_id, "from_history": True,
+                "group_ref": group_ref, "message_id": message_id, "from_history": True,
             }
         if message_id in context.get("followup_message_ids", ()) and context.get("followup_keyword"):
             arguments = {**arguments, "keyword": context["followup_keyword"]}
-        return {"arguments": arguments, "group_ref": context["group_ref"], "message_id": message_id}
+        return {"arguments": arguments, "group_ref": group_ref, "message_id": message_id}

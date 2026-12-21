@@ -98,7 +98,7 @@ class RobotReplies:
         has_write = False
         if nl_ready:
             if actor_admitted(destination, self.calendar_read_actor):
-                capabilities.append("• 查日程：如「我今天有什么日程」「下周安排」")
+                capabilities.append("• 查日程与视频会议：如「我今天有什么日程」「我今天有哪些视频会议」「查看第一场视频会议的入会信息」")
             if actor_admitted(destination, self.calendar_write_actor):
                 has_write = True
                 can_invite = actor_admitted(destination, self.contact_search_actors)

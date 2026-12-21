@@ -7,7 +7,62 @@ import re
 from eureka.tools.calendar_tools import CALENDAR_MEETING_PROPOSE
 from eureka.tools.ask_user_question import ask_user_question
 from eureka.tasks.calendar_request import parse_calendar_request
+from eureka.workplace.entities import Candidate
 from eureka.workplace.query import name_key
+
+_ACTION_WORDS = re.compile(
+    r"约|开会|会议|日程|待办|提醒|任务|发送|发给|发消息|查一下|查询|找一下|搜索|删除|修改|取消|延后|推迟|提前|总结|读一下|看一下|帮我|给我|请问|通知|联系|创建|新建|安排"
+)
+_ORDINAL_MAP = {"1": 1, "一": 1, "2": 2, "二": 2, "两": 2, "3": 3, "三": 3, "4": 4, "四": 4,
+                "5": 5, "五": 5, "6": 6, "六": 6, "7": 7, "七": 7, "8": 8, "八": 8}
+_ORDINAL_RE = re.compile(r"^(?:选|选择|要|就|是)?(?:第)?([1-8一二三四五六七八])(?:个|位|名)?(?:吧|的|那个|那位)?$")
+_SELECTION_FILLER = re.compile(r"^(?:选|选择|要|就是|是|指|我说的是)?(.*?)(?:那个|那位|这个|这位|的|吧|同事)?$")
+
+
+def resolve_recent_contact_disambiguation(question: str, session, principal) -> Candidate | None:
+    """Resolve a pure disambiguation reply (e.g. '研发部那个', '第二个') after a multi-contact lookup."""
+    if not isinstance(question, str) or session is None or not getattr(session, "turns", None):
+        return None
+    cleaned = re.sub(r"[\s，,。\.！!？\?~～]+", "", question)
+    if not cleaned or len(cleaned) > 24 or _ACTION_WORDS.search(cleaned):
+        return None
+    _, latest = session.turns[0]
+    if getattr(latest, "topic", None) != "contacts":
+        return None
+    contacts = [row for row in latest.references if len(row) >= 3 and row[0] == "C" and row[1] and row[2]]
+    if len(contacts) < 2:
+        return None
+
+    def to_candidate(row) -> Candidate:
+        return Candidate(
+            principal.tenant, principal.installation, "person",
+            row[1], row[2], row[3] if len(row) > 3 else "",
+        )
+
+    if cleaned in ("最后一个", "最后一位", "最后那个"):
+        return to_candidate(contacts[-1])
+    ord_match = _ORDINAL_RE.fullmatch(cleaned)
+    if ord_match:
+        idx = _ORDINAL_MAP.get(ord_match.group(1), 0) - 1
+        return to_candidate(contacts[idx]) if 0 <= idx < len(contacts) else None
+
+    core = _SELECTION_FILLER.sub(r"\1", cleaned).strip()
+    if len(core) < 2:
+        return None
+    core_cf = core.casefold()
+    matched = []
+    for row in contacts:
+        label = str(row[2]).casefold()
+        hint = str(row[3] if len(row) > 3 else "").casefold()
+        if not hint:
+            continue
+        # Match department/hint directly (e.g. '研发部' in '研发部·后端组' or '研发部张三' contains '研发部').
+        hint_tokens = [tok for tok in re.split(r"[·•/|\\,\s\-—（）()]+", hint) if len(tok) >= 2]
+        if core_cf in hint or any(tok in core_cf for tok in hint_tokens):
+            matched.append(row)
+        elif label and core_cf.endswith(label) and (dept := core_cf[:-len(label)].strip()) and dept in hint:
+            matched.append(row)
+    return to_candidate(matched[0]) if len(matched) == 1 else None
 
 
 # Only this complete, explicit single-meeting form may bypass further model planning.

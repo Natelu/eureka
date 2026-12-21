@@ -33,6 +33,7 @@ from eureka.tasks.group_interaction import (
     group_continue_card, take_group_delivery,
 )
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
+from eureka.tasks.onboarding_cards import build_help_card, build_welcome_card, sign_onboarding_token
 from eureka.tasks.private_confirmation import take_confirmation_entry
 from eureka.tasks.question_card import question_card_params, question_result_track
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
@@ -117,6 +118,37 @@ def _read_payload(read, *args, **kwargs):
 
 
 def _deliver_help(ctx: DeliveryContext):
+    if (ctx.kind == "private" and ctx.card_callback is not None
+            and callable(getattr(ctx.sender, "send_confirmation_card", None))):
+        row = ctx.conn.execute("""
+            SELECT e.command, EXISTS (
+                SELECT 1 FROM personal_grants g
+                JOIN eureka_secrets.delegated_tokens d USING (credential_ref)
+                WHERE g.tenant_id=%s AND g.installation_id=%s AND g.actor_ref=%s
+                  AND g.expires_at>clock_timestamp() AND g.idle_expires_at>clock_timestamp()
+            )
+            FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+            WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
+        """, (*ctx.principal.scope, *ctx.task_key)).fetchone()
+        command = row[0] if row is not None else "help"
+        authorized = bool(row[1]) if row is not None else False
+        card_data = (
+            build_welcome_card(ctx.sender, ctx.destination)
+            if command == "model_query" and not authorized
+            else build_help_card(ctx.sender, ctx.destination, authorized=authorized)
+        )
+        token = sign_onboarding_token(
+            ctx.card_callback.cipher, ctx.principal.tenant, ctx.principal.installation,
+            ctx.destination, ctx.task_id,
+        )
+        status, receipt = ctx.sender.send_confirmation_card(
+            ctx.destination,
+            card_biz_id=str(ctx.task_id),
+            card_data=card_data,
+            callback_url=f"{ctx.card_callback.callback_url}/{token}",
+        )
+        if status != "FAILED":
+            return status, receipt
     return ctx.sender.send_help(ctx.kind, ctx.destination)
 
 

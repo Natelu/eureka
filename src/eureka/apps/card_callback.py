@@ -19,6 +19,9 @@ from eureka.tasks.confirmation_card import (
 )
 
 from eureka.tasks.group_interaction import accept_group_card, group_continue_feedback, parse_group_click
+from eureka.tasks.onboarding_cards import (
+    ACTION_START_AUTHORIZE, build_welcome_auth_sent_card, handle_onboarding_click, parse_onboarding_click,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +107,7 @@ def _safe_payload_shape(payload) -> str:
 
 
 def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
-                         group_cipher=None):
+                         group_cipher=None, model_cipher=None):
     router = APIRouter()
     updater = card_updater or RobotReplies(
         settings.client_id, settings.client_secret, settings.binding.robot_code,
@@ -146,6 +149,33 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
                 card_data=group_continue_feedback(status, source_id),
             ) == "ACCEPTED"
             logger.info("group card callback outcome=%s card_updated=%s", status, updated)
+            return _json_response({"status": status}, 200)
+        try:
+            onboarding_click = parse_onboarding_click(payload)
+        except ValueError as exc:
+            logger.warning("card callback outcome=invalid reason=%s shape=%s", exc, _safe_payload_shape(payload))
+            return _json_response({"error": "bad_request"}, 400)
+        if onboarding_click is not None:
+            try:
+                with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
+                    status = handle_onboarding_click(
+                        conn, settings.binding, token, onboarding_click, settings.cipher,
+                        model_cipher=model_cipher or group_cipher,
+                    )
+            except PermissionError:
+                return _json_response({"error": "forbidden"}, 403)
+            except ValueError:
+                return _json_response({"error": "bad_request"}, 400)
+            except psycopg.Error:
+                return _json_response({"error": "unavailable"}, 503)
+            updated = False
+            if onboarding_click.action == ACTION_START_AUTHORIZE and onboarding_click.card_kind == "welcome":
+                updated = updater.update_confirmation_card(
+                    card_biz_id=str(onboarding_click.card_biz_id),
+                    card_data=build_welcome_auth_sent_card(),
+                ) == "ACCEPTED"
+            logger.info("onboarding card callback action=%s outcome=%s card_updated=%s",
+                        onboarding_click.action, status, updated)
             return _json_response({"status": status}, 200)
         try:
             parsed = parse_dingtalk_card_callback(payload)

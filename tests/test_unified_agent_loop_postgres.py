@@ -820,23 +820,29 @@ def test_contact_clarification_ordinal_reply_finishes_without_looping(conn, data
     assert conn.execute("SELECT count(*) FROM eureka_secrets.session_turns").fetchone() == (1,)
 
 
-def test_auto_authorize_queues_private_invite_on_missing_grant(conn, database):
+def test_auto_authorize_queues_private_invite_on_missing_grant(conn, database, monkeypatch):
+    from datetime import datetime, timedelta, timezone
     from functools import partial
     from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+    import requests
+    from eureka.integrations.dingtalk.calendar import CalendarResult
     from eureka.integrations.dingtalk.oauth import send_invitation
     from eureka.identity.authorization import issue_next_authorization
+    from eureka.tasks.model_query import discard_expired_questions
 
     cipher, questions = _cipher(b"9"), _cipher(b"a")
     oauth = _oauth(database, cipher)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
 
-    # Employee A has NO personal grant yet -> private model_query with auto_authorize=True queues /authorize link
+    # 1. Employee A has NO personal grant yet -> private model_query parks in WAITING_AUTH and queues /authorize link
     t1 = receive(conn, InboundEvent("T", "I", str(uuid4()), "A", "dm-A", "private", "model_query"),
                  question="我今天有什么日程？", cipher=questions)
     assert process_model_query(
         conn, "T", "I", cipher, planner, questions, oauth=oauth, auto_authorize=True,
     ) == t1
-    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t1,)).fetchone() == ("FAILED",)
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t1,)).fetchone() == ("WAITING_AUTH",)
+    assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions WHERE task_id=%s", (t1,)).fetchone() == (1,)
     # Zero redundant profile_denied_v1 on parent task
     assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (t1,)).fetchone() == (0,)
     # Child authorize task is queued and immediately issuable into a clickable 5-min OAuth invite
@@ -848,6 +854,79 @@ def test_auto_authorize_queues_private_invite_on_missing_grant(conn, database):
     invite = partial(send_invitation, settings=oauth, sender=sender)
     assert deliver_one(conn, "T", "I", sender, invite=invite) is True
     assert len(sent) == 1 and sent[0][0] == "A" and "oauth2/auth" in sent[0][1]
+
+    # 2. Completing OAuth automatically re-queues the parked original question (t1) without re-asking!
+    state = parse_qs(urlsplit(sent[0][1]).query)["state"][0]
+    ref = uuid4()
+    principal = Principal("T", "I", "A")
+    complete_authorization(
+        conn, principal, state, REDIRECT, ref,
+        datetime.now(timezone.utc) + timedelta(hours=1),
+        sealed_token=cipher.seal(principal, ref, "tok-A"),
+    )
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t1,)).fetchone() == ("QUEUED",)
+    assert conn.execute("SELECT count(*) FROM jobs WHERE task_id=%s", (t1,)).fetchone() == (1,)
+
+    # 3. Worker picks up t1 and executes the preserved original question automatically
+    monkeypatch.setattr(requests, "post", Mock(side_effect=[
+        _json_resp({
+            "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {
+                    "name": "list_my_calendar_events",
+                    "arguments": json.dumps({"start_date": "2026-12-21", "end_date": "2026-12-21"}),
+                },
+            }]}}],
+        }),
+        _json_resp({
+            "choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"completed": ["R1"], "remaining": []}),
+            }}],
+        }),
+    ]))
+    monkeypatch.setattr("eureka.tools.gateway.read_calendar_pilot", Mock(return_value=CalendarResult("no_match")))
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, questions, oauth=oauth, calendar_actor="A", auto_authorize=True,
+    ) == t1
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t1,)).fetchone() == ("SUCCEEDED",)
+
+    # 4. Uncompleted WAITING_AUTH task expires cleanly when its model_question TTL passes
+    t2 = receive(conn, InboundEvent("T", "I", str(uuid4()), "B", "dm-B", "private", "model_query"),
+                 question="我今天有什么日程？", cipher=questions)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, questions, oauth=oauth, auto_authorize=True,
+    ) == t2
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t2,)).fetchone() == ("WAITING_AUTH",)
+    with conn.transaction():
+        conn.execute(
+            "UPDATE eureka_secrets.model_questions SET expires_at=clock_timestamp()-interval '2 minutes' WHERE task_id=%s",
+            (t2,),
+        )
+    discard_expired_questions(conn, "T", "I")
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t2,)).fetchone() == ("EXPIRED",)
+
+    # 5. Unauthenticated pure greeting ("你能干什么") delivers the Interactive Welcome Card instead of bare OAuth URL
+    t3 = receive(conn, InboundEvent("T", "I", str(uuid4()), "C", "dm-C", "private", "model_query"),
+                 question="你能干什么？", cipher=questions)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, questions, oauth=oauth, auto_authorize=True,
+    ) == t3
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (t3,)).fetchone() == ("SUCCEEDED",)
+    cards_sent = []
+    card_sender = SimpleNamespace(
+        authorization_enabled=True, profile_enabled=True, model_enabled=True,
+        calendar_read_actor="C", calendar_write_actor=None,
+        todo_read_actors=("C",), todo_write_actor=None,
+        contact_search_actors=(), group_search_actors=(), group_messages_actors=(), doc_search_actors=(),
+        send_calendar_read_result=lambda *a: ("ACCEPTED", "cal-rcpt"),
+        send_confirmation_card=lambda emp, **kw: (cards_sent.append((emp, kw)) or ("ACCEPTED", "welcome-rcpt")),
+        send_help=lambda *a: ("ACCEPTED", "text-help"),
+    )
+    cb_cfg = SimpleNamespace(callback_url="https://bot.invalid/callbacks/dingtalk/card", cipher=cipher)
+    while deliver_one(conn, "T", "I", card_sender, card_callback=cb_cfg):
+        pass
+    assert len(cards_sent) == 1 and cards_sent[0][0] == "C"
+    assert cards_sent[0][1]["card_data"]["header"]["title"]["text"] == "👋 欢迎使用 Eureka 个人办公助手"
+    assert "/ob1." in cards_sent[0][1]["callback_url"]
 
 
 

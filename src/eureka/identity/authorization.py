@@ -169,7 +169,7 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
             FROM event_inbox e
             WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s AND t.status='WAITING_AUTH'
               AND (e.tenant_id, e.installation_id, e.event_key)=(t.tenant_id, t.installation_id, t.event_key)
-            RETURNING t.status
+            RETURNING t.status, e.event_key
         """, key).fetchone()
         if queued is None:
             raise PermissionError("task no longer waiting")
@@ -195,6 +195,26 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
             """, (credential_ref, sealed_token, sealed_refresh))
         if queued[0] == "QUEUED":
             conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+        elif isinstance(queued[1], str) and queued[1].startswith("auto-auth:"):
+            try:
+                origin_task_id = UUID(queued[1][len("auto-auth:"):])
+            except ValueError:
+                origin_task_id = None
+            if origin_task_id is not None:
+                resumed = conn.execute("""
+                    UPDATE tasks t SET status='QUEUED'
+                    FROM event_inbox e
+                    WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
+                      AND t.status='WAITING_AUTH'
+                      AND (e.tenant_id, e.installation_id, e.event_key)=(t.tenant_id, t.installation_id, t.event_key)
+                      AND e.actor_ref=%s AND e.command='model_query' AND e.conversation_kind='private'
+                    RETURNING t.task_id
+                """, (*principal.scope[:2], origin_task_id, principal.actor)).fetchone()
+                if resumed is not None:
+                    conn.execute("""
+                        INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+                        ON CONFLICT DO NOTHING
+                    """, (*principal.scope[:2], origin_task_id))
     return row[0]
 
 

@@ -33,12 +33,15 @@ from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, stage_c
 from eureka.tasks.contact_read_reply import stage_lookup_reply
 from eureka.tasks.leases import discard_model_question, has_earlier_reply
 from eureka.tasks.model_read_outcomes import ReadOutcome
+from eureka.tasks.onboarding_cards import is_onboarding_greeting
 from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, execute_tool
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question
 from eureka.tasks.request_context import RequestContext
 from eureka.tasks.question_card import question_choice_source
-from eureka.tasks.selection_routing import explicit_meeting_choice, selected_meeting_proposal
+from eureka.tasks.selection_routing import (
+    explicit_meeting_choice, resolve_recent_contact_disambiguation, selected_meeting_proposal,
+)
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
 from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop, saved_reply
@@ -152,11 +155,21 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
         ]
         summary = _short_text(" | ".join(excerpts)) if excerpts else ""
         refs = []
-        if result.outcome.group_ref and groups and result.outcome.status == "ok":
-            refs.append(("G", result.outcome.group_ref, groups[0]))
+        if result.outcome.status == "ok":
             hits = [hit for section in displayed_message_sections(result.outcome).values() for hit in section]
-            refs.extend(("M", hit.open_message_id, _short_text(f"{i}. {hit.sender} {hit.snippet}", 48))
-                        for i, hit in enumerate(hits[:10], 1) if result.outcome.keyword)
+            if result.outcome.group_ref and groups:
+                refs.append(("G", result.outcome.group_ref, groups[0]))
+                refs.extend(("M", hit.open_message_id, _short_text(f"{i}. {hit.sender} {hit.snippet}", 48))
+                            for i, hit in enumerate(hits[:10], 1) if result.outcome.keyword)
+            elif result.outcome.keyword and all(
+                not hit.single_chat and hit.open_conversation_id and hit.conversation_title and hit.open_message_id
+                for hit in hits[:10]
+            ):
+                refs.extend(
+                    ("M", hit.open_message_id,
+                     _short_text(f"{i}. [{hit.conversation_title}] {hit.sender} {hit.snippet}", 48))
+                    for i, hit in enumerate(hits[:10], 1)
+                )
         turn = ReadTurn("messages", dates=dates, groups=groups, summary=summary, references=tuple(refs))
     elif isinstance(result, ContactReadOutcome) and result.result.status in {"resolved", "clarify"}:
         template = GROUP_READ_REPLY
@@ -230,7 +243,7 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
 
 
 def _stage_auto_authorize(conn, lease) -> bool:
-    """Queue a private /authorize child task when a private query lacks a personal OAuth grant."""
+    """Queue a private /authorize child task and park an undispatched query in WAITING_AUTH."""
     actor, conversation, kind, cmd = _require_owner(conn, lease)
     if kind != "private" or cmd != "model_query":
         return False
@@ -241,19 +254,49 @@ def _stage_auto_authorize(conn, lease) -> bool:
         VALUES (%s,%s,%s,%s,%s,'private','authorize')
         ON CONFLICT DO NOTHING RETURNING event_key
     """, (lease.tenant, lease.installation, event_key, actor, conversation)).fetchone()
-    if inserted is not None:
-        child_task_id = uuid4()
-        conn.execute("""
-            INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
-            VALUES (%s,%s,%s,%s,'QUEUED',%s)
-        """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
-        conn.execute("""
-            INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
-        """, (lease.tenant, lease.installation, child_task_id))
-    conn.execute("UPDATE tasks SET status='FAILED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
-                 lease.key)
+    if inserted is None:
+        return False
+    child_task_id = uuid4()
+    conn.execute("""
+        INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status, trace_id)
+        VALUES (%s,%s,%s,%s,'QUEUED',%s)
+    """, (lease.tenant, lease.installation, event_key, child_task_id, lease.trace_id or lease.task_id))
+    conn.execute("""
+        INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+    """, (lease.tenant, lease.installation, child_task_id))
+    preserved = conn.execute("""
+        SELECT 1 FROM eureka_secrets.model_questions
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+          AND dispatched_at IS NULL AND expires_at>clock_timestamp()
+    """, lease.key).fetchone()
+    if preserved is not None:
+        conn.execute("UPDATE tasks SET status='WAITING_AUTH' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                     lease.key)
+    else:
+        conn.execute("DELETE FROM eureka_secrets.model_questions WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                     lease.key)
+        conn.execute("UPDATE tasks SET status='FAILED' WHERE tenant_id=%s AND installation_id=%s AND task_id=%s",
+                     lease.key)
     conn.execute("DELETE FROM jobs WHERE tenant_id=%s AND installation_id=%s AND task_id=%s", lease.key)
     return True
+
+
+def _is_undispatched_onboarding_greeting(conn, lease, principal, question_cipher) -> bool:
+    if question_cipher is None:
+        return False
+    row = conn.execute("""
+        SELECT ciphertext FROM eureka_secrets.model_questions
+        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+          AND dispatched_at IS NULL AND expires_at>clock_timestamp()
+    """, lease.key).fetchone()
+    if row is None:
+        return False
+    try:
+        packed = question_cipher.open_question(principal, lease.task_id, row[0])
+        question, quoted = decode_question(packed)
+    except (PermissionError, ValueError):
+        return False
+    return quoted is None and is_onboarding_greeting(question)
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -736,6 +779,17 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             status = result.check.status
             if status == "OK" and not cipher.credential_is_current(conn, principal, result.credential_ref):
                 status = "CredentialRevoked"
+            if (status == "CredentialRevoked" and command == "model_query"
+                    and auto_authorize and getattr(oauth, "redirect_uri", None)):
+                if _is_undispatched_onboarding_greeting(conn, lease, principal, question_cipher):
+                    conn.execute("""
+                        DELETE FROM eureka_secrets.model_questions
+                        WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                    """, lease.key)
+                    finish_with_reply(conn, lease, template="help_v1", status="SUCCEEDED")
+                    return lease.task_id
+                if _stage_auto_authorize(conn, lease):
+                    return lease.task_id
             conn.execute("""
                 INSERT INTO self_profile_checks (tenant_id, installation_id, task_id, result_code)
                 VALUES (%s,%s,%s,%s)
@@ -747,10 +801,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 """, lease.key)
             if status == "OK":
                 finish_with_reply(conn, lease, template="profile_ok_v1")
-            elif (status == "CredentialRevoked" and command == "model_query"
-                  and auto_authorize and getattr(oauth, "redirect_uri", None)
-                  and _stage_auto_authorize(conn, lease)):
-                pass
             elif status in {"PermissionDenied", "CredentialRevoked"}:
                 finish_with_reply(conn, lease, template="profile_denied_v1", status="FAILED")
             elif command == "model_query" and status == "Unsupported":
@@ -968,6 +1018,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         request_ctx = replace(request_ctx, question=question)
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
+                if not suspended and caps.contact_search_enabled:
+                    chosen = resolve_recent_contact_disambiguation(question, session, principal)
+                    if chosen is not None:
+                        return ContactReadOutcome(
+                            ContactSearchResult(Resolution("resolved", (chosen,))),
+                            credential_ref,
+                            chosen.label,
+                        ), None
                 if stream is not None and (card_source or (previous and caps.form_card_enabled)):
                     # A follow-up already has a visible reply or selection card.
                     # Do not create another AI progress card just for this turn.
@@ -1333,8 +1391,22 @@ def discard_expired_questions(conn, tenant, installation):
         """, (tenant, installation))
 
         conn.execute("""
-            DELETE FROM eureka_secrets.model_questions
-            WHERE tenant_id=%s AND installation_id=%s AND expires_at<=clock_timestamp()
+            WITH expired AS (
+                DELETE FROM eureka_secrets.model_questions q
+                WHERE q.tenant_id=%s AND q.installation_id=%s
+                  AND (
+                    (q.expires_at<=clock_timestamp() AND NOT EXISTS (
+                        SELECT 1 FROM tasks t
+                        WHERE (t.tenant_id,t.installation_id,t.task_id)=(q.tenant_id,q.installation_id,q.task_id)
+                          AND t.status='WAITING_AUTH'
+                    ))
+                    OR q.expires_at + interval '1 minute' <= clock_timestamp()
+                  )
+                RETURNING tenant_id, installation_id, task_id
+            )
+            UPDATE tasks t SET status='EXPIRED' FROM expired e
+            WHERE (t.tenant_id,t.installation_id,t.task_id)=(e.tenant_id,e.installation_id,e.task_id)
+              AND t.status='WAITING_AUTH'
         """, (tenant, installation))
         conn.execute("""
             DELETE FROM eureka_secrets.calendar_read_replies

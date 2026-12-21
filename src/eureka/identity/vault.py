@@ -22,6 +22,12 @@ class CredentialCipher:
             raise ValueError("expected a 256-bit credential encryption key")
         self._cipher = AESGCM(key)
         self._group_card_key = hmac.digest(key, b"eureka-group-card-key-v1", "sha256")
+        self._onboarding_card_key = hmac.digest(key, b"eureka-onboarding-card-key-v1", "sha256")
+
+    def onboarding_card_mac(self, message: bytes) -> str:
+        return base64.urlsafe_b64encode(
+            hmac.digest(self._onboarding_card_key, message, "sha256")[:24]
+        ).decode("ascii").rstrip("=")
 
     def seal_calendar_reply(self, principal, task_id, message):
         return self._seal("calendar-read-reply", principal, task_id, message)

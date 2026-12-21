@@ -20,12 +20,15 @@ if todo_mcp_settings is not None:
     app.include_router(todo_mcp_oauth_router(todo_mcp_settings))
 card_callback_settings = CardCallbackSettings.from_env()
 if card_callback_settings is not None:
-    group_cipher = None
-    if os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1":
+    model_cipher = None
+    if os.getenv("EUREKA_MODEL_QUESTION_KEY"):
         from eureka.identity.vault import CredentialCipher
 
-        group_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"])
-    app.include_router(card_callback_router(card_callback_settings, group_cipher=group_cipher))
+        model_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"])
+    group_cipher = model_cipher if os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1" else None
+    app.include_router(card_callback_router(
+        card_callback_settings, group_cipher=group_cipher, model_cipher=model_cipher,
+    ))
 
 
 @app.get("/health/live")
