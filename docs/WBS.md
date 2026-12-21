@@ -1485,3 +1485,10 @@ $testFiles = @(
 - 93f011e 仅改 tests/test_dws_messages_postgres.py。更正前次定位，首轮隐藏群历史工具正常，旧模拟把核对轮当作首次选工具。按服务端目标类型、步骤与证据模拟完成，按结构化空结果换词，重名群用独立会话核对实际澄清投递，验证收件人、候选和内部 ID 隔离。重启检查点透传步骤限制，校验两次选工具和一次核对。仅跨午夜用例延长模拟任务有效期，防止回填昨日收件时间导致测试目标已过期。生产授权、过期和重试逻辑未变。
 - .venv/Scripts/python.exe -m pytest -q -s --tb=short tests/test_dws_messages_postgres.py -k "c08_message_search_ai_card or c16_mentions_private_stream or c16_unread_chats_ai_card" --basetemp=.dev/msgfix6，4 通过、81 未选。另跑 .venv/Scripts/python.exe -m pytest -q --tb=short tests/test_dws_messages.py tests/test_ai_card_stream.py tests/test_message_neighbors.py --basetemp=.dev/msgfix7，52 通过。git diff --check 通过。
 - 仅临时 PostgreSQL 和模拟接口，真实模型、钉钉和生产过期场景未验收。无部署或迁移，回退测试提交即可。
+
+### 2026-12-21 · E-005 进度卡异常收尾与日程纠错 · IN_PROGRESS
+
+- 并行提交 20a0c58 已包含 model_query.py 部分调用与日程反馈测试，配套实现 fe99c76 及本条记录所在提交需一起使用。涉及 tasks/ai_card_stream.py、leases.py、model_query.py、agent/planner.py、tool_feedback.py 与对应测试。详见 ADR 同日记录。
+- 临时 PostgreSQL 与合成接口执行 .venv/Scripts/python.exe -m pytest -q --disable-warnings --tb=short --basetemp=<独立临时目录> tests/test_ai_card_stream.py tests/test_calendar_reschedule.py tests/test_todo_write_lifecycle.py tests/test_deferred_tools.py tests/test_ask_user_question.py tests/test_inbox_postgres.py tests/test_dws_messages_postgres.py tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py -k "ai_card or repair or validation_feedback or cancellation_closes_progress or interrupted_model_retry or progress_recovery or calendar_feedback or checkpoint_pause or paused_request or cancel_latest_agent_request"，49 通过，1 失败，415 未选。覆盖中途退出、接管时原卡只收尾一次、租约失效、撤回、未知最终投递、恢复后 Outbox 收件人及参数脱敏和工具限制。
+- tests/test_dws_messages_postgres.py 的 test_group_messages_ai_card_single_replace_outbox_fallback_disambiguation_and_isolation 在第 426 行期待已读取群历史消息，实际任务中断。独立导出 a52c727 在临时库复现同一失败，旧模拟规划器只提供 plan_tool，缺少完成核对，未绕过断言。另两个旧日程卡用例已补齐安装绑定并使用当前日期范围工具，通过。
+- 本次未部署、未发起实际模型请求或钉钉交互。需在批准的测试环境验收原卡终态、恢复后的单次回复和真实模型修复率。无迁移，回滚使用本次变更前已验证的完整 Worker 镜像，勿单独部署 20a0c58。

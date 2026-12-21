@@ -209,6 +209,7 @@ class AICardStreamReporter:
                     self._started = True
                 else:
                     # An ambiguous create may already have delivered the placeholder.
+                    self._attempted = status != "FAILED"
                     self._disabled = True
             else:
                 status = self._sender.stream_ai_card(

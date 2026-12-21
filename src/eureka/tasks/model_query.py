@@ -416,7 +416,7 @@ def _take_pending_progress(conn, lease):
         return conn.execute("""
             UPDATE tasks SET ai_progress_reserved=false
             WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
-              AND ai_progress_reserved AND NOT read_card_dispatched AND NOT checkpoint_paused
+              AND ai_progress_reserved AND NOT read_card_dispatched
             RETURNING task_id
         """, lease.key).fetchone() is not None
 
@@ -626,14 +626,23 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             _finish_task_without_outbox(conn, lease, None, status="UNKNOWN", command=command)
             return lease.task_id
     progress = AICardStreamReporter(
-        None if previous_progress or lease.reclaimed else ai_card_sender, lease.actor, lease.task_id,
+        None if previous_progress or checkpoint_paused or lease.reclaimed else ai_card_sender,
+        lease.actor, lease.task_id,
         template_id=ai_card_template_id, content_key=ai_card_content_key,
         before_step=lambda *, first: _reserve_progress_step(conn, lease, first=first),
     )
 
-    def close_pending():
-        if cleanup_sender is not None and _take_pending_progress(conn, lease):
-            close_interrupted_progress_card(cleanup_sender, lease.task_id, ai_card_content_key)
+    def close_pending(*, handling_error=False):
+        if cleanup_sender is None:
+            return
+        try:
+            if _take_pending_progress(conn, lease):
+                close_interrupted_progress_card(cleanup_sender, lease.task_id, ai_card_content_key)
+        except PermissionError:
+            if not handling_error:
+                raise
+            # A replacement worker or the cancellation outbox owns the card.
+            logging.getLogger(__name__).info("Progress cleanup skipped after lease loss")
 
     try:
         if previous_progress and not checkpoint_paused:
@@ -844,6 +853,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             """, lease.key).fetchone()
         if cancelled is not None:
             progress.cancel()
+        elif progress.attempted:
+            close_pending(handling_error=True)
         # A replacement worker or disabled installation owns the next transition.
         return None
     except Exception:
@@ -851,9 +862,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         # a replacement worker or an unavailable DB must not be bypassed.
         if progress.attempted:
             try:
-                close_pending()
-            except PermissionError:
-                pass  # The current owner (or cancellation outbox) handles cleanup.
+                close_pending(handling_error=True)
             except Exception as cleanup_error:
                 logging.getLogger(__name__).warning("Progress cleanup deferred (%s)", type(cleanup_error).__name__)
         raise
