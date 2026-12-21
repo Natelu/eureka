@@ -189,7 +189,10 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
             return _json_response({"error": "bad_request"}, 400)
         try:
             with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
-                outcome = handle_card_click(conn, settings.binding, token, parsed, settings.cipher)
+                outcome = handle_card_click(
+                    conn, settings.binding, token, parsed, settings.cipher,
+                    model_cipher=model_cipher or group_cipher,
+                )
                 updated = False
                 # Duplicate confirmations acknowledge the click without competing with progress or terminal delivery.
                 if not outcome.status.startswith("already_") or outcome.status in {"already_cancelled", "already_expired"}:

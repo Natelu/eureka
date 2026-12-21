@@ -56,6 +56,7 @@ from eureka.tools.gateway import (
     search_visible_groups,
 )
 from eureka.tools.todo_tools import TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL
+from eureka.tools.gateway_meeting import resolve_solo_calendar_proposal
 from eureka.tools.gateway_todo import resolve_todo_assignment
 from eureka.workplace.entities import Resolution
 
@@ -224,7 +225,11 @@ def _exec_calendar_propose(ctx: ToolContext, proposal: ToolProposal) -> ToolExec
             form_card_enabled=ctx.caps.form_card_enabled,
         )
         return _wrap_write_resolution(ctx, "calendar", ctx.calendar_pilot, kind, content)
-    return WriteHandoff("calendar", proposal.calendar_request, ctx.credential_ref, ctx.calendar_pilot), None
+    request_json = resolve_solo_calendar_proposal(
+        ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_request,
+        pilot_actor=ctx.calendar_pilot.actor, dws_mcp=ctx.dws_mcp, expected_ref=ctx.credential_ref,
+    )
+    return WriteHandoff("calendar", request_json, ctx.credential_ref, ctx.calendar_pilot), None
 
 
 def _exec_calendar_batch_create(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:

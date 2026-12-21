@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 import re
+from zoneinfo import ZoneInfo
 
 from eureka.integrations.dingtalk.dws_groups import MAX_GROUP_NAME
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS
@@ -29,6 +30,11 @@ CALENDAR_MANAGE_FUNCTION = "manage_my_calendar_events"
 CALENDAR_MANAGE_TOOL = "workplace.calendar.manage_events"
 DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TIME_HM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+FLEXIBLE_TIMESTAMP = re.compile(
+    r"^([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}:[0-9]{2})(?::([0-9]{2}))?(Z|[+-][0-9]{2}:[0-9]{2})?$"
+)
+SHANGHAI_ZONE = ZoneInfo("Asia/Shanghai")
+DEFAULT_EVENT_DURATION = timedelta(minutes=30)
 MAX_OFFSET_MINUTES = 7 * 24 * 60
 
 
@@ -51,8 +57,9 @@ CALENDAR_RANGE = ModelTool(
     CALENDAR_RANGE_TOOL,
     "Read-only query: list events in the current employee's main calendar for an inclusive Beijing date range "
     f"(YYYY-MM-DD, up to {MAX_CALENDAR_DAYS} days). Use the same start_date and end_date for a single day. "
-    "Use ONLY to view/check schedule; NEVER call this before modifying or cancelling events "
-    "(call manage_my_calendar_events directly instead).",
+    "Use ONLY to view/check schedule; NEVER call this before creating, modifying, or cancelling events "
+    "(propose_my_calendar_event checks freebusy/conflicts automatically on the server; "
+    "manage_my_calendar_events resolves targets directly).",
     {
         "type": "object",
         "properties": {
@@ -86,6 +93,23 @@ def _parse_attendee_group_name(raw) -> str | None:
     return cleaned
 
 
+def _parse_calendar_datetime(raw, *, field_name: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"missing calendar {field_name}")
+    match = FLEXIBLE_TIMESTAMP.fullmatch(raw.strip())
+    if not match:
+        raise ValueError(f"invalid calendar {field_name} format")
+    day_part, hm_part, sec_part, offset_part = match.groups()
+    iso_text = f"{day_part}T{hm_part}:{sec_part or '00'}{offset_part or '+08:00'}"
+    try:
+        dt = datetime.fromisoformat(iso_text).astimezone(SHANGHAI_ZONE)
+    except (ValueError, OverflowError):
+        raise ValueError(f"invalid calendar {field_name} format") from None
+    if not 2000 <= dt.year <= 2100:
+        raise ValueError(f"invalid calendar {field_name} format")
+    return dt
+
+
 def _parse_single_calendar_request(arguments) -> str:
     if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(ALLOWED_CALENDAR_PROPOSE_KEYS):
         raise ValueError("unexpected calendar proposal arguments")
@@ -93,6 +117,8 @@ def _parse_single_calendar_request(arguments) -> str:
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("invalid calendar summary")
     summary = summary.strip()
+    if len(summary) > 120 or not all(ch.isprintable() for ch in summary):
+        raise ValueError("invalid calendar summary")
     is_all_day = arguments.get("is_all_day", False)
     if type(is_all_day) is not bool:
         raise ValueError("invalid calendar is_all_day flag")
@@ -115,13 +141,19 @@ def _parse_single_calendar_request(arguments) -> str:
     else:
         if any(arguments.get(k) not in (None, "") for k in ("start_date", "end_date")):
             raise ValueError("timed event must not specify start_date/end_date")
-        start_at, end_at = arguments.get("start_at"), arguments.get("end_at")
-        if not isinstance(start_at, str) or not isinstance(end_at, str):
-            raise ValueError("invalid calendar proposal times")
-        start_at, end_at = start_at.strip(), end_at.strip()
-        if any(any(ch.isspace() for ch in value) for value in (start_at, end_at)):
-            raise ValueError("invalid calendar proposal times")
-        payload.update({"start": start_at, "end": end_at, "time_zone": "Asia/Shanghai"})
+        start_dt = _parse_calendar_datetime(arguments.get("start_at"), field_name="start_at")
+        raw_end = arguments.get("end_at")
+        if raw_end in (None, ""):
+            end_dt = start_dt + DEFAULT_EVENT_DURATION
+        else:
+            end_dt = _parse_calendar_datetime(raw_end, field_name="end_at")
+        if end_dt <= start_dt:
+            raise ValueError("calendar end_at must be after start_at")
+        payload.update({
+            "start": start_dt.isoformat(timespec="seconds"),
+            "end": end_dt.isoformat(timespec="seconds"),
+            "time_zone": "Asia/Shanghai",
+        })
 
     # Keep optional fields strictly absent unless explicitly populated by the model.
     if arguments.get("location") not in (None, ""):

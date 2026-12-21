@@ -70,6 +70,9 @@ from eureka.tasks.batch_selection import (
     CALENDAR_BATCH_KINDS, TODO_BATCH_KINDS, MeetingSelectionAlreadyOpen, stage_batch_selection,
 )
 from eureka.tasks.calendar_context import read_calendar_context, store_calendar_context
+from eureka.tasks.calendar_reschedule import (
+    build_reschedule_question, is_reschedule_event, selected_reschedule_proposal,
+)
 from eureka.tasks.calendar_read_scenes import CalendarSceneNotice, read_calendar_scene
 from eureka.tasks.calendar_read_reply import (
     PRIVATE_NOTICE, format_calendar_reply, literal_calendar_card_text, ordered_calendar_events, stage_calendar_notice,
@@ -943,6 +946,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 question, quote = decode_question(question)
             except ValueError:
                 return ReadResult(ProfileCheck("InvalidArgument")), None
+            if is_reschedule_event(execution.event_key) and quote is None:
+                return build_reschedule_question(
+                    conn, lease, execution, question, oauth=oauth, dws_mcp=dws_mcp, caps=caps,
+                )
             card_source = question_choice_source(execution.event_key)
             if card_source and (quote is not None or not checkpoint):
                 return ReadResult(ProfileCheck("InvalidArgument")), None
@@ -1194,6 +1201,17 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         claimed = claim_pending(conn, lease, execution, cipher, previous)
                         return OfficeNoticeOutcome("已取消本次请求。" if claimed else "该任务已处理或不可用。",
                                                    credential_ref, ok=claimed, cancelled=claimed, template=PRIVATE_NOTICE), None
+                    if caps.calendar_write_enabled and previous.business_tool == "agent":
+                        rescheduled = selected_reschedule_proposal(previous, question, memory)
+                        if rescheduled is not None:
+                            if not claim_pending(conn, lease, execution, cipher, previous):
+                                return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
+                                                           ok=False, template=PRIVATE_NOTICE), None
+                            logging.getLogger(__name__).info("reschedule_slot_selected", extra=log_fields(
+                                "reschedule_slot_selected", tool_id=CALENDAR_PROPOSE_TOOL,
+                                outcome="verified_selection", decision_source="workflow",
+                            ))
+                            return dispatch(rescheduled)
                     if previous.asked:
                         memory.select(previous.asked, question)
                     if (card_source and caps.calendar_write_enabled and caps.meeting_invite_enabled

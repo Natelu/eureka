@@ -1,0 +1,215 @@
+"""Targeted unit tests for calendar validation hints, free-slot finding, 3-button conflict cards, and reschedule flow."""
+from datetime import date, datetime
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from eureka.agent.loop_memory import LoopMemory
+from eureka.agent.tool_feedback import validation_feedback
+from eureka.integrations.dingtalk.calendar_freebusy import (
+    AttendeeFreebusy, BusyInterval, FreebusyResult, find_free_slots,
+)
+from eureka.tasks.batch_selection import (
+    BatchOption, CUSTOM_TIME_FIELD_NAME, FORM_FIELD_NAME, build_form_card_params, parse_stream_form_callback,
+)
+from eureka.tasks.calendar_request import parse_calendar_request
+from eureka.tasks.calendar_reschedule import selected_reschedule_proposal
+from eureka.tasks.confirmation_card import (
+    ACTION_CANCEL, ACTION_CONFIRM, ACTION_RESCHEDULE, ConfirmationCardSpec,
+    build_pending_card, parse_dingtalk_card_callback,
+)
+from eureka.tasks.pending_question import PendingQuestion
+from eureka.tools.ask_user_question import UserQuestions
+from eureka.tools.calendar_tools import CALENDAR_MEETING_PROPOSE_WITH_BATCH
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def test_calendar_propose_normalizes_flexible_iso_and_default_end():
+    proposal = CALENDAR_MEETING_PROPOSE_WITH_BATCH.parse_arguments({
+        "summary": "Eureka会议测试",
+        "is_all_day": False,
+        "start_at": "2026-12-22 15:00",
+        "end_at": "2026-12-22T16:00+08:00",
+        "online_meeting": True,
+        "attendee_names": ["测试2组熊关越"],
+    })
+    parsed = parse_calendar_request(proposal.calendar_request)
+    assert parsed["summary"] == "Eureka会议测试"
+    assert parsed["start"] == datetime(2026, 12, 22, 15, 0, tzinfo=SHANGHAI)
+    assert parsed["end"] == datetime(2026, 12, 22, 16, 0, tzinfo=SHANGHAI)
+    assert parsed["online_meeting"] is True
+    assert proposal.calendar_attendee_names == ("测试2组熊关越",)
+
+    # Omitted end_at defaults to +30 min (matching tool description)
+    default_end = CALENDAR_MEETING_PROPOSE_WITH_BATCH.parse_arguments({
+        "summary": "快速同步",
+        "is_all_day": False,
+        "start_at": "2026-12-22T07:00:00Z",
+    })
+    parsed_default = parse_calendar_request(default_end.calendar_request)
+    assert parsed_default["start"] == datetime(2026, 12, 22, 15, 0, tzinfo=SHANGHAI)
+    assert parsed_default["end"] == datetime(2026, 12, 22, 15, 30, tzinfo=SHANGHAI)
+
+
+def test_calendar_validation_feedback_reports_specific_fields():
+    cases = [
+        ({"is_all_day": False, "start_at": "2026-12-22T15:00:00+08:00"}, "summary"),
+        ({"summary": "测试", "is_all_day": False}, "start_at"),
+        ({"summary": "测试", "is_all_day": False, "start_at": "明天下午3点"}, "start_at"),
+        ({"summary": "测试", "is_all_day": False, "start_at": "2026-12-22T15:00:00+08:00", "end_at": "2026-12-22T14:00:00+08:00"}, "end_at"),
+        ({"summary": "测试", "is_all_day": False, "start_date": "2026-12-22", "start_at": "2026-12-22T15:00:00+08:00"}, "start_date"),
+    ]
+    for args, expected_field in cases:
+        with pytest.raises(ValueError) as exc_info:
+            CALENDAR_MEETING_PROPOSE_WITH_BATCH.parse_arguments(args)
+        fb = validation_feedback(CALENDAR_MEETING_PROPOSE_WITH_BATCH, args, exc_info.value)
+        assert fb["errors"][0]["field"] == expected_field
+
+
+def test_find_free_slots_excludes_busy_and_past():
+    busy = [
+        BusyInterval(datetime(2026, 12, 22, 9, 0, tzinfo=SHANGHAI), datetime(2026, 12, 22, 11, 0, tzinfo=SHANGHAI)),
+        BusyInterval(datetime(2026, 12, 22, 15, 0, tzinfo=SHANGHAI), datetime(2026, 12, 22, 16, 30, tzinfo=SHANGHAI)),
+    ]
+    now_local = datetime(2026, 12, 22, 10, 30, tzinfo=SHANGHAI)
+    slots = find_free_slots(busy, target_date=date(2026, 12, 22), duration_minutes=60, now_local=now_local, max_slots=5)
+    assert slots
+    for slot in slots:
+        assert slot.start > now_local
+        for b in busy:
+            assert slot.end <= b.start or slot.start >= b.end
+    # 11:00-12:00 and 13:30-14:30 should be picked, never overlapping 15:00-16:30
+    starts = [(s.start.hour, s.start.minute) for s in slots]
+    assert (11, 0) in starts
+    assert (13, 30) in starts
+    assert (15, 0) not in starts
+    assert (16, 0) not in starts
+
+
+def test_solo_freebusy_summary_line():
+    res = FreebusyResult("ok", (AttendeeFreebusy("u1", "本人", "free"),))
+    assert res.summary_line() == "已查忙闲：本人在该时段空闲"
+
+
+def test_conflict_confirmation_card_shows_three_buttons_and_parses_reschedule():
+    base_spec = ConfirmationCardSpec(
+        task_command="calendar_write",
+        tool="calendar.create",
+        provider="dingtalk-open-api",
+        title="请确认创建会议日程",
+        subject="Eureka会议测试",
+        details=("忙闲核验：存在冲突：本人（15:00-16:00 忙碌）",),
+        notice="请在 5 分钟内确认。",
+        confirm_command="/confirm-calendar",
+        attention="⚠️ 有参会人存在时间冲突",
+        reschedule_draft={"summary": "Eureka会议测试", "date": "2026-12-22", "duration_minutes": 60, "attendees": []},
+    )
+    card = build_pending_card(base_spec)
+    actions = card["contents"][2]["actions"]
+    assert [a["id"] for a in actions] == [ACTION_CONFIRM, ACTION_RESCHEDULE, ACTION_CANCEL]
+    assert [a["label"]["text"] for a in actions] == ["强行确认", "换时间", "取消"]
+
+    # Round-trip spec serialization preserves reschedule_draft
+    restored = ConfirmationCardSpec.from_dict(base_spec.to_dict())
+    assert restored.reschedule_draft == base_spec.reschedule_draft
+
+    # Non-conflict card keeps 2 buttons
+    no_conflict = ConfirmationCardSpec(
+        task_command="calendar_write", tool="calendar.create", provider="dingtalk-open-api",
+        title="请确认创建日程", subject="普通日程", details=(), notice="请在 5 分钟内确认。",
+        confirm_command="/confirm-calendar",
+    )
+    two_actions = build_pending_card(no_conflict)["contents"][2]["actions"]
+    assert [a["id"] for a in two_actions] == [ACTION_CONFIRM, ACTION_CANCEL]
+    assert [a["label"]["text"] for a in two_actions] == ["确认执行", "取消"]
+
+    # Callback parsing recognizes reschedule
+    op_id = uuid4()
+    cb = parse_dingtalk_card_callback({
+        "corpId": "corp1",
+        "outTrackId": str(op_id),
+        "userId": "u1",
+        "content": json.dumps({"cardPrivateData": {"actionIds": [ACTION_RESCHEDULE], "params": {"action": "reschedule"}}}),
+    })
+    assert cb.action == "reschedule"
+    assert cb.operation_id == op_id
+
+
+def test_reschedule_form_card_renders_inline_text_and_parses_custom_time():
+    batch_id = uuid4()
+    spec = SimpleNamespace(
+        title="请选择新的会议时间",
+        description="已自动排除忙碌时间",
+        field_label="空闲时段（勾选一项）",
+        items=(BatchOption("S0-token", "12-22 14:00–15:00（全员空闲）", "S0"),),
+        custom_text_label="或直接输入其他时间（选填）",
+        custom_text_placeholder="如：明天 16:00",
+    )
+    params = build_form_card_params(batch_id, spec)
+    fields = json.loads(params["form"])["fields"]
+    assert len(fields) == 2
+    assert fields[0]["name"] == FORM_FIELD_NAME and fields[0]["required"] is False
+    assert fields[1]["name"] == CUSTOM_TIME_FIELD_NAME and fields[1]["type"] == "TEXT" and fields[1]["required"] is False
+
+    parsed = parse_stream_form_callback({
+        "corpId": "corp1",
+        "userId": "u1",
+        "outTrackId": str(batch_id),
+        "content": json.dumps({
+            "cardPrivateData": {
+                "params": {
+                    "form": {
+                        FORM_FIELD_NAME: [],
+                        CUSTOM_TIME_FIELD_NAME: "后天上午 10 点",
+                    },
+                },
+            },
+        }),
+    })
+    assert parsed is not None
+    assert parsed.selected_indices == ()
+    assert parsed.custom_text == "后天上午 10 点"
+
+
+def test_selected_reschedule_proposal_picks_slot_or_falls_through_for_custom_text():
+    asked = UserQuestions(
+        known=[{"label": "主题", "value": "Eureka会议测试"}],
+        questions=[{
+            "question": "空闲时段（勾选一项）",
+            "parameter": "reschedule_time",
+            "multi_select": False,
+            "options": ["12-22 14:00–15:00（全员空闲）", "12-22 16:30–17:30（全员空闲）"],
+            "candidate_refs": ["T1", "T2"],
+        }],
+    )
+    memory = LoopMemory()
+    memory.facts["reschedule_draft"] = {
+        "summary": "Eureka会议测试",
+        "duration_minutes": 60,
+        "time_zone": "Asia/Shanghai",
+        "online_meeting": True,
+        "attendees": [{"name": "熊关越"}],
+        "slots": [
+            {"start": "2026-12-22T14:00:00+08:00", "end": "2026-12-22T15:00:00+08:00"},
+            {"start": "2026-12-22T16:30:00+08:00", "end": "2026-12-22T17:30:00+08:00"},
+        ],
+    }
+    previous = PendingQuestion.start(
+        "创建日程「Eureka会议测试」", datetime(2026, 12, 21, 15, 30, tzinfo=SHANGHAI),
+        uuid4(), asked, business_tool="agent",
+    )
+
+    picked = selected_reschedule_proposal(previous, "B", memory)
+    assert picked is not None
+    req = parse_calendar_request(picked.calendar_request)
+    assert req["start"] == datetime(2026, 12, 22, 16, 30, tzinfo=SHANGHAI)
+    assert req["end"] == datetime(2026, 12, 22, 17, 30, tzinfo=SHANGHAI)
+    assert req["online_meeting"] is True
+    assert picked.calendar_attendee_names == ("熊关越",)
+
+    # Custom text returns None so it falls through to LLM resume
+    assert selected_reschedule_proposal(previous, "后天上午10点", memory) is None

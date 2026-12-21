@@ -34,6 +34,7 @@ TEMPLATE_SELECTION = "batch_selection_v1"
 TEMPLATE_RESULT = "batch_result_v1"
 FORM_CARD_TEMPLATE_ID = "c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema"
 FORM_FIELD_NAME = "selected_items"
+CUSTOM_TIME_FIELD_NAME = "custom_time"
 MAX_BATCH_ITEMS = 10
 AI_SIGNATURE = "由 AI 代发"
 CALENDAR_BATCH_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees", "calendar_target"})
@@ -145,6 +146,7 @@ class ParsedFormCallback:
     selected_indices: tuple[str, ...]
     question_proof: str | None = None
     out_track_id: str | None = None
+    custom_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,16 +157,27 @@ class BatchCallbackOutcome:
 
 
 def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str, str]:
-    """Build stringified cardParamMap for DingTalk's native MULTI_CHECKBOX_GROUP form template."""
+    """Build stringified cardParamMap for DingTalk's native form template."""
     # DingTalk's MULTI_CHECKBOX_GROUP widget mishandles falsy/numeric "0" option values and
     # object-shaped defaultValue payloads; always use non-numeric values and no defaultValue.
-    field: dict = {
-        "name": FORM_FIELD_NAME,
-        "label": spec.field_label,
-        "type": "MULTI_CHECKBOX_GROUP",
-        "required": True,
-        "options": [{"value": item.index, "text": item.label} for item in spec.items],
-    }
+    custom_label = getattr(spec, "custom_text_label", None)
+    fields: list[dict] = []
+    if spec.items:
+        fields.append({
+            "name": FORM_FIELD_NAME,
+            "label": spec.field_label,
+            "type": "MULTI_CHECKBOX_GROUP",
+            "required": not bool(custom_label),
+            "options": [{"value": item.index, "text": item.label} for item in spec.items],
+        })
+    if custom_label:
+        fields.append({
+            "name": CUSTOM_TIME_FIELD_NAME,
+            "label": custom_label,
+            "type": "TEXT",
+            "placeholder": getattr(spec, "custom_text_placeholder", None) or "如：明天 16:00 或 12-23 10:00",
+            "required": not bool(spec.items),
+        })
     return {
         "question_id": str(batch_id),
         "question_title": spec.title,
@@ -173,7 +186,7 @@ def build_form_card_params(batch_id: UUID, spec: BatchSelectionSpec) -> dict[str
         "form_btn_text": "待确认",
         "selected_text": "",
         "selected_values": "[]",
-        "form": json.dumps({"fields": [field]}, ensure_ascii=False, separators=(",", ":")),
+        "form": json.dumps({"fields": fields}, ensure_ascii=False, separators=(",", ":")),
     }
 
 
@@ -212,6 +225,19 @@ def _read_selected_values(value) -> list[str]:
         except ValueError:
             pass
     return [text]
+
+
+def _read_custom_text(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        value = value.get("value")
+    if not isinstance(value, str):
+        return None
+    cleaned = " ".join(value.split()).strip()
+    if not cleaned or len(cleaned) > 120 or not all(ch.isprintable() for ch in cleaned):
+        return None
+    return cleaned
 
 
 def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
@@ -271,6 +297,7 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
     if not cancelled and not isinstance(form, dict):
         return None
     selected = [] if cancelled else _read_selected_values(form.get(FORM_FIELD_NAME))
+    custom_text = None if cancelled else _read_custom_text(form.get(CUSTOM_TIME_FIELD_NAME))
     return ParsedFormCallback(
         corp_id=corp_id.strip() if corp_id is not None else None,
         batch_id=batch_id,
@@ -279,6 +306,7 @@ def parse_stream_form_callback(payload: dict) -> ParsedFormCallback | None:
         selected_indices=tuple(selected),
         question_proof=question_track[2] if question_track else None,
         out_track_id=raw_track if question_track else None,
+        custom_text=custom_text,
     )
 
 

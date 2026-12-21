@@ -8,7 +8,7 @@ from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_freebusy import (
-    FreebusyResult, query_freebusy_dws_mcp, resolve_staff_union_ids,
+    BusyInterval, FreeSlot, FreebusyResult, find_free_slots, query_freebusy_dws_mcp, resolve_staff_union_ids,
 )
 from eureka.integrations.dingtalk.dws_contacts import DwsContactMcpSource, resolve_contact_search
 from eureka.integrations.dingtalk.dws_group_details import resolve_group_member_staff_mcp
@@ -138,6 +138,144 @@ def build_confirmed_meeting_request(
     except ValueError:
         return "notice", "会议邀请参数校验失败，请重新核对时间和参会人。"
     return "proposal", serialized
+
+
+def resolve_solo_calendar_proposal(
+    conn, oauth, lease, base_request_json: str,
+    *, pilot_actor, dws_mcp, expected_ref,
+) -> str:
+    """Best-effort freebusy conflict check on the requester's own schedule for single-person events."""
+    if oauth is None or dws_mcp is None:
+        return base_request_json
+    try:
+        req = parse_calendar_request(base_request_json)
+    except ValueError:
+        return base_request_json
+    if req.get("freebusy_note") or req.get("action", "create") != "create":
+        return base_request_json
+    actor = profile_subject(conn, lease)
+    if not actor or not actor_admitted(actor, pilot_actor):
+        return base_request_json
+    principal = Principal(lease.tenant, lease.installation, actor)
+    if not dws_mcp.allows(principal):
+        return base_request_json
+    resolve_cal = gateway_dep("resolve_own_calendar", resolve_own_calendar)
+    source = resolve_cal(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret, admitted=True)
+    if source is None or (expected_ref is not None and source.credential_ref != expected_ref):
+        return base_request_json
+    start_dt, end_dt, tz_name = _meeting_window(req)
+    fb_mcp_fn = gateway_dep("query_freebusy_dws_mcp", query_freebusy_dws_mcp)
+    fb_result = fb_mcp_fn(
+        principal=principal,
+        settings=dws_mcp,
+        access_token=source.access_token,
+        targets=[(principal.actor, "本人")],
+        start=start_dt,
+        end=end_dt,
+        grant_is_current=source.grant_is_current,
+        time_zone=tz_name,
+    )
+    if fb_result.status != "ok":
+        return base_request_json
+    payload: dict = {"summary": req["summary"], "is_all_day": bool(req.get("is_all_day", False))}
+    if payload["is_all_day"]:
+        payload["start_date"] = req["start"].isoformat()
+        payload["end_date"] = req["end"].isoformat()
+    else:
+        payload["start"] = req["start"].isoformat()
+        payload["end"] = req["end"].isoformat()
+        payload["time_zone"] = tz_name
+    for opt in ("description", "location", "reminder_minutes", "online_meeting"):
+        if opt in req:
+            payload[opt] = req[opt]
+    payload["freebusy_note"] = fb_result.summary_line(time_zone=tz_name)
+    try:
+        return serialize_calendar_request(payload)
+    except ValueError:
+        return base_request_json
+
+
+def query_reschedule_free_slots(
+    conn, oauth, principal: Principal,
+    *, target_date, duration_minutes: int, now_local: datetime,
+    attendee_staff: list[tuple[str, str]] = (),
+    attendee_names: tuple[str, ...] = (),
+    attendee_hints: dict[str, str] | None = None,
+    dws_mcp=None, time_zone: str = "Asia/Shanghai", max_slots: int = 5,
+) -> tuple[list[FreeSlot], list[dict], bool]:
+    """Query DWS freebusy over target_date (and next day if needed) and return conflict-free slots.
+
+    Returns (free_slots, resolved_staff_dicts, freebusy_verified).
+    """
+    if oauth is None or dws_mcp is None or not dws_mcp.allows(principal):
+        return [], [], False
+    resolve_cal = gateway_dep("resolve_own_calendar", resolve_own_calendar)
+    source = resolve_cal(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret, admitted=True)
+    if source is None:
+        return [], [], False
+
+    targets: list[tuple[str, str]] = [(principal.actor, "本人")]
+    resolved_staff: list[dict] = []
+    hints = attendee_hints or {}
+    if attendee_staff:
+        for sid, name in attendee_staff:
+            if sid and sid != principal.actor:
+                targets.append((sid, name))
+                resolved_staff.append({"staff_id": sid, "name": name})
+    elif attendee_names:
+        contact_source = DwsContactMcpSource(principal, dws_mcp, source.access_token, source.grant_is_current)
+        for name in attendee_names:
+            try:
+                query = parse_query({"kind": "person", "name": name})
+                res = resolve_contact_search(contact_source, query)
+            except Exception:
+                continue
+            matched = None
+            if res.resolution.status == "unique" and res.resolution.candidates:
+                matched = res.resolution.candidates[0]
+            elif res.resolution.candidates and name in hints:
+                narrowed = [c for c in res.resolution.candidates if c.hint == hints[name]]
+                if len(narrowed) == 1:
+                    matched = narrowed[0]
+            if matched is not None and matched.ref and matched.ref != principal.actor:
+                targets.append((matched.ref, matched.label))
+                entry = {"staff_id": matched.ref, "name": matched.label}
+                if matched.hint:
+                    entry["hint"] = matched.hint
+                resolved_staff.append(entry)
+
+    zone = ZoneInfo(time_zone)
+    fb_mcp_fn = gateway_dep("query_freebusy_dws_mcp", query_freebusy_dws_mcp)
+    collected: list[FreeSlot] = []
+    verified = False
+    for day_offset in (0, 1):
+        day = target_date + timedelta(days=day_offset)
+        win_start = datetime.combine(day, time(9, 0), zone)
+        win_end = datetime.combine(day, time(19, 0), zone)
+        fb = fb_mcp_fn(
+            principal=principal,
+            settings=dws_mcp,
+            access_token=source.access_token,
+            targets=targets,
+            start=win_start,
+            end=win_end,
+            grant_is_current=source.grant_is_current,
+            time_zone=time_zone,
+        )
+        if fb.status != "ok":
+            continue
+        verified = True
+        all_busy: list[BusyInterval] = []
+        for item in fb.attendees:
+            all_busy.extend(item.busy_intervals)
+        slots = find_free_slots(
+            all_busy, target_date=day, duration_minutes=duration_minutes,
+            now_local=now_local, time_zone=time_zone, max_slots=max_slots - len(collected),
+        )
+        collected.extend(slots)
+        if len(collected) >= 3 or len(collected) >= max_slots:
+            break
+    return collected[:max_slots], resolved_staff, verified
 
 
 def resolve_meeting_proposal(
