@@ -537,14 +537,8 @@ CALENDAR_UPDATE = ModelTool(
             "new_start_date": {"type": "string", "description": "OPTIONAL. New inclusive all-day start date YYYY-MM-DD (when new_is_all_day=true)"},
             "new_end_date": {"type": "string", "description": "OPTIONAL. New inclusive all-day end date YYYY-MM-DD (when new_is_all_day=true)"},
             "offset_minutes": {"type": "integer", "description": "OPTIONAL. Relative time shift in minutes for timed event(s) (positive=later e.g. 60 for 延后1小时, negative=earlier e.g. -30 for 提前30分钟). Do not combine with new_start_at/new_start_date."},
-            "new_location": {
-                "type": "string",
-                "description": "OPTIONAL. New location or third-party meeting URL (e.g. Tencent Meeting/Zoom/Feishu/Teams link <=120 chars) if explicitly requested",
-            },
-            "new_description": {
-                "type": "string",
-                "description": "OPTIONAL. New description or long third-party meeting invite/URL if explicitly requested",
-            },
+            "new_location": {"type": "string", "description": "OPTIONAL. New location ONLY if explicitly requested"},
+            "new_description": {"type": "string", "description": "OPTIONAL. New description ONLY if explicitly requested"},
             "new_online_meeting": {
                 "type": "boolean",
                 "description": "OPTIONAL. Set true ONLY if user explicitly asks to enable/convert to a DingTalk video meeting",

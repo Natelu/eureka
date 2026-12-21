@@ -141,10 +141,8 @@ def _event(item):
     start, end = (_time(item[boundary], all_day) for boundary in ("start", "end"))
     if start >= end:
         raise ValueError("invalid event range")
-    from eureka.tools.video_meetings import third_party_meeting_info
-
     info = item.get("onlineMeetingInfo")
-    video = (isinstance(info, dict) and info.get("type") == "dingtalk") or third_party_meeting_info(item) is not None
+    video = isinstance(info, dict) and info.get("type") == "dingtalk"
     return CalendarEvent(ref, start, end, summary, video_meeting=video)
 
 
