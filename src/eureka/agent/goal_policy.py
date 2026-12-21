@@ -16,11 +16,14 @@ from eureka.tools.gateway import (
     TODO_LIST_TOOL, UNREAD_CHATS_TOOL,
 )
 from eureka.tools.todo_tools import TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL
+from eureka.tools.video_meetings import VIDEO_JOIN_ID, VIDEO_LIST_ID
 from eureka.workplace.query import name_key
 
 
 READ_KINDS = {
-    CALENDAR_TODAY_TOOL: "calendar", CALENDAR_RANGE_TOOL: "calendar", TODO_LIST_TOOL: "todos",
+    CALENDAR_TODAY_TOOL: "calendar", CALENDAR_RANGE_TOOL: "calendar",
+    VIDEO_LIST_ID: "calendar", VIDEO_JOIN_ID: "calendar",
+    TODO_LIST_TOOL: "todos",
     CONTACT_SEARCH_TOOL: "contacts", GROUP_SEARCH_TOOL: "groups", GROUP_DETAIL_TOOL: "group_detail",
     GROUP_MESSAGES_TOOL: "messages", MESSAGE_SEARCH_TOOL: "messages", MY_MENTIONS_TOOL: "mentions",
     UNREAD_CHATS_TOOL: "unread", DOC_SEARCH_TOOL: "document_search", DOC_READ_TOOL: "document",
@@ -33,6 +36,12 @@ def read_identity(action, today):
         start, end = (today, today) if action.tool_id == CALENDAR_TODAY_TOOL else (action.start_date, action.end_date)
         scope = "calendar_today" if start == end == today else "calendar"
         data = ["calendar", start, end]
+    elif action.tool_id == VIDEO_LIST_ID:
+        scope = "calendar"
+        data = ["video_meetings", action.start_date, action.end_date]
+    elif action.tool_id == VIDEO_JOIN_ID:
+        scope = "calendar"
+        data = ["video_meeting_join", action.video_meeting_position, action.context_ref]
     elif action.tool_id == TODO_LIST_TOOL:
         scope = {True: "todos_done", False: "todos_undone", None: "todos_all"}[action.todo_is_done]
         data = [scope, action.todo_due_after, action.todo_due_before]

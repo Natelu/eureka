@@ -54,32 +54,50 @@ def format_calendar_reply(result, *, authorized: bool,
                           date_range: tuple[date, date] | None = None, today: date | None = None, card: bool = False) -> str:
     label, multi_day = _range_label(date_range, today)
     subject = f"{label}" if label == "今天" else f"{label} "
+    video_only = bool(getattr(result, "video_only", False))
     if authorized:
         if result.status == "partial" and not result.events:
-            lines = [f"{subject}主日历查询不完整，暂未查到可展示的日程，无法确认是否空闲。"]
+            lines = [f"{subject}主日历查询不完整，暂未查到可展示的{'视频会议' if video_only else '日程'}，无法确认是否空闲。"]
         elif result.status == "no_match":
-            lines = [f"{subject}主日历没有日程（北京时间）。"]
+            if video_only:
+                lines = [f"{subject}主日历没有标记为钉钉视频会议的日程（北京时间）。"]
+            else:
+                lines = [f"{subject}主日历没有日程（北京时间）。"]
         else:
-            lines = [f"{subject}主日历的日程（北京时间）。"]
-            ordered = ordered_calendar_events(result, date_range)
-            numbered = date_range is not None and bool(displayed_calendar_refs(result, date_range))
-            for position, event in enumerate(ordered[:10], 1):
-                if isinstance(event.start, datetime):
-                    local = event.start.astimezone(ZONE)
-                    when = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
-                else:
-                    when = f"{event.start.strftime('%m-%d')} 全天" if multi_day else "全天"
-                title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
-                if card:
-                    title = literal_calendar_card_text(title)
-                marker = f"{position}）" if numbered else "• "
-                lines.append(f"{marker}{when} {title or '未命名日程'}")
+            if video_only:
+                lines = [f"{subject}主日历中标记为钉钉视频会议的日程（北京时间）。"]
+                ordered = ordered_calendar_events(result, date_range)
+                for idx, event in enumerate(ordered[:10], 1):
+                    if isinstance(event.start, datetime):
+                        when = event.start.astimezone(ZONE).strftime("%m-%d %H:%M")
+                    else:
+                        when = f"{event.start.strftime('%m-%d')} 全天"
+                    title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
+                    if card:
+                        title = literal_calendar_card_text(title)
+                    lines.append(f"〔{idx}〕{when} {title or '未命名视频会议'}")
+                lines.append("如需入会信息，可说「查看第一场视频会议的入会信息」。")
+            else:
+                lines = [f"{subject}主日历的日程（北京时间）。"]
+                ordered = ordered_calendar_events(result, date_range)
+                numbered = date_range is not None and bool(displayed_calendar_refs(result, date_range))
+                for position, event in enumerate(ordered[:10], 1):
+                    if isinstance(event.start, datetime):
+                        local = event.start.astimezone(ZONE)
+                        when = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
+                    else:
+                        when = f"{event.start.strftime('%m-%d')} 全天" if multi_day else "全天"
+                    title = "".join(c if c.isprintable() else " " for c in event.summary)[:100].strip()
+                    if card:
+                        title = literal_calendar_card_text(title)
+                    marker = f"{position}）" if numbered else "• "
+                    lines.append(f"{marker}{when} {title or '未命名日程'}")
             if result.status == "partial" or len(result.events) > 10:
                 lines.append("这里只显示部分结果，完整日程请查看钉钉日历。")
     elif result.status == "denied":
-        lines = [f"{label}的日程读取缺少有效授权，请检查权限或发送 /authorize。"]
+        lines = [f"{label}的{'视频会议' if video_only else '日程'}读取缺少有效授权，请检查权限或发送 /authorize。"]
     else:
-        lines = [f"暂时无法读取{label}的日程，请稍后重试。"]
+        lines = [f"暂时无法读取{label}的{'视频会议' if video_only else '日程'}，请稍后重试。"]
     return "\n".join(lines)
 
 

@@ -45,7 +45,7 @@ from eureka.agent.tool_availability import (
 from eureka.integrations.dingtalk.profile import ProfileCheck
 from eureka.tasks import goal_controller
 from eureka.tasks.read_registry import bind_read_handlers
-from eureka.tasks.agent_calendar import CalendarReadOutcome, execute_calendar_tool
+from eureka.tasks.agent_calendar import CalendarReadOutcome, execute_calendar_tool, execute_video_join
 from eureka.tasks.agent_directory import ContactReadOutcome, GroupReadOutcome, execute_directory_tool
 from eureka.tasks.agent_message_search import observe_scoped_message_search, restrict_group_search_outcome, merge_scoped_message_evidence
 from eureka.tasks.agent_policy import resolve_verified_group
@@ -78,6 +78,7 @@ from eureka.tools.context_tools import PROGRESS
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLAN_TOOL, SEARCH_TOOL, LOCAL_TOOLS, admitted_domains, loaded_tool_status
 from eureka.agent.turn import assemble_turn
 from eureka.tools.proposals import ToolProposal
+from eureka.tools.video_meetings import VIDEO_JOIN_ID, VIDEO_LIST_ID
 from eureka.tools.gateway import (
     CALENDAR_RANGE_TOOL,
     CALENDAR_TODAY_TOOL,
@@ -630,10 +631,32 @@ def execute_unified_agent_loop(
                 items.append(f"{s}–{end} {_trim(ev.summary, 60)}")
             projected_steps[f"step_{prior_steps + step}_events"] = " | ".join(items) or "无日程"
             projected_steps[f"step_{prior_steps + step}_truncated"] = len(cal.events) > 10
+            memory.facts["latest_calendar_refs"] = [ev.ref for ev in cal.events[:10] if ev.ref]
             from eureka.tasks.conditional_todo import afternoon_status
             if outcome.date_range is None or outcome.date_range[0] <= today <= outcome.date_range[1]:
                 projected_steps["afternoon_calendar"] = afternoon_status(cal, today)
         return Observation(status, status in {"ok", "no_match"}, (decision.tool_id, outcome))
+
+    def handle_video_join(decision, state: AgentState):
+        step = _step_no(state)
+        event_ref = None
+        if decision.action.context_ref and conversation is not None:
+            ref_obj = conversation.references().get(decision.action.context_ref)
+            if ref_obj is not None and ref_obj.kind == "E":
+                event_ref = ref_obj.resource
+        if event_ref is None and decision.action.video_meeting_position is not None:
+            refs = memory.facts.get("latest_calendar_refs") or []
+            idx = decision.action.video_meeting_position - 1
+            if 0 <= idx < len(refs):
+                event_ref = refs[idx]
+        outcome, _ = execute_video_join(
+            conn, lease, execution, event_ref,
+            oauth=oauth, reader=calendar_actor if caps.calendar_enabled else None,
+            stream=stream, step_no=step,
+        )
+        projected_steps[f"step_{prior_steps + step}_tool"] = "get_my_video_meeting_join_info"
+        projected_steps[f"step_{prior_steps + step}_status"] = outcome.status
+        return Observation(outcome.status, outcome.status == "ok", (VIDEO_JOIN_ID, outcome))
 
     def handle_todo_list(decision, state: AgentState):
         step = _step_no(state)
@@ -739,6 +762,8 @@ def execute_unified_agent_loop(
         DOC_READ_TOOL: handle_doc_read,
         CALENDAR_TODAY_TOOL: handle_calendar_read,
         CALENDAR_RANGE_TOOL: handle_calendar_read,
+        VIDEO_LIST_ID: handle_calendar_read,
+        VIDEO_JOIN_ID: handle_video_join,
         TODO_LIST_TOOL: handle_todo_list,
         CONTACT_SEARCH_TOOL: handle_contact_search,
     })

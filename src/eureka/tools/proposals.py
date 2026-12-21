@@ -11,6 +11,7 @@ class ToolProposal:
     tool_id: str
     start_date: date | None = None
     end_date: date | None = None
+    video_meeting_position: int | None = None
     calendar_request: str | None = None
     calendar_attendee_names: tuple[str, ...] = ()
     calendar_attendee_group_name: str | None = None

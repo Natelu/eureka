@@ -56,6 +56,17 @@ def calendar_outcome(result, credential_ref, date_range):
                       ("已查询日程", "日程查询未完成"))
 
 
+def video_join_outcome(detail, credential_ref):
+    from eureka.tools.video_meetings import format_join_info
+
+    status = detail.get("status", "unavailable")
+    return _formatted(
+        status, credential_ref, CALENDAR_REPLY, frozenset({"ok"}),
+        lambda *, authorized: format_join_info(detail if authorized else {"status": "denied"}),
+        ("已查询视频会议入会信息", "视频会议入会信息查询未完成"),
+    )
+
+
 def todo_outcome(result, credential_ref, is_done, filter_label="", *, due_range=None):
     return _formatted(result.status, credential_ref, TODO_REPLY, _QUERY_OK,
                       partial(format_todo_reply, result, is_done=is_done,

@@ -100,6 +100,43 @@ def read_own_calendar_detail(conn, oauth, lease, event_ref, *, pilot_actor, expe
             "names": [name for name in names if name]}
 
 
+def read_video_meeting_join_info(conn, oauth, lease, event_ref, *, pilot_actor, expected_ref):
+    """Return verified DingTalk conference ID and join URL for an exact primary-calendar event."""
+    from eureka.tools.video_meetings import join_information
+
+    subject_fn = gateway_dep("profile_subject", profile_subject)
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
+    if (oauth is None or not expected_ref
+            or principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
+        return {"status": "denied"}
+    resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
+    source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
+                        admitted=True, expected_ref=expected_ref)
+    if source is None or source.credential_ref != expected_ref:
+        return {"status": "unavailable"}
+    fetch = gateway_dep("fetch_calendar_event_detail", fetch_calendar_event_detail)
+    try:
+        body = fetch(source, event_ref)
+        if (not isinstance(body, dict) or body.get("id") != event_ref
+                or str(body.get("status", "")).strip().casefold() in {"cancelled", "canceled"}):
+            return {"status": "unavailable"}
+        event = _event(body)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return {"status": "unavailable"}
+
+    def clean(value):
+        return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:100] if isinstance(value, str) else ""
+
+    return {
+        "status": "ok",
+        "title": clean(event.summary),
+        "time": _format_event_window(event, ZoneInfo("Asia/Shanghai")),
+        "join": join_information(body),
+    }
+
+
 def run_calendar_pilot(conn, oauth, pilot):
     """Run only the fixed calendar workflow with the configured installation and employee."""
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id

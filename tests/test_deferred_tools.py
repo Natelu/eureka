@@ -217,7 +217,8 @@ def test_resume_question_preserves_unlocked_domains_and_legacy_loop_memory(monke
     dec = planner.decide(_dm_ctx("取消"), caps=caps, pending_question=pending, loop_memory=memory)
     assert dec.reason == "CANCEL"
     assert set(seen_tools) == {
-        "list_my_calendar_events", "propose_my_calendar_event", "manage_my_calendar_events",
+        "list_my_calendar_events", "list_my_video_meetings", "get_my_video_meeting_join_info",
+        "propose_my_calendar_event", "manage_my_calendar_events",
         "ask_user_question", ENABLE_TOOLS_FUNCTION,
     }
     assert "read_write_progress" not in seen_tools and "propose_my_todo" not in seen_tools

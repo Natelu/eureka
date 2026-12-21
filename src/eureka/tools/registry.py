@@ -20,6 +20,7 @@ from eureka.tools.profile_tools import CONTACT_SEARCH, SELF_PROFILE
 from eureka.tools.meeting_edits import MEETING_DRAFT_EDIT
 from eureka.tools.proposals import ModelTool
 from eureka.tools.todo_tools import TODO_LIST, TODO_PROPOSE
+from eureka.tools.video_meetings import VIDEO_JOIN, VIDEO_LIST
 
 
 # Canonical contracts for callers that refer to a tool by semantic ID.
@@ -32,6 +33,7 @@ _BY_ID = {
         SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, GROUP_MESSAGE_LABELS,
         CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
         TODO_LIST, TODO_PROPOSE, DOCUMENT_SEARCH, DOCUMENT_CONTENT, REPORT_EXCERPT_CONFLICT, MEETING_DRAFT_EDIT,
+        VIDEO_LIST, VIDEO_JOIN,
     )
 }
 _LEGACY_TODAY = ModelTool(CALENDAR_FUNCTION, CALENDAR_TODAY_TOOL, "Legacy calendar-today selection", {})
@@ -73,6 +75,8 @@ class ToolSpec:
 # Variants retain their actual parser. Metadata never widens a bound contract.
 _TOOL_SPECS = {
     CALENDAR_RANGE.tool_id: ToolSpec("calendar", "read", ("calendar", "calendar_today")),
+    VIDEO_LIST.tool_id: ToolSpec("calendar", "read", ("calendar",)),
+    VIDEO_JOIN.tool_id: ToolSpec("calendar", "read", ("calendar",)),
     TODO_LIST.tool_id: ToolSpec("todo", "read", ("todos", "todos_all", "todos_done", "todos_undone")),
     CONTACT_SEARCH.tool_id: ToolSpec("contacts", "read", ("contacts",)),
     GROUP_SEARCH.tool_id: ToolSpec("messages", "read", ("groups",)),

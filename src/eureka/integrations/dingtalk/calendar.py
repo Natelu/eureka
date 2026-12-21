@@ -22,12 +22,14 @@ class CalendarEvent:
     start: datetime | date
     end: datetime | date
     summary: str = field(repr=False)
+    video_meeting: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
 class CalendarResult:
     status: Literal["ok", "no_match", "denied", "unavailable", "partial"]
     events: tuple[CalendarEvent, ...] = field(default=(), repr=False)
+    video_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,7 +141,9 @@ def _event(item):
     start, end = (_time(item[boundary], all_day) for boundary in ("start", "end"))
     if start >= end:
         raise ValueError("invalid event range")
-    return CalendarEvent(ref, start, end, summary)
+    info = item.get("onlineMeetingInfo")
+    video = isinstance(info, dict) and info.get("type") == "dingtalk"
+    return CalendarEvent(ref, start, end, summary, video_meeting=video)
 
 
 def _time(value, all_day):

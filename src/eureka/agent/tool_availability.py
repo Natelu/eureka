@@ -34,6 +34,7 @@ from eureka.tools.calendar_tools import (
     quoted_calendar_tool,
 )
 from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH, with_recent_documents
+from eureka.tools.video_meetings import VIDEO_JOIN, VIDEO_LIST
 from eureka.tools.group_tools import (
     BOUND_GROUP_DETAIL,
     BOUND_GROUP_MESSAGES,
@@ -301,6 +302,8 @@ def disclose_loop_followup_tools(
         add(with_recent_documents(verified_doc_count) if verified_doc_count > 0 else DOC_READ)
     if domain_open("calendar") and caps.calendar_enabled:
         add(CALENDAR_RANGE)
+        add(VIDEO_LIST)
+        add(VIDEO_JOIN)
     if domain_open("todo") and caps.todo_read_enabled:
         add(TODO_LIST)
 
