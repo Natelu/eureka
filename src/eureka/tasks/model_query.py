@@ -1271,8 +1271,6 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                 outcome="verified_selection", decision_source="workflow",
                             ))
                             return dispatch(draft)
-                    if stream is not None:
-                        stream.start_step("恢复中断任务" if previous.interruption else "处理补充信息")
                     decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
                                               pending_question=previous, loop_memory=memory)
                     if card_source and (decision.reason == "NEW_REQUEST" or decision.reason.startswith("SWITCH ")):
@@ -1347,8 +1345,6 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if conversation and session.turns:
                     checkpoint = partial(checkpoint, observation_key=conversation.evidence_key)
                 if callable(getattr(type(planner), "decide", None)):
-                    if stream is not None:
-                        stream.start_step(f"第 {1 + step_offset} 步 · 理解请求")
                     decision = planner.decide(
                         request_ctx, caps=caps, now=execution.received_at, checkpoint=checkpoint,
                         session=conversation if session and session.turns else None,

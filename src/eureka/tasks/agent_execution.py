@@ -952,7 +952,7 @@ def execute_unified_agent_loop(
             review = json.dumps({"completed": list(items), "remaining": []})
             decision = validate_completion(review, original_goal, facts["goal_evidence"], items)
             return step_checkpoint(lambda: decision, None, fixed_action={"review": decision.review})
-        if stream is not None:
+        if stream is not None and stream.started:
             stage = "选择工具" if not has_business_obs else "核对查询结果并规划下一步"
             loaded = loaded_tool_status(memory.unlocked_domains)
             if loaded and not has_business_obs:
@@ -1002,7 +1002,7 @@ def execute_unified_agent_loop(
             ))
             # Business arguments are repaired by ChatPlanner before a decision is returned.
             # A malformed clarification must stay restricted to the verified question surface.
-            if stream is not None:
+            if stream is not None and stream.started:
                 stream.start_step(f"第 {next_step} 步 · 校正工具参数")
             try:
                 retry = planner.decide(

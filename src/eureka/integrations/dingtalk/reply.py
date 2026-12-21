@@ -370,6 +370,38 @@ class RobotReplies:
             pass  # The platform may already have applied the update.
         return "UNKNOWN"
 
+    def recall_private_messages(self, process_query_keys: list[str]) -> bool:
+        """Silently recall bot 1:1 messages/cards within 24h via /v1.0/robot/otoMessages/batchRecall."""
+        keys = [k.strip() for k in process_query_keys if isinstance(k, str) and k.strip()][:20]
+        if not keys:
+            return False
+        token = self._token()
+        if token is None:
+            return False
+        body = {
+            "robotCode": self.robot_code,
+            "processQueryKeys": keys,
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/robot/otoMessages/batchRecall",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(3, 8),
+            )
+            if response.status_code != 200:
+                return False
+            data = response.json()
+            if isinstance(data, dict):
+                succeeded = data.get("successResult")
+                if isinstance(succeeded, list):
+                    return any(k in succeeded for k in keys)
+                failed = data.get("failedResult")
+                if isinstance(failed, dict) and failed:
+                    return False
+            return True
+        except (requests.RequestException, ValueError):
+            return False
+
     def start_ai_card(self, employee, *, out_track_id, template_id, content_key, initial_content,
                       title: str = "Eureka") -> str:
         """Create and deliver a DingTalk official AI streaming card in INPUTING state."""

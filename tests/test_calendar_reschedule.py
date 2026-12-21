@@ -435,3 +435,34 @@ def test_prepare_calendar_confirmation_builds_reschedule_draft_from_string_plan_
     assert spec.reschedule_draft["summary"] == "测试会"
     assert spec.reschedule_draft["date"] == "2026-12-22"
     assert spec.reschedule_draft["duration_minutes"] == 60
+
+
+def test_robot_replies_recall_private_messages(monkeypatch):
+    from eureka.integrations.dingtalk import reply as reply_mod
+    from eureka.integrations.dingtalk.reply import RobotReplies
+
+    calls = []
+
+    class _Resp:
+        def __init__(self, code, data):
+            self.status_code = code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    def _fake_post(url, *, json=None, headers=None, **_kw):
+        calls.append((url, json, headers))
+        return _Resp(200, {"successResult": json["processQueryKeys"], "failedResult": {}})
+
+    monkeypatch.setattr(reply_mod.requests, "post", _fake_post)
+    client = RobotReplies("cid", "csec", "robot-1")
+    monkeypatch.setattr(client, "_token", lambda: "tok-1")
+
+    assert client.recall_private_messages(["pqk-1"]) is True
+    assert calls[0][0].endswith("/v1.0/robot/otoMessages/batchRecall")
+    assert calls[0][1] == {"robotCode": "robot-1", "processQueryKeys": ["pqk-1"]}
+    assert client.recall_private_messages([]) is False
+
+    monkeypatch.setattr(reply_mod.requests, "post", lambda *_a, **_k: _Resp(403, {}))
+    assert client.recall_private_messages(["pqk-1"]) is False

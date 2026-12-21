@@ -206,20 +206,34 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
                                 WHERE (g.tenant_id,g.installation_id,g.actor_ref,g.credential_ref)
                                     = (w.tenant_id,w.installation_id,w.actor_ref,w.credential_ref)
                                   AND g.expires_at>clock_timestamp()
+                            ), (
+                                SELECT o.process_query_key FROM reply_outbox o
+                                WHERE (o.tenant_id,o.installation_id,o.task_id)
+                                    = (w.tenant_id,w.installation_id,w.task_id)
+                                  AND o.template IN ('calendar_confirmation_v1', 'todo_confirmation_v1')
+                                  AND o.process_query_key IS NOT NULL
+                                LIMIT 1
                             ) FROM eureka_secrets.confirmation_cards c
                             JOIN write_operations w USING (operation_id)
                             JOIN tasks t USING (tenant_id, installation_id, task_id)
                             WHERE c.operation_id=%s AND t.status NOT IN ('SUCCEEDED', 'FAILED', 'UNKNOWN')
                             FOR UPDATE OF c
                         """, (outcome.operation_id,)).fetchone()
-                        updated = refresh is not None and updater.update_confirmation_card(
-                            card_biz_id=str(outcome.operation_id),
-                            card_data=build_resolved_card(
-                                outcome.spec, include_details=refresh[0],
-                                status_label=(outcome.status_label if refresh[0]
-                                              else "个人授权已失效，请在钉钉核对操作状态。"),
-                            ),
-                        ) == "ACCEPTED"
+                        recalled = False
+                        if (outcome.status == "rescheduled" and refresh is not None and refresh[1]
+                                and callable(getattr(updater, "recall_private_messages", None))):
+                            recalled = bool(updater.recall_private_messages([refresh[1]]))
+                        if recalled:
+                            updated = True
+                        else:
+                            updated = refresh is not None and updater.update_confirmation_card(
+                                card_biz_id=str(outcome.operation_id),
+                                card_data=build_resolved_card(
+                                    outcome.spec, include_details=refresh[0],
+                                    status_label=(outcome.status_label if refresh[0]
+                                                  else "个人授权已失效，请在钉钉核对操作状态。"),
+                                ),
+                            ) == "ACCEPTED"
         except PermissionError:
             logger.warning("card callback outcome=rejected shape=%s", _safe_payload_shape(payload))
             return _json_response({"error": "forbidden"}, 403)
@@ -227,7 +241,8 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
             logger.warning("card callback outcome=db_unavailable")
             return _json_response({"error": "unavailable"}, 503)
 
-        logger.warning("card callback outcome=%s card_updated=%s", outcome.status, updated)
+        logger.warning("card callback outcome=%s card_updated=%s recalled=%s",
+                       outcome.status, updated, recalled if "recalled" in locals() else False)
         return _json_response({"status": outcome.status}, 200)
 
     @router.post(settings.callback_path, include_in_schema=False)

@@ -168,8 +168,10 @@ def handle_question_form_callback(conn, binding, callback, model_cipher):
             WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
         """, (task, *scope, callback.batch_id))
         if callback.cancelled:
-            return result("cancelled", "cancelled", "已取消本次选择，未执行写入。", "已取消")
-        return result("submitted", "submitted", "已选择，正在继续原请求。", "已受理")
+            return result("cancelled", "cancelled", "已取消，未执行写入。", "已取消")
+        if custom_text:
+            return result("submitted", "submitted", f"已选时间：{custom_text}", "已选时间")
+        return result("submitted", "submitted", "已选定，详见下方消息。", "已受理")
 
 
 def question_result_track(conn, principal, task_id, model_cipher):
