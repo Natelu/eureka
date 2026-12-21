@@ -16,7 +16,8 @@ from eureka.tasks.inbox import InboundEvent, receive
 AI_SIGNATURE = "由 AI 代发"
 ONBOARDING_ACTION_PREFIX = "eureka_onboarding_"
 ONBOARDING_TOKEN_PREFIX = "ob1"
-ONBOARDING_MAC_LEN = 32  # 16-byte HMAC-SHA256 encoded as 32 lowercase hex chars
+ONBOARDING_EXP_LEN = 8   # 32-bit unix timestamp as 8 lowercase hex chars
+ONBOARDING_MAC_LEN = 24  # 12-byte HMAC-SHA256 as 24 lowercase hex chars
 ONBOARDING_TOKEN_TTL_SECONDS = 24 * 3600
 
 ACTION_START_AUTHORIZE = "start_authorize"
@@ -179,16 +180,6 @@ def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
     if caps:
         lines.append("**直接说话就能办**")
         lines.extend(f"- {line}" for line in caps)
-        lines.append("")
-        lines.append("🔒 涉及新增、修改或取消均会先弹确认卡再执行。")
-
-    cmd_items = ["`/help` 帮助"]
-    if getattr(sender, "authorization_enabled", False):
-        cmd_items = ["`/authorize` 授权", "`/revoke` 撤销"]
-        if nl_ready:
-            cmd_items.append("`/clear` 清空上下文")
-        cmd_items.append("`/help` 帮助")
-    lines.append("**命令**：" + " · ".join(cmd_items))
     lines.append("")
     lines.append(AI_SIGNATURE)
 
@@ -264,18 +255,17 @@ def build_welcome_auth_sent_card() -> dict:
     }
 
 
+def _mac_input(tenant_id: str, installation_id: str, actor: str, card_id: UUID, exp_hex: str) -> bytes:
+    return f"{tenant_id}|{installation_id}|{actor}|{card_id.hex}|{exp_hex}".encode("utf-8")
+
+
 def sign_onboarding_token(cipher, tenant_id: str, installation_id: str, actor: str,
                           card_id: UUID, *, now: int | None = None) -> str:
-    """Create a compact, dot-free URL-safe HMAC-signed token bound to one employee and card instance."""
+    """Create a 35-char URL-safe HMAC token bound to (tenant, installation, actor, card_id, exp)."""
     exp = int(time() if now is None else now) + ONBOARDING_TOKEN_TTL_SECONDS
-    payload = json.dumps(
-        {"t": tenant_id, "i": installation_id, "a": actor, "c": card_id.hex, "e": exp},
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    body = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
-    mac = cipher.onboarding_card_mac(body.encode("ascii"))
-    return f"{ONBOARDING_TOKEN_PREFIX}{mac}{body}"
+    exp_hex = f"{exp:08x}"
+    mac = cipher.onboarding_card_mac(_mac_input(tenant_id, installation_id, actor, card_id, exp_hex))[:ONBOARDING_MAC_LEN]
+    return f"{ONBOARDING_TOKEN_PREFIX}{exp_hex}{mac}"
 
 
 @dataclass(frozen=True)
@@ -288,30 +278,27 @@ class OnboardingToken:
 
 
 def verify_onboarding_token(cipher, token: str, *, tenant_id: str, installation_id: str,
-                            now: int | None = None) -> OnboardingToken | None:
-    """Verify an onboarding card callback token; return None if not an onboarding token, raise PermissionError if invalid."""
+                            actor: str, card_id: UUID, now: int | None = None) -> OnboardingToken | None:
+    """Verify a 35-char onboarding callback token against the exact callback actor and card_id."""
     if not isinstance(token, str) or not token.startswith(ONBOARDING_TOKEN_PREFIX):
         return None
     rest = token[len(ONBOARDING_TOKEN_PREFIX):]
-    if len(rest) <= ONBOARDING_MAC_LEN:
+    if len(rest) != ONBOARDING_EXP_LEN + ONBOARDING_MAC_LEN:
         raise PermissionError("malformed onboarding token")
-    mac, body = rest[:ONBOARDING_MAC_LEN], rest[ONBOARDING_MAC_LEN:]
-    expected = cipher.onboarding_card_mac(body.encode("ascii"))
+    exp_hex, mac = rest[:ONBOARDING_EXP_LEN], rest[ONBOARDING_EXP_LEN:]
+    try:
+        exp = int(exp_hex, 16)
+    except ValueError:
+        raise PermissionError("invalid onboarding token expiry") from None
+    if not valid_employee(actor):
+        raise PermissionError("invalid onboarding actor")
+    expected = cipher.onboarding_card_mac(_mac_input(tenant_id, installation_id, actor, card_id, exp_hex))[:ONBOARDING_MAC_LEN]
     if not hmac.compare_digest(mac, expected):
         raise PermissionError("invalid onboarding token signature")
-    try:
-        padded = body + "=" * (-len(body) % 4)
-        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-        card_id = UUID(data["c"])
-        exp = int(data["e"])
-    except (ValueError, KeyError, TypeError):
-        raise PermissionError("invalid onboarding token payload") from None
-    if data.get("t") != tenant_id or data.get("i") != installation_id or not valid_employee(data.get("a")):
-        raise PermissionError("onboarding token scope mismatch")
     current = int(time() if now is None else now)
     if exp <= current:
         raise PermissionError("onboarding token expired")
-    return OnboardingToken(tenant_id, installation_id, data["a"], card_id, exp)
+    return OnboardingToken(tenant_id, installation_id, actor, card_id, exp)
 
 
 @dataclass(frozen=True)
@@ -383,15 +370,15 @@ def parse_onboarding_click(payload: dict) -> ParsedOnboardingClick | None:
 def handle_onboarding_click(conn, binding, token: str, parsed: ParsedOnboardingClick,
                             cipher, *, model_cipher=None) -> str:
     """Verify signed token + actor binding and enqueue the whitelisted quick-action task."""
+    if parsed.corp_id not in (None, binding.tenant_id):
+        raise PermissionError("corpId mismatch")
     verified = verify_onboarding_token(
-        cipher, token, tenant_id=binding.tenant_id, installation_id=binding.installation_id,
+        cipher, token,
+        tenant_id=binding.tenant_id, installation_id=binding.installation_id,
+        actor=parsed.user_id, card_id=parsed.card_biz_id,
     )
     if verified is None:
         raise PermissionError("missing onboarding token")
-    if parsed.corp_id not in (None, binding.tenant_id):
-        raise PermissionError("corpId mismatch")
-    if parsed.user_id != verified.actor or parsed.card_biz_id != verified.card_id:
-        raise PermissionError("onboarding actor or card mismatch")
 
     event_key = f"onboarding:{parsed.card_biz_id}:{parsed.action}"
     if parsed.action == ACTION_START_AUTHORIZE:

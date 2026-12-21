@@ -58,8 +58,8 @@ def test_welcome_and_help_cards_render_expected_sections_and_buttons():
 
     help_auth = oc.build_help_card(sender, "A", authorized=True)
     help_body = help_auth["contents"][0]["text"]
-    assert "视频会议" in help_body and "/clear" in help_body
-    assert len(help_body) < 260
+    assert "视频会议" in help_body and "/authorize" not in help_body and "确认卡" not in help_body
+    assert len(help_body) < 180
     assert [a["params"]["onboarding_action"] for a in help_auth["contents"][2]["actions"]] == [
         oc.ACTION_TRY_CALENDAR,
         oc.ACTION_TRY_TODOS,
@@ -78,18 +78,31 @@ def test_signed_onboarding_token_and_click_parsing():
     cipher = _cipher(b"5")
     card_id = uuid4()
     token = oc.sign_onboarding_token(cipher, "T", "I", "A", card_id, now=1_700_000_000)
-    assert "." not in token
-    verified = oc.verify_onboarding_token(cipher, token, tenant_id="T", installation_id="I", now=1_700_000_100)
+    assert len(token) == 35 and "." not in token
+    verified = oc.verify_onboarding_token(
+        cipher, token, tenant_id="T", installation_id="I", actor="A", card_id=card_id, now=1_700_000_100,
+    )
     assert verified is not None and verified.actor == "A" and verified.card_id == card_id
 
     # Non-onboarding token returns None so write-confirmation / group-card paths continue cleanly
-    assert oc.verify_onboarding_token(cipher, "regular-random-token", tenant_id="T", installation_id="I") is None
+    assert oc.verify_onboarding_token(
+        cipher, "regular-random-token", tenant_id="T", installation_id="I", actor="A", card_id=card_id,
+    ) is None
 
-    # Expired or tampered token is rejected
+    # Expired, tampered, or cross-actor token is rejected
     with pytest.raises(PermissionError):
-        oc.verify_onboarding_token(cipher, token, tenant_id="T", installation_id="I", now=1_700_100_000)
+        oc.verify_onboarding_token(
+            cipher, token, tenant_id="T", installation_id="I", actor="A", card_id=card_id, now=1_700_100_000,
+        )
     with pytest.raises(PermissionError):
-        oc.verify_onboarding_token(cipher, token[:-1] + ("A" if token[-1] != "A" else "B"), tenant_id="T", installation_id="I", now=1_700_000_100)
+        oc.verify_onboarding_token(
+            cipher, token[:-1] + ("0" if token[-1] != "0" else "1"),
+            tenant_id="T", installation_id="I", actor="A", card_id=card_id, now=1_700_000_100,
+        )
+    with pytest.raises(PermissionError):
+        oc.verify_onboarding_token(
+            cipher, token, tenant_id="T", installation_id="I", actor="B", card_id=card_id, now=1_700_000_100,
+        )
 
     # Works both with params and with DingTalk actionIds-only + senderStaffId payloads
     for payload in (
