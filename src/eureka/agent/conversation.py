@@ -115,13 +115,13 @@ class ConversationContext:
             if tool.name in ("read_group_messages", "read_group_detail", "search_group_messages"):
                 if "group_name" not in tool.parameters["properties"]:
                     kinds = kinds.replace("G", "").replace("M", "")
-            keys = {key: ref.position for key, ref in refs.items() if ref.kind in kinds}
+            keys = {key: ref for key, ref in refs.items() if ref.kind in kinds}
             result.append(_with_reference(tool, keys) if keys else tool)
         return result
 
 
-def _with_reference(tool, positions):
-    keys = list(positions)
+def _with_reference(tool, refs):
+    keys = list(refs)
     params = tool.function_schema()["function"]["parameters"]
     params["properties"]["context_ref"] = {
         "type": "string", "enum": keys,
@@ -132,10 +132,14 @@ def _with_reference(tool, positions):
     exact = tool.name == "search_group_messages" and any(k.startswith("M-") for k in keys)
     doc = tool.name == "read_my_doc_content"
     todo = tool.name == "propose_todo_from_previous_message"
+    cal_manage = tool.name == "manage_my_calendar_events" and any(k.startswith("E-") for k in keys)
     group = any(key.startswith("G-") for key in keys)
     if group:
         description += " Use G- references in context_ref only. Omit group_name for a referenced group."
         params["required"] = [k for k in params.get("required", []) if k != "group_name"]
+    if cal_manage:
+        description += " When using E- context_ref, omit target_start_date and target_end_date."
+        params["required"] = [k for k in params.get("required", []) if k not in ("target_start_date", "target_end_date")]
     if exact or doc or todo:
         params["required"] = []
     if doc or todo:
@@ -150,6 +154,7 @@ def _with_reference(tool, positions):
         key = args["context_ref"]
         if key not in keys:
             raise ValueError("unknown conversation reference")
+        ref = refs[key]
         if exact and key.startswith("M-"):
             if len(args) != 1:
                 raise ValueError("cannot override the referenced message scope")
@@ -157,10 +162,13 @@ def _with_reference(tool, positions):
         rest = {k: v for k, v in args.items() if k != "context_ref"}
         if key.startswith("G-"):
             rest.setdefault("group_name", key)
+        if cal_manage and key.startswith("E-") and len(ref.dates) == 2:
+            rest.setdefault("target_start_date", ref.dates[0])
+            rest.setdefault("target_end_date", ref.dates[1])
         if doc and "position" not in rest:
-            rest.setdefault("query", f"第{positions[key]}份文档")
+            rest.setdefault("query", f"第{ref.position}份文档")
         if todo:
-            rest.setdefault("position", positions[key])
+            rest.setdefault("position", ref.position)
         proposal = tool.parse_arguments(rest)
         if proposal.calendar_batch_create or proposal.todo_batch_create:
             raise ValueError("single reference required")

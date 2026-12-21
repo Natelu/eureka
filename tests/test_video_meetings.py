@@ -163,3 +163,23 @@ def test_calendar_update_supports_dingtalk_online_meeting_only():
         "new_online_meeting": True,
     })
     assert p_dt.calendar_modify["new_online_meeting"] is True
+
+
+def test_calendar_manage_with_event_context_ref_allows_omitting_dates():
+    from eureka.agent.conversation import ConversationContext
+    from eureka.agent.session import ReadTurn, SessionView
+    from eureka.tools.calendar_tools import CALENDAR_MANAGE
+
+    turn = ReadTurn(
+        "calendar",
+        dates=("2026-12-22", "2026-12-22"),
+        references=(("E", "ev-1", "Eureka换卡验收", "17:00"),),
+    )
+    conv = ConversationContext(SessionView(turns=((uuid4(), turn),)))
+    bound, = conv.bind([CALENDAR_MANAGE])
+    ref_key = bound.parameters["properties"]["context_ref"]["enum"][0]
+    assert bound.parameters["required"] == ["action"]
+    prop = bound.parse_arguments({"action": "update", "context_ref": ref_key, "new_online_meeting": True})
+    assert prop.context_ref == ref_key
+    assert prop.calendar_modify["new_online_meeting"] is True
+    assert prop.calendar_modify["target_start_date"] == "2026-12-22"

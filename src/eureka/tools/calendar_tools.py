@@ -599,7 +599,8 @@ CALENDAR_MANAGE = ModelTool(
     "meetings organized by the requester). NEVER call list_my_calendar_events first — the server finds matches and "
     "shows a selectable card if multiple match. Omit target_summary for generic phrases like '明天的会议'/'所有日程'. "
     "For action='update', provide ONLY the changed field(s): use offset_minutes for relative shifts (+60 延后1小时, "
-    "-30 提前30分钟), or new_start_at without new_end_at to keep original duration. "
+    "-30 提前30分钟), new_start_at without new_end_at to keep original duration, or new_online_meeting=true to "
+    "convert an existing event/meeting to a DingTalk video meeting. "
     "For action='cancel', omit all new_* and offset_minutes fields.",
     {
         "type": "object",
