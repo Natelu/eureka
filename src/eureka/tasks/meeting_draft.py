@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import date, datetime, time
 import hashlib
 import json
+import logging
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from eureka.agent.planner import PlanningFailed
 from eureka.agent.runtime import DecisionContext
@@ -148,12 +150,18 @@ def _plan_to_calendar_request(plan_args: dict) -> str | None:
     tz = plan_args.get("time_zone") or "Asia/Shanghai"
     if not isinstance(start, str) or not isinstance(end, str):
         return None
+    try:
+        zone = ZoneInfo(tz)
+        start_dt = datetime.fromisoformat(start).astimezone(zone)
+        end_dt = datetime.fromisoformat(end).astimezone(zone)
+    except (ValueError, ZoneInfoNotFoundError, TypeError):
+        return None
     payload = {
         "summary": plan_args["summary"],
         "is_all_day": False,
-        "start": start,
-        "end": end,
-        "time_zone": tz,
+        "start": start_dt.isoformat(timespec="seconds"),
+        "end": end_dt.isoformat(timespec="seconds"),
+        "time_zone": zone.key,
     }
     for opt in ("description", "location", "reminder_minutes", "online_meeting"):
         if plan_args.get(opt) not in (None, False):
@@ -345,28 +353,35 @@ def handle_meeting_draft_edit(conn, lease, execution, cipher, question, *, caps,
     if merged_names and not caps.meeting_invite_enabled:
         return notice("当前缺少邀请他人参会的权限，原确认卡未变。")
 
+    if merged_names:
+        status, content = resolve_meeting_proposal(
+            conn, oauth, lease, revised, merged_names, expected_ref=ref,
+            pilot_actor=pilot.actor, form_card_enabled=caps.form_card_enabled, dws_mcp=dws_mcp,
+        )
+        if status not in ("proposal", "batch"):
+            return notice(content)
+        handoff = (
+            WriteHandoff("calendar", content, ref, pilot)
+            if status == "proposal" else BatchHandoff(content, ref, pilot)
+        )
+    else:
+        checked = resolve_solo_calendar_proposal(
+            conn, oauth, lease, revised,
+            pilot_actor=pilot.actor, dws_mcp=dws_mcp, expected_ref=ref,
+        )
+        handoff = WriteHandoff("calendar", checked, ref, pilot)
+
     if not _cancel_superseded_confirmation(
         conn, execution.principal, pending_confirm["conversation"],
         pending_confirm["operation_id"], pending_confirm["task_id"],
     ):
         return notice("原确认卡已处理或已失效，请重新发起会议请求。")
     pqk = pending_confirm.get("process_query_key")
+    recalled = False
     if pqk and sender is not None and callable(getattr(sender, "recall_private_messages", None)):
-        sender.recall_private_messages([pqk])
-
-    if merged_names:
-        status, content = resolve_meeting_proposal(
-            conn, oauth, lease, revised, merged_names, expected_ref=ref,
-            pilot_actor=pilot.actor, form_card_enabled=caps.form_card_enabled, dws_mcp=dws_mcp,
-        )
-        if status == "proposal":
-            return WriteHandoff("calendar", content, ref, pilot), None
-        if status == "batch":
-            return BatchHandoff(content, ref, pilot), None
-        return notice(content)
-
-    checked = resolve_solo_calendar_proposal(
-        conn, oauth, lease, revised,
-        pilot_actor=pilot.actor, dws_mcp=dws_mcp, expected_ref=ref,
+        recalled = bool(sender.recall_private_messages([pqk]))
+    logging.getLogger(__name__).info(
+        "pending_calendar_confirmation_edited recalled=%s attendees=%s",
+        recalled, len(merged_names),
     )
-    return WriteHandoff("calendar", checked, ref, pilot), None
+    return handoff, None

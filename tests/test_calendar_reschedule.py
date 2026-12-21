@@ -579,3 +579,38 @@ def test_question_card_dual_selection_prefers_datetime_picker(monkeypatch):
     outcome = question_card.handle_question_form_callback(_FakeConn(), binding, cb, _FakeCipher())
     assert outcome.status == "submitted"
     assert queued == ["2026-12-23 10:00"]
+
+
+def test_plan_to_calendar_request_converts_utc_plan_times_to_local_zone():
+    from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
+    from eureka.tasks.meeting_draft import _plan_to_calendar_request
+    from eureka.tools.meeting_edits import meeting_edit_tool
+
+    source = SimpleNamespace(calendar_user_id="union-1", primary_calendar_id="primary")
+    plan = calendar_write_plan(
+        source,
+        summary="冲突测试",
+        start=datetime(2026, 12, 22, 17, 0, tzinfo=SHANGHAI),
+        end=datetime(2026, 12, 22, 18, 0, tzinfo=SHANGHAI),
+        time_zone="Asia/Shanghai",
+    )
+    # calendar_write_plan stores start/end in UTC (+00:00) while time_zone is Asia/Shanghai
+    assert plan.arguments["start"].endswith("+00:00")
+    raw = _plan_to_calendar_request(plan.arguments)
+    assert raw is not None
+    parsed = parse_calendar_request(raw)
+    assert parsed["start"] == datetime(2026, 12, 22, 17, 0, tzinfo=SHANGHAI)
+    assert parsed["end"] == datetime(2026, 12, 22, 18, 0, tzinfo=SHANGHAI)
+
+    # meeting_edit_tool ignores explicit None values for unchanged optional fields
+    tool = meeting_edit_tool("给该会议邀请熊关越")
+    prop = tool.parse_arguments({
+        "append_attendees": ["熊关越"],
+        "date": None,
+        "clock": None,
+        "shift_minutes": None,
+        "duration_minutes": None,
+        "summary": None,
+        "online_meeting": None,
+    })
+    assert prop.calendar_modify == {"append_attendees": ["熊关越"]}

@@ -12,7 +12,10 @@ def meeting_edit_tool(question=None):
     # choose the card, identity, existing event, or authorize a write.
     def parse(data):
         allowed = {"date", "clock", "shift_minutes", "duration_minutes", "append_attendees", "summary", "online_meeting"}
-        if not isinstance(data, dict) or not data or data.keys() - allowed:
+        if not isinstance(data, dict):
+            raise ValueError("invalid meeting draft delta")
+        data = {k: v for k, v in data.items() if v is not None}
+        if not data or data.keys() - allowed:
             raise ValueError("invalid meeting draft delta")
         if "date" in data and (not isinstance(data["date"], str) or
                                date.fromisoformat(data["date"]).isoformat() != data["date"]):
