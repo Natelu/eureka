@@ -195,6 +195,63 @@ def test_find_doc_uses_only_the_admitted_doc_endpoint(conn, database, monkeypatc
         assert "当前环境未启用文档搜索" in sender.send_calendar_read_result.call_args.args[1]
 
 
+@pytest.mark.parametrize("final_update", ["ACCEPTED", "FAILED"])
+def test_partial_doc_search_delivers_visible_matches(conn, database, monkeypatch, final_update):
+    import requests
+
+    cipher, questions = _cipher(), _cipher(b"q")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    dws = DwsMcpSettings(oauth.binding, frozenset({"A"}), doc_search_enabled=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key", runtime_turns=True)
+    cards = _FakeAICardSender()
+    if final_update == "FAILED":
+        cards.finish_ai_card = Mock(return_value="FAILED")
+    pages = []
+
+    def post(url, *, headers, json, **kwargs):
+        if url == "https://model.invalid/v1/chat/completions":
+            assert not pages, "a standalone partial search should deliver results without another model call"
+            names = {tool["function"]["name"] for tool in json["tools"]}
+            name, arguments = (
+                (DOC_SEARCH.name, '{"keyword":"周报","remaining":[]}') if DOC_SEARCH.name in names else
+                ("tool_search", f'{{"name":"{DOC_SEARCH.name}"}}')
+            )
+            return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": name, "arguments": arguments},
+            }]}}]})
+        assert headers["x-user-access-token"] == "token-A"
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+        assert url == DEFAULT_DOC_MCP_URL and json["params"]["name"] == "search_documents"
+        page = len(pages)
+        pages.append(page)
+        return _mcp_resp(json["id"], {
+            "success": True, "hasMore": True, "nextPageToken": f"page-{page + 1}",
+            "documents": [{"nodeId": f"n-{i}", "name": f"项目周报 {i}", "extension": "adoc"}
+                          for i in range(page * 10, (page + 1) * 10)],
+        })
+
+    monkeypatch.setattr(requests, "get", lambda *a, **k: _json_resp({"success": True, "result": {"cliAuthEnabled": True}}))
+    monkeypatch.setattr(requests, "post", post)
+    task = receive(conn, InboundEvent("T", "I", "partial-docs", "A", "dm-A", "private", "model_query"),
+                   question="找下周报相关的文档", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                               dws_mcp=dws, ai_card_sender=cards) == task
+    assert pages == [0, 1, 2]
+    if final_update == "FAILED":
+        cards.finish_ai_card.assert_called_once()
+        sender = SimpleNamespace(send_group_read_result=Mock(return_value=("ACCEPTED", "rcpt")))
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors)
+        actor, text = sender.send_group_read_result.call_args.args
+        assert actor == "A"
+    else:
+        text = cards.updates[-1][1]
+        assert conn.execute("SELECT count(*) FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (0,)
+    assert "项目周报 0" in text and "部分搜索结果" in text
+    assert "任务中断" not in text
+
+
 def test_c09_c10_docs_ai_card_clarify_unsupported_isolation_outbox_and_revocation(
     conn, database, monkeypatch,
 ):

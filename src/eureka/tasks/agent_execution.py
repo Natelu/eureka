@@ -943,6 +943,16 @@ def execute_unified_agent_loop(
             guidance += (" If the user explicitly requested a todo from one of these messages but the source "
                          "is ambiguous, return SELECT_MESSAGE_FOR_TODO without tools to show a numbered choice. "
                          "This leaves the task pending. Never mark that request complete.")
+        # A standalone lookup can deliver bounded matches without certifying full coverage.
+        if (
+            last_tool == DOC_SEARCH_TOOL and state.observations[-1].status == "partial"
+            and bool(getattr(getattr(last_result, "raw", None), "items", ()))
+            and sum(obs.payload[0] not in LOCAL_TOOLS for obs in state.observations) == 1
+            and not restored
+            and tuple(facts.get("objectives", ())) == ("document_search",)
+            and not facts.get("goal_plan")
+        ):
+            return ModelDecision("FINISH", reason="partial")
         evidence = [memory.snapshot(), conversation.evidence_key] if conversation else memory.snapshot()
         evidence_key = sha256(json.dumps([evidence, facts["goal_evidence"], facts.get("can_select_message")], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         # Only a complete, explicitly standalone direct lookup has a fixed finish.

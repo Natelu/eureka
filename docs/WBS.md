@@ -56,6 +56,12 @@
 - `kubectl rollout status` 验证 API 1/1、Bot 1/1、Worker 2/2 Ready，四个 Pod 重启数均为 0。`make smoke KUBE_CONTEXT=kubernetes-admin@kubernetes NAMESPACE=eureka-dev RELEASE_NAME=eureka-v2` 的 live 和 ready 检查通过。
 - 钉钉单聊收到 `/whoami` 的个人授权提示和日程请求的授权入口。用户确认个人授权、日程、待办条数及总数、群消息关键词和文档关闭提示人工核验通过。revision 44 的 `dwsMcp.docSearchEnabled=false`。后续 eureka-dev 部署默认加载集成配置并启用文档搜索，真实检索待重新部署后核验。
 
+### C09 文档搜索 revision 45 真机复验
+
+- 用户截图显示自然语言查询中断。Helm revision 45 已启用 Doc MCP、DWS 与 Ask。脱敏 Worker 日志显示文档工具返回 `partial` 与 30 条候选，后续审查报 `missing_evidence`。文档真实可见结果交付未通过，待核验分页结束条件及部分结果交付。
+
+- **本地修复，待人工复验**。单一文档搜索目标有可见候选时，复用现有部分结果回复直接交付，保留已查到的文档与覆盖范围提示。该信号不作为完整证据。使用隔离 PostgreSQL 复现三页 30 条仍有下一页，验证 AI 卡片和 Outbox 备用交付，定向 114 passed / 3 skipped，全量 1090 passed / 51 skipped。
+
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
 
 - 隔离分支：`codex/eureka-ops-admin`，基于 `714af9e`；React/Vite 界面、同源只读接口、独立统计 schema 和二元评测 CLI。默认关闭；部署/回滚和统计口径见 [运维说明](ops-admin.md)。
