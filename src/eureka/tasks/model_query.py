@@ -37,7 +37,9 @@ from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, stage_c
 from eureka.tasks.contact_read_reply import stage_lookup_reply
 from eureka.tasks.leases import discard_model_question, has_earlier_reply
 from eureka.tasks.model_read_outcomes import ReadOutcome
-from eureka.tasks.onboarding_cards import is_onboarding_greeting
+from eureka.tasks.onboarding_cards import (
+    ACTION_TRY_CALENDAR, ACTION_TRY_TODOS, is_onboarding_greeting, onboarding_quick_action,
+)
 from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, execute_tool
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question
@@ -1027,6 +1029,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 question, quote = decode_question(question)
             except ValueError:
                 return ReadResult(ProfileCheck("InvalidArgument")), None
+            quick_action = onboarding_quick_action(execution.event_key)
+            if stream is not None and quick_action in (ACTION_TRY_CALENDAR, ACTION_TRY_TODOS):
+                stream.start_step(
+                    "正在查询今天日程" if quick_action == ACTION_TRY_CALENDAR else "正在查询未完成待办"
+                )
             if is_reschedule_event(execution.event_key) and quote is None:
                 return build_reschedule_question(
                     conn, lease, execution, question, oauth=oauth, dws_mcp=dws_mcp, caps=caps,

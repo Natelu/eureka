@@ -162,3 +162,13 @@ def test_handle_onboarding_click_enqueues_whitelisted_tasks(monkeypatch):
     spoofed = oc.ParsedOnboardingClick("T", card_id, "B", oc.ACTION_TRY_CALENDAR, "help")
     with pytest.raises(PermissionError):
         oc.handle_onboarding_click(Mock(), binding, token, spoofed, cipher, model_cipher=model_cipher)
+
+    # Conversation ref is resolved from the original card task when available
+    fake_conn = Mock()
+    fake_conn.execute.return_value.fetchone.return_value = ("cid-private-123",)
+    clear_click = oc.ParsedOnboardingClick("T", card_id, "A", oc.ACTION_CLEAR_MEMORY, "help")
+    assert oc.handle_onboarding_click(fake_conn, binding, token, clear_click, cipher, model_cipher=model_cipher) == "memory_cleared"
+    assert received[-1][0].conversation_ref == "cid-private-123"
+    assert oc.onboarding_quick_action(received[-1][0].event_key) == oc.ACTION_CLEAR_MEMORY
+    assert oc.onboarding_quick_action(f"onboarding:{card_id}:try_calendar") == oc.ACTION_TRY_CALENDAR
+    assert oc.onboarding_quick_action("msg123") is None

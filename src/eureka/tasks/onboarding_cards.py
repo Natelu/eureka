@@ -367,6 +367,43 @@ def parse_onboarding_click(payload: dict) -> ParsedOnboardingClick | None:
     return ParsedOnboardingClick(corp_id, card_biz_id, user_id, action, card_kind)
 
 
+def onboarding_quick_action(event_key: str | None) -> str | None:
+    """Return the whitelisted onboarding action for an onboarding:<uuid>:<action>[:<bucket>] key."""
+    if not isinstance(event_key, str) or not event_key.startswith("onboarding:"):
+        return None
+    parts = event_key.split(":")
+    if len(parts) not in (3, 4):
+        return None
+    try:
+        UUID(parts[1])
+    except ValueError:
+        return None
+    action = parts[2]
+    if action not in ALLOWED_ACTIONS:
+        return None
+    if len(parts) == 4 and not parts[3].isdigit():
+        return None
+    return action
+
+
+def _resolve_card_conversation(conn, tenant_id: str, installation_id: str,
+                               actor: str, card_id: UUID) -> str:
+    """Resolve the original private openConversationId for a help/welcome card."""
+    try:
+        row = conn.execute("""
+            SELECT e.conversation_ref
+            FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+            WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
+              AND e.actor_ref=%s AND e.conversation_kind='private'
+            LIMIT 1
+        """, (tenant_id, installation_id, card_id, actor)).fetchone()
+    except Exception:
+        return actor
+    if isinstance(row, (tuple, list)) and row and isinstance(row[0], str) and row[0].strip():
+        return row[0].strip()
+    return actor
+
+
 def handle_onboarding_click(conn, binding, token: str, parsed: ParsedOnboardingClick,
                             cipher, *, model_cipher=None) -> str:
     """Verify signed token + actor binding and enqueue the whitelisted quick-action task."""
@@ -380,23 +417,28 @@ def handle_onboarding_click(conn, binding, token: str, parsed: ParsedOnboardingC
     if verified is None:
         raise PermissionError("missing onboarding token")
 
-    event_key = f"onboarding:{parsed.card_biz_id}:{parsed.action}"
+    conversation = _resolve_card_conversation(
+        conn, binding.tenant_id, binding.installation_id, verified.actor, parsed.card_biz_id,
+    )
     if parsed.action == ACTION_START_AUTHORIZE:
+        event_key = f"onboarding:{parsed.card_biz_id}:{parsed.action}"
         receive(conn, InboundEvent(
             binding.tenant_id, binding.installation_id, event_key,
-            verified.actor, verified.actor, "private", "authorize",
+            verified.actor, conversation, "private", "authorize",
         ))
         return "authorize_queued"
+    bucket = int(time()) // 10
+    event_key = f"onboarding:{parsed.card_biz_id}:{parsed.action}:{bucket}"
     if parsed.action == ACTION_OPEN_HELP:
         receive(conn, InboundEvent(
             binding.tenant_id, binding.installation_id, event_key,
-            verified.actor, verified.actor, "private", "help",
+            verified.actor, conversation, "private", "help",
         ))
         return "help_queued"
     if parsed.action == ACTION_CLEAR_MEMORY:
         receive(conn, InboundEvent(
             binding.tenant_id, binding.installation_id, event_key,
-            verified.actor, verified.actor, "private", memory_clear.COMMAND,
+            verified.actor, conversation, "private", memory_clear.COMMAND,
         ))
         return "memory_cleared"
     if parsed.action in (ACTION_TRY_CALENDAR, ACTION_TRY_TODOS):
@@ -405,7 +447,7 @@ def handle_onboarding_click(conn, binding, token: str, parsed: ParsedOnboardingC
         question = "我今天有什么日程？" if parsed.action == ACTION_TRY_CALENDAR else "我有什么未完成待办？"
         receive(conn, InboundEvent(
             binding.tenant_id, binding.installation_id, event_key,
-            verified.actor, verified.actor, "private", "model_query",
+            verified.actor, conversation, "private", "model_query",
         ), question=question, cipher=model_cipher)
         return "query_queued"
     raise ValueError("unsupported onboarding action")

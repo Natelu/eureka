@@ -175,7 +175,7 @@ def main():
                     if task is None and not any((revoked, issued, issued_mcp, checked_profile, model_task,
                                                  calendar_task, calendar_batch_task, todo_task,
                                                  group_task, sent, checked)):
-                        time.sleep(1)
+                        time.sleep(0.3)
         except psycopg.OperationalError:
             logging.error("Worker database unavailable", extra=log_fields("worker_database_unavailable"))
             time.sleep(3)
