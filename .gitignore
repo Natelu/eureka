@@ -11,3 +11,4 @@ __pycache__/
 /environment.md
 /deploy/eureka-dev.settings.local.yaml
 make.local.mk
+/reports/*
