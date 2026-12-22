@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_freebusy import CONFLICT_NOTE_PREFIX, POSSIBLE_CONFLICT_NOTE_PREFIX
 from eureka.integrations.dingtalk.calendar_write import (
-    CALENDAR_TOOLS, DELETE_TOOL, PROVIDER, UPDATE_TOOL, _request_body,
+    ADD_ATTENDEES_TOOL, CALENDAR_TOOLS, DELETE_TOOL, PARTICIPANT_TOOLS, PROVIDER, UPDATE_TOOL, _request_body,
 )
 from eureka.tasks.calendar_request import COMMAND
 from eureka.tasks.confirmation_card import ConfirmationCardSpec, store_confirmation_card_message
@@ -27,6 +27,27 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
     body = _request_body(source, plan)
     ctx = preview_context if isinstance(preview_context, dict) else {}
     meeting_guard = plan.arguments.get("meeting_guard")
+
+    if plan.tool in PARTICIPANT_TOOLS:
+        verb = "添加" if plan.tool == ADD_ATTENDEES_TOOL else "移除"
+        guard = plan.arguments["participant_guard"]
+        labels = [f"{a['name']}（{a['hint']}）" if a.get("hint") else a["name"] for a in plan.arguments["attendees"]]
+        details = ["日历：本人主日历", f"{verb}参会人：{'、'.join(labels)}",
+                   f"其他参会人数：{guard['before_count']} → {guard['after_count']}"]
+        if ctx.get("original_time_text"):
+            details.insert(1, f"会议时间：{ctx['original_time_text']}")
+        if ctx.get("original_location"):
+            details.append(f"地点：{ctx['original_location']}")
+        offer = offer_write(conn, lease, plan, credential_ref, cipher)
+        spec = ConfirmationCardSpec(
+            task_command=COMMAND, tool=plan.tool, provider=PROVIDER,
+            title=f"请确认{verb}参会人", subject=plan.arguments["summary"],
+            details=tuple(details),
+            notice=f"仅{verb}上述人员，保留其他参会人及原会议内容。钉钉可能通知相关人员。请在 5 分钟内确认。",
+            confirm_command=CONFIRM_COMMAND,
+        )
+        store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)
+        return
 
     if plan.tool == DELETE_TOOL:
         title = ctx.get("original_summary") or "未命名日程"

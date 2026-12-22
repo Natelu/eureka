@@ -31,6 +31,8 @@ STATUS_GRANT_REVOKED = "⚠️ **个人授权已失效或已撤销**，未能执
 
 VERIFIED_CARD_LABELS = {
     "calendar.update": "日程已修改，并通过钉钉日历回查确认。",
+    "calendar.add_attendees": "参会人已追加，并通过钉钉日历回查确认。",
+    "calendar.remove_attendees": "参会人已移除，并通过钉钉日历回查确认。",
     "calendar.delete": "日程已取消，并通过钉钉日历回查确认。",
     "todo.create": "个人待办已创建，并通过钉钉待办详情回查确认。",
     "todo.complete": "待办已标记完成，并通过钉钉待办详情回查确认。",

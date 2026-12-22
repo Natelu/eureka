@@ -433,10 +433,99 @@ def test_selected_contact_text_reply_preserves_focus_for_phone_followup(conn, da
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
     assert "部门二" in sender.send_contact_read_result.call_args.args[1]
     assert "部门一" not in sender.send_contact_read_result.call_args.args[1]
+    model.assert_not_called()
+    from eureka.integrations.dingtalk.dws_contacts import ContactDetailResult
+    from eureka.tasks import agent_execution
+    phone_value = "13800000000"  # synthetic fixture only
+    def scoped_read(conn, oauth, lease, candidate, fields, **kwargs):
+        assert candidate.ref == "staff-2" and candidate.label == "测试同事"
+        assert fields == ("mobile",) and kwargs["expected_ref"] == ref
+        return ContactDetailResult("resolved", candidate.label, (("mobile", phone_value),))
+    detail = Mock(side_effect=scoped_read)
+    monkeypatch.setattr(agent_execution, "read_org_contact_details", detail)
+    def select(content, prompt, tools, *, phase="initial", **kwargs):
+        assert phone_value not in content + prompt and "staff-" not in content + prompt
+        if phase == "initial":
+            tool = next(t for t in tools if t.name == "get_org_contact_details")
+            keys = tool.parameters["properties"]["context_ref"]["enum"]
+            assert len(keys) == 1
+            return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": tool.name,
+                    "arguments": json.dumps({"context_ref": keys[0], "fields": ["mobile"], "remaining":[]})},
+            }]}}]}
+        items = json.loads(content)["observations"]["goal_items"]
+        assert json.loads(content)["observations"].get("step_1_contact_fields") == {"mobile": "available"}
+        return {"choices": [{"finish_reason":"stop","message":{"content":json.dumps({
+            "completed": list(items), "remaining": [],
+        })}}]}
+    monkeypatch.setattr(planner, "_request_selection", select)
     phone = enqueue(conn, chat="dm-A", question="他电话多少")
     assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == phone
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
-    body = sender.send_calendar_read_result.call_args.args[1]
-    assert "测试同事（部门二）" in body and "尚不能读取" in body
+    body = sender.send_contact_read_result.call_args.args[1]
+    assert phone_value in body and "测试同事" in body
     assert "staff-" not in body and "部门一" not in body
-    model.assert_not_called()
+    detail.assert_called_once()
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.session_turns WHERE task_id=%s",(phone,)).fetchone()
+    assert phone_value not in cipher.open_session_turn(ACTOR_A, phone, sealed)
+
+
+def test_contact_search_and_detail_in_one_goal(conn, database, monkeypatch):
+    from unittest.mock import Mock
+    from eureka.integrations.dingtalk.dws_contacts import ContactDetailResult, ContactSearchResult
+    from eureka.tasks import agent_directory, agent_execution
+    from eureka.workplace.entities import Candidate, Resolution
+
+    cipher, questions = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    ref = _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}))
+    candidate = Candidate("T", "I", "person", "fixture-staff-id", "测试员工", "测试部门")
+    email = "fixture@example.invalid"
+    search = Mock(return_value=ContactSearchResult(Resolution("resolved", (candidate,))))
+    detail = Mock(return_value=ContactDetailResult("resolved", candidate.label, (("email", email),)))
+    monkeypatch.setattr(agent_directory, "search_org_contacts", search)
+    monkeypatch.setattr(agent_execution, "read_org_contact_details", detail)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    turns = []
+
+    def tool_call(name, args):
+        return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
+        }]}}]}
+
+    def select(content, prompt, tools, *, phase="initial", **kwargs):
+        assert email not in content + prompt and candidate.ref not in content + prompt
+        names = {t.name: t for t in tools}
+        if phase == "initial" and not turns:
+            turns.append("plan")
+            assert "get_org_contact_details" not in names
+            return tool_call("plan_task", {"objectives": [{"kind": "contact_details", "requires": ["contacts"]}]})
+        if "search" not in turns:
+            turns.append("search")
+            assert "search_org_contacts" in names and "get_org_contact_details" not in names
+            return tool_call("search_org_contacts", {"name": candidate.label})
+        if "detail" not in turns:
+            turns.append("detail")
+            tool = names["get_org_contact_details"]
+            assert tool.parameters["properties"]["context_ref"]["enum"] == ["C1"]
+            with pytest.raises(ValueError):
+                tool.parse_arguments({"context_ref": "C2", "fields": ["email"]})
+            return tool_call(tool.name, {"context_ref": "C1", "fields": ["email"]})
+        items = json.loads(content)["observations"]["goal_items"]
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+            "completed": list(items), "remaining": [],
+        })}}]}
+
+    monkeypatch.setattr(planner, "_request_selection", select)
+    task = enqueue(conn, chat="dm-A", question="测试员工的邮箱是什么")
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == task
+    sender = Mock()
+    sender.send_contact_read_result.return_value = ("ACCEPTED", "receipt")
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    assert email in sender.send_contact_read_result.call_args.args[1]
+    assert candidate.ref not in sender.send_contact_read_result.call_args.args[1]
+    search.assert_called_once()
+    detail.assert_called_once()
+    assert detail.call_args.args[3] == candidate
+    assert detail.call_args.kwargs["expected_ref"] == ref

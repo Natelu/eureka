@@ -77,7 +77,12 @@ from eureka.tools.ask_user_question import ASK, ask_user_question
 from eureka.tools.calendar_tools import CALENDAR_PROPOSE_TOOL
 from eureka.tools.context_tools import PROGRESS
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLAN_TOOL, SEARCH_TOOL, LOCAL_TOOLS, admitted_domains, loaded_tool_status
-from eureka.agent.turn import assemble_turn
+from eureka.agent.turn import assemble_turn, contact_detail_refs
+from eureka.integrations.dingtalk.dws_contacts import ContactDetailResult
+from eureka.tools.gateway_contacts import CONTACT_DETAIL_TOOL, read_org_contact_details
+from eureka.tasks.model_read_outcomes import contact_detail_outcome
+from eureka.workplace.entities import Candidate
+from eureka.tasks.agent_model_steps import checkpoint_observation
 from eureka.tools.proposals import ToolProposal
 from eureka.tools.video_meetings import VIDEO_JOIN_ID, VIDEO_LIST_ID
 from eureka.tools.gateway import (
@@ -191,6 +196,8 @@ def _select_final_outcome(observations: tuple[Observation, ...], credential_ref)
             return replace(last_outcome, outcome=merge_scoped_message_evidence(first, second, second.keyword))
     # Single navigation/discovery -> single primary content read: return the primary typed outcome
     # directly so existing rich formatters, message_context citations, and session memory stay intact.
+    if len(observations) == 2 and first_tool == CONTACT_SEARCH_TOOL and last_tool == CONTACT_DETAIL_TOOL:
+        return last_outcome
     if len(observations) == 2 and first_tool in {GROUP_SEARCH_TOOL, DOC_SEARCH_TOOL} and last_tool in {
         GROUP_MESSAGES_TOOL, GROUP_DETAIL_TOOL, MESSAGE_SEARCH_TOOL, DOC_READ_TOOL,
     }:
@@ -208,13 +215,14 @@ def _select_final_outcome(observations: tuple[Observation, ...], credential_ref)
 
     # Multi-group / multi-domain reads (e.g. unread -> group1 + group2, calendar + todo, mentions + doc):
     # combine every verified content step's deterministic output with zero hallucination.
-    read_content_tools = {GROUP_MESSAGES_TOOL, GROUP_DETAIL_TOOL, MESSAGE_SEARCH_TOOL, DOC_READ_TOOL}
+    read_content_tools = {GROUP_MESSAGES_TOOL, GROUP_DETAIL_TOOL, MESSAGE_SEARCH_TOOL, DOC_READ_TOOL,
+                          CONTACT_DETAIL_TOOL}
     has_content_read = any(obs.payload[0] in read_content_tools for obs in observations[1:])
     sections: list[str] = []
     for idx, obs in enumerate(observations):
         if obs.status not in {"ok", "no_match", "partial"}:
             continue
-        if idx == 0 and has_content_read and obs.payload[0] in {GROUP_SEARCH_TOOL, DOC_SEARCH_TOOL}:
+        if idx == 0 and has_content_read and obs.payload[0] in {GROUP_SEARCH_TOOL, DOC_SEARCH_TOOL, CONTACT_SEARCH_TOOL}:
             continue
         rendered = _format_step_text(obs.payload[1])
         if rendered and rendered.strip():
@@ -718,11 +726,72 @@ def execute_unified_agent_loop(
             for c in res.candidates[:8]:
                 if len(memory.contacts) < 16 and not any(row[0] == c.ref for row in memory.contacts.values()):
                     memory.contacts[memory.next_ref("C")] = [c.ref, c.label, c.hint or ""]
+            if status == "resolved" and len(res.candidates) == 1:
+                refs = memory.facts.setdefault("resolved_contact_refs", [])
+                for key, row in memory.contacts.items():
+                    if row[0] == res.candidates[0].ref and key not in refs:
+                        refs.append(key)
             projected_steps[f"step_{prior_steps + step}_contacts"] = ", ".join(
                 f"{c.label}({c.hint})" if c.hint else c.label for c in res.candidates[:8]
             )
         mapped = "ok" if status in ("resolved", "clarify") else status
         return Observation(mapped, mapped in {"ok", "no_match"}, (CONTACT_SEARCH_TOOL, outcome))
+
+    def handle_contact_detail(decision, state: AgentState):
+        step = _step_no(state)
+        proposal = decision.action
+        candidate = None
+        key = proposal.context_ref
+        if caps.contact_search_enabled and key in contact_detail_refs(memory, conversation):
+            if key.startswith("C-") and conversation is not None and lookup is not None:
+                try:
+                    prior = lookup(key)
+                    if prior.kind == "C":
+                        candidate = Candidate(execution.principal.tenant, execution.principal.installation,
+                                              "person", prior.resource, prior.label)
+                except (PlanningFailed, PermissionError):
+                    candidate = None
+            elif key in memory.contacts:
+                person_id, name, hint = memory.contacts[key]
+                candidate = Candidate(execution.principal.tenant, execution.principal.installation,
+                                      "person", person_id, name, hint)
+        fields = proposal.contact_detail_fields
+        if candidate is None:
+            result = ContactDetailResult("denied")
+        else:
+            if stream is not None:
+                stream.start_step("核验并读取本人可见的联系人详情")
+
+            def observe():
+                return read_org_contact_details(conn, oauth, lease, candidate, fields,
+                                                dws_mcp=dws_mcp, expected_ref=ref)
+
+            def encode(result):
+                # The existing observation checkpoint is encrypted for the original requester.
+                return {"kind": "contact_detail", "reference": key, "requested": list(fields),
+                        "status": result.status, "name": result.name, "fields": list(result.fields)}
+
+            def decode(saved):
+                if (saved.get("kind"), saved.get("reference"), saved.get("requested")) != (
+                    "contact_detail", key, list(fields)
+                ):
+                    return ContactDetailResult("denied")
+                return ContactDetailResult(saved["status"], saved["name"],
+                                           tuple(tuple(row) for row in saved["fields"]))
+
+            result = (observe() if execution.checkpoint is None else checkpoint_observation(
+                conn, lease, execution.principal, question_cipher, ref, step, observe,
+                encode=encode, decode=decode, failed=ContactDetailResult, step_limit=step_limit,
+            ))
+        status = "ok" if result.status == "resolved" else result.status
+        # Only field availability is exposed to the planner, never values.
+        projected_steps[f"step_{prior_steps + step}_tool"] = "get_org_contact_details"
+        projected_steps[f"step_{prior_steps + step}_status"] = status
+        projected_steps[f"step_{prior_steps + step}_contact_fields"] = {
+            field: "available" if value is not None else "unavailable" for field, value in result.fields
+        }
+        return Observation(status, status == "ok",
+                           (CONTACT_DETAIL_TOOL, contact_detail_outcome(result, ref, candidate)))
 
     def handle_enable_tools(decision, state: AgentState):
         requested = tuple(decision.action.enabled_domains or ())
@@ -781,6 +850,7 @@ def execute_unified_agent_loop(
         VIDEO_JOIN_ID: handle_video_join,
         TODO_LIST_TOOL: handle_todo_list,
         CONTACT_SEARCH_TOOL: handle_contact_search,
+        CONTACT_DETAIL_TOOL: handle_contact_detail,
     })
 
     completed_reads = set()

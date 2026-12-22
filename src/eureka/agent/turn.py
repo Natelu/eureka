@@ -9,6 +9,7 @@ from eureka.tools.domain_tools import admitted_domains, plan_task_tool, tool_sea
 from eureka.tools.group_tools import MESSAGE_SEARCH
 from eureka.tools.todo_tools import TODO_LIST
 from eureka.tools.proposals import ModelTool
+from eureka.tools.profile_tools import CONTACT_DETAIL
 from eureka.tools.registry import ToolSpec, admitted_tools, tool_spec
 
 
@@ -111,6 +112,36 @@ def _direct_read(tool, kinds):
     return replace(tool, parameters=params, parse_arguments=parse)
 
 
+def contact_detail_refs(memory=None, conversation=None):
+    """Only a unique delivered person or explicitly verified/selected loop candidate."""
+    refs = set()
+    if memory is not None:
+        refs.update(k for k in (*memory.selected_people, *memory.facts.get("resolved_contact_refs", ()))
+                    if k in memory.contacts)
+    if conversation is not None:
+        candidates = conversation.references()
+        counts = {}
+        for ref in candidates.values():
+            if ref.kind == "C":
+                counts[ref.task] = counts.get(ref.task, 0) + 1
+        refs.update(k for k, ref in candidates.items()
+                    if ref.kind == "C" and counts.get(ref.task) == 1)
+    return frozenset(refs)
+
+
+def _bind_contact_details(tool, refs):
+    params = tool.function_schema()["function"]["parameters"]
+    params["properties"]["context_ref"]["enum"] = sorted(refs)
+
+    def parse(args):
+        proposal = tool.parse_arguments(args)
+        if proposal.context_ref not in refs:
+            raise ValueError("contact detail requires one verified person reference")
+        return proposal
+
+    return replace(tool, parameters=params, parse_arguments=parse)
+
+
 def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=False,
                   source_group=False, folder_searched=False, memory=None, conversation=None,
                   switching=False, initial=False):
@@ -118,11 +149,12 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
     candidates = disclose_loop_followup_tools(
         caps, verified_group_count=group_count, verified_doc_count=doc_count,
         has_history_groups=history_groups, source_group_bound=source_group,
-        unlocked_domains=admitted_domains(caps), split_calendar_batch=True,
+        unlocked_domains=admitted_domains(caps), split_calendar_batch=True, contact_detail_enabled=True,
     )
     discovered = facts.get("discovered_tools", ())
     pending = pending_outcomes(facts) if facts.get("objectives") else None
     tools, goals, visible, writes, deferred = [], set(), set(), set(), set()
+    detail_refs = contact_detail_refs(memory, conversation)
     handlers = (Handler(tool, tool_spec(tool)) for tool in candidates)
     for handler in handlers:
         if not handler.available(constraints, initial=initial, folder_searched=folder_searched,
@@ -130,6 +162,12 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
             continue
         tool, spec = handler.tool, handler.spec
         goals.update(spec.goals)
+        if tool.tool_id == CONTACT_DETAIL.tool_id:
+            # Do not advertise a callable detail tool until identity is uniquely resolved.
+            if detail_refs:
+                tools.append(_bind_contact_details(tool, detail_refs))
+                visible.add(spec.domain)
+            continue
         # A plan already selects an admitted goal and its prerequisites.
         if (constraints.kind is None and spec.category != "clarify"
                 and tool.name not in _DIRECT_TOOLS and tool.name not in discovered):

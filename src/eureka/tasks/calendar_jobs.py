@@ -3,7 +3,7 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_write import (
-    _request_body, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
+    _request_body, calendar_delete_plan, calendar_participant_plan, calendar_update_plan, calendar_write_plan,
     submit_calendar_write, verify_calendar_write,
 )
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
@@ -66,6 +66,8 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source, expected
                     if action == "delete":
                         plan = calendar_delete_plan(source, event_id=req["event_id"],
                                                     meeting_guard=req.get("meeting_guard"))
+                    elif action in ("add_attendees", "remove_attendees"):
+                        plan = calendar_participant_plan(source, action=action, **req)
                     elif action == "update":
                         plan = calendar_update_plan(source, **req)
                     else:

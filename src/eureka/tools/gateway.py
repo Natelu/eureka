@@ -23,7 +23,7 @@ from eureka.tools.gateway_calendar import (
     run_calendar_pilot,
 )
 from eureka.tools.gateway_contacts import (
-    CONTACT_SEARCH_TOOL,
+    CONTACT_SEARCH_TOOL, CONTACT_DETAIL_TOOL, read_org_contact_details,
     search_org_contacts,
     search_org_contacts_dws_mcp_pilot,
 )
@@ -96,7 +96,7 @@ from eureka.tools.gateway_todo import (
 __all__ = [
     "CALENDAR_RANGE_TOOL",
     "CALENDAR_TODAY_TOOL",
-    "CONTACT_SEARCH_TOOL",
+    "CONTACT_SEARCH_TOOL", "CONTACT_DETAIL_TOOL", "read_org_contact_details",
     "DOC_LIST_NODES_TOOL",
     "DOC_PERMISSIONS_TOOL",
     "DOC_READ_TOOL",

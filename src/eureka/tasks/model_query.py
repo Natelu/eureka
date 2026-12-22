@@ -4,6 +4,7 @@ from functools import partial
 import logging
 import json
 import os
+import re
 import time
 from uuid import UUID, uuid4
 
@@ -16,6 +17,7 @@ from eureka.agent.session import ReadTurn
 from eureka.agent.conversation import ConversationContext
 from eureka.agent.goal_policy import goal_conflict
 from eureka.agent.loop_memory import LoopMemory
+from eureka.agent.turn import contact_detail_refs
 from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
 from eureka.tools.domain_tools import LOCAL_TOOLS
@@ -45,7 +47,7 @@ from eureka.tasks.question_card import (
     RESET_TIME_ANSWER, question_card_params, question_choice_source, question_reset_source,
 )
 from eureka.tasks.selection_routing import (
-    contextual_capability_limit, explicit_meeting_choice, recent_calendar_reference, refers_to_recent_meeting,
+    explicit_meeting_choice, recent_calendar_reference, refers_to_recent_meeting,
     resolve_recent_contact_disambiguation, selected_meeting_proposal,
 )
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
@@ -1158,10 +1160,6 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     # Keep explicit onboarding and legacy flows; unauthenticated greeting
                     # continues through the authorization onboarding path.
                     return ReadResult(ProfileCheck("Unsupported")), None
-                if not suspended and getattr(planner, "runtime_turns", False):
-                    limitation = contextual_capability_limit(question, session)
-                    if limitation:
-                        return ConversationReplyOutcome(limitation, credential_ref, template=PRIVATE_NOTICE), None
                 if not suspended and caps.contact_search_enabled:
                     chosen = resolve_recent_contact_disambiguation(question, session, principal)
                     if chosen is not None:
@@ -1269,6 +1267,27 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                     and selected_staff[prior.label] != [prior.resource]):
                         raise PlanningFailed("contact selection conflict")
                     selected_staff[prior.label] = [prior.resource]
+                if proposal.calendar_modify and proposal.calendar_modify.get("action") in {"add_attendees", "remove_attendees"}:
+                    names, pins = [], {}
+                    allowed = contact_detail_refs(memory, conversation)
+                    for token in proposal.calendar_attendee_names:
+                        if token.startswith("C-") or re.fullmatch(r"C[1-9][0-9]*", token):
+                            if token not in allowed:
+                                raise PlanningFailed("contact reference unavailable")
+                            if token.startswith("C-"):
+                                person = lookup(token)
+                                if not person or person.kind != "C":
+                                    raise PlanningFailed("contact reference unavailable")
+                                uid, name = person.resource, person.label
+                            else:
+                                uid, name, _ = memory.contacts[token]
+                            if uid not in pins.setdefault(name, []):
+                                pins[name].append(uid)
+                            names.append(name)
+                        else:
+                            names.append(token)
+                    selected_staff.update(pins)
+                    proposal = replace(proposal, calendar_attendee_names=tuple(dict.fromkeys(names)))
                 if selected_staff:
                     proposal = replace(proposal,
                         calendar_attendee_names=tuple(memory.contact_name(n) for n in proposal.calendar_attendee_names),

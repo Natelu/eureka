@@ -734,7 +734,7 @@ def test_reply_presentation_does_not_change_business_read_identity():
     from eureka.tools.proposals import ToolProposal
     action = ToolProposal(GROUP_SEARCH_TOOL, group_query="测试群")
     old_data = asdict(action)
-    for key in ("remaining_outcomes", "discovered_tool", "todo_display_limit", "todo_titles_only", "presentation"):
+    for key in ("remaining_outcomes", "discovered_tool", "todo_display_limit", "todo_titles_only", "presentation", "contact_detail_fields"):
         old_data.pop(key)
     expected = sha256(json.dumps(old_data, sort_keys=True, default=str).encode()).hexdigest()
     assert read_identity(action, date(2026, 12, 22))[0] == expected

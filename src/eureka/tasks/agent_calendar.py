@@ -159,6 +159,9 @@ def execute_calendar_tool(conn, lease, execution, proposal, *, oauth, reader, pi
         if not proposal.calendar_modify:
             return denied, None
         modification = proposal.calendar_modify
+        participant_update = modification.get("action") in {"add_attendees", "remove_attendees"}
+        if participant_update and not meeting_invites:
+            return denied, None
         if context is not None:
             start_day, end_day = context["dates"]
             modification = {**modification, "target_start_date": start_day, "target_end_date": end_day,
@@ -168,6 +171,7 @@ def execute_calendar_tool(conn, lease, execution, proposal, *, oauth, reader, pi
         kind, content = resolve_calendar_modification(
             conn, oauth, lease, modification,
             pilot_actor=pilot.actor, form_card_enabled=form_card_enabled, dws_mcp=dws_mcp, expected_ref=ref,
+            attendee_names=proposal.calendar_attendee_names if participant_update else (),
         )
     _log(lease, tool, started, kind)
     return _write_result(kind, content, ref, pilot), None

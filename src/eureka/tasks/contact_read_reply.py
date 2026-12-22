@@ -1,5 +1,5 @@
 """Stage and consume a short-lived organization contact search reply for the original private task."""
-from eureka.tasks.ai_card_stream import numbered, result_count
+from eureka.tasks.ai_card_stream import escape_card_markdown, numbered, result_count
 from eureka.tasks.leases import finish_with_reply
 from eureka.workplace.entities import Candidate
 
@@ -123,3 +123,38 @@ def take_group_reply(conn, principal, task_id, cipher, *, directory_allowed, mes
     if row[0] is not None and not allowed.get(row[2], False):
         return None
     return _open_lookup_payload(conn, principal, task_id, cipher, row)
+
+
+_DETAIL_LABELS = {
+    "organization": "组织",
+    "department": "所属部门",
+    "title": "职位",
+    "email": "邮箱",
+    "mobile": "手机号",
+    "direct_manager": "直属主管",
+    "department_leader": "部门负责人",
+    "director": "总监",
+}
+
+
+def format_contact_detail_reply(result, *, authorized: bool) -> str:
+    """Render exclusively in the private reply pipeline, never in an LLM observation."""
+    if not authorized:
+        if result.status in {"denied", "resolved"}:
+            return "暂时无法读取该联系人的详情，请检查授权或重新查找联系人。"
+        return "暂时无法读取该联系人的详情，请重新查找联系人后重试。"
+    if result.status != "resolved":
+        return "暂时无法读取该联系人的详情，请重新查找联系人后重试。"
+    lines = [f"「{escape_card_markdown(_sanitize(result.name, max_len=60))}」的通讯录详情："]
+    for key, value in result.fields:
+        label = _DETAIL_LABELS.get(key)
+        if label is None:
+            continue
+        if value is not None:
+            rendered = escape_card_markdown(_sanitize(value, max_len=254))
+        elif key in {"department_leader", "director"}:
+            rendered = "当前接口暂无可核实的对应组织关系"
+        else:
+            rendered = "通讯录未提供可见信息"
+        lines.append(f"{label}：{rendered}")
+    return "\n".join(lines)

@@ -8,7 +8,7 @@ from eureka.agent.session import ReadTurn
 from eureka.tasks.ai_card_stream import query_summary
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, format_calendar_reply
-from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_REPLY, format_contact_reply
+from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_REPLY, format_contact_detail_reply, format_contact_reply
 from eureka.tasks.doc_read_reply import MAX_DISPLAYED_DOCS, format_doc_read_card_reply, format_doc_read_reply, format_doc_search_reply
 from eureka.tasks.group_messages_reply import (
     format_group_messages_reply, format_message_search_reply, format_unread_chats_reply, group_card_summary,
@@ -80,6 +80,17 @@ def contact_outcome(result, credential_ref, query_name):
     return _formatted(result.status, credential_ref, CONTACT_REPLY, _LOOKUP_OK,
                       partial(format_contact_reply, result, query_name=query_name),
                       (query_summary("通讯录", result.status, True), "通讯录查询未完成"))
+
+
+def contact_detail_outcome(result, credential_ref, candidate):
+    # Never put requested field values into conversation references or model projections.
+    turn = (ReadTurn("contacts", summary=candidate.label,
+                     references=(("C", candidate.ref, candidate.label, candidate.hint),))
+            if result.status == "resolved" and candidate else None)
+    return _formatted("ok" if result.status == "resolved" else result.status, credential_ref, CONTACT_REPLY, frozenset({"ok"}),
+                      partial(format_contact_detail_reply, result),
+                      ("已读取通讯录详情", "通讯录详情查询未完成"), turn=turn,
+                      card_body=lambda authorized: format_contact_detail_reply(result, authorized=authorized))
 
 
 def group_outcome(result, credential_ref, *, enabled=True):

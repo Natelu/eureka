@@ -6,8 +6,10 @@ from psycopg.pq import TransactionStatus
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.dws_contacts import (
     COVERAGE_CONTACT_ORG_DELEGATED,
+    ContactDetailResult,
     ContactSearchResult,
     DwsContactMcpSource,
+    resolve_contact_details,
     resolve_contact_search,
 )
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
@@ -16,6 +18,7 @@ from eureka.tools.gateway_delegated import gateway_dep, resolve_active_delegated
 from eureka.workplace.entities import Candidate, Resolution
 
 CONTACT_SEARCH_TOOL = "workplace.people.search"
+CONTACT_DETAIL_TOOL = "workplace.people.detail"
 
 
 @dataclass
@@ -100,3 +103,28 @@ def search_org_contacts_dws_mcp_pilot(conn, oauth, dws_mcp, principal: Principal
 
     source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref, expected_job_number=expected_job_number)
     return resolve_contact_search(source, principal, name)
+
+
+def read_org_contact_details(conn, oauth, lease, candidate: Candidate, fields: tuple[str, ...],
+                             *, dws_mcp=None, expected_ref=None) -> ContactDetailResult:
+    """Resolve employee-specific credentials and read a server-selected contact under the current grant."""
+    subject_fn = gateway_dep("profile_subject", profile_subject)
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
+    if dws_mcp is None or oauth is None or not dws_mcp.allows(principal):
+        return ContactDetailResult("denied")
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise ValueError("DWS contact MCP requires its own transactions")
+    try:
+        ref, access_token = resolve_active_delegated_token(conn, oauth, principal, expected_ref=expected_ref)
+    except PermissionError:
+        return ContactDetailResult("denied")
+    except AuthorizationUnavailable:
+        return ContactDetailResult("unavailable")
+
+    def current():
+        with conn.transaction():
+            return oauth.cipher.credential_is_current(conn, principal, ref)
+
+    source = DwsContactMcpSource(principal, dws_mcp, access_token, current, ref)
+    return resolve_contact_details(source, principal, candidate, fields)

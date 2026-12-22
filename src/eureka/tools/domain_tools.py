@@ -28,11 +28,11 @@ def loaded_tool_status(domains):
 
 
 DOMAIN_DESCRIPTIONS: dict[str, str] = {
-    "calendar": "查询、新建、约会议、修改或取消本人的钉钉日程",
+    "calendar": "查询、新建、约会议、修改或取消本人的钉钉日程，按权限追加或移除参会人",
     "todo": "查询、新建、指派、修改、完成或删除本人的钉钉待办",
     "messages": "搜索可见群聊、搜索群消息、查看@我/未读会话、读取或总结群历史与群成员",
     "docs": "搜索、列出或读取本人可见的钉钉文档内容，支持指定文件夹内检索",
-    "contacts": "查询本组织通讯录中的同事姓名、部门、职位等信息",
+    "contacts": "查询本组织通讯录姓名及部门、查询已核验联系人的获准详情或组织关系",
     "write_progress": "仅当用户明确询问刚才提交的日程/待办确认卡或写入任务执行进度时使用",
 }
 
@@ -62,7 +62,7 @@ def admitted_domains(caps) -> tuple[str, ...]:
 OBJECTIVES = {
     "calendar": ("calendar", "calendar_today", "calendar_write"),
     "todo": ("todos", "todos_undone", "todos_done", "todos_all", "todo_write"),
-    "contacts": ("contacts",), "docs": ("document_search", "document"),
+    "contacts": ("contacts", "contact_details"), "docs": ("document_search", "document"),
     "messages": ("groups", "messages", "unread", "mentions", "group_detail"),
     "write_progress": (),
 }
@@ -76,7 +76,7 @@ def _objective_schema(kinds):
         "type": "object", "required": ["kind"], "additionalProperties": False,
         "properties": {
             "kind": {"type": "string", "enum": kinds},
-            "action": {"type": "string", "enum": ["read", "create", "update", "delete", "complete", "reopen"],
+            "action": {"type": "string", "enum": ["read", "create", "update", "delete", "complete", "reopen", "add_attendees", "remove_attendees"],
                        "description": "Required for writes. Use delete for cancellation."},
             "audience": {"type": "string", "enum": ["self", "named", "named_self", "group"],
                          "description": "Required for create. named_self includes requester as a todo executor."},
@@ -101,7 +101,7 @@ def _parse_objective(item, allowed):
     kind = item.get("kind")
     if not isinstance(kind, str) or kind not in allowed:
         raise ValueError("invalid goal kind")
-    actions = {"calendar_write": ("create", "update", "delete"),
+    actions = {"calendar_write": ("create", "update", "delete", "add_attendees", "remove_attendees"),
                "todo_write": ("create", "update", "delete", "complete", "reopen")}
     action = item.get("action", "read")
     if action not in actions.get(kind, ("read",)):
@@ -140,6 +140,13 @@ def _parse_objective(item, allowed):
                 or audience == "self" and targets):
             raise ValueError("invalid goal audience")
         return {**item, "quantity": quantity}
+    if action in {"add_attendees", "remove_attendees"}:
+        targets = item.get("targets")
+        if (item.get("audience", "named") != "named" or "quantity" in item
+                or not isinstance(targets, list) or not 1 <= len(targets) <= 10
+                or any(not isinstance(n, str) or not n.strip() or len(n) > 80 for n in targets)):
+            raise ValueError("invalid participant targets")
+        return {**item, "action": action, "audience": "named"}
     if {"audience", "targets", "quantity"} & item.keys():
         raise ValueError("unexpected goal audience")
     return {**item, "action": action}

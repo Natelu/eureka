@@ -242,9 +242,15 @@ def _exec_calendar_batch_create(ctx: ToolContext, proposal: ToolProposal) -> Too
 def _exec_calendar_modify(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
     if not ctx.caps.calendar_write_enabled or not proposal.calendar_modify:
         return profile_outcome("PermissionDenied"), None
+    participants = proposal.calendar_modify.get("action") in {"add_attendees", "remove_attendees"}
+    if participants and not (ctx.caps.meeting_invite_enabled and ctx.caps.contact_search_enabled):
+        return notice_outcome("error", "当前个人委托尚未准入参会人变更能力。未执行操作。", ctx.credential_ref,
+                              template=CALENDAR_REPLY), None
+    extra = {"attendee_names": proposal.calendar_attendee_names, "selected_staff": ctx.selected_staff} if participants else {}
     kind, content = resolve_calendar_modification(
         ctx.conn, ctx.oauth, ctx.lease, proposal.calendar_modify,
         pilot_actor=ctx.calendar_pilot.actor, expected_ref=ctx.credential_ref, form_card_enabled=ctx.caps.form_card_enabled, dws_mcp=ctx.dws_mcp,
+        **extra,
     )
     return _wrap_write_resolution(ctx, "calendar", ctx.calendar_pilot, kind, content)
 

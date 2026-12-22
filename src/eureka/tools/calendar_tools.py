@@ -615,17 +615,27 @@ def _parse_calendar_manage(arguments) -> ToolProposal:
     if not isinstance(arguments, dict):
         raise ValueError("unexpected calendar manage arguments")
     action = arguments.get("action")
-    if action not in ("update", "cancel"):
+    if action not in ("update", "cancel", "add_attendees", "remove_attendees"):
         raise ValueError("invalid calendar manage action")
     previous = arguments.get("previous_calendar", False)
     if type(previous) is not bool:
         raise ValueError("invalid calendar reference")
     rest = {k: v for k, v in arguments.items() if k not in ("action", "previous_calendar")}
+    if action in ("add_attendees", "remove_attendees"):
+        if not set(rest).issubset(ALLOWED_CALENDAR_CANCEL_KEYS | {"attendee_names", "select_one"}):
+            raise ValueError("participant changes cannot include event edits")
+        names = parse_people_names(rest.pop("attendee_names", None), max_people=MAX_ATTENDEES)
+        if not names or rest.pop("select_one", True) is not True:
+            raise ValueError("participant changes require people and a single event")
+        return ToolProposal(
+            CALENDAR_UPDATE_TOOL, calendar_modify={"action": action, **_parse_target_selector(rest), "select_one": True},
+            calendar_attendee_names=names, previous_calendar=previous,
+        )
     proposal = _parse_calendar_cancel(rest) if action == "cancel" else _parse_calendar_update(rest)
     return replace(proposal, previous_calendar=previous)
 
 
-CALENDAR_MANAGE = ModelTool(
+_CALENDAR_MANAGE_BASE = ModelTool(
     CALENDAR_MANAGE_FUNCTION,
     CALENDAR_MANAGE_TOOL,
     "DIRECTLY prepare a confirmation or multi-select batch card to update (action='update') or cancel/delete "
@@ -653,3 +663,30 @@ CALENDAR_MANAGE = ModelTool(
     strict=False,
     parse_arguments=_parse_calendar_manage,
 )
+
+def _parse_calendar_manage_without_participants(arguments):
+    if not isinstance(arguments, dict) or arguments.get("action") not in ("update", "cancel"):
+        raise ValueError("invalid calendar manage action")
+    return _parse_calendar_manage(arguments)
+
+
+def calendar_manage_tool(participants_enabled: bool) -> ModelTool:
+    if not participants_enabled:
+        return replace(_CALENDAR_MANAGE_BASE, parse_arguments=_parse_calendar_manage_without_participants)
+    properties = dict(_CALENDAR_MANAGE_BASE.parameters["properties"])
+    properties["action"] = {
+        "type": "string", "enum": ["update", "cancel", "add_attendees", "remove_attendees"],
+        "description": "Choose update/cancel or append/remove specified attendees on one existing meeting.",
+    }
+    properties["attendee_names"] = {
+        "type": "array", "items": {"type": "string"}, "maxItems": MAX_ATTENDEES,
+        "description": "Names of people explicitly requested to add or remove; never raw provider IDs.",
+    }
+    return replace(
+        _CALENDAR_MANAGE_BASE,
+        description=_CALENDAR_MANAGE_BASE.description + " For action='add_attendees' or 'remove_attendees', specify one existing event and attendee_names. Do not combine with other changes.",
+        parameters={**_CALENDAR_MANAGE_BASE.parameters, "properties": properties},
+    )
+
+
+CALENDAR_MANAGE = calendar_manage_tool(True)

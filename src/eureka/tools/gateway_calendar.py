@@ -9,16 +9,20 @@ from eureka.integrations.dingtalk.calendar import CalendarResult, _event
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_freebusy import (
     CONFLICT_NOTE_PREFIX, POSSIBLE_CONFLICT_NOTE_PREFIX,
-    AttendeeFreebusy, FreebusyResult, MAX_FREEBUSY_USERS, query_freebusy_dws_mcp, with_reschedule_overlap,
+    AttendeeFreebusy, FreebusyResult, MAX_FREEBUSY_USERS, query_freebusy_dws_mcp, resolve_staff_union_ids, with_reschedule_overlap,
 )
-from eureka.integrations.dingtalk.calendar_write import calendar_meeting_guard, fetch_calendar_event_detail
+from eureka.integrations.dingtalk.calendar_write import (
+    _attendee_ids, _is_organizer, calendar_meeting_guard, calendar_participant_guard, fetch_calendar_event_detail,
+)
+from eureka.integrations.dingtalk.dws_contacts import DwsContactMcpSource, resolve_contact_search
 from eureka.integrations.dingtalk.oauth import resolve_attendee_staff_ids
 from eureka.tasks.batch_selection import (
     BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS, build_form_card_update, process_calendar_batch,
 )
 from eureka.tasks.calendar_jobs import process_calendar_write
-from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
+from eureka.tasks.calendar_request import MAX_ATTENDEES, parse_calendar_request, serialize_calendar_request
 from eureka.tasks.leases import profile_subject
+from eureka.tools.gateway_contacts import resolve_named_staff
 from eureka.tools.gateway_delegated import gateway_dep
 from eureka.workplace.query import DateRange
 
@@ -504,8 +508,82 @@ def _build_modification_payload(source, match, detail: dict | None, spec: dict, 
     return serialize_calendar_request(payload), label, bool(meeting_guard)
 
 
+def _resolve_participant_change(source, oauth, match, detail, spec, attendee_names, selected_staff, dws_mcp, zone):
+    action = spec["action"]
+    if not _is_organizer(source, detail) or detail.get("recurrence") or detail.get("seriesMasterId"):
+        return "notice", "仅可修改由本人组织且非重复的日程。"
+    ids = _attendee_ids(source, detail)
+    if ids is None or _event(detail) != match or source.grant_is_current() is not True:
+        return "notice", "会议详情不完整或已变化，请重新查询。"
+    # Participant changes use the current employee's visible directory and never
+    # trust names/raw IDs from the model or substitute stale selected contacts.
+    if not dws_mcp or not dws_mcp.allows(source.principal):
+        return "denied", "参会人身份核验缺少通讯录授权。"
+    if not attendee_names:
+        return "notice", "请明确需要添加或移除的参会人姓名。"
+    contact_source = DwsContactMcpSource(
+        source.principal, dws_mcp, source.access_token, source.grant_is_current, source.credential_ref,
+    )
+    matches = resolve_named_staff(contact_source, source.principal, attendee_names,
+                                  lookup=resolve_contact_search, selected_staff=selected_staff)
+    if matches.error:
+        return "notice", "未能核验参会人身份，请检查个人授权或稍后重试。"
+    if matches.missing or matches.ambiguous or matches.partial:
+        lines = ["未唯一核验所有参会人，未生成确认卡。请补充准确姓名或部门："]
+        for name, candidates in matches.ambiguous:
+            labels = [f"{c.label}（{c.hint or '未显示部门信息'}）" for c in candidates[:5]]
+            lines.append(f"{name}：" + "、".join(labels))
+        if matches.missing:
+            lines.append("未找到：" + "、".join(matches.missing))
+        return "notice", "\n".join(lines)
+    if not matches.staff or len(matches.staff) > MAX_ATTENDEES or source.grant_is_current() is not True:
+        return "notice", "未能核验参会人名单，请重新发起。"
+    staff = matches.staff
+    mapper = gateway_dep("resolve_staff_union_ids", resolve_staff_union_ids)
+    mapped = mapper(oauth.client_id, oauth.client_secret, [item["staff_id"] for item in staff])
+    if not mapped or source.grant_is_current() is not True or any(not mapped.get(item["staff_id"]) for item in staff):
+        return "notice", "暂时无法核验所有参会人的钉钉身份，未生成确认卡。"
+    attendees = [
+        {"union_id": mapped[item["staff_id"]], "name": item["name"],
+         **({"hint": item["hint"]} if item.get("hint") else {})}
+        for item in staff
+    ]
+    if len({a["union_id"] for a in attendees}) != len(attendees):
+        return "notice", "参会人身份存在重复，无法可靠核验。"
+    if source.calendar_user_id in {a["union_id"] for a in attendees}:
+        return "notice", "不能添加或移除会议组织者本人。"
+    incorrect = [a["name"] for a in attendees
+                 if (a["union_id"] in ids) == (action == "add_attendees")]
+    if incorrect:
+        note = "已经是参会人" if action == "add_attendees" else "不在参会名单中"
+        return "notice", "、".join(incorrect) + f"：{note}。未进行本次更改。"
+    guard = calendar_participant_guard(source, detail, action, attendees)
+    if guard is None:
+        return "notice", "仅可修改由本人组织、参会人完整且非重复的日程。"
+    summary = " ".join(match.summary.split())[:120] or "未命名日程"
+    payload = {
+        "action": action, "event_id": match.ref, "summary": summary, "original_summary": summary,
+        "original_time_text": _format_event_window(match, zone), "attendees": attendees,
+        "participant_guard": guard,
+    }
+    if isinstance(match.start, datetime) and isinstance(match.end, datetime):
+        payload.update(is_all_day=False, start=match.start.astimezone(zone).isoformat(timespec="seconds"),
+                       end=match.end.astimezone(zone).isoformat(timespec="seconds"), time_zone=zone.key)
+    else:
+        payload.update(is_all_day=True, start_date=match.start.isoformat(), end_date=match.end.isoformat())
+    location = detail.get("location")
+    if isinstance(location, dict) and isinstance(location.get("displayName"), str):
+        name = " ".join(location["displayName"].split())[:120]
+        if name:
+            payload["original_location"] = name
+    try:
+        return "proposal", serialize_calendar_request(payload)
+    except ValueError:
+        return "notice", "会议或参会人参数无法校验，未生成确认卡。"
+
+
 def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False,
-                                  dws_mcp=None, expected_ref=None):
+                                  dws_mcp=None, expected_ref=None, attendee_names=(), selected_staff=None):
     """Locate editable event(s) on the requester's main calendar and build a single or batch confirmation draft."""
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
@@ -533,7 +611,8 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     if result.status == "unavailable":
         return "notice", "暂时无法读取本人主日历，请稍后重试。"
 
-    if spec.get("select_one") and result.status == "partial":
+    participant_action = spec.get("action") in ("add_attendees", "remove_attendees")
+    if (spec.get("select_one") or participant_action) and result.status == "partial":
         return "notice", "日程查询结果不完整，无法可靠地确定修改对象，请缩小日期范围后重试。"
 
     query = (spec.get("target_summary") or "").strip()
@@ -571,7 +650,7 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
         return _reschedule_busy_note(source, oauth, dws_mcp, staff_cache, deadline, match, detail, payload)
 
     if len(matches) > 1:
-        if not form_card_enabled:
+        if not form_card_enabled or participant_action:
             header = (f"在 {span_label} 找到多条匹配「{query}」的日程，请补充更具体的标题或开始时间后重试："
                       if query and query.casefold() not in generic_terms
                       else f"在 {span_label} 找到多条日程，请明确要操作的标题或开始时间后重试：")
@@ -638,6 +717,11 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     detail = detail_fn(source, match.ref)
     if detail is None or detail.get("status") == "cancelled":
         return "notice", f"未能核实日程「{match.summary}」的最新详情（可能已被取消），请刷新日历后重试。"
+    if participant_action:
+        try:
+            return _resolve_participant_change(source, oauth, match, detail, spec, attendee_names, selected_staff, dws_mcp, zone)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return "notice", "会议详情无法可靠核验，未生成确认卡。"
     built = _build_modification_payload(source, match, detail, spec, zone, check_freebusy=check_freebusy)
     if built is None:
         if not isinstance(match.start, datetime) and "offset_minutes" in spec:

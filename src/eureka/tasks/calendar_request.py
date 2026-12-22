@@ -17,9 +17,9 @@ ALLOWED_JSON_KEYS = frozenset({
     "action", "event_id", "original_summary", "original_time_text", "original_location",
     "summary", "is_all_day", "start", "end", "time_zone",
     "start_date", "end_date", "description", "location", "reminder_minutes", "online_meeting",
-    "attendees", "freebusy_note", "meeting_guard",
+    "attendees", "freebusy_note", "meeting_guard", "participant_guard",
 })
-VALID_ACTIONS = frozenset({"create", "update", "delete"})
+VALID_ACTIONS = frozenset({"create", "update", "delete", "add_attendees", "remove_attendees"})
 _BOUND_DRAFT_PREFIX = "calendar-draft-v1\n"
 
 
@@ -142,6 +142,19 @@ def parse_meeting_guard(value):
     return dict(value)
 
 
+def parse_participant_guard(value):
+    keys = {"snapshot", "event_fields", "before", "after", "before_count", "after_count"}
+    if not isinstance(value, dict) or value.keys() != keys:
+        raise ValueError("invalid participant guard")
+    for key in ("snapshot", "event_fields", "before", "after"):
+        if not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{64}", value[key]):
+            raise ValueError("invalid participant guard")
+    for key in ("before_count", "after_count"):
+        if type(value[key]) is not int or not 0 <= value[key] < 500:
+            raise ValueError("invalid participant guard count")
+    return dict(value)
+
+
 def _parse_json_request(request):
     try:
         payload = json.loads(request)
@@ -152,7 +165,18 @@ def _parse_json_request(request):
     action = payload.get("action", "create")
     if not isinstance(action, str) or action not in VALID_ACTIONS:
         raise ValueError("invalid calendar request")
+    participant_action = action in ("add_attendees", "remove_attendees")
     guard = {}
+    if participant_action:
+        if set(payload) - {"action", "event_id", "original_summary", "original_time_text", "original_location",
+                           "attendees", "participant_guard", "summary", "is_all_day", "start", "end", "time_zone",
+                           "start_date", "end_date"}:
+            raise ValueError("participant changes cannot modify event fields")
+        guard["participant_guard"] = parse_participant_guard(payload.get("participant_guard"))
+        if not payload.get("attendees") or not payload.get("original_summary") or not payload.get("original_time_text"):
+            raise ValueError("participant changes require verified preview and attendee delta")
+    elif "participant_guard" in payload:
+        raise ValueError("participant guard requires a participant action")
     if "meeting_guard" in payload:
         if action == "create":
             raise ValueError("meeting guard requires an existing event")
@@ -173,7 +197,7 @@ def _parse_json_request(request):
         return {"action": "delete", "event_id": event_id, **preview, **guard}
 
     event_id = None
-    if action == "update":
+    if action == "update" or participant_action:
         event_id = _event_id(payload.get("event_id"))
     elif payload.get("event_id") is not None:
         raise ValueError("invalid calendar request")
@@ -183,13 +207,13 @@ def _parse_json_request(request):
     if type(is_all_day) is not bool:
         raise ValueError("invalid calendar request")
     extra = _parse_optional_fields(payload)
-    if action != "create" and "attendees" in extra:
+    if action != "create" and not participant_action and "attendees" in extra:
         raise ValueError("attendees are only supported on calendar create")
     base = {"summary": summary, **extra, **guard}
     if "freebusy_note" in preview:
         base["freebusy_note"] = preview["freebusy_note"]
-    if action == "update":
-        base["action"] = "update"
+    if action == "update" or participant_action:
+        base["action"] = action
         base["event_id"] = event_id
         for key in ("original_summary", "original_time_text", "original_location"):
             if key in preview:

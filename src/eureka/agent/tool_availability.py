@@ -23,7 +23,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_BATCH_CREATE,
     CALENDAR_BATCH_CREATE_TOOL,
     CALENDAR_CANCEL_TOOL,
-    CALENDAR_MANAGE,
+    CALENDAR_MANAGE, calendar_manage_tool,
     CALENDAR_MEETING_PROPOSE,
     CALENDAR_MEETING_PROPOSE_WITH_BATCH,
     CALENDAR_PROPOSE,
@@ -46,7 +46,7 @@ from eureka.tools.group_tools import (
     GROUP_SEARCH,
     MESSAGE_SEARCH,
 )
-from eureka.tools.profile_tools import CONTACT_SEARCH, SELF_PROFILE
+from eureka.tools.profile_tools import CONTACT_DETAIL, CONTACT_SEARCH, SELF_PROFILE
 from eureka.tools.proposals import ModelTool
 from eureka.tools.todo_tools import (
     TODO_LIST,
@@ -185,7 +185,7 @@ def disclose_private_tools(
         tools.append(CALENDAR_RANGE)
     if calendar_write_enabled:
         tools.append(CALENDAR_MEETING_PROPOSE if meeting_invite_enabled else CALENDAR_PROPOSE)
-        tools.append(CALENDAR_MANAGE)
+        tools.append(calendar_manage_tool(meeting_invite_enabled and contact_search_enabled))
     if todo_read_enabled:
         tools.append(TODO_LIST)
     if todo_write_enabled:
@@ -259,6 +259,7 @@ def disclose_loop_followup_tools(
     unlocked_domains=None,
     allow_enable_tools: bool = False,
     split_calendar_batch: bool = False,
+    contact_detail_enabled: bool = False,
 ) -> list[ModelTool]:
     """Disclose admitted next-step tools for the unified Agent Loop (no hardcoded pairwise rules).
 
@@ -296,6 +297,8 @@ def disclose_loop_followup_tools(
     # 2. Other admitted read domains.
     if domain_open("contacts") and caps.contact_search_enabled:
         add(CONTACT_SEARCH)
+        if contact_detail_enabled:
+            add(CONTACT_DETAIL)
     if domain_open("docs") and caps.doc_search_enabled:
         add(DOC_SEARCH)
         add(with_recent_documents(verified_doc_count) if verified_doc_count > 0 else DOC_READ)
@@ -315,7 +318,7 @@ def disclose_loop_followup_tools(
                 add(CALENDAR_MEETING_PROPOSE if caps.meeting_invite_enabled else CALENDAR_PROPOSE)
                 if split_calendar_batch and caps.form_card_enabled:
                     add(CALENDAR_BATCH_CREATE)
-            add(CALENDAR_MANAGE)
+            add(calendar_manage_tool(caps.meeting_invite_enabled and caps.contact_search_enabled))
         if domain_open("todo") and caps.todo_write_enabled:
             if source_group_bound:
                 add(todo_assignment_tool(group_bound=True))

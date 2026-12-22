@@ -13,7 +13,7 @@ PROFILE_REPLIES = {
     "profile_denied_v1": "本次读取缺少有效的个人授权。请先检查权限或发送 /authorize。",
     "profile_unavailable_v1": "本次未能验证本人资料读取能力。请稍后重试。",
 }
-CALENDAR_VERIFIED_REPLY = "日程已创建，并通过钉钉日历回查确认。"
+CALENDAR_VERIFIED_REPLY = "日程操作已完成，并通过钉钉日历回查确认。"
 TODO_VERIFIED_REPLY = "个人待办已创建，并通过钉钉待办详情回查确认。"
 CALENDAR_OUTCOME_REPLIES = {
     "calendar_failed_v1": "本次日程变更未提交执行。请先在钉钉日历核对最新日程，再通过 Eureka 重新发起。如缺少权限，请发送 /authorize 重新授权。",

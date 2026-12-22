@@ -16,7 +16,7 @@ from eureka.tools.calendar_tools import (
 from eureka.tools.document_tools import DOCUMENT_CONTENT, DOCUMENT_SEARCH, REPORT_EXCERPT_CONFLICT
 from eureka.tools.gateway_calendar import CALENDAR_TODAY_TOOL
 from eureka.tools.group_tools import GROUP_MESSAGE_LABELS, GROUP_MESSAGES, GROUP_SEARCH, MESSAGE_SEARCH
-from eureka.tools.profile_tools import CONTACT_SEARCH, SELF_PROFILE
+from eureka.tools.profile_tools import CONTACT_DETAIL, CONTACT_SEARCH, SELF_PROFILE
 from eureka.tools.meeting_edits import MEETING_DRAFT_EDIT
 from eureka.tools.proposals import ModelTool
 from eureka.tools.todo_tools import TODO_LIST, TODO_PROPOSE
@@ -30,7 +30,7 @@ _BY_ID = {
     for tool in (
         tool_search(()), plan_task_tool(k for kinds in OBJECTIVES.values() for k in kinds),
         ENABLE_TOOLS_CANONICAL, READ_PROGRESS, MESSAGE_TODO, ASK_USER_QUESTION, DOC_READ, DOC_SEARCH, CHAT_INBOX, MY_MENTIONS, UNREAD_CHATS, GROUP_DETAIL, TODO_MANAGE, CALENDAR_MANAGE,
-        SELF_PROFILE, CONTACT_SEARCH, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, GROUP_MESSAGE_LABELS,
+        SELF_PROFILE, CONTACT_SEARCH, CONTACT_DETAIL, GROUP_SEARCH, GROUP_MESSAGES, MESSAGE_SEARCH, GROUP_MESSAGE_LABELS,
         CALENDAR_RANGE, CALENDAR_MEETING_PROPOSE, CALENDAR_BATCH_CREATE, CALENDAR_UPDATE, CALENDAR_CANCEL,
         TODO_LIST, TODO_PROPOSE, DOCUMENT_SEARCH, DOCUMENT_CONTENT, REPORT_EXCERPT_CONFLICT, MEETING_DRAFT_EDIT,
         VIDEO_LIST, VIDEO_JOIN,
@@ -79,6 +79,7 @@ _TOOL_SPECS = {
     VIDEO_JOIN.tool_id: ToolSpec("calendar", "read", ("calendar",)),
     TODO_LIST.tool_id: ToolSpec("todo", "read", ("todos", "todos_all", "todos_done", "todos_undone")),
     CONTACT_SEARCH.tool_id: ToolSpec("contacts", "read", ("contacts",)),
+    CONTACT_DETAIL.tool_id: ToolSpec("contacts", "read", ("contact_details",)),
     GROUP_SEARCH.tool_id: ToolSpec("messages", "read", ("groups",)),
     GROUP_MESSAGES.tool_id: ToolSpec("messages", "read", ("messages",)),
     GROUP_DETAIL.tool_id: ToolSpec("messages", "read", ("group_detail",)),
@@ -88,7 +89,8 @@ _TOOL_SPECS = {
     DOC_READ.tool_id: ToolSpec("docs", "read", ("document",)),
     CALENDAR_PROPOSE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",), ("create",)),
     CALENDAR_BATCH_CREATE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",), ("create",)),
-    CALENDAR_MANAGE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",), ("update", "delete")),
+    CALENDAR_MANAGE.tool_id: ToolSpec("calendar", "propose", ("calendar_write",),
+                                    ("update", "delete", "add_attendees", "remove_attendees")),
     TODO_PROPOSE.tool_id: ToolSpec("todo", "propose", ("todo_write",), ("create",)),
     MESSAGE_TODO.tool_id: ToolSpec("todo", "propose", ("todo_write",), ("create",)),
     TODO_MANAGE.tool_id: ToolSpec("todo", "propose", ("todo_write",), ("update", "delete", "complete", "reopen")),

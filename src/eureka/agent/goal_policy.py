@@ -11,7 +11,7 @@ from eureka.tools.calendar_tools import (
 )
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL
 from eureka.tools.gateway import (
-    CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, CONTACT_SEARCH_TOOL, DOC_READ_TOOL, DOC_SEARCH_TOOL,
+    CALENDAR_RANGE_TOOL, CALENDAR_TODAY_TOOL, CONTACT_SEARCH_TOOL, CONTACT_DETAIL_TOOL, DOC_READ_TOOL, DOC_SEARCH_TOOL,
     GROUP_DETAIL_TOOL, GROUP_MESSAGES_TOOL, GROUP_SEARCH_TOOL, MESSAGE_SEARCH_TOOL, MY_MENTIONS_TOOL,
     TODO_LIST_TOOL, UNREAD_CHATS_TOOL,
 )
@@ -24,7 +24,8 @@ READ_KINDS = {
     CALENDAR_TODAY_TOOL: "calendar", CALENDAR_RANGE_TOOL: "calendar",
     VIDEO_LIST_ID: "calendar", VIDEO_JOIN_ID: "calendar",
     TODO_LIST_TOOL: "todos",
-    CONTACT_SEARCH_TOOL: "contacts", GROUP_SEARCH_TOOL: "groups", GROUP_DETAIL_TOOL: "group_detail",
+    CONTACT_SEARCH_TOOL: "contacts", CONTACT_DETAIL_TOOL: "contact_details",
+    GROUP_SEARCH_TOOL: "groups", GROUP_DETAIL_TOOL: "group_detail",
     GROUP_MESSAGES_TOOL: "messages", MESSAGE_SEARCH_TOOL: "messages", MY_MENTIONS_TOOL: "mentions",
     UNREAD_CHATS_TOOL: "unread", DOC_SEARCH_TOOL: "document_search", DOC_READ_TOOL: "document",
 }
@@ -55,6 +56,8 @@ def read_identity(action, today):
         # Disclosure metadata is not part of the business operation or legacy cache key.
         data.pop("remaining_outcomes")
         data.pop("presentation")
+        if action.tool_id != CONTACT_DETAIL_TOOL:
+            data.pop("contact_detail_fields")
         data.pop("discovered_tool")
         data.pop("todo_display_limit")
         data.pop("todo_titles_only")
@@ -154,6 +157,11 @@ def goal_conflict(proposal, facts, today):
                       else (proposal.start_date, proposal.end_date))
         if (str(start), str(end)) != (expected["start_date"], expected["end_date"]):
             return mismatch("wrong_date_range")
+    if action in {"add_attendees", "remove_attendees"}:
+        if {name_key(n) for n in proposal.calendar_attendee_names} != {
+            name_key(n) for n in expected.get("targets", ())
+        }:
+            return mismatch("wrong_recipients")
     if action == "create":
         audience, names = _audience(proposal)
         if expected["audience"] != audience:
