@@ -2,12 +2,17 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hmac
+import json
+import hashlib
 import os
 from pathlib import Path
 from threading import BoundedSemaphore
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Header
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+from eureka.ops.detail import aad
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
@@ -83,6 +88,14 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None):
         return
     guard = BoundedSemaphore(2)
     basic = HTTPBasic(auto_error=False, realm="Eureka operations")
+    try:
+        reviewers = json.loads(os.getenv("EUREKA_OPS_REVIEWERS", "{}"))
+        key = bytes.fromhex(os.getenv("EUREKA_OPS_PAYLOAD_KEY", ""))
+        if not isinstance(reviewers, dict) or len(key) != 32:
+            reviewers = {}
+    except ValueError:
+        reviewers = {}
+    audit_dsn = os.getenv("EUREKA_OPS_REVIEW_DSN")
 
     def check(credentials: HTTPBasicCredentials | None):
         candidate_user = credentials.username if credentials else ""
@@ -152,7 +165,25 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None):
                 FROM eureka_ops.collector_health WHERE tenant_id=%s AND installation_id=%s
                   AND updated_at >= now() - interval '1 day'
             """, scope).fetchone()
-        return {**metrics, **health, "recent": failures}
+            business = conn.execute(f"""
+                SELECT count(*) AS received,count(*) FILTER (WHERE status='FAILED') AS failed,
+                    count(*) FILTER (WHERE conversation_kind='group') AS groups,
+                    count(*) FILTER (WHERE card_accepted) AS cards
+                FROM eureka_ops.traces WHERE {recent}
+            """, (*scope,hours)).fetchone()
+            business.update(conn.execute(f"""
+                SELECT count(*) AS outbox,count(accepted_at) AS accepted
+                FROM eureka_ops.deliveries WHERE {recent}
+            """, (*scope,hours)).fetchone())
+            business.update(conn.execute("""
+                SELECT coalesce(sum(jobs),0) AS jobs,coalesce(sum(leased),0) AS leased
+                FROM eureka_ops.backlog WHERE tenant_id=%s AND installation_id=%s
+            """, scope).fetchone())
+            business.update(conn.execute("""
+                SELECT count(*) AS verified FROM eureka_ops.writes
+                WHERE tenant_id=%s AND installation_id=%s AND verified_at>=now()-%s*interval '1 hour'
+            """, (*scope,hours)).fetchone())
+        return {**metrics, **health, "recent": failures, "business": business}
 
     @router.get("/api/tools")
     def tools(response: Response, hours: int = Query(24, ge=1, le=720),
@@ -182,6 +213,78 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None):
                 GROUP BY user_key ORDER BY requests DESC,user_key LIMIT %s OFFSET %s
             """, (*scope, hours, limit, offset)).fetchall()
         return {"items": items, "limit": limit, "offset": offset}
+
+    @router.get("/api/requests")
+    def requests(response: Response, hours: int = Query(24, ge=1, le=720),
+                 limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0, le=5000)):
+        with connection(response) as conn:
+            items = conn.execute(f"""
+                WITH page AS (SELECT * FROM eureka_ops.traces WHERE {recent}
+                    ORDER BY created_at DESC,task_id LIMIT %s OFFSET %s)
+                SELECT p.task_id,p.created_at,p.status,p.conversation_kind,p.card_accepted,
+                       s.build,s.steps,s.question,s.reply,s.limited,s.session_key,
+                       (SELECT delivery_status FROM eureka_ops.deliveries d
+                        WHERE (d.tenant_id,d.installation_id,d.task_id)=(p.tenant_id,p.installation_id,p.task_id)
+                        ORDER BY d.created_at DESC LIMIT 1) AS delivery
+                FROM page p CROSS JOIN LATERAL (
+                    SELECT count(*) FILTER (WHERE kind='tool') AS steps,
+                        bool_or(kind='question') AS question,bool_or(kind='reply') AS reply,
+                        bool_or(limited) AS limited,max(build) AS build,max(session_key) AS session_key
+                    FROM eureka_ops.spans s
+                    WHERE (s.tenant_id,s.installation_id,s.task_id)=(p.tenant_id,p.installation_id,p.task_id)
+                ) s ORDER BY p.created_at DESC,p.task_id
+            """, (*scope,hours,limit,offset)).fetchall()
+        return {"items": items, "limit": limit,"offset": offset}
+
+    @router.get("/api/requests/{task_id}")
+    def request_info(response: Response, task_id: UUID):
+        with connection(response) as conn:
+            row = conn.execute("""SELECT task_id,status,conversation_kind,card_accepted,created_at
+                FROM eureka_ops.traces WHERE tenant_id=%s AND installation_id=%s AND task_id=%s""",
+                (*scope,task_id)).fetchone()
+            if not row:
+                raise HTTPException(404, headers=SECURITY_HEADERS)
+            spans = conn.execute("""SELECT span_id,kind,name,outcome,created_at,step_no,duration_ms,limited,build
+                FROM eureka_ops.spans WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                ORDER BY created_at,span_id LIMIT 101""", (*scope,task_id)).fetchall()
+            events = conn.execute("""SELECT event_id,kind,name,outcome,created_at,duration_ms,
+                details || jsonb_build_object('input_tokens',input_tokens,'output_tokens',output_tokens) AS details
+                FROM eureka_ops.events WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+                ORDER BY created_at,event_id LIMIT 201""", (*scope,task_id)).fetchall()
+        return {**row, "spans": spans[:100], "events": events[:200],
+                "truncated": len(spans)>100 or len(events)>200, "review": bool(reviewers and audit_dsn)}
+
+    @router.post("/api/requests/{task_id}/content")
+    def content(response: Response, task_id: UUID, x_ops_review: str = Header(default="")):
+        operator, _, token = x_ops_review.partition(":")
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        if (not audit_dsn or not reviewers or len(token)<32 or not operator or
+                not hmac.compare_digest(digest.encode(), str(reviewers.get(operator,"")).encode())):
+            raise HTTPException(403, headers=SECURITY_HEADERS)
+        if not guard.acquire(blocking=False):
+            raise HTTPException(503, headers=SECURITY_HEADERS)
+        try:
+            response.headers.update(SECURITY_HEADERS)
+            with psycopg.connect(audit_dsn, connect_timeout=2,
+                                 options="-c statement_timeout=1200 -c lock_timeout=200") as conn:
+                conn.execute("""INSERT INTO eureka_ops.access_audit
+                    (tenant_id,installation_id,task_id,operator_name) VALUES (%s,%s,%s,%s)""",
+                    (*scope,task_id,operator))
+                conn.commit()
+                rows = conn.execute("""SELECT p.span_id,p.ciphertext FROM eureka_ops.payloads p
+                    JOIN eureka_ops.spans s USING (tenant_id,installation_id,task_id,span_id)
+                    JOIN eureka_ops.traces t USING (tenant_id,installation_id,task_id)
+                    WHERE p.tenant_id=%s AND p.installation_id=%s AND p.task_id=%s AND p.expires_at>now()
+                    ORDER BY s.created_at,p.span_id LIMIT 100""", (*scope,task_id)).fetchall()
+            if not rows:
+                raise HTTPException(404, headers=SECURITY_HEADERS)
+            cipher = AESGCM(key)
+            return {str(span): json.loads(cipher.decrypt(blob[:12],blob[12:],aad((*scope,task_id,span))))
+                    for span,blob in rows}
+        except (psycopg.Error, InvalidTag, ValueError):
+            raise HTTPException(503, "Evidence unavailable", headers=SECURITY_HEADERS) from None
+        finally:
+            guard.release()
 
     @router.get("/api/traces/{trace_id}")
     def trace(response: Response, trace_id: UUID):

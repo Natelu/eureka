@@ -146,3 +146,74 @@ def test_admin_roundtrip_auth_scope_and_unknown_tokens(database, tmp_path, monke
         assert client.get(f"/admin/api/eval/runs/{run_id}", auth=AUTH).json()["summary"]["improved"] == 1
         assert client.get("/admin/api/tools?hours=721", auth=AUTH).status_code == 422
         assert client.get("/health/live").status_code == 200
+
+
+def test_business_trace_and_audited_evidence(database, tmp_path, monkeypatch):
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from eureka.ops import detail
+    from eureka.tasks.inbox import InboundEvent, receive
+    from eureka.tools.proposals import ToolProposal
+
+    token = "synthetic-reviewer-token-0123456789"
+    key = b"A"*32
+    monkeypatch.setenv("EUREKA_OPS_PAYLOAD_KEY", key.hex())
+    monkeypatch.setenv("EUREKA_OPS_REVIEWERS", '{"tester":"' + sha256(token.encode()).hexdigest() + '"}')
+    monkeypatch.setenv("EUREKA_OPS_REVIEW_DSN", database)
+    sink = detail.Sink(("T","I"), {"*"}, key, database, "abc123")
+    monkeypatch.setattr(detail, "_sink", sink)
+    with psycopg.connect(database, autocommit=True) as conn:
+        conn.execute("INSERT INTO installations (tenant_id,installation_id,active) VALUES ('T','I',true)")
+        event = InboundEvent("T","I","msg","actor","chat","private","model_query")
+        task = receive(conn, event, question="synthetic question",
+                       cipher=SimpleNamespace(seal_question=lambda *_: b"fake"))
+    assert detail.target("T","other",task,"actor","chat","private") is None
+    assert detail.target("T","I",task,"actor","chat","group")
+    binding = detail.target("T","I",task,"actor","chat","private")
+    result = ({"answer": "synthetic result","access_token": "private-token"}, None)
+    assert detail.observe(binding, ToolProposal("read_calendar"), lambda: result, step=1) is result
+    with detail.delivery(binding):
+        detail.rendered("text", "synthetic reply")
+    batch = [sink.queue.get_nowait() for _ in range(3)]
+    assert "synthetic question" not in repr(batch)
+    sink.write(batch)
+    path = f"/admin/api/requests/{task}"
+    headers = {"X-Ops-Review": "tester:"+token}
+    with mount(database,tmp_path) as client:
+        assert client.get("/admin/api/overview",auth=AUTH).json()["business"]["received"] == 1
+        assert client.get("/admin/api/requests",auth=AUTH).json()["items"][0]["steps"] == 1
+        assert "synthetic question" not in client.get(path,auth=AUTH).text
+        assert client.post(path+"/content",headers=headers).status_code == 401
+        assert client.post(path+"/content",auth=AUTH).status_code == 403
+        response = client.post(path+"/content",auth=AUTH, headers=headers)
+        assert response.status_code == 200, response.text
+        assert "private-token" not in response.text and "synthetic result" in response.text
+        assert "synthetic question" in response.text and "synthetic reply" in response.text
+        with psycopg.connect(database) as conn:
+            assert conn.execute("SELECT operator_name FROM eureka_ops.access_audit").fetchall()==[("tester",)]
+            conn.execute("UPDATE eureka_ops.payloads SET expires_at=now()")
+        assert client.post(path+"/content",auth=AUTH,headers=headers).status_code == 404
+        with psycopg.connect(database) as conn:
+            conn.execute("SELECT eureka_ops.purge_expired()")
+            assert conn.execute("SELECT count(*) FROM eureka_ops.payloads").fetchone() == (0,)
+            assert conn.execute("SELECT count(*) FROM eureka_ops.spans").fetchone() == (3,)
+
+
+def test_stalled_detail_capture_never_retries_tool(monkeypatch):
+    from eureka.ops import detail
+    from eureka.tools.proposals import ToolProposal
+    sink = detail.Sink(("T","I"), {"allowed"}, b"K"*32, "", "build")
+    monkeypatch.setattr(detail, "_sink", sink)
+    assert not detail.target("T","I",uuid4(),"other","chat","private")
+    assert not detail.target("T","I",uuid4(),"allowed","chat","group")
+    binding = detail.target("T","I",uuid4(),"allowed","chat","private")
+    for _ in range(sink.queue.maxsize):
+        sink.queue.put_nowait(None)
+    calls = []
+    def fail():
+        calls.append(1)
+        raise TimeoutError
+    with pytest.raises(TimeoutError):
+        detail.observe(binding, ToolProposal("example"), fail)
+    assert calls == [1] and sink.dropped == 1
+    assert detail.encode({"url":"https://invalid.example","secret":"x","body":"a"*9000})[1]

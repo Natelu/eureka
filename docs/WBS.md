@@ -2,6 +2,9 @@
 
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
 
+- 阶段一、二在当前合并分支实现。0063/0064 仅新增运维对象。业务视图复用任务和投递状态，独立采集会话输入、工具、观察与回复，审阅单独授权。详见 docs/ops-admin.md。Alpha 限本次批准的安装。未迁移 eureka-dev。
+- 定向 pytest 20 通过（含 PostgreSQL、权限、有效期、单群聊、多工具开关和满队列）。前端生产构建通过。额外旧用例 test_e005_three_way_calendar_todo_comparison 在本分支和独立 3811b4c 上均因 conditional_todo.read_calendar_range 已移除而失败。没有把合成测试视作钉钉客户端验收。
+
 - 隔离分支：`codex/eureka-ops-admin`，基于 `714af9e`；React/Vite 界面、同源只读接口、独立统计 schema 和二元评测 CLI。默认关闭；部署/回滚和统计口径见 [运维说明](ops-admin.md)。
 - 本地：npm 生产构建、Chromium + FastAPI + 合成 PostgreSQL 数据冒烟、Helm lint 和开关渲染通过。回归选集 275 通过，另有 47 项失败与原基线失败项完全相同；没有把选集报告为全绿。
 - 未部署，无真实钉钉证据。待在获批 alpha 环境配权限、接入真实客户端 Runner，并执行采集关／开／堵塞对照。完整客户端套件与本地契约范围分开。

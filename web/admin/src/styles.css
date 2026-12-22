@@ -25,3 +25,6 @@ nav .ant-menu { border-radius: 10px 10px 0 0; }
 .attempt { margin-top: 6px; }
 .checks { list-style: none; margin: 6px 0; padding-inline-start: 8px; }
 .checks li { margin-block-end: 4px; }
+.evidence { margin-top: 14px; padding: 14px 0 2px; border-top: 1px solid #e5eaf1; }
+.evidence pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; background: #f5f7fb; padding: 16px; border-radius: 8px; }
+.shell input[type=password] { padding: 7px 10px; border: 1px solid #c9d2e2; border-radius: 6px; }

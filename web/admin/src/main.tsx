@@ -50,6 +50,7 @@ const safeId = (x: string | null | undefined): x is string => Boolean(x && uuid.
 
 const screens = {
   overview: { label: '总览', description: '区分请求、模型用量和采集缺口。' },
+  requests: { label: '请求记录', description: '从已受理的单聊和群聊请求追踪工具、回复和投递结果。' },
   tools: { label: '工具', description: '工具执行次数与写入结果分开。已核实写入只计入提交后确认的结果，不计尝试或确认卡。' },
   users: { label: '用户', description: '使用内部用户标识归属用量，不展示聊天正文。' },
   evaluation: { label: '回归', description: '按套件查看基线与候选版本的结果。测试由独立 Runner 执行。' },
@@ -119,7 +120,16 @@ function OverviewView({ hours, refresh, reload, showTrace }: {
 }) {
   const value = useRead<Overview>(api('overview', new URLSearchParams({ hours: String(hours) })), refresh);
   return <LoadPanel value={value} reload={reload}>{(d) => <Space orientation="vertical" className="full" size="large">
-    {!d.last_event_at && <Alert title="这个时间范围没有已采集的记录" description="报表不回填尚未采集的数据。" type="info" showIcon />}
+    <Card title="业务库 · 单聊与群聊" size="small">
+      <Row gutter={[12,12]}>
+        {Object.entries({received:'已受理请求',groups:'其中群聊',failed:'当前失败任务',cards:'已接受的结果卡',
+          outbox:'出站记录',accepted:'有接受时间',verified:'已回查写入',jobs:'当前队列（含执行中）'}).map(([k,title]) =>
+            <Metric key={k} title={title} value={fmt(d.business[k])} />)}
+      </Row>
+      <Text type="secondary">请求按受理时间、出站按创建时间、写入按回查时间统计。队列为当前快照。</Text>
+    </Card>
+    <Title level={4}>采集器 · 仅含启用后的事件</Title>
+    {!d.last_event_at && <Alert title="当前窗口内暂时没有采集事件" type="info" showIcon />}
     <Row gutter={[12, 12]}>
       <Metric title="请求数" value={fmt(d.requests)} />
       <Metric title="活跃用户" value={fmt(d.active_users)} />
@@ -234,6 +244,78 @@ function EventList({ events, empty }: { events: EventRow[]; empty: string }) {
         .map(([key, value]) => <Tag key={key}>{detailLabels[key]}：{miniValue(value)}</Tag>)}
     </div>}
   </li>)}</ol>;
+}
+
+type RequestRow = { task_id:string; created_at:string; status:string; conversation_kind:string;
+  build?:string; steps:number; question:boolean; reply:boolean; limited:boolean; card_accepted:boolean;
+  delivery?:string; session_key?:string };
+type Span = EventRow & { span_id:string; step_no?:number; limited:boolean; build:string };
+type RequestInfo = RequestRow & { spans:Span[]; events:EventRow[]; review:boolean; truncated:boolean };
+const requestCols = (show:(id:string)=>void):TableColumnsType<RequestRow> => [
+  { title:'受理时间 · 北京', dataIndex:'created_at', render:time },
+  { title:'会话', render:(_,r)=> <>{r.conversation_kind === 'group'?'群聊':'单聊'} <Text type="secondary">{r.session_key?.slice(0,8)}</Text></> },
+  { title:'任务', render:(_,r)=><Status value={r.status.toLowerCase()} /> },
+  { title:'投递', render:(_,r)=>r.card_accepted?'结果卡已接受':r.delivery || '—' },
+  { title:'版本', render:(_,r)=>r.build?.slice(0,10) || '—' },
+  { title:'工具步骤', render:(_,r)=>r.build ? r.steps : '—' },
+  { title:'明细', render:(_,r)=>!r.build?'无采集':r.limited?'已过滤或截断':r.question && r.reply?'有问答':'部分记录' },
+  { title:'操作', render:(_,r)=><Button type="link" onClick={()=>show(r.task_id)}>查看请求</Button> }
+];
+
+function Evidence({d}:{d:RequestInfo}) {
+  const [contents,setContents] = useState<Record<string,unknown>>();
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState(false);
+  useEffect(()=>{
+    if (!contents) return;
+    const timer = setTimeout(()=>setContents(undefined),120000);
+    return ()=>clearTimeout(timer);
+  },[contents]);
+  async function reveal(form:React.FormEvent<HTMLFormElement>) {
+    form.preventDefault();
+    const token = String(new FormData(form.currentTarget).get('review'));
+    form.currentTarget.reset();
+    setError(''); setBusy(true);
+    try {
+      const res = await fetch(api('requests/'+d.task_id+'/content'),{method:'POST',cache:'no-store',
+        credentials:'same-origin',redirect:'error',headers:{'X-Ops-Review':token}});
+      if (res.ok) setContents(await res.json());
+      else setError(res.status===403?'凭据无效或无查看权限':res.status===404?'内容已过期或未留存':'暂时无法查看');
+    } catch {setError('暂时无法查看')} finally {setBusy(false)}
+  }
+  const labels:Record<string,string> = {question:'用户提问',reply:'回复内容',proposal:'模型提出的参数',tool:'工具输入与结果',observation:'观察记录',mcp:'MCP 参数与返回',arguments:'实际查询条件'};
+  return <Card title="执行明细" size="small">
+    {!d.spans.length ? <Empty description="没有详细采集记录，历史正文不会回填" /> :
+      <>{contents ? <Button onClick={()=>setContents(undefined)}>隐藏正文</Button> : d.review &&
+        <form onSubmit={reveal} autoComplete="off"><Flex gap="small" wrap align="center">
+          <input type="password" name="review" required autoComplete="off" placeholder="个人审阅凭据" aria-label="个人审阅凭据"/>
+          <Button loading={busy} htmlType="submit">查看正文</Button>
+          <Text type="secondary">访问会被审计，正文两分钟后隐藏</Text>
+        </Flex></form>}
+        {error && <Alert type="error" title={error}/>}
+        {d.spans.map(s=><div key={s.span_id} className="evidence">
+          <Flex gap="small" wrap align="center">
+            <Text type="secondary">{time(s.created_at)}</Text>
+            <Text strong>{labels[s.kind] || s.kind}</Text>
+            {s.step_no != null && <Tag>步骤 {s.step_no}</Tag>}
+            <Text code>{s.name}</Text><Status value={s.outcome.toLowerCase()}/>
+            {s.duration_ms != null && <Text>{ms(s.duration_ms)}</Text>}
+            {s.limited && <Tag color="warning">过滤或截断</Tag>}
+          </Flex>
+          {contents && <pre>{Object.hasOwn(contents,s.span_id) ? (typeof contents[s.span_id]==='string' ?
+            String(contents[s.span_id]) : JSON.stringify(contents[s.span_id],null,2)) : '已过期或不可用'}</pre>}
+        </div>)}</>}
+  </Card>;
+}
+
+function RequestView({id,refresh,reload}:{id:string;refresh:number;reload:()=>void}) {
+  const value=useRead<RequestInfo>(api('requests/'+id),refresh);
+  return <LoadPanel value={value} reload={reload}>{d=><Space orientation="vertical" size="large" className="full">
+    <Flex gap="small"><Text code copyable>{id}</Text><Status value={d.status.toLowerCase()} /></Flex>
+    {d.truncated && <Alert type="warning" title="仅显示前 100 条明细和前 200 条事件"/>}
+    <Evidence key={id} d={d}/>
+    <Card title="运行事件 · 提交发送不代表客户端已收到" size="small"><EventList events={d.events} empty="没有运行事件"/></Card>
+  </Space>}</LoadPanel>
 }
 
 function TraceView({ id, refresh, reload }: { id: string; refresh: number; reload: () => void }) {
@@ -375,7 +457,9 @@ function App() {
             <Button onClick={reload}>刷新</Button>
           </Flex>
         </section>
-        <Suspense fallback={loading}>{trace ? <TraceView id={trace} refresh={refresh} reload={reload} /> :
+        <Suspense fallback={loading}>{trace && route.screen==='requests' ? <RequestView id={trace} refresh={refresh} reload={reload}/> :
+          trace ? <TraceView id={trace} refresh={refresh} reload={reload} /> :
+          route.screen==='requests' ? <ListView<RequestRow> key={'requests-'+hours} path="requests" hours={hours} refresh={refresh} reload={reload} columns={requestCols(showTrace)} rowKey={r=>r.task_id}/> :
           run ? <EvalView id={run} refresh={refresh} reload={reload} /> :
           route.screen === 'overview' ? <OverviewView hours={hours} refresh={refresh} reload={reload} showTrace={showTrace} /> :
           route.screen === 'tools' ? <ListView<ToolRow> key={`tools-${hours}`} path="tools" hours={hours} refresh={refresh} reload={reload} columns={toolsCols} rowKey={r => r.name} /> :

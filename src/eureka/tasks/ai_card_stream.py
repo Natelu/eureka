@@ -138,6 +138,7 @@ class AICardStreamReporter:
         before_step=None,
     ):
         self._sender = sender
+        self.trace_target = None
         self._employee = employee
         self.out_track_id = f"ai-{task_id}"
         self._template_id = template_id
@@ -251,5 +252,8 @@ class AICardStreamReporter:
             # The transport may have accepted the final payload before raising.
             logger.warning("Final AI card delivery unknown (%s)", type(exc).__name__)
             status = "UNKNOWN"
+        if self.trace_target:
+            from eureka.ops import detail
+            detail.record(self.trace_target, "reply", "ai_card", content, outcome=status)
         self.final_delivery_unknown = status == "UNKNOWN"
         return status in {"ACCEPTED", "UNKNOWN"}

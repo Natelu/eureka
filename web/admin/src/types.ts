@@ -17,6 +17,7 @@ export interface EventRow {
 }
 
 export interface Overview {
+  business: Record<string, number>;
   requests: number;
   active_users: number;
   failed_requests: number;

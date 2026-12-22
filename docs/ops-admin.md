@@ -1,5 +1,14 @@
 # Eureka 运维台与回归库（alpha）
 
+## 现行 Alpha 增补（优先于下列最初统计方案）
+
+- 安装范围为 alpha-eureka-dev / eureka_alpha_dev。沿用现有 PostgreSQL，未绑定 PVC，Pod 重建有丢失风险。不要在此执行数据库重建。eureka-dev 使用不同的 0054 迁移线，禁止直接套用。
+- 新环境按 0062 → 0063 → 0064 升级。scripts/ops_alpha.py provision 只供 Alpha 首次部署前运行一次，生成独立随机凭据并写入 Kubernetes Secret。迁移后运行 grant 只授予 ops 对象权限。禁止重跑 provision 覆盖密钥。已启用时复用已有 Secret。停用可关 opsAdmin.detailEnabled、captureEnabled、enabled 并清空 reviewSecretName。回滚应用保留新增表。
+- 业务统计使用 traces、backlog、deliveries、writes 限列视图。只含 model_query、group_interaction 的请求列表按 task_id 关联，运行事件保留原 trace_id。没有明细的旧请求不补写正文。卡片和普通投递分开。过滤、超限、掉队、进程退出可能导致缺项，不据此判定质量或成功。
+- EUREKA_OPS_DETAIL_ENABLED=1 时，只有额外明确设置 EUREKA_OPS_DETAIL_SCOPE=installation 才包含该安装全部模型单聊和群交互。否则只接受 EUREKA_OPS_TEST_ACTORS JSON 数组中的个人单聊。仅采集机器人收到的业务请求，不采集普通群历史流、授权指令、Token 或内部推理。工具记录包含模型提议、执行器结果、已接入的 DWS MCP 调用和检查点。提交的回复与实际客户端显示分别核验。仅保存表单展示字段，排除回调和链接。每条最多 32 KiB，详细队列最多 128 条，正文 AES-GCM 独立 32 字节密钥，绑定安装、任务、步骤。审阅凭据使用个人标识加随机高熵密钥，服务端保存 SHA-256 摘要。授权审阅事先写审计，两分钟后页面隐藏明细。仅回环转发或受保护内网 HTTPS。
+- 正文 30 天后禁止访问。明细线程每 15 分钟调用仅能清理过期运维数据的函数，每表每次最多 500 条，事件及步骤保留 90 天。停用或高流量时检查积压。该函数不处理业务表、审计与评测结果。
+- 本地定向测试用 pytest -q tests/test_ops_admin.py tests/test_ai_card_stream.py tests/test_group_interaction_postgres.py::test_group_handoff_is_private_atomic_and_bound tests/test_unified_agent_loop_postgres.py::test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal tests/test_unified_agent_loop_postgres.py::test_progress_recovery_closes_once_and_falls_back_to_outbox。
+
 ## 部署边界
 
 - 同仓构建：React / TypeScript / Vite / Ant Design，静态产物由 FastAPI 的 `/admin/` 提供。Node 仅在 Docker 前端构建阶段运行。无新增业务入口。

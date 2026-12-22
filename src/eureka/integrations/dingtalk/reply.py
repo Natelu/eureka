@@ -5,6 +5,7 @@ from uuid import uuid4
 import requests
 
 from eureka.identity.admission import actor_admitted
+from eureka.ops import detail
 
 ORIGIN = "https://api.dingtalk.com"
 AI_SIGNATURE = "由 AI 代发"
@@ -238,6 +239,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED", None
+        detail.rendered("form_card", detail.visible_card(card_param_map))
         body = {
             "cardTemplateId": template_id,
             "outTrackId": out_track_id,
@@ -315,6 +317,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED", None
+        detail.rendered("confirmation", detail.visible_card(card_data))
         body = {
             "cardTemplateId": "StandardCard",
             "robotCode": self.robot_code,
@@ -532,6 +535,7 @@ class RobotReplies:
         # Older queued replies can still contain the attribution on its own line.
         text = text.rstrip().removesuffix("\n" + AI_SIGNATURE).rstrip()
         text = f"{text}\n\n{AI_SIGNATURE}"
+        detail.rendered("text", text)
         body = {"robotCode": self.robot_code, "msgKey": "sampleText",
                 "msgParam": json.dumps({"content": text}, ensure_ascii=False)}
         if kind == "private":

@@ -12,6 +12,8 @@ from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 import psycopg
 from psycopg.types.json import Jsonb
 
+from eureka.ops import detail
+
 
 EVENTS = {
     "agent_model": ("model", "phase"),
@@ -150,10 +152,12 @@ def start_from_env(tenant, installation):
     sink = Collector(dsn, tenant, installation, key.encode(), os.getenv("EUREKA_BUILD_SHA", "unknown"))
     sink.thread.start()
     _ACTIVE = sink
+    detail.start(tenant, installation, dsn, sink.build)
 
 
 def stop_collector():
     global _ACTIVE
+    detail.stop()
     if _ACTIVE is not None:
         _ACTIVE.stop.set()
         _ACTIVE = None

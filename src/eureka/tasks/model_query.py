@@ -20,6 +20,7 @@ from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
 from eureka.tools.domain_tools import LOCAL_TOOLS
 from eureka.agent.telemetry import log_fields, task_log_context
+from eureka.ops import detail
 from eureka.ops.collector import task_event
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
@@ -647,6 +648,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         template_id=ai_card_template_id, content_key=ai_card_content_key,
         before_step=lambda *, first: _reserve_progress_step(conn, lease, first=first),
     )
+
+    progress.trace_target = detail.for_job(lease)
 
     def close_pending(*, handling_error=False):
         if cleanup_sender is None:

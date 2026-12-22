@@ -9,6 +9,7 @@ from eureka.agent.budget import (
 )
 from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 from eureka.agent.telemetry import agent_step_log_context, log_fields
+from eureka.ops import detail
 from eureka.tasks.leases import profile_subject, remaining_agent_seconds
 from eureka.tasks.request_cancellation import CheckpointPaused, park_at_checkpoint
 
@@ -189,6 +190,7 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             {"type": call["type"], "function": {key: call["function"][key] for key in ("name", "arguments")}}
             for call in (choice["message"].get("tool_calls") or [])
         ]
+        detail.model_calls(detail.for_job(lease), calls, step_no)
         finish = choice["finish_reason"]
         if getattr(proposal, "review", None):
             # A redundant tool call can resolve to a validated review. Replay only the accepted decision.
@@ -265,6 +267,7 @@ def checkpoint_observation(conn, lease, principal, cipher, credential_ref, step_
         if saved.pop("credential_ref") != str(credential_ref):
             return failed("denied")
         decoded = decode(saved)
+        detail.record(detail.for_job(lease), "observation", "checkpoint", saved, step=step_no, outcome="replayed")
         logger.info("agent_observation_checkpoint", extra=log_fields(
             "agent_observation_checkpoint", step_id=step_no, outcome="replayed",
         ))
@@ -272,6 +275,7 @@ def checkpoint_observation(conn, lease, principal, cipher, credential_ref, step_
     logger.info("agent_observation_dispatch", extra=log_fields("agent_observation_dispatch", step_id=step_no))
     outcome = call()
     observation = {**encode(outcome), "credential_ref": str(credential_ref)}
+    detail.record(detail.for_job(lease), "observation", "gateway_result", observation, step=step_no)
     ciphertext = cipher.seal_agent_observation(
         principal, lease.task_id, step_no, json.dumps(observation),
     )

@@ -960,6 +960,7 @@ def execute_unified_agent_loop(
             stream.start_step(f"第 {next_step} 步 · {stage}")
 
         def choose(instructions):
+            detail.record(binding, "observation", "planner_input", facts, step=next_step)
             return planner.decide(
                 request_ctx, state, caps=caps, tools=followup_tools, observations=facts,
                 checkpoint=step_checkpoint, guidance=instructions, phase=phase, now=now_local,
@@ -1026,6 +1027,16 @@ def execute_unified_agent_loop(
                 "agent_tool_decision", tool_id=decision.tool_id, step_id=next_step, decision_source="model",
             ))
         return decision
+
+    from eureka.ops import detail
+    binding = detail.for_job(lease)
+    if binding:
+        def traced(handler):
+            def call(decision, state):
+                return detail.observe(binding, decision.action, lambda: handler(decision, state),
+                                      step=_step_no(state), loop=True)
+            return call
+        read_handlers = {name: traced(fn) for name, fn in read_handlers.items()}
 
     outcome = run_agent_loop(
         AgentState(original_goal or request_ctx.question, remaining_steps=max_steps),

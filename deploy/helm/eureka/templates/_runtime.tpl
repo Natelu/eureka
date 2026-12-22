@@ -91,6 +91,17 @@
 {{- end -}}
 
 {{- define "eureka.opsCaptureEnv" -}}
+{{- if .Values.opsAdmin.detailEnabled }}
+- name: EUREKA_OPS_DETAIL_ENABLED
+  value: "1"
+{{- range $key := list "EUREKA_OPS_DETAIL_SCOPE" "EUREKA_OPS_PAYLOAD_KEY" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ required "missing collector secret" $.Values.opsAdmin.collectorSecretName | quote }}
+      key: {{ $key }}
+{{- end }}
+{{- end }}
 - name: EUREKA_OPS_CAPTURE_ENABLED
   value: "1"
 {{- range $key := list "EUREKA_OPS_WRITE_DSN" "EUREKA_OPS_IDENTITY_KEY" }}

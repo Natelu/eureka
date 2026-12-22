@@ -325,6 +325,11 @@ class DwsMcpClient:
     def call_tool(self, server_key: str, tool_name: str, arguments: dict, access_token: str,
                   *, request_id: int = 1) -> tuple[str, list[dict] | None]:
         """Invoke a statically registered MCP tool over JSON-RPC 2.0 with bounded parsing."""
+        from eureka.ops.detail import mcp_call
+        return mcp_call(tool_name, arguments, lambda: self._call_tool(
+            server_key, tool_name, arguments, access_token, request_id=request_id))
+
+    def _call_tool(self, server_key, tool_name, arguments, access_token, *, request_id):
         endpoint = self.settings.server_url(server_key)
         if endpoint is None or not isinstance(tool_name, str) or not tool_name.strip():
             return "denied", None
