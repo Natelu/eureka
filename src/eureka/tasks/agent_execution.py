@@ -624,6 +624,7 @@ def execute_unified_agent_loop(
             start, end = outcome.date_range or (today, today)
             projected_steps[f"step_{prior_steps + step}_calendar_dates"] = [str(start), str(end)]
         projected_steps[f"step_{prior_steps + step}_status"] = status
+        memory.latest_calendar_refs = []
         if cal is not None and cal.status in {"ok", "partial"}:
             items = []
             for ev in cal.events[:10]:
@@ -632,7 +633,7 @@ def execute_unified_agent_loop(
                 items.append(f"{s}–{end} {_trim(ev.summary, 60)}")
             projected_steps[f"step_{prior_steps + step}_events"] = " | ".join(items) or "无日程"
             projected_steps[f"step_{prior_steps + step}_truncated"] = len(cal.events) > 10
-            memory.facts["latest_calendar_refs"] = [ev.ref for ev in cal.events[:10] if ev.ref]
+            memory.latest_calendar_refs = [ev.ref for ev in cal.events[:10]]
             from eureka.tasks.conditional_todo import afternoon_status
             if outcome.date_range is None or outcome.date_range[0] <= today <= outcome.date_range[1]:
                 projected_steps["afternoon_calendar"] = afternoon_status(cal, today)
@@ -646,7 +647,7 @@ def execute_unified_agent_loop(
             if ref_obj is not None and ref_obj.kind == "E":
                 event_ref = ref_obj.resource
         if event_ref is None and decision.action.video_meeting_position is not None:
-            refs = memory.facts.get("latest_calendar_refs") or []
+            refs = memory.latest_calendar_refs
             idx = decision.action.video_meeting_position - 1
             if 0 <= idx < len(refs):
                 event_ref = refs[idx]

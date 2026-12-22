@@ -23,6 +23,16 @@ class LoopMemory:
     resuming_reads: bool = False
     remaining: int = MAX_UNIFIED_LOOP_STEPS
     permissions: tuple = ()
+    # Provider IDs are server state, never planner observations.
+    latest_calendar_refs: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        if "latest_calendar_refs" in self.facts:
+            # Older encrypted checkpoints kept the positional mapping in facts.
+            self.facts = dict(self.facts)
+            legacy = self.facts.pop("latest_calendar_refs")
+            if not self.latest_calendar_refs:
+                self.latest_calendar_refs = list(legacy)
 
     @classmethod
     def restore(cls, saved, caps):
