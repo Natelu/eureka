@@ -43,6 +43,9 @@ def _question(cipher, principal, task_id, sealed):
         return None
     if not all(r[0:1] in {"C", "D", "G"} and r[1:].isascii() and r[1:].isdigit() for r in refs):
         return None
+    if saved.get("participant_change"):
+        return {**item, "participant_title": asked.known.get("操作", "修改参会人"),
+                "participant_meeting": asked.known.get("会议", "原会议")}
     return item
 
 
@@ -94,6 +97,12 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher, *, rese
             custom_text_label="自选时间（优先）" if options else "自选时间",
             custom_text_placeholder="点击选择日期和时间",
             custom_field_type="DATETIME",
+        )
+    elif item.get("participant_title"):
+        spec = SimpleNamespace(
+            title="请选择：" + item["participant_title"],
+            description=f"会议：{item['participant_meeting']}。选定后另行确认，不会直接修改参会人。",
+            field_label=item["question"], field_type="SELECT", items=tuple(options),
         )
     else:
         spec = SimpleNamespace(

@@ -40,6 +40,7 @@ class PendingQuestion:
     task_choices: dict | None = None
     interruption: dict | None = None
     goal_id: str | None = None
+    participant_change: dict | None = None  # Only serialized into the encrypted private continuation.
 
     @classmethod
     def start(cls, goal, received, task, asked, quote=None, *, business_tool):
@@ -74,6 +75,8 @@ class PendingQuestion:
             del data["goal_id"]
         if not self.interruption:
             del data["interruption"]
+        if not self.participant_change:
+            del data["participant_change"]
         prefix = _INTERRUPTED_PREFIX if self.interruption else _PREFIX
         return prefix + json.dumps(data, ensure_ascii=False, sort_keys=True)
 

@@ -6,6 +6,7 @@
 
 | 优先级 | 任务 | 状态和验收条件 |
 |---|---|---|
+| P0 | CAL-ATTENDEE-02 参会人消歧多轮续接 | IN_PROGRESS（真机 20:17 暴露，本地全量 1156 passed / 51 skipped）；Gateway 返回结构化选人，私聊待补充任务绑定准确会议、操作及当前委托，完整姓名/部门/编号/原卡选择需恢复原任务并再确认；不可将选人视为写入确认。 |
 | P0 | CAL-ATTENDEE / CONTACT-DETAIL 参会人增删、联系人详情 | IN_PROGRESS（本地全量 1150 passed / 51 skipped；另新增同任务查人后读取详情定向 1 passed）；复用现有确认账本、个人委托、单个会议及全量参会人回查；联系人唯一身份与字段级可见性，部门负责人/总监无明确权威字段时不返回推断结果。真机待验，见 [验收记录](evidence/E-005/calendar-participants-contact-details.md)。 |
 | P0 | MEM-04 已回查写入和联系人短期续接 | IN_PROGRESS（本地 387 passed / 6 skipped，最新定向 7 passed）。修复文本选人模板、已建会议写入结果引用和能力缺口反馈；仍需真机验证。已创建会议追加参会人、电话号码查询已作为单独能力本地接入，待真机验收。 |
 | P0 | IM-02 确认卡首次点击回执 | IN_PROGRESS（本地相关回归 244 passed / 3 skipped）。真机首次 confirmed、重复 already_confirmed、随后 VERIFIED；确认提交后立即 ACK、后台安全刷新卡片，终态 Outbox 不变。待真机单次确认验收。 |

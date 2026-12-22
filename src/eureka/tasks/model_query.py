@@ -20,6 +20,10 @@ from eureka.agent.loop_memory import LoopMemory
 from eureka.agent.turn import contact_detail_refs
 from eureka.tools.context_tools import COMMANDS, PROGRESS
 from eureka.tools.proposals import ToolProposal
+from eureka.tools.calendar_tools import CALENDAR_UPDATE_TOOL
+from eureka.tools.participant_selection import (
+    ParticipantClarification, repeats_participant_query, selected_participant_change,
+)
 from eureka.tools.domain_tools import LOCAL_TOOLS
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.ops.collector import task_event
@@ -1187,10 +1191,29 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                    previous.source_group if previous else request_ctx.source_group_id, question_cipher,
                                    received_at=execution.received_at)
 
-            def dispatch(proposal, *, recent_node_id=None, message_step=None):
-                result, reporter = run_tool(proposal, recent_node_id=recent_node_id, message_step=message_step)
+            def dispatch(proposal, *, recent_node_id=None, message_step=None, participant_resume=None):
+                if participant_resume is not None:
+                    # The exact event and selected contact came from the scoped encrypted question,
+                    # not a fresh planner proposal or the latest calendar list.
+                    require_tool_dispatch(conn, lease, execution, cipher)
+                    spec, names, pins = participant_resume
+                    result, reporter = execute_tool(
+                        replace(tool_context(), selected_staff=pins),
+                        ToolProposal(CALENDAR_UPDATE_TOOL, calendar_modify=spec, calendar_attendee_names=names),
+                    )
+                else:
+                    result, reporter = run_tool(proposal, recent_node_id=recent_node_id, message_step=message_step)
+                if isinstance(result, ParticipantClarification):
+                    outcome, _ = pause(result.asked)
+                    if outcome.pending_question is not None:
+                        pending = replace(outcome.pending_question, participant_change=result.state)
+                        if len(pending.encode().encode()) > 18000:
+                            return OfficeNoticeOutcome("参会人选择上下文过大，请缩小范围后重新发起。",
+                                                       credential_ref, ok=False, template=PRIVATE_NOTICE), None
+                        outcome = replace(outcome, pending_question=pending)
+                    return outcome, None
                 if checkpoint and isinstance(result, WriteHandoff) and goal_continuation.needs_continuation(memory, result):
-                    saved = goal_continuation.snapshot(continuation_context(None), memory, result)
+                    saved = goal_continuation.snapshot(replace(continuation_context(None), participant_change=None), memory, result)
                     result = replace(result, continuation=saved)
                 return result, reporter
 
@@ -1309,7 +1332,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return pending
 
             def pause(asked=None, *, interruption=None, notice=None):
-                pending = continuation_context(asked)
+                pending = replace(continuation_context(asked), participant_change=None)
                 if interruption and memory.read_cache:
                     memory.resuming_reads = True
                 if pending.business_tool == "agent":
@@ -1364,10 +1387,25 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             if previous:
                 for attempt in range(2):
                     memory = LoopMemory.restore(previous.loop_state, caps)
-                    if (card_source or previous.interruption) and question.strip() == "取消":
+                    if (card_source or previous.interruption or previous.participant_change) and question.strip() == "取消":
                         claimed = claim_pending(conn, lease, execution, cipher, previous)
                         return OfficeNoticeOutcome("已取消本次请求。" if claimed else "该任务已处理或不可用。",
                                                    credential_ref, ok=claimed, cancelled=claimed, template=PRIVATE_NOTICE), None
+                    if previous.participant_change and previous.business_tool == "agent":
+                        choice = selected_participant_change(previous.participant_change, previous.asked, question)
+                        if choice is not None and (card_source or len(suspended) == 1):
+                            if not claim_pending(conn, lease, execution, cipher, previous):
+                                return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
+                                                           ok=False, template=PRIVATE_NOTICE), None
+                            logging.getLogger(__name__).info("participant_selection_resumed", extra=log_fields(
+                                "participant_selection_resumed", tool_id=CALENDAR_UPDATE_TOOL,
+                                outcome="verified_selection", decision_source="workflow",
+                            ))
+                            return dispatch(None, participant_resume=choice)
+                        if (card_source or choice is not None or previous.asked.selection(question)
+                                or repeats_participant_query(previous.participant_change, question)):
+                            return OfficeNoticeOutcome("仍未唯一确认参会人。请回复完整姓名、部门或选择原选项。未执行任何修改。",
+                                                       credential_ref, ok=False, template=PRIVATE_NOTICE), None
                     if caps.calendar_write_enabled and previous.business_tool == "agent":
                         rescheduled = selected_reschedule_proposal(
                             previous, question, memory, now=execution.received_at,
@@ -1381,7 +1419,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                 outcome="verified_selection", decision_source="workflow",
                             ))
                             return dispatch(rescheduled)
-                    if previous.asked:
+                    if previous.asked and not previous.participant_change:
                         memory.select(previous.asked, question)
                     if (card_source and caps.calendar_write_enabled and caps.meeting_invite_enabled
                             and previous.business_tool == "agent"):

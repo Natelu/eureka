@@ -126,6 +126,8 @@ def _write_result(kind, content, ref, pilot):
         return WriteHandoff("calendar", content, ref, pilot)
     if kind == "batch":
         return BatchHandoff(content, ref, pilot)
+    if kind == "clarify_participants":
+        return OfficeNoticeOutcome(content.asked.render(), ref, ok=False)
     return OfficeNoticeOutcome(content, ref, ok=kind == "notice")
 
 

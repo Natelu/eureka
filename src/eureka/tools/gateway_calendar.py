@@ -23,6 +23,7 @@ from eureka.tasks.calendar_jobs import process_calendar_write
 from eureka.tasks.calendar_request import MAX_ATTENDEES, parse_calendar_request, serialize_calendar_request
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway_contacts import resolve_named_staff
+from eureka.tools.participant_selection import participant_clarification
 from eureka.tools.gateway_delegated import gateway_dep
 from eureka.workplace.query import DateRange
 
@@ -528,6 +529,10 @@ def _resolve_participant_change(source, oauth, match, detail, spec, attendee_nam
                                   lookup=resolve_contact_search, selected_staff=selected_staff)
     if matches.error:
         return "notice", "未能核验参会人身份，请检查个人授权或稍后重试。"
+    if matches.ambiguous and not (matches.missing or matches.partial):
+        clarification = participant_clarification(spec, match, matches)
+        if clarification is not None:
+            return "clarify_participants", clarification
     if matches.missing or matches.ambiguous or matches.partial:
         lines = ["未唯一核验所有参会人，未生成确认卡。请补充准确姓名或部门："]
         for name, candidates in matches.ambiguous:

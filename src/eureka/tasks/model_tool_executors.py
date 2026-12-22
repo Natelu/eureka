@@ -57,6 +57,7 @@ from eureka.tools.gateway import (
 )
 from eureka.tools.todo_tools import TODO_MANAGE_TOOL, TODO_PROPOSE_TOOL
 from eureka.tools.gateway_meeting import resolve_solo_calendar_proposal
+from eureka.tools.participant_selection import ParticipantClarification
 from eureka.tools.gateway_todo import resolve_todo_assignment
 from eureka.workplace.entities import Resolution
 
@@ -158,7 +159,7 @@ class ToolContext:
 
 from eureka.tasks.agent_outcomes import BatchHandoff, WriteDomain, WriteHandoff
 
-type ToolExecution = tuple[ReadOutcome | WriteHandoff | BatchHandoff, AICardStreamReporter | None]
+type ToolExecution = tuple[ReadOutcome | WriteHandoff | BatchHandoff | ParticipantClarification, AICardStreamReporter | None]
 type ToolExecutor = Callable[[ToolContext, ToolProposal], ToolExecution]
 
 
@@ -169,6 +170,8 @@ def _wrap_write_resolution(ctx: ToolContext, domain: WriteDomain, pilot: WritePi
         return WriteHandoff(domain, content, ctx.credential_ref, pilot), None
     if kind == "batch":
         return BatchHandoff(content, ctx.credential_ref, pilot), None
+    if kind == "clarify_participants" and isinstance(content, ParticipantClarification):
+        return content, None
     template = CALENDAR_REPLY if domain == "calendar" else TODO_REPLY
     return notice_outcome(kind, content, ctx.credential_ref, template=template), None
 
