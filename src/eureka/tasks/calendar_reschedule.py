@@ -5,6 +5,7 @@ import json
 from zoneinfo import ZoneInfo
 
 from eureka.agent.loop_memory import LoopMemory
+from eureka.agent.planner import PastMeetingTimeError
 from eureka.tasks.agent_outcomes import OfficeNoticeOutcome
 from eureka.tasks.calendar_read_reply import PRIVATE_NOTICE
 from eureka.tasks.calendar_request import serialize_calendar_request
@@ -172,7 +173,7 @@ def selected_reschedule_proposal(
             picked_start = None
         if picked_start is not None:
             if now is not None and picked_start <= now.astimezone(ZoneInfo(tz_name)):
-                return None
+                raise PastMeetingTimeError("selected reschedule time is in the past")
             duration = max(15, int(draft.get("duration_minutes") or 30))
             picked_end = picked_start + timedelta(minutes=duration)
             start_iso = picked_start.isoformat(timespec="seconds")

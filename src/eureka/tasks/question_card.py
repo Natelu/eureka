@@ -38,12 +38,16 @@ def _question(cipher, principal, task_id, sealed):
             return None
         if not all(r[0:1] == "T" and r[1:].isascii() and r[1:].isdigit() for r in refs):
             return None
-        return item
+        facts = (saved.get("loop_state") or {}).get("facts") if isinstance(saved.get("loop_state"), dict) else None
+        notice = facts.get("reschedule_notice") if isinstance(facts, dict) else None
+        if not isinstance(notice, str) or not 1 <= len(notice.strip()) <= 160:
+            notice = None
+        return item, notice
     if not 2 <= len(refs) <= 8 or len(refs) != len(item["options"]):
         return None
     if not all(r[0:1] in {"C", "D", "G"} and r[1:].isascii() and r[1:].isdigit() for r in refs):
         return None
-    return item
+    return item, None
 
 
 def _row(conn, scope, task_id, *, locked=False):
@@ -72,9 +76,10 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher, *, rese
             or not memory_clear.context_task_current(conn, (*principal.scope, row[1]), task_id)
             or not cipher.credential_is_current(conn, principal, grant)):
         return None
-    item = _question(cipher, principal, task_id, sealed)
-    if item is None:
+    loaded = _question(cipher, principal, task_id, sealed)
+    if loaded is None:
         return None
+    item, reschedule_notice = loaded
     # Reuse the proven native widget without registering a batch write.
     track = f"q{task_id.hex}-" + model_cipher.question_card_token(principal, task_id, "track")
     is_reschedule = item.get("parameter") == "reschedule_time"
@@ -85,9 +90,11 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher, *, rese
         token = model_cipher.question_card_token(principal, task_id, key)
         options.append(BatchOption(f"{key}-{token}", label, key))
     if is_reschedule:
+        base_desc = "自选时间优先。选好后点卡片底部「确定」。" if options else "选好时间后点卡片底部「确定」。"
+        desc = f"{reschedule_notice}\n{base_desc}" if (reschedule_notice and not field_suffix) else base_desc
         spec = SimpleNamespace(
             title="请选择新的会议时间",
-            description="自选时间优先。选好后点卡片底部「确定」。" if options else "选好时间后点卡片底部「确定」。",
+            description=desc,
             field_label="推荐空闲时段（单选）",
             field_type="SELECT",
             items=tuple(options),

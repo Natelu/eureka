@@ -314,8 +314,10 @@ def test_selected_reschedule_proposal_picks_slot_datetime_or_falls_through():
     assert req_dt["start"] == datetime(2026, 12, 23, 10, 0, tzinfo=SHANGHAI)
     assert req_dt["end"] == datetime(2026, 12, 23, 11, 0, tzinfo=SHANGHAI)
 
-    # Past time or free-form natural language falls through to LLM
-    assert selected_reschedule_proposal(previous, "2026-12-21 10:00", memory, now=now) is None
+    # Past time raises PastMeetingTimeError immediately; free-form natural language falls through to LLM
+    from eureka.agent.planner import PastMeetingTimeError
+    with pytest.raises(PastMeetingTimeError):
+        selected_reschedule_proposal(previous, "2026-12-21 10:00", memory, now=now)
     assert selected_reschedule_proposal(previous, "后天上午10点", memory, now=now) is None
 
 
@@ -679,3 +681,57 @@ def test_parse_stream_form_callback_reads_latest_rotated_fields_after_in_place_r
     assert question_reset_source(f"{QUESTION_RESET_EVENT_PREFIX}{tid}:abcdef123456") == tid
     assert question_reset_source(f"{QUESTION_RESET_EVENT_PREFIX}{tid}:not-hex!") is None
     assert question_reset_source("model-question-choice:" + str(tid)) is None
+
+
+def test_emotion_reaction_marks_processing_then_completed(monkeypatch):
+    from eureka.integrations.dingtalk import reply as reply_mod
+
+    calls = []
+
+    class _Resp:
+        status_code = 200
+
+    def _fake_post(url, *, headers, json, allow_redirects, timeout):
+        calls.append((url, json["emotionName"], json["textEmotion"]["text"]))
+        return _Resp()
+
+    sender = reply_mod.RobotReplies("cid", "csec", "rob1")
+    monkeypatch.setattr(sender, "_token", lambda: "tok")
+    monkeypatch.setattr(reply_mod.requests, "post", _fake_post)
+
+    assert sender.mark_received("cid-1", "msg-1") is True
+    assert sender.mark_completed("cid-1", "msg-1") is True
+    assert calls == [
+        ("https://api.dingtalk.com/v1.0/robot/emotion/reply", "处理中", "处理中"),
+        ("https://api.dingtalk.com/v1.0/robot/emotion/recall", "处理中", "处理中"),
+        ("https://api.dingtalk.com/v1.0/robot/emotion/reply", "已完成", "已完成"),
+    ]
+
+
+def test_deliver_read_sends_private_notice_instead_of_truncating_in_form_card(monkeypatch):
+    from eureka.tasks import delivery_handlers
+    from eureka.tasks.calendar_read_reply import MESSAGE_TODO_NOTICE
+
+    sent = []
+    updated = []
+    sender = SimpleNamespace(
+        update_form_card=lambda **kw: (updated.append(kw), "ACCEPTED")[1],
+        send_calendar_read_result=lambda dest, msg: (sent.append((dest, msg)), ("ACCEPTED", "pqk-1"))[1],
+    )
+    ctx = SimpleNamespace(
+        conn=object(),
+        principal=SimpleNamespace(tenant="T", installation="I", actor="A"),
+        task_id=uuid4(),
+        template=MESSAGE_TODO_NOTICE,
+        kind="private",
+        destination="A",
+        form_card_enabled=True,
+        question_card_cipher=object(),
+        sender=sender,
+    )
+    monkeypatch.setattr(delivery_handlers, "question_result_track", lambda *_a, **_k: "q-track-1")
+    msg = "• 主题：吃午饭2\n• 时长：30 分钟\n请问您想改到什么时间？"
+    result = delivery_handlers._deliver_read(ctx, lambda *_a, **_k: msg, "send_calendar_read_result")
+    assert result == ("ACCEPTED", "pqk-1")
+    assert updated == []
+    assert sent == [("A", msg)]

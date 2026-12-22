@@ -191,6 +191,7 @@ def _deliver_read(ctx: DeliveryContext, take, method: str, *args, **kwargs):
     if message is None:
         return FAILED
     if (ctx.form_card_enabled and ctx.question_card_cipher is not None and ctx.kind == "private"
+            and ctx.template != MESSAGE_TODO_NOTICE
             and len(message.encode()) <= 1200 and callable(getattr(ctx.sender, "update_form_card", None))):
         track = _read_payload(question_result_track, ctx.conn, ctx.principal, ctx.task_id,
                               ctx.question_card_cipher)

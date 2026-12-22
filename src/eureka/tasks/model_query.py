@@ -635,9 +635,11 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         if ai_card_sender and command == "model_query" and has_earlier_reply(conn, lease):
             # Keep the final reply behind an earlier pending text instead of overtaking it via a card.
             ai_card_sender = None
-        dispatched, checkpoint_paused, previous_progress = conn.execute("""
-            SELECT read_card_dispatched, checkpoint_paused, ai_progress_reserved
-            FROM tasks WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
+        dispatched, checkpoint_paused, previous_progress, origin_conversation, origin_event_key = conn.execute("""
+            SELECT t.read_card_dispatched, t.checkpoint_paused, t.ai_progress_reserved,
+                   e.conversation_ref, e.event_key
+            FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+            WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
         """, lease.key).fetchone()
         if dispatched:
             _finish_task_without_outbox(conn, lease, None, status="UNKNOWN", command=command)
@@ -663,6 +665,18 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             # A replacement worker or the cancellation outbox owns the card.
             logging.getLogger(__name__).info("Progress cleanup skipped after lease loss")
 
+    def finish_reaction():
+        if (command != "model_query" or not origin_conversation or not origin_event_key
+                or ":" in origin_event_key or cleanup_sender is None):
+            return
+        mark_done = getattr(cleanup_sender, "mark_completed", None)
+        if callable(mark_done):
+            try:
+                mark_done(origin_conversation, origin_event_key)
+            except Exception:
+                pass
+
+    mark_done_on_exit = False
     try:
         if previous_progress and not checkpoint_paused:
             close_pending()
@@ -694,8 +708,10 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     logging.getLogger(__name__).info("reply_card_finished", extra=log_fields(
                         "reply_card_finished", outcome="UNKNOWN" if stream.final_delivery_unknown else "ACCEPTED",
                     ))
+                mark_done_on_exit = True
                 return lease.task_id
         with goal_controller.finish_turn(conn, lease, command):
+            mark_done_on_exit = True
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
             if isinstance(result, VerifiedGoal):
@@ -861,11 +877,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             else:
                 finish_with_reply(conn, lease, template="profile_unavailable_v1", status="FAILED")
     except CheckpointPaused:
+        mark_done_on_exit = False
         progress.pause()
         with task_log_context(lease):
             logging.getLogger(__name__).info("agent_paused", extra=log_fields("agent_paused", outcome="PAUSED"))
         return lease.task_id
     except PermissionError:
+        mark_done_on_exit = False
         with conn.transaction():
             cancelled = conn.execute("""
                 SELECT 1 FROM tasks WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s) AND status='CANCELLED'
@@ -877,6 +895,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         # A replacement worker or disabled installation owns the next transition.
         return None
     except Exception:
+        mark_done_on_exit = False
         # Keep the original error and checkpoint recovery semantics. Cancellation,
         # a replacement worker or an unavailable DB must not be bypassed.
         if progress.attempted:
@@ -885,6 +904,9 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             except Exception as cleanup_error:
                 logging.getLogger(__name__).warning("Progress cleanup deferred (%s)", type(cleanup_error).__name__)
         raise
+    finally:
+        if mark_done_on_exit:
+            finish_reaction()
     return lease.task_id
 
 
@@ -1460,8 +1482,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     f"所选会议时间已过（当前北京时间 {current_hm}），请提供未来的日期和时间：\n\n"
                     + (previous.asked.render() if previous.asked else "")
                 )
+                reissued = replace(previous, call_id=str(lease.task_id))
+                if (previous.asked and len(previous.asked.questions) == 1
+                        and previous.asked.questions[0].get("parameter") == "reschedule_time"
+                        and isinstance(previous.loop_state, dict)):
+                    facts = dict(previous.loop_state.get("facts") or {})
+                    facts["reschedule_notice"] = f"⚠️ 所选时间已过（当前 {current_hm}），请重新选择未来的时间。"
+                    reissued = replace(reissued, loop_state={**previous.loop_state, "facts": facts})
                 return OfficeNoticeOutcome(notice, credential_ref, ok=False, template=PRIVATE_NOTICE,
-                                           pending_question=replace(previous, call_id=str(lease.task_id))), None
+                                           pending_question=reissued), None
             return ReadResult(ProfileCheck("Transient")), None
         except PlanningFailed as exc:
             if previous is not None and claim_pending(conn, lease, execution, cipher, previous):
