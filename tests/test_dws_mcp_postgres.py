@@ -11,7 +11,8 @@ from alembic.config import Config
 import psycopg
 import pytest
 
-from eureka.agent.planner import ToolProposal
+from model_http import lookup_planner
+from eureka.tools.todo_tools import TODO_LIST
 from eureka.apps.grant_runtime import grant_runtime
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import (
@@ -31,7 +32,6 @@ from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.model_query import process_model_query
 from eureka.tools.gateway import (
-    TODO_LIST_TOOL,
     read_todo_dws_mcp_pilot,
     read_todo_pilot,
     resolve_active_delegated_token,
@@ -365,9 +365,9 @@ def test_model_query_dws_mcp_todo_end_to_end_and_runtime_role(conn, database, mo
         conn, InboundEvent("T", "I", "ask-todo-1", "A", "conv-a", "private", "model_query"),
         question="我今天有什么未完成待办？", cipher=question_cipher,
     )
-    planner = SimpleNamespace(
-        plan_tool=Mock(return_value=ToolProposal(TODO_LIST_TOOL, todo_is_done=False)),
-    )
+    planner = lookup_planner(TODO_LIST, {"status": "undone"}, "todos")
+    select = Mock(wraps=planner._request_selection)
+    monkeypatch.setattr(planner, "_request_selection", select)
     monkeypatch.setattr("requests.get", Mock(return_value=_mock_http(
         {"success": True, "result": {"cliAuthEnabled": True}},
     )))
@@ -383,7 +383,7 @@ def test_model_query_dws_mcp_todo_end_to_end_and_runtime_role(conn, database, mo
         oauth=oauth, dws_mcp=dws_mcp,
     )
     assert task_id is not None
-    assert planner.plan_tool.call_args.kwargs["todo_read_enabled"] is True
+    assert TODO_LIST.name in {tool.name for tool in select.call_args_list[0].args[2]}
 
     sent_messages = []
     sender = SimpleNamespace(

@@ -4,16 +4,25 @@
 
 ### 下次先做
 
-1. **MERGE-01** 核对当前分支已包含两条父历史，在支持 PostgreSQL 的环境用锁定依赖复跑 `tests/test_merge_migrations.py`、`tests/test_session_memory.py`、`tests/test_dws_messages_postgres.py` 和 `tests/test_meeting_invite_postgres.py`。验证单一迁移链、清除后旧证据失效及并发下仅受理一次。0054_conversation_memory 环境需独立升级演练。
-2. **MSG-01** 从 `src/eureka/tools/group_tools.py` 和 `src/eureka/tasks/agent_message_search.py` 验证单聊历史澄清和检索范围。复核 E-004 双员工隔离及 MEM-03A 投递恢复，见 [WBS](WBS.md)。
+1. **MERGE-02** 112 项对照已无 failed：62 passed / 50 skipped。50 项旧流程测试（composed_read、message_todo、R3 双对照、文档批量选择、旧三模式对照等）按用户决定标为 obsolete skip，原因写在各自函数第一行。后续若恢复这些功能再迁回测试；未推送、未部署。
+2. **MERGE-01** 在支持 PostgreSQL 的环境用锁定依赖复跑迁移、清除屏障和并发窗口；0054_conversation_memory 环境独立演练。
+3. **MSG-01** 从 `src/eureka/tools/group_tools.py` 和 `src/eureka/tasks/agent_message_search.py` 验证单聊历史澄清和检索范围。
 
 ### 当前状态
 
-- 目标分支为 `agent-loop`（第一父提交 `3586b04`），来源为 `codex/merge-agent-loop`（第二父提交 `3811b4c`）。未推送、未部署。
-- 657 项本地选集通过，健康路由已做进程内验证。PostgreSQL、独立服务进程、迁移实跑和真机验证尚未完成。C18–C21 的历史证据单独保留。
+- 修复副本 `/Users/lu/Documents/Codex/2026-12-22/new-chat/work/eureka` 在 `agent-loop@99b943d` 上加了两个修复提交，工作树还有未提交的测试夹具调整；主仓 `/Users/lu/code/eureka` 仍是 99b943d。未推送、未部署。
+- 对照：base3811 111 failed/1 passed，merge99 112 failed，修复副本从 78 failed/34 passed 降为 **0 failed / 62 passed / 50 skipped**（12:11 复跑，50 项旧流程测试按用户确认标 skip）。
+- 已适配：统一 Agent Loop 的 goal review（测试模型需回 `{"completed":…,"remaining":[]}`）、新的文档 AI 卡片文案与编号、PII/引用分类检查点步号、`plan_tool`-only 旧 planner 的单次读取收尾。
+- 50 项 skip 覆盖的是 d1483be 统一 Loop 重构删掉的旧流程，不代表已验证；完整回归、迁移、真实模型与部署均未执行。
 
 ### 本日记录
 
+- 12:11 · MERGE-02 按用户确认把 50 项旧流程测试标为 pytest.skip 并写明 d1483be 统一 Loop 重构原因（composed_read/message_todo/R3/document_directory/旧三模式/文档批量选择等）。112 项对照：62 passed / 50 skipped / 0 failed。
+- 12:20 · MERGE-02 群消息卡片用例续修：摘要恢复改走文本 Outbox、B 无群结果走 goal review、摘要转待办补 propose 工具调用；仍卡在“群替换后旧引用不得再生成待办”的安全断言，未通过。剩余 50 项几乎都指向 d1483be 统一 Loop 重构删除的旧流程（composed_read 已无调用方、message_todo.py 已删、document_directory_read.py 已删、旧执行模式/文档批量选择已删），待决定标记 obsolete 还是恢复旧实现。
+- 12:05 · MERGE-02 修复撤权后 AI 卡片断言：`finish_ai_card` 现在固定 `failed=False`，失败标记只体现在正文的 ✕ 文案；全量 50 failed / 62 passed。日历与身份 25 项已全通过。
+- 12:04 · MERGE-02 `test_model_tool_path_keeps_identity_outside_the_model` 全 25 项通过：非法参数/未注册工具/并行调用/超时改为按三次校验或中断路径断言，不再期待旧 Transient profile 结果；日历读取补 goal review，前一天场景补目标 TTL，meeting_disabled 改测统一 Loop 不提供写工具、只读日历。全量 51 failed / 61 passed。
+- 12:01 · MERGE-02 继续按统一 Loop 协议修测试模拟：单条消息搜索恢复改走 goal review 与文本 Outbox，暂停卡断言按是否已开始卡片区分，编号追问补同群同日期范围，日程冲突卡用新文案；全量 63 failed / 49 passed。
+- 11:58 · MERGE-02 适配文档卡片断言、消息历史分类 checkpoint 步号与群总结 goal review、待办读取的 review 响应；群详情/群消息旧 `plan_tool` 读取可完成。112 项对照为 68 failed / 44 passed，剩 68 项。
 - 10:31 · MERGE-01 对齐 PR #5 的合并方向，保留本地目标分支额外提交。代码、迁移和测试与已验证的合并结果一致。
 - 10:24 · MERGE-01 保留统一 Loop 和 0063 迁移链，移植固定步骤和消息范围校验，更新日程测试、能力矩阵与研发记录。见 [ADR](adr/DECISIONS.md#merge-01)。
 

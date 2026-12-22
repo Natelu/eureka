@@ -11,7 +11,8 @@ from alembic.config import Config
 import psycopg
 import pytest
 
-from eureka.agent.planner import ChatPlanner, ToolProposal
+from model_http import lookup_planner, single_read_review
+from eureka.agent.planner import ChatPlanner
 from eureka.apps.grant_runtime import grant_runtime
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.identity.authorization import (
@@ -29,7 +30,6 @@ from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.model_query import process_model_query
-from eureka.tools.gateway import CONTACT_SEARCH_TOOL
 from eureka.tools.group_tools import GROUP_SEARCH
 from eureka.tools.profile_tools import CONTACT_SEARCH
 from eureka.workplace.entities import Candidate, Resolution
@@ -176,9 +176,7 @@ def test_contact_search_end_to_end_disambiguation_ab_isolation_and_revoke(conn, 
     monkeypatch.setattr(requests, "get", fake_get)
     monkeypatch.setattr(requests, "post", fake_post)
 
-    planner = SimpleNamespace(
-        plan_tool=lambda q, **kw: ToolProposal(CONTACT_SEARCH_TOOL, contact_query="李明") if kw.get("contact_search_enabled") else None,
-    )
+    planner = lookup_planner(CONTACT_SEARCH, {"name": "李明"}, "contacts")
 
     delivered: list[tuple[str, str]] = []
     sender = SimpleNamespace(
@@ -245,6 +243,8 @@ def test_group_search_private_delivery_isolated_by_org_employee_and_revocation(c
 
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
+            if review := single_read_review(json, {"groups"}):
+                return _json_resp(review)
             assert GROUP_SEARCH.name in {tool["function"]["name"] for tool in json["tools"]}
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function", "function": {"name": GROUP_SEARCH.name, "arguments": '{"name":"测试评审"}'},
@@ -320,6 +320,7 @@ def test_group_search_private_delivery_isolated_by_org_employee_and_revocation(c
 
 
 def test_direct_group_lookup_when_disabled_replies_without_contact_or_model_call(conn, database):
+    pytest.skip("obsolete legacy disabled-group fast path removed by unified Agent Loop refactor (d1483be)")
     cipher = _cipher(b"1")
     question_cipher = _cipher(b"2")
     oauth = _oauth(database, cipher)
@@ -355,9 +356,15 @@ def test_directory_checkpoint_worker_takeover(conn, database, monkeypatch, tool,
     _grant_employee(conn, ACTOR_A, cipher, access="token-A")
     task = receive(conn, InboundEvent("T", "I", "lookup", "A", "dm-A", "private", "model_query"),
                    question=query, cipher=question_cipher)
-    model = Mock(return_value=_json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+    initial = _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
         "type": "function", "function": {"name": tool.name, "arguments": json.dumps({"name": name})},
-    }]}}]}))
+    }]}}]})
+
+    def choose(*args, json, **kwargs):
+        review = single_read_review(json, {"contacts" if kind == "person" else "groups"})
+        return _json_resp(review) if review else initial
+
+    model = Mock(side_effect=choose)
     monkeypatch.setattr(requests, "post", model)
 
     hint = "合成部门或人数提示"
@@ -378,7 +385,7 @@ def test_directory_checkpoint_worker_takeover(conn, database, monkeypatch, tool,
             run(conn)
 
     started, sealed = conn.execute("""
-        SELECT observation_started, observation_ciphertext FROM eureka_secrets.agent_model_steps WHERE task_id=%s
+        SELECT observation_started, observation_ciphertext FROM eureka_secrets.agent_model_steps WHERE task_id=%s AND step_no=1
     """, (task,)).fetchone()
     assert started
     if scenario == "interrupted":
@@ -392,7 +399,7 @@ def test_directory_checkpoint_worker_takeover(conn, database, monkeypatch, tool,
     conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
     with psycopg.connect(database, autocommit=True) as resumed:
         assert run(resumed) == task
-    model.assert_called_once()
+    assert model.call_count == (1 if scenario == "interrupted" else 2)
     lookup.assert_called_once()
 
     status, = conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone()

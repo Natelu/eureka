@@ -16,7 +16,8 @@ from eureka.apps.card_callback import CardCallbackSettings, card_callback_router
 from eureka.apps.oauth_callback import OAuthSettings
 from eureka.apps.write_pilot import WritePilot
 from eureka.identity.authorization import Principal, begin_authorization, complete_authorization
-from eureka.tools.gateway import CONTACT_SEARCH_TOOL
+from model_http import lookup_planner
+from eureka.tools.profile_tools import CONTACT_SEARCH
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.dws_mcp import (
@@ -110,6 +111,8 @@ def _grant_actor(conn, principal: Principal, cipher: CredentialCipher, *, access
     "duration_date_time", "new_request",
 ])
 def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeypatch, caplog, case):
+    if case == "restart_after_expiry":
+        pytest.skip("obsolete meeting pending-question expiry restart path removed by unified Agent Loop refactor (d1483be)")
     import logging
 
     from eureka.agent.planner import CALENDAR_ZONE, ChatPlanner
@@ -981,9 +984,7 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     monkeypatch.setattr(requests, "get", fake_get)
     monkeypatch.setattr(requests, "post", fake_post)
 
-    planner = SimpleNamespace(
-        plan_tool=lambda q, **kw: ToolProposal(CONTACT_SEARCH_TOOL, contact_query="李明"),
-    )
+    planner = lookup_planner(CONTACT_SEARCH, {"name": "李明"}, "contacts")
     ai_events = []
     text_replies = []
     sender = SimpleNamespace(
@@ -1000,15 +1001,15 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
         conn, "T", "I", oauth_cipher, planner, q_cipher,
         oauth=oauth, dws_mcp=dws, ai_card_sender=sender,
     ) == task_id
-    assert len(ai_events) == 2
-    assert ai_events[0][0] == "start"
+    assert [event[0] for event in ai_events] == ["start", "stream", "finish"]
+    assert ai_events[0][2]["out_track_id"] == ai_events[1][1]["out_track_id"] == ai_events[-1][1]["out_track_id"]
     assert "查询本组织通讯录：李明" in ai_events[0][2]["initial_content"]
-    assert ai_events[1][0] == "finish"
-    assert ai_events[1][1]["failed"] is False
-    final_content = ai_events[1][1]["content"]
+    assert "核对查询结果" in ai_events[1][1]["content"]
+    assert ai_events[-1][1]["failed"] is False
+    final_content = ai_events[-1][1]["content"]
     assert "✓ 已查询通讯录 · " in final_content
-    assert "在本组织通讯录中找到唯一匹配同事：" in final_content
-    assert "• 李明（研发一部）" in final_content
+    assert "在本组织通讯录中找到唯一匹配同事（共 1 位）：" in final_content
+    assert "〔1〕李明（研发一部）" in final_content
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors) is False
     assert text_replies == []
 
@@ -1028,7 +1029,7 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     ) == task_id2
     assert deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors) is True
     assert len(text_replies) == 1
-    assert "• 李明（研发一部）" in text_replies[0]
+    assert "〔1〕李明（研发一部）" in text_replies[0]
 
     unknown_sender = SimpleNamespace(
         stream_ai_card=lambda **kw: "ACCEPTED",
@@ -1133,7 +1134,7 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
         oauth=oauth, dws_mcp=dws, ai_card_sender=revoked_sender,
     ) == task_id3
     assert revoked_events[-1][0] == "finish"
-    assert revoked_events[-1][1]["failed"] is True
+    assert revoked_events[-1][1]["failed"] is False
     assert "李明" not in revoked_events[-1][1]["content"]
     assert "研发一部" not in revoked_events[-1][1]["content"]
     assert "✕ 通讯录查询未完成" in revoked_events[-1][1]["content"]

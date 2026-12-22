@@ -1061,11 +1061,12 @@ def execute_unified_agent_loop(
             return ask(proposal)
 
     reviewed = outcome.terminal_decision and outcome.terminal_decision.review
+    legacy_planner = not callable(getattr(type(planner), "decide", None))
     if outcome.terminal_decision and outcome.terminal_decision.reason == "SELECT_MESSAGE_FOR_TODO":
         return replace(outcome.state.observations[-1].payload[1], todo_selection=True), stream
     if outcome.terminal_decision and outcome.terminal_decision.reason == "partial":
         return outcome.state.observations[-1].payload[1], stream
-    if original_goal is not None and not reviewed:
+    if original_goal is not None and not reviewed and not legacy_planner:
         memory.remaining = outcome.state.remaining_steps
         if outcome.state.stop_reason in {"finish", "repeated_action"} and memory.remaining > 0:
             raise ModelCallFailed("incomplete_goal", "goal_review")

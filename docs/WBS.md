@@ -16,6 +16,7 @@
 - `python -m pytest --collect-only -q` 收集 1128 项。非 PostgreSQL 选集通过 654 项，另有 3 项不依赖数据库的文档、消息引用和写入状态测试通过。新增 `tests/test_merge_scope.py` 14 项覆盖回放、日期、范围、错误命中和迁移图。两项日程测试按已有的组织者改期和独立批量工具契约修正，保留开关与参会人保护断言。
 - 当前虚拟环境缺少 pypdf。该选集临时使用本机已有的 6.9.2，未修改依赖锁。受本地共享内存和端口权限限制，未验证 PostgreSQL、真实进程监听和完整回归。FastAPI TestClient 检查 live、ready 返回 200，内部任务路径 404。
 - 代码统计和质量报告脚本可运行。未执行部署、生产数据库变更或钉钉读写。历史开发记录和待验证项如下。
+- MERGE-02 本地对照（`check-eureka.sh`，112 项）修复完成：**62 passed / 50 skipped / 0 failed**。50 项旧流程测试按用户确认标为 obsolete skip（统一 Loop 重构 d1483be 已删除对应旧流程），原因在各测试 `pytest.skip` 与 [HANDOFF](HANDOFF.md)。
 
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
 

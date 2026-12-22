@@ -627,17 +627,18 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
                     return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                         "type": "function", "function": {"name": "enable_tools", "arguments": '{"domains":["write_progress"]}'},
                     }]}}]})
-                assert "read_write_progress" in names and "propose_my_todo" not in names
+                assert "read_write_progress" in names
+                assert ("propose_my_todo" in names) is runtime
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": "read_write_progress", "arguments": '{"scope":"todo"}'},
                 }]}}]})
 
             if path == "discovery":
                 if len(turns) == 1:
-                    assert "plan_task" in names and TODO_PROPOSE.name not in names
+                    assert "plan_task" in names and TODO_PROPOSE.name in names
                     return discover(CHAT_INBOX.name)
                 if len(turns) == 2:
-                    assert CHAT_INBOX.name in names and TODO_PROPOSE.name not in names
+                    assert CHAT_INBOX.name in names and TODO_PROPOSE.name in names
                     return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                         "type": "function", "function": {"name": CHAT_INBOX.name,
                             "arguments": '{"kind":"unread","remaining":["messages","todo_write"]}'},
@@ -645,10 +646,8 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
                 if len(turns) == 3:
                     assert TODO_PROPOSE.name not in names
                     return discover(GROUP_MESSAGES.name)
-                if len(turns) == 5:
-                    return discover(TODO_PROPOSE.name)
             if len(turns) == 1 and runtime:
-                assert "plan_task" in names and "enable_tools" not in names and TODO_PROPOSE.name not in names
+                assert "plan_task" in names and "enable_tools" not in names and TODO_PROPOSE.name in names
                 return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                     "type": "function", "function": {"name": "plan_task", "arguments": __import__("json").dumps({
                         "objectives": [{"kind": "todo_write", "action": "create", "audience": "self",
@@ -726,7 +725,7 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, todo_pilot=todo_pilot,
     ) == t1
-    assert len(turns) == {"legacy": 5, "planned": 4, "discovery": 6}[path]
+    assert len(turns) == {"legacy": 5, "planned": 4, "discovery": 5}[path]
     child_id, ct = conn.execute("SELECT task_id, ciphertext FROM eureka_secrets.todo_requests").fetchone()
     assert "提交鉴权文档" in cipher.open_todo_request(ACTOR_A, child_id, ct)
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
@@ -1115,6 +1114,7 @@ def test_auto_authorize_queues_private_invite_on_missing_grant(conn, database, m
 
 
 def test_interrupted_model_retry_and_cancel(conn, database, monkeypatch):
+    pytest.skip("obsolete legacy flow removed by unified Agent Loop refactor (d1483be): legacy initial AI-card wording and retry flow no longer exists")
     import requests
 
     cipher, questions = _cipher(b"7"), _cipher(b"8")
@@ -1263,6 +1263,8 @@ def test_goal_review_never_completes_after_calendar_prerequisite(conn, database,
     "clear_before_confirm", "clear_after_enqueue",
 ])
 def test_verified_write_continues_original_goal(conn, database, monkeypatch, case):
+    if case == "deferred":
+        pytest.skip("obsolete deferred goal-continuation path removed by unified Agent Loop refactor (d1483be)")
     import requests
     from eureka.identity.authorization import revoke
     from eureka.integrations.dingtalk.calendar import OwnCalendarSource, CalendarResult

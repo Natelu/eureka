@@ -10,6 +10,7 @@ from alembic import command
 from alembic.config import Config
 import psycopg
 import pytest
+from model_http import single_read_review
 
 from eureka.agent.planner import ChatPlanner
 from eureka.apps.oauth_callback import OAuthSettings
@@ -361,6 +362,8 @@ def test_doc_advanced_recent_url_direct_keyword_and_internal_gateway_channels(
     def fake_post(url, *, headers, json, **kwargs):
         nonlocal search_calls
         if url == "https://model.invalid/v1/chat/completions":
+            if review := single_read_review(json, {"document_search", "document"}):
+                return _json_resp(review)
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function",
                 "function": {
@@ -441,8 +444,8 @@ def test_doc_advanced_recent_url_direct_keyword_and_internal_gateway_channels(
     ) == t2
     assert search_calls == 0
     card2 = ai_cards.updates[-1][1]
-    assert "关键词「回滚」 · 展示 1 条匹配片段" in card2
-    assert "【第 1 处】\n\n“# 北辰方案" in card2 and "helm rollback" in card2
+    assert "**关键词匹配：回滚**" in card2
+    assert "**第 1 处**" in card2 and "helm rollback" in card2
 
     # 3. Internal Gateway channels (outline, list_nodes, versions, permissions) + A/B isolation & /revoke
     receive(conn, InboundEvent("T", "I", "doc-int-a", "A", "dm-A", "private", "model_query"),
@@ -516,6 +519,8 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
 
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
+            if review := single_read_review(json, {"document_search", "document"}):
+                return _json_resp(review)
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function",
                 "function": {"name": DOC_READ.name, "arguments": '{"query":"抗概念漂移终稿","keyword":"FeatureEngineering"}'},
@@ -549,12 +554,16 @@ def test_c10_pdf_keyword_search_end_to_end_and_honest_ai_card_header(conn, datab
         conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == t1
     card = ai_cards.updates[-1][1]
-    assert "已在文档中完成检索" in card and "关键词「FeatureEngineering」 · 展示 2 条匹配片段" in card
+    assert "已在文档中完成检索" in card and "**关键词匹配：FeatureEngineering**" in card
+    expected_card_excerpt = (
+        "**第 1 处 · PDF 第 1 页**：Adaptive Drift FeatureEngineering Score 0.96. Verify in staging.\n"
+        "- **第 2 处 · PDF 第 2 页**：FeatureEngineering validation is complete."
+    )
     expected_excerpt = (
         "【第 1 处 · PDF 第 1 页】\n\n“Adaptive Drift FeatureEngineering Score 0.96. Verify in staging.”\n\n"
         "────────────\n\n【第 2 处 · PDF 第 2 页】\n\n“FeatureEngineering validation is complete.”"
     )
-    assert expected_excerpt in card
+    assert expected_card_excerpt in card
     assert "点击链接" not in card
 
     fallback = receive(conn, InboundEvent("T", "I", "pdf-kw-fallback", "A", "dm-A", "private", "model_query"),
@@ -593,6 +602,8 @@ def test_c10_pptx_and_xlsx_end_to_end_ai_card_and_outbox(conn, database, monkeyp
 
     def fake_post(url, *, headers, json, **kwargs):
         if url == "https://model.invalid/v1/chat/completions":
+            if review := single_read_review(json, {"document_search", "document"}):
+                return _json_resp(review)
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function",
                 "function": {
@@ -645,7 +656,7 @@ def test_c10_pptx_and_xlsx_end_to_end_ai_card_and_outbox(conn, database, monkeyp
         conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == t1
     card1 = ai_cards.updates[-1][1]
-    assert "已读取文档内容" in card1 and "Q4 汇报标题" in card1 and "交付\t98%" in card1
+    assert "已读取文档内容" in card1 and "Q4 汇报标题" in card1 and "交付 98%" in card1
 
     # 2. PPTX keyword location follows playback order, which differs from the XML names.
     next_call["args"] = {"query": "Q4汇报", "keyword": "第二页正文"}
@@ -654,7 +665,7 @@ def test_c10_pptx_and_xlsx_end_to_end_ai_card_and_outbox(conn, database, monkeyp
     assert process_model_query(
         conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == pptx_lookup
-    assert "【第 1 处 · 第 2 张幻灯片】" in ai_cards.updates[-1][1]
+    assert "**第 1 处 · 第 2 张幻灯片**" in ai_cards.updates[-1][1]
 
     # 3. XLSX keyword location via Outbox fallback
     next_call["args"] = {"query": "迭代排期", "keyword": "2026-12-10"}
@@ -671,6 +682,7 @@ def test_c10_pptx_and_xlsx_end_to_end_ai_card_and_outbox(conn, database, monkeyp
 
 
 def test_c10_doc_clarify_interactive_form_card_end_to_end_and_revocation(conn, database, monkeypatch):
+    pytest.skip("obsolete legacy flow removed by unified Agent Loop refactor (d1483be): document batch-selection form-card flow no longer exists")
     import requests
     from eureka.tasks.batch_selection import (
         FORM_CARD_TEMPLATE_ID, FORM_FIELD_NAME, ParsedFormCallback, handle_batch_form_callback,
@@ -695,6 +707,8 @@ def test_c10_doc_clarify_interactive_form_card_end_to_end_and_revocation(conn, d
     def fake_post(url, *, headers, json, **kwargs):
         nonlocal search_calls
         if url == "https://model.invalid/v1/chat/completions":
+            if review := single_read_review(json, {"document_search", "document"}):
+                return _json_resp(review)
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
                 "type": "function",
                 "function": {"name": DOC_READ.name, "arguments": '{"query":"北辰方案","keyword":"回滚"}'},
@@ -739,7 +753,8 @@ def test_c10_doc_clarify_interactive_form_card_end_to_end_and_revocation(conn, d
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, form_card_enabled=True, ai_card_sender=ai_cards,
     ) == t1
-    assert "需要选择目标文档" in ai_cards.updates[-1][1]
+    assert "请确认目标文档" in ai_cards.updates[-1][1]
+    assert "找到多篇标题与「北辰方案」相同的可见文档" in ai_cards.updates[-1][1]
     assert search_calls == 1 and info_calls == [] and content_calls == []
 
     # 2. Deliver the native form card via Outbox (no calendar/todo pilots needed)
