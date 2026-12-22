@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Header
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Header, Request
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
 from eureka.ops.detail import aad
@@ -82,7 +82,7 @@ class AuthorizedAssets(StaticFiles):
         await super().__call__(scope, receive, secured_send)
 
 
-def mount_ops_admin(app: FastAPI, settings: Settings | None = None):
+def mount_ops_admin(app: FastAPI, settings: Settings | None = None, *, oa=None):
     settings = settings or Settings.from_env()
     if settings is None:
         return
@@ -112,7 +112,8 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None):
     def authorize(credentials=Depends(basic)):
         check(credentials)
 
-    router = APIRouter(prefix="/admin", dependencies=[Depends(authorize)], include_in_schema=False)
+    prefix = oa.prefix if oa else "/admin"
+    router = APIRouter(prefix=prefix, dependencies=[Depends(oa.require if oa else authorize)], include_in_schema=False)
     scope = (settings.tenant, settings.installation)
     recent = "tenant_id=%s AND installation_id=%s AND created_at >= now() - %s*interval '1 hour'"
 
@@ -132,7 +133,7 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None):
 
     @router.get("")
     def redirect():
-        return RedirectResponse("/admin/", headers=SECURITY_HEADERS)
+        return RedirectResponse(prefix + "/", headers=SECURITY_HEADERS)
 
     @router.get("/")
     def index():
@@ -252,13 +253,15 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None):
                 FROM eureka_ops.events WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
                 ORDER BY created_at,event_id LIMIT 201""", (*scope,task_id)).fetchall()
         return {**row, "spans": spans[:100], "events": events[:200],
-                "truncated": len(spans)>100 or len(events)>200, "review": bool(reviewers and audit_dsn)}
+                "truncated": len(spans)>100 or len(events)>200, "review": bool((oa or reviewers) and audit_dsn)}
 
     @router.post("/api/requests/{task_id}/content")
-    def content(response: Response, task_id: UUID, x_ops_review: str = Header(default="")):
+    def content(request: Request, response: Response, task_id: UUID, x_ops_review: str = Header(default="")):
         operator, _, token = x_ops_review.partition(":")
         digest = hashlib.sha256(token.encode()).hexdigest()
-        if (not audit_dsn or not reviewers or len(token)<32 or not operator or
+        if oa:
+            operator = request.state.operator
+        elif (not audit_dsn or not reviewers or len(token)<32 or not operator or
                 not hmac.compare_digest(digest.encode(), str(reviewers.get(operator,"")).encode())):
             raise HTTPException(403, headers=SECURITY_HEADERS)
         if not guard.acquire(blocking=False):
@@ -322,7 +325,10 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None):
             raise HTTPException(404, "Evaluation run not found", headers=SECURITY_HEADERS)
         return item
 
+    if oa:
+        oa.mount(app, settings.static_dir)
     app.include_router(router)
     assets = settings.static_dir / "assets"
     if assets.is_dir():
-        app.mount("/admin/assets", AuthorizedAssets(assets, authorize_asset), name="ops-assets")
+        app.mount(prefix + "/assets", StaticFiles(directory=assets) if oa else AuthorizedAssets(assets, authorize_asset),
+                  name="ops-assets")

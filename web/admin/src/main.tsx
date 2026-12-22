@@ -20,7 +20,7 @@ import Typography from 'antd/es/typography';
 import type { TableColumnsType, TableProps } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import 'antd/dist/reset.css';
-import { api, useRead } from './api';
+import { api, useRead, root, oa } from './api';
 import type { Load } from './api';
 import type { EvalCase, EvalDetail, EvalRun, EvalSide, EventRow, Overview, Page, ToolRow, Trace, UserRow } from './types';
 import './styles.css';
@@ -104,7 +104,7 @@ function LoadPanel<T>({ value, reload, children }: {
       title={auth ? '没有查看权限' : value.code === 404 ? '未找到记录' : '暂时无法加载数据'}
       description={value.code === 401 ? '请在运维入口登录后重试。' : value.code === 403 ? '当前账号没有此资源的管理员权限。' : '请重试，或检查运维 API 是否可用。'}
       type={auth ? 'warning' : 'error'} showIcon
-      action={value.code === 401 ? <Button href="/admin/">管理员登录</Button> : <Button onClick={reload}>重试</Button>}
+      action={value.code === 401 ? <Button href={root}>重新登录</Button> : <Button onClick={reload}>重试</Button>}
     />;
   }
   if (value.status === 'ready') return children(value.data);
@@ -278,7 +278,7 @@ function Evidence({d}:{d:RequestInfo}) {
     setError(''); setBusy(true);
     try {
       const res = await fetch(api('requests/'+d.task_id+'/content'),{method:'POST',cache:'no-store',
-        credentials:'same-origin',redirect:'error',headers:{'X-Ops-Review':token}});
+        credentials:'same-origin',redirect:'error',headers:oa?{'X-Ops-Action':'review'}:{'X-Ops-Review':token}});
       if (res.ok) setContents(await res.json());
       else setError(res.status===403?'凭据无效或无查看权限':res.status===404?'内容已过期或未留存':'暂时无法查看');
     } catch {setError('暂时无法查看')} finally {setBusy(false)}
@@ -288,7 +288,7 @@ function Evidence({d}:{d:RequestInfo}) {
     {!d.spans.length ? <Empty description="没有详细采集记录，历史正文不会回填" /> :
       <>{contents ? <Button onClick={()=>setContents(undefined)}>隐藏正文</Button> : d.review &&
         <form onSubmit={reveal} autoComplete="off"><Flex gap="small" wrap align="center">
-          <input type="password" name="review" required autoComplete="off" placeholder="个人审阅凭据" aria-label="个人审阅凭据"/>
+          {!oa && <input type="password" name="review" required autoComplete="off" placeholder="个人审阅凭据" aria-label="个人审阅凭据"/>}
           <Button loading={busy} htmlType="submit">查看正文</Button>
           <Text type="secondary">访问会被审计，正文两分钟后隐藏</Text>
         </Flex></form>}
@@ -415,7 +415,7 @@ function App() {
     if (next.screen !== 'overview') params.set('view', next.screen);
     if (next.trace) params.set('trace', next.trace);
     if (next.run) params.set('run', next.run);
-    history.pushState(null, '', `/admin/${params.size ? `?${params}` : ''}`);
+    history.pushState(null, '', `${root}${params.size ? `?${params}` : ''}`);
     setRoute(next);
   };
   const trace = route.trace;
@@ -434,7 +434,7 @@ function App() {
   return <Layout className="shell">
     <Layout.Header className="topbar">
       <div className="brand"><span className="brand-icon" aria-hidden="true">E</span> Eureka <span className="brand-sub">运维台</span></div>
-      <Tag className="header-tag">只读</Tag>
+      {oa ? <Button onClick={async()=>{const r=await fetch(root+'logout',{method:'POST',headers:{'X-Ops-Action':'logout'}});if(r.ok)location.replace(root+'?signedout=1')}}>退出登录</Button> : <Tag className="header-tag">只读</Tag>}
     </Layout.Header>
     <Layout.Content>
       <div className="body">

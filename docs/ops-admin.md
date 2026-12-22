@@ -1,5 +1,13 @@
 # Eureka 运维台与回归库（alpha）
 
+## Alpha 公网运维入口
+
+在钉钉打开 https://eurekab.top:8443/alpha/admin/ 。工作台微应用优先使用 requestAuthCode，兼容旧版 runtime.permission.requestAuthCode。侧边栏取码失败时可以用钉钉网页登录。网页登录只申请 openid 和 corpid，在独立运维路径接收授权结果，不改动机器人回调。若钉钉提示未登记重定向地址，需在开放平台对应应用中追加独立运维登录返回地址，保留所有业务回调。运行环境必须匹配已部署的 HTTPS 来源和端口。
+
+独立 alpha-ops-oa 使用当前安装的 EUREKA_PRIVATE_MEMBERS。每次访问都检查挂载文件，变更按 Kubernetes Secret 卷投影周期生效。应用没有默认全员模式。所有名单成员都能查看运维数据和审计查看正文，不授予业务操作权限。会话最长两小时，保存在单实例内存中，重启后重新登录。运维公网服务不接收 Basic、旧审阅口令和浏览器传入的用户身份。下节的回环访问说明仅适用于旧内部接口。
+
+部署清单见 deploy/alpha-ops-oa.yaml。独立进程启动 eureka.ops.oa:create，前端使用 npm ci 和 npm run build，固定版本 dingtalk-jsapi 随应用打包。scripts/ops_edge.py check、apply 和 rollback 分别对初次接入执行校验、部署和撤回，仅对 eureka-dev 共享边缘网关增加运维前缀及登录限流。已挂载路由时无需再次 apply。只升级运维服务时无需重启网关、业务 API、Bot、Worker 或数据库。
+
 ## 现行 Alpha 增补（优先于下列最初统计方案）
 
 在仓库根目录运行 `./scripts/ops_access.ps1 open`，访问 http://127.0.0.1:18081/admin/ 。账号 `eureka-ops`。另开 PowerShell 运行 `./scripts/ops_access.ps1 password` 复制登录密码，进入请求详情后用 `./scripts/ops_access.ps1 review` 复制个人审阅凭据。仅授权操作者在可信终端使用，粘贴后清理剪贴板，不在聊天里发送。当前只配置了一位审阅人，新增人员需要独立凭据和授权。转发中断后可重新运行 open。

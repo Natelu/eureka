@@ -189,8 +189,22 @@ def test_business_trace_and_audited_evidence(database, tmp_path, monkeypatch):
         assert response.status_code == 200, response.text
         assert "private-token" not in response.text and "synthetic result" in response.text
         assert "synthetic question" in response.text and "synthetic reply" in response.text
+        from eureka.ops import oa
+        roster = tmp_path / "members"
+        roster.write_text('["A","B","C"]')
+        monkeypatch.setattr(oa, "exchange", lambda code: "C")
+        app = FastAPI()
+        mount_ops_admin(app, Settings("T","I",database,"","",tmp_path),
+                        oa=oa.Login(roster, "T", "app", b"synthetic"))
+        with TestClient(app, base_url=oa.ORIGIN) as oa_client:
+            assert oa_client.post("/alpha/admin/login", json={"code":"valid"},
+                                  headers={"Origin":oa.ORIGIN, "X-Ops-Action":"login"}).status_code == 204
+            reviewed = oa_client.post("/alpha"+path+"/content",
+                                      headers={"Origin":oa.ORIGIN, "X-Ops-Action":"review"})
+            assert reviewed.json() == response.json()
         with psycopg.connect(database) as conn:
-            assert conn.execute("SELECT operator_name FROM eureka_ops.access_audit").fetchall()==[("tester",)]
+            operators = conn.execute("SELECT operator_name FROM eureka_ops.access_audit ORDER BY accessed_at").fetchall()
+            assert operators[0] == ("tester",) and operators[1][0].startswith("oa-")
             conn.execute("UPDATE eureka_ops.payloads SET expires_at=now()")
         assert client.post(path+"/content",auth=AUTH,headers=headers).status_code == 404
         with psycopg.connect(database) as conn:
