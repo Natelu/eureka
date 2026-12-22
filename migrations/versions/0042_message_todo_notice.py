@@ -1,5 +1,6 @@
 """Allow private clarification notices for group messages converted to todos."""
 from alembic import op
+from migrations.branch_checks import sibling_values
 
 revision = "0042_message_todo_notice"
 down_revision = "0041_read_card_dispatch"
@@ -16,9 +17,10 @@ _TEMPLATES = (
 
 
 def upgrade():
+    extra_template = sibling_values("reply_outbox", "template", ['group_interaction_v1', 'group_private_notice_v1', 'group_handoff_v1'])
     op.execute(f"""
         ALTER TABLE public.reply_outbox DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES},'message_todo_notice_v1')),
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES},'message_todo_notice_v1'{extra_template})),
         ADD CONSTRAINT message_todo_notice_private CHECK (
             template <> 'message_todo_notice_v1' OR conversation_kind = 'private'
         );
@@ -26,6 +28,7 @@ def upgrade():
 
 
 def downgrade():
+    extra_template = sibling_values("reply_outbox", "template", ['group_interaction_v1', 'group_private_notice_v1', 'group_handoff_v1'])
     op.execute(f"""
         DELETE FROM eureka_secrets.calendar_read_replies p USING public.reply_outbox o
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(o.tenant_id,o.installation_id,o.task_id)
@@ -33,5 +36,5 @@ def downgrade():
         DELETE FROM public.reply_outbox WHERE template='message_todo_notice_v1';
         ALTER TABLE public.reply_outbox DROP CONSTRAINT message_todo_notice_private,
         DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES}));
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES}{extra_template}));
     """)

@@ -1,68 +1,43 @@
 """Load repository-owned prompt guidance for supported office tasks."""
 
-import re
-from dataclasses import dataclass
-from types import MappingProxyType
 from functools import lru_cache
 from importlib.resources import files
 
 
-def requested_search_source(question: str) -> str | None:
-    """Recognize explicit, standalone retrieval requests. Leave compound actions to the planner."""
-    text = question.strip().rstrip("？?！!。")
-    if not re.search(r"文档|知识库资料|新闻|头条|资讯", text):
-        return None
-    if re.search(r"创建|安排|预约|提醒|待办|转发|改期|取消|总结|对比|然后|并且", text):
-        return None
-    if re.search(r"(?:群|聊天|会话).{0,16}(?:分享|发过|发的|发了|提到|讨论|消息|说过)", text):
-        return "messages"
-    if re.search(r"(?:查|找|搜|有哪些|有什么|看看).*?(?:文档|知识库资料)(?:吗|呢)?$", text):
-        return "documents"
-    if re.search(r"(?:有哪些|有什么|看看|查|搜|找|最新|今天).*?(?:新闻|头条|资讯)(?:吗|呢)?$", text):
-        return "news"
-    return None
-
-
-def is_review_request(question: str) -> bool:
-    return "评审" in question and any(term in question for term in ("不同意见", "异议", "反对"))
-
-
-def group_summary_kind(question: str) -> str | None:
-    if "群" not in question:
-        return None
-    if is_review_request(question):
-        return "review"
-    if any(term in question for term in ("总结", "梳理", "概括")) and any(
-        term in question for term in ("消息", "讨论", "关于", "聊了")
-    ):
-        return "discussion"
-    return None
-
-
-@dataclass(frozen=True)
-class SkillSpec:
-    name: str
-    scene: str
-    required_tools: frozenset[str]
-    version: int = 1
-
-
-SKILLS = MappingProxyType({
-    "group-message-review": SkillSpec("group-message-review", "messages", frozenset({"workplace.messages.search"})),
-})
-
-
-@lru_cache(maxsize=len(SKILLS))
-def _load_registered(spec: SkillSpec) -> str:
-    return files("eureka.agent").joinpath("skills", spec.name, "SKILL.md").read_text(encoding="utf-8").strip()
-
-
-def skill_guidance(name: str, available: set[str]) -> str:
-    spec = SKILLS.get(name)
-    if not spec or not spec.required_tools.issubset(available):
-        return ""
-    return _load_registered(spec)
-
-
+@lru_cache(maxsize=1)
 def group_review_guidance() -> str:
-    return skill_guidance("group-message-review", {"workplace.messages.search"})
+    resource = files("eureka.agent").joinpath("skills", "group-message-review", "SKILL.md")
+    return resource.read_text(encoding="utf-8").strip()
+
+
+SKILL_REGISTRY = {
+    "messages": "Keep explicit search terms, source and date limits. For history or members, "
+                "resolve the named group first. Never substitute chat search for public news "
+                "or a knowledge-base document lookup.",
+    "docs": "Keep folder and keyword separate. Use a verified document reference for follow-up reads.",
+    "contacts": "Do not use directory results to read another person's private data.",
+    "write_progress": "Only check progress for an explicit inquiry about a submitted write.",
+}
+
+
+def turn_guidance(domains, *, planning=False, discovery=False):
+    """Only repository-owned guidance can contribute to a model request."""
+    parts = [body for key, body in SKILL_REGISTRY.items() if key in domains]
+    if discovery:
+        parts.append("Use tool_search for missing reads (including inbox, groups, contacts, docs), "
+                     "explicit progress inquiries or requested changes. Call the loaded tool next. "
+                     "Loading is not approval or completion.")
+    if planning or discovery:
+        parts.append("Check every clause. When a read accepts remaining, list all later requested outcomes, "
+                     'e.g. remaining=["todos_undone"] for calendar followed by unfinished todos. '
+                     "Use [] only for a standalone lookup.")
+    if planning:
+        parts.append(
+            "Choose a business tool directly whenever possible. plan_task is optional for complex dependencies. "
+            "If planning, include all outcomes in order, including reads already performed. "
+            "Read objectives need only kind. Only calendar accepts start_date and end_date as a pair. "
+            "Use requires only for prerequisite reads. For creation include audience, exact targets, "
+            "quantity and one due_times entry per todo (null only if undated). Resolve referenced "
+            "deadlines from the source message's Beijing timestamp. Never expand scope."
+        )
+    return " ".join(parts)

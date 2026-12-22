@@ -28,7 +28,7 @@ class ReadResult:
     credential_ref: UUID | None = field(default=None, repr=False)
 
 
-def invoke(conn, lease, tool_id, arguments, *, version, admitted_scopes, cipher):
+def invoke(conn, lease, tool_id, arguments, *, version, admitted_scopes, cipher, oauth=None):
     if (tool_id != SELF_PROFILE_TOOL or type(version) is not int or version != 1
             or SELF_PROFILE_SCOPE not in admitted_scopes):
         return ReadResult(ProfileCheck("Unsupported"))
@@ -38,10 +38,18 @@ def invoke(conn, lease, tool_id, arguments, *, version, admitted_scopes, cipher)
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
+        if oauth is None:
+            try:
+                credential_ref, token = cipher.active_credential(conn, principal)
+            except PermissionError:
+                return ReadResult(ProfileCheck("CredentialRevoked"))
+    if oauth is not None:
         try:
-            credential_ref, token = cipher.active_credential(conn, principal)
+            credential_ref, token = resolve_active_delegated_token(conn, oauth, principal)
         except PermissionError:
             return ReadResult(ProfileCheck("CredentialRevoked"))
+        except AuthorizationUnavailable:
+            return ReadResult(ProfileCheck("Transient"))
     return ReadResult(check_self_profile(token), credential_ref)
 
 

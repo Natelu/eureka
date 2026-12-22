@@ -1,5 +1,6 @@
 """Support acknowledged cancellation of an unclaimed private Agent request."""
 from alembic import op
+from migrations.branch_checks import sibling_values
 
 revision = "0043_cancel_model_query"
 down_revision = "0042_message_todo_notice"
@@ -20,15 +21,17 @@ _TEMPLATES = (
 
 
 def upgrade():
+    extra_command = sibling_values("event_inbox", "command", ['group_interaction'])
+    extra_template = sibling_values("reply_outbox", "template", ['group_interaction_v1', 'group_private_notice_v1', 'group_handoff_v1'])
     op.execute(f"""
         ALTER TABLE public.event_inbox DROP CONSTRAINT event_inbox_command_check,
-        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({_COMMANDS},'cancel_model_query')),
+        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({_COMMANDS},'cancel_model_query'{extra_command})),
         ADD CONSTRAINT cancel_model_query_private CHECK (
             command <> 'cancel_model_query' OR conversation_kind='private'
         );
 
         ALTER TABLE public.reply_outbox DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES},{_CANCEL_TEMPLATES})),
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES},{_CANCEL_TEMPLATES}{extra_template})),
         ADD CONSTRAINT cancel_model_query_reply_private CHECK (
             template NOT IN ({_CANCEL_TEMPLATES}) OR conversation_kind='private'
         );
@@ -36,13 +39,15 @@ def upgrade():
 
 
 def downgrade():
+    extra_command = sibling_values("event_inbox", "command", ['group_interaction'])
+    extra_template = sibling_values("reply_outbox", "template", ['group_interaction_v1', 'group_private_notice_v1', 'group_handoff_v1'])
     op.execute(f"""
         DELETE FROM public.reply_outbox WHERE template IN ({_CANCEL_TEMPLATES});
         UPDATE public.event_inbox SET command=NULL WHERE command='cancel_model_query';
         ALTER TABLE public.event_inbox DROP CONSTRAINT cancel_model_query_private,
         DROP CONSTRAINT event_inbox_command_check,
-        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({_COMMANDS}));
+        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({_COMMANDS}{extra_command}));
         ALTER TABLE public.reply_outbox DROP CONSTRAINT cancel_model_query_reply_private,
         DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES}));
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES}{extra_template}));
     """)

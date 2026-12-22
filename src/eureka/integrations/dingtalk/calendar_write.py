@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 import requests
 
+from eureka.ops.collector import verified_write
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import _event
 from eureka.integrations.dingtalk.reply import ORIGIN
@@ -123,8 +124,8 @@ def calendar_update_plan(source, *, event_id, summary, start, end, time_zone=Non
         reminder_minutes=reminder_minutes, online_meeting=online_meeting,
     )
     if meeting_guard is not None:
-        if is_all_day or args.keys() & {"description", "location", "reminder_minutes", "online_meeting"}:
-            raise ValueError("an existing meeting update may only change its timed window")
+        if is_all_day or args.keys() & {"reminder_minutes"}:
+            raise ValueError("an existing meeting update may only change timed window, location, description, or online meeting")
         args["meeting_guard"] = parse_meeting_guard(meeting_guard)
     return WritePlan(UPDATE_TOOL, PROVIDER, _event_resource(source, event_id), {"event_id": event_id, **args})
 
@@ -247,6 +248,10 @@ def fetch_calendar_event_detail(source, event_id):
     path = _event_resource(source, event_id)
     body = _provider_json(requests.get, source, path, params={"maxAttendees": CALENDAR_DETAIL_ATTENDEE_LIMIT})
     if not isinstance(body, dict) or body.get("id") != event_id:
+        return None
+    attendees = body.get("attendees")
+    if isinstance(attendees, list) and len(attendees) >= CALENDAR_DETAIL_ATTENDEE_LIMIT:
+        # A response at the requested limit may have omitted participants.
         return None
     if source.grant_is_current() is not True:
         return None
@@ -403,7 +408,8 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
             ):
                 return False
             finish_with_reply(conn, lease, template="calendar_verified_v1")
-            return True
+        verified_write(lease, operation_id, plan.tool)
+        return True
 
     body = fetch_calendar_event_detail(source, receipt)
     observed = observed_calendar_plan(source, plan, receipt, body)
@@ -415,7 +421,8 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
         ):
             return False
         finish_with_reply(conn, lease, template="calendar_verified_v1")
-        return True
+    verified_write(lease, operation_id, plan.tool)
+    return True
 
 
 def observed_calendar_plan(source, plan, receipt, body):

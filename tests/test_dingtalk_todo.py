@@ -9,22 +9,24 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import OwnTodoSource
 
 
-@pytest.mark.parametrize(("changes", "status"), [
-    ({}, "ok"),
-    ({"participantIds": ["fixture/user"], "tenantType": "user", "tenantId": "fixture/user", "priority": 20, "dueTime": 0}, "ok"),
-    ({"id": "different"}, "mismatch"),
-    ({"subject": "different"}, "mismatch"),
-    ({"creatorId": "other"}, "mismatch"),
-    ({"executorIds": ["fixture/user", "other"]}, "mismatch"),
-    ({"participantIds": ["other"]}, "mismatch"),
-    ({"participantIds": ["fixture/user", "other"]}, "mismatch"),
-    ({"tenantId": "other"}, "mismatch"),
-    ({"tenantType": "user", "tenantId": "other"}, "mismatch"),
-    ({"tenantType": "user", "tenantId": "T"}, "mismatch"),
-    ({"tenantType": "user", "tenantId": None}, "mismatch"),
-    ({"done": 0}, "mismatch"),
+@pytest.mark.parametrize(("changes", "status", "expected_executors"), [
+    ({}, "ok", None),
+    ({"participantIds": ["fixture/user"], "tenantType": "user", "tenantId": "fixture/user", "priority": 20, "dueTime": 0}, "ok", None),
+    ({"id": "different"}, "mismatch", None),
+    ({"subject": "different"}, "mismatch", None),
+    ({"creatorId": "other"}, "mismatch", None),
+    ({"executorIds": ["fixture/user", "other"]}, "mismatch", None),
+    ({"participantIds": ["other"]}, "mismatch", None),
+    ({"participantIds": ["fixture/user", "other"]}, "mismatch", None),
+    ({"tenantId": "other"}, "mismatch", None),
+    ({"tenantType": "user", "tenantId": "other"}, "mismatch", None),
+    ({"done": 0}, "mismatch", None),
+    ({"executorIds": ["b"]}, "mismatch", ["c", "b"]),
+    ({"executorIds": ["b", "c", "d"]}, "mismatch", ["c", "b"]),
+    ({"executorIds": ["b", "b"]}, "mismatch", ["c", "b"]),
+    ({"executorIds": ["b", "c"]}, "ok", ["c", "b"]),
 ])
-def test_todo_readback_checks_identity_and_observed_fields(monkeypatch, changes, status):
+def test_todo_readback_checks_identity_and_observed_fields(monkeypatch, changes, status, expected_executors):
     actor = Principal("T", "I", "A")
     source = OwnTodoSource(actor, "fixture/user", "fixture-access", lambda: True)
     body = {"id": "task/1", "subject": "fixture todo", "creatorId": "fixture/user",
@@ -32,7 +34,7 @@ def test_todo_readback_checks_identity_and_observed_fields(monkeypatch, changes,
     body.update(changes)
     get = Mock(return_value=Mock(status_code=200, json=lambda: body))
     monkeypatch.setattr("requests.get", get)
-    result = source.read_back(actor, "task/1", "fixture todo")
+    result = source.read_back(actor, "task/1", "fixture todo", expected_executor_ids=expected_executors)
     assert result.status == status
     if status == "ok":
         assert (result.ref, result.subject, result.done) == ("task/1", "fixture todo", False)
@@ -276,3 +278,99 @@ def test_partial_empty_todo_reply_reports_incomplete_coverage():
     assert "在本组织的未完成待办查询不完整" in text
     assert "暂未查到可展示的条目" in text
     assert "完整待办请查看钉钉待办" in text
+
+
+@pytest.mark.parametrize(("participants", "expected"), [
+    ([], "ok"),
+    (["fixture/user"], "ok"),
+    (["fixture/user", "colleague-b"], "ok"),
+    (["colleague-b", "fixture/user"], "ok"),
+    (["fixture/user", "colleague-b", "unconfirmed-c"], "mismatch"),
+    (["unconfirmed-c"], "mismatch"),
+])
+def test_multi_executor_readback_accepts_dingtalk_mirrored_participants_only(monkeypatch, participants, expected):
+    actor = Principal("T", "I", "A")
+    source = OwnTodoSource(actor, "fixture/user", "fixture-access", lambda: True)
+    body = {
+        "id": "todo-multi",
+        "subject": "今晚6点吃饭",
+        "creatorId": "fixture/user",
+        "executorIds": ["colleague-b", "fixture/user"],
+        "participantIds": participants,
+        "tenantType": "user",
+        "tenantId": "fixture/user",
+        "done": False,
+    }
+    monkeypatch.setattr("requests.get", Mock(return_value=Mock(status_code=200, json=lambda: body)))
+    res = source.read_back(
+        actor, "todo-multi", "今晚6点吃饭",
+        expected_executor_ids=["fixture/user", "colleague-b"],
+    )
+    assert res.status == expected
+
+
+def test_todo_list_supports_beijing_due_date_filtering_and_partial_preservation(monkeypatch):
+    from datetime import date, datetime, timezone
+    from unittest.mock import MagicMock
+    from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
+    from eureka.tasks.todo_read_reply import format_todo_reply
+    from eureka.tools import gateway_todo
+    from eureka.tools.todo_tools import TODO_LIST
+
+    # 1. Schema & argument parsing (single day, range, nulls, invalid inverted range)
+    assert TODO_LIST.parameters["required"] == ["status"]
+    assert {"due", "priority", "due_after", "due_before"} <= set(TODO_LIST.parameters["properties"])
+    p_day = TODO_LIST.parse_arguments({"status": "undone", "due_after": "2026-12-18", "due_before": "2026-12-18"})
+    assert p_day.todo_due_after == date(2026, 12, 18) and p_day.todo_due_before == date(2026, 12, 18)
+    p_null = TODO_LIST.parse_arguments({"status": "undone", "due_after": None, "due_before": None})
+    assert p_null.todo_due_after is None and p_null.todo_due_before is None
+    with pytest.raises(ValueError):
+        TODO_LIST.parse_arguments({"status": "undone", "due_after": "2026-12-19", "due_before": "2026-12-18"})
+
+    # 2. Beijing timezone boundary & no-deadline exclusion
+    # 2026-12-17T16:30:00Z == 2026-12-18 00:30 Asia/Shanghai (belongs to 2026-12-18!)
+    ms_dec18_early = int(datetime(2026, 12, 17, 16, 30, tzinfo=timezone.utc).timestamp() * 1000)
+    ms_dec18_1700 = int(datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    ms_dec17_1800 = int(datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    raw = TodoListResult(
+        "ok",
+        (
+            TodoItem("t1", "联调测试清理", False, due_time=ms_dec18_1700),
+            TodoItem("t2", "跨日凌晨任务", False, due_time=ms_dec18_early),
+            TodoItem("t3", "今天任务", False, due_time=ms_dec17_1800),
+            TodoItem("t4", "无截止时间任务", False, due_time=None),
+        ),
+        coverage="personal_org_delegated",
+    )
+    monkeypatch.setattr(gateway_todo, "gateway_dep", lambda *_: lambda *_: "employee")
+    monkeypatch.setattr(gateway_todo, "read_todo_pilot", Mock(return_value=raw))
+
+    filtered = gateway_todo.read_todo_list(
+        MagicMock(), None, Mock(), is_done=False,
+        due_after=date(2026, 12, 18), due_before=date(2026, 12, 18),
+    )
+    assert filtered.status == "ok"
+    assert [item.ref for item in filtered.items] == ["t1", "t2"]
+
+    reply = format_todo_reply(filtered, authorized=True, is_done=False,
+                              due_range=(date(2026, 12, 18), date(2026, 12, 18)))
+    assert "你在本组织 2026-12-18 截止的未完成待办（共 2 项）：" in reply
+    assert reply.index("〔1〕") < reply.index("〔2〕")
+    assert "联调测试清理" in reply and "今天任务" not in reply
+
+    empty = gateway_todo.filter_todos_by_due_date(raw, due_after=date(2026, 12, 20), due_before=date(2026, 12, 20))
+    assert empty.status == "no_match" and empty.items == ()
+    assert "当前未查到你在本组织 2026-12-20 截止的未完成待办。" in format_todo_reply(
+        empty, authorized=True, is_done=False, due_range=(date(2026, 12, 20), date(2026, 12, 20)),
+    )
+
+    # 3. Partial upstream must never downgrade to full no_match
+    partial_raw = TodoListResult("partial", (TodoItem("t3", "今天任务", False, due_time=ms_dec17_1800),),
+                                 coverage="personal_org_delegated")
+    partial_filtered = gateway_todo.filter_todos_by_due_date(
+        partial_raw, due_after=date(2026, 12, 18), due_before=date(2026, 12, 18),
+    )
+    assert partial_filtered.status == "partial" and partial_filtered.items == ()
+    partial_text = format_todo_reply(partial_filtered, authorized=True, is_done=False,
+                                     due_range=(date(2026, 12, 18), date(2026, 12, 18)))
+    assert "2026-12-18 截止的未完成待办查询不完整" in partial_text

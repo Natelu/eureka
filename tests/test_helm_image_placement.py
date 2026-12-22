@@ -12,6 +12,17 @@ ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(shutil.which("helm") is None, reason="Helm CLI is required")
 
 
+def _run(args, **kwargs):
+    if os.name == "nt" and (str(args[0]).endswith(".sh") or args[0] == "/bin/sh"):
+        git = shutil.which("git")
+        git_bash = Path(git).parents[1] / "bin" / "bash.exe" if git else None
+        bash = git_bash if git_bash and git_bash.is_file() else shutil.which("bash")
+        args = [bash, "-o", "igncr", *(args[1:] if args[0] == "/bin/sh" else args)]
+        if kwargs.get("text"):
+            kwargs["encoding"] = "utf-8"
+    return subprocess.run(args, **kwargs)
+
+
 @pytest.mark.parametrize("mode", ["default", "registry", "preloaded"])
 def test_image_placement_applies_to_each_process_and_migration(tmp_path, mode):
     values = tmp_path / "runtime.yaml"
@@ -31,7 +42,7 @@ def test_image_placement_applies_to_each_process_and_migration(tmp_path, mode):
     }
     expected = {"deploy": ("api", "bot", "worker", "migrate"), "migrate": ("migrate",)}
     for script, names in expected.items():
-        rendered = subprocess.run([ROOT / "scripts" / f"{script}.sh"], env={**env, "APPLY": "template" if script == "deploy" else "0"}, text=True, check=True,
+        rendered = _run([ROOT / "scripts" / f"{script}.sh"], env={**env, "APPLY": "template" if script == "deploy" else "0"}, text=True, check=True,
                                   capture_output=True, timeout=15).stdout
         for name in names:
             assert f"- name: {name}\n" in rendered
@@ -46,7 +57,7 @@ def test_image_placement_applies_to_each_process_and_migration(tmp_path, mode):
 
 
 def _release_template(values, owner="", role=""):
-    return subprocess.run([ROOT / "scripts/deploy.sh"], env={
+    return _run([ROOT / "scripts/deploy.sh"], env={
         **os.environ, "APPLY": "template", "KUBE_CONTEXT": "fixture", "NAMESPACE": "fixture",
         "RELEASE_NAME": "custom", "IMAGE_REPOSITORY": "registry.invalid/test",
         "IMAGE_DIGEST": "sha256:" + "a" * 64, "DEPLOY_VALUES": str(values),
@@ -84,7 +95,7 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
     assert result.stdout.count('name: "fixture-owner"') == 1
     assert 'name: "fixture-owner"' in hook and 'value: "fixture_runtime"' in hook
     script = dedent(hook.split("            - |\n")[1].split("          env:")[0])
-    script = script.replace("/app/.venv/bin/", str(Path(sys.executable).parent) + "/")
+    script = script.replace("/app/.venv/bin/", Path(sys.executable).parent.as_posix() + "/")
 
     server = pgserver.get_server(tmp_path / "db", cleanup_mode="stop")
     try:
@@ -111,7 +122,7 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
                 VALUES ('T','I',%s,'help_v1','A','private','ACCEPTED')
             """, (history,))
         # Grant failure must fail the hook even when the upgrade succeeded.
-        failed = subprocess.run(["/bin/sh", "-ec", script], capture_output=True, text=True)
+        failed = _run(["/bin/sh", "-ec", script], capture_output=True, text=True)
         assert failed.returncode and "Runtime role is missing" in failed.stderr
         with psycopg.connect(server.get_uri(), autocommit=True) as conn:
             assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
@@ -119,7 +130,7 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
             )
             conn.execute("CREATE ROLE fixture_runtime LOGIN")
             for _ in range(2):
-                subprocess.run(["/bin/sh", "-ec", script], check=True, capture_output=True)
+                _run(["/bin/sh", "-ec", script], check=True, capture_output=True)
             conn.execute("SET ROLE fixture_runtime")
             assert conn.execute("""
                 SELECT t.status, t.accepted_read_card, o.delivery_status, o.accepted_at
@@ -140,7 +151,7 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
                 conn.execute("ALTER TABLE eureka_secrets.contact_read_replies ADD COLUMN extra text")
         # A migration error must stop the job before grant_runtime starts.
         monkeypatch.setenv("DATABASE_URL", "invalid")
-        failed = subprocess.run(["/bin/sh", "-ec", script], capture_output=True, text=True)
+        failed = _run(["/bin/sh", "-ec", script], capture_output=True, text=True)
         assert failed.returncode and "alembic" in failed.stderr
         assert "Could not grant runtime" not in failed.stderr
     finally:
@@ -157,7 +168,7 @@ def test_registration_job_uses_only_the_approved_binding_and_database_refs(monke
     for key, value in values.items():
         monkeypatch.setenv(key, value)
     script = ROOT / "scripts" / "migrate.sh"
-    rendered = subprocess.run([script, "--register-installation"], text=True, check=True,
+    rendered = _run([script, "--register-installation"], text=True, check=True,
                               capture_output=True, timeout=15).stdout
     assert "generateName: eureka-v2-register-" in rendered
     assert '"-m", "eureka.apps.register_installation"' in rendered
@@ -179,7 +190,7 @@ def test_grant_job_uses_the_owner_connection_and_existing_runtime_role(monkeypat
     }
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    rendered = subprocess.run([ROOT / "scripts" / "migrate.sh", "--grant-runtime"], text=True, check=True,
+    rendered = _run([ROOT / "scripts" / "migrate.sh", "--grant-runtime"], text=True, check=True,
                               capture_output=True, timeout=15).stdout
     assert "generateName: eureka-v2-grant-" in rendered
     assert '"-m", "eureka.apps.grant_runtime"' in rendered
@@ -191,7 +202,7 @@ def test_grant_job_uses_the_owner_connection_and_existing_runtime_role(monkeypat
 
 
 def test_runtime_database_secret_is_independent_of_installation_secret():
-    rendered = subprocess.run([
+    rendered = _run([
         "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
         "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true",
         "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth",
@@ -200,22 +211,22 @@ def test_runtime_database_secret_is_independent_of_installation_secret():
     ], text=True, check=True, capture_output=True, timeout=15).stdout
     assert rendered.count('name: "fixture-runtime-database"') == 3
     assert rendered.count('key: DATABASE_URL') == 3
-    assert rendered.count('name: "fixture-install"') == 16
-    assert rendered.count('key: EUREKA_PRIVATE_MEMBERS') == 1
+    assert rendered.count('name: "fixture-install"') == 15
+    assert "EUREKA_PRIVATE_MEMBERS" not in rendered
 
 
-@pytest.mark.parametrize("kind", ["calendar", "todo", "document"])
+@pytest.mark.parametrize("kind", ["calendar", "todo"])
 def test_office_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot(kind):
     render = [
         "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
         "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
     ]
-    default_render = subprocess.run(render, text=True, check=True, capture_output=True, timeout=15)
+    default_render = _run(render, text=True, check=True, capture_output=True, timeout=15)
     assert f"EUREKA_{kind.upper()}_PILOT" not in default_render.stdout
-    incomplete = subprocess.run(render + ["--set", f"{kind}Pilot.enabled=true"],
+    incomplete = _run(render + ["--set", f"{kind}Pilot.enabled=true"],
                                 text=True, capture_output=True, timeout=15)
     assert incomplete.returncode and "requires oauth.enabled" in incomplete.stderr
-    rendered = subprocess.run(render + [
+    rendered = _run(render + [
         "--set", f"runtime.bot=true,runtime.worker=true,oauth.enabled=true,{kind}Pilot.enabled=true",
         "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth",
         "--set-string", f"{kind}Pilot.secretName=fixture-pilot",
@@ -227,18 +238,16 @@ def test_office_pilot_is_opt_in_and_does_not_send_oauth_key_to_bot(kind):
     for workload in (bot, worker):
         assert 'name: "fixture-pilot"' in workload
         assert f"key: EUREKA_{kind.upper()}_PILOT_KEY" in workload
-        assert f"key: EUREKA_{kind.upper()}_PILOT_ACTOR" in workload
-        if kind == "document":
-            assert "key: EUREKA_DOCUMENT_PILOT_WORKSPACE" in workload
+        assert f"key: EUREKA_{kind.upper()}_PILOT_ACTOR" not in workload
 
 
 def test_failed_release_preview_prevents_upgrade(tmp_path):
     helm = tmp_path / "helm"
     calls = tmp_path / "calls"
-    helm.write_text('#!/bin/sh\necho "$@" >> "$CALLS"\nexit 1\n')
+    helm.write_text('#!/bin/sh\necho "$@" >> "$CALLS"\nexit 1\n', newline="\n")
     helm.chmod(0o755)
-    result = subprocess.run([ROOT / "scripts/deploy.sh"], env={
-        **os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "CALLS": str(calls),
+    result = _run([ROOT / "scripts/deploy.sh"], env={
+        **os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "CALLS": str(calls.as_posix()),
         "KUBE_CONTEXT": "fixture", "NAMESPACE": "fixture", "RELEASE_NAME": "custom",
         "IMAGE_REPOSITORY": "registry.invalid/test", "IMAGE_DIGEST": "sha256:" + "a" * 64,
         "APPLY": "1",
@@ -254,13 +263,13 @@ def test_dws_mcp_is_opt_in_and_worker_only():
         "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
         "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
     ]
-    default_render = subprocess.run(render, text=True, check=True, capture_output=True, timeout=15)
+    default_render = _run(render, text=True, check=True, capture_output=True, timeout=15)
     assert "EUREKA_DWS_MCP" not in default_render.stdout
-    incomplete = subprocess.run(render + ["--set", "dwsMcp.enabled=true"],
+    incomplete = _run(render + ["--set", "dwsMcp.enabled=true"],
                                 text=True, capture_output=True, timeout=15)
     assert incomplete.returncode and "dwsMcp.enabled requires oauth.enabled" in incomplete.stderr
-    rendered = subprocess.run(render + [
-        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true,dwsMcp.enabled=true",
+    rendered = _run(render + [
+        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true,oauth.calendarRead=true,dwsMcp.enabled=true",
         "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth",
         "--set-string", "dwsMcp.secretName=fixture-dws-mcp",
     ], text=True, check=True, capture_output=True, timeout=15).stdout
@@ -272,5 +281,18 @@ def test_dws_mcp_is_opt_in_and_worker_only():
     assert "EUREKA_DWS_MCP" not in bot
     assert "EUREKA_DWS_MCP_ENABLED" in worker
     assert 'name: "fixture-dws-mcp"' in worker
-    assert "key: EUREKA_DWS_MCP_ACTORS" in worker
+    assert "key: EUREKA_DWS_MCP_ACTOR" not in worker
+    assert "EUREKA_CALENDAR_READ_ENABLED" in worker and "EUREKA_CALENDAR_READ_ACTOR" not in rendered
     assert "key: EUREKA_DWS_MCP_TODO_URL" in worker
+
+
+
+def test_api_cold_start_is_separate_from_liveness_and_readiness():
+    rendered = _run([
+        "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
+        "--show-only", "templates/api.yaml",
+        "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
+    ], text=True, check=True, capture_output=True, timeout=15).stdout
+    startup, runtime = rendered.split("startupProbe:", 1)[1].split("livenessProbe:", 1)
+    assert "/health/live" in startup and "periodSeconds: 5" in startup and "failureThreshold: 24" in startup
+    assert "/health/live" in runtime and "readinessProbe:" in runtime and "/health/ready" in runtime

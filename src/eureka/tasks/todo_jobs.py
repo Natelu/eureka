@@ -4,6 +4,9 @@ from uuid import UUID
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.dws_todo_write import (
+    is_dws_todo_mutation_plan, submit_dws_todo_mutation, verify_dws_todo_mutation,
+)
 from eureka.integrations.dingtalk.todo import (
     COMMAND, MAX_READBACK_ATTEMPTS, parse_todo_request, submit_personal_todo, verify_personal_todo,
 )
@@ -67,7 +70,8 @@ def _prepare(conn, lease, source, subject, cipher, expected_ref):
             _finish_unverified(conn, lease, None)
 
 
-def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, admitted, pilot_actor):
+def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, admitted, pilot_actor,
+                       resolve_dws_source=None):
     if admitted is not True or not pilot_actor:
         return None
     if conn.info.transaction_status != TransactionStatus.IDLE:
@@ -83,13 +87,17 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
         try:
             if status is None:
                 draft = conn.execute("""
-                    SELECT ciphertext FROM eureka_secrets.todo_requests
-                    WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND expires_at>clock_timestamp()
+                    SELECT r.ciphertext, t.event_key FROM eureka_secrets.todo_requests r
+                    JOIN tasks t USING (tenant_id,installation_id,task_id)
+                    WHERE r.tenant_id=%s AND r.installation_id=%s AND r.task_id=%s
+                      AND r.expires_at>clock_timestamp()
                 """, lease.key).fetchone()
                 if draft is not None:
                     subject, expected_ref = _parse_queued_request(
                         cipher.open_todo_request(principal, lease.task_id, draft[0]),
                     )
+                    if "executors" in subject and not draft[1].startswith("model-todo:"):
+                        raise PermissionError("todo executors require a resolved model handoff")
                 recovered = None
             else:
                 recovered = load_write_plan(conn, lease, cipher)
@@ -101,29 +109,42 @@ def process_todo_write(conn, tenant, installation, cipher, resolve_source, *, ad
             return lease.task_id
         grant_current = expected_ref is None or cipher.credential_is_current(conn, principal, expected_ref)
 
-    if not grant_current:
-        source = None
-    elif expected_ref is not None:
-        source = resolve_source(principal, expected_ref=expected_ref)
-    else:
-        source = resolve_source(principal)
     if subject is not None:
+        if subject.get("action") in ("complete", "reopen", "update", "delete"):
+            source = resolve_dws_source(principal) if grant_current and resolve_dws_source else None
+        elif not grant_current:
+            source = None
+        elif expected_ref is not None:
+            source = resolve_source(principal, expected_ref=expected_ref)
+        else:
+            source = resolve_source(principal)
         _prepare(conn, lease, source, subject, cipher, expected_ref)
         return lease.task_id
+
     operation, plan = recovered
+    use_dws = is_dws_todo_mutation_plan(plan)
+    source = (resolve_dws_source(principal) if resolve_dws_source is not None else None) if use_dws else resolve_source(principal)
     if source is None:
         with conn.transaction():
             _finish_unverified(conn, lease, status)
         return lease.task_id
     if status == "CONFIRMED":
-        submit_personal_todo(conn, lease, source, plan, admitted=True)
+        if use_dws:
+            submit_dws_todo_mutation(conn, lease, source, plan, admitted=True)
+        else:
+            submit_personal_todo(conn, lease, source, plan, admitted=True)
         with conn.transaction():
             status, attempts = _operation_state(conn, lease)
             if status != "VERIFYING":
                 _finish_unverified(conn, lease, status)
                 return lease.task_id
 
-    if not verify_personal_todo(conn, lease, source, plan, operation, admitted=True):
+    verified = (
+        verify_dws_todo_mutation(conn, lease, source, plan, operation, admitted=True)
+        if use_dws
+        else verify_personal_todo(conn, lease, source, plan, operation, admitted=True)
+    )
+    if not verified:
         with conn.transaction():
             state, attempts_now = _operation_state(conn, lease)
             if state == "VERIFYING" and attempts < attempts_now < MAX_READBACK_ATTEMPTS:

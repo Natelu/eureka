@@ -18,6 +18,11 @@ from eureka.tasks.confirmation_card import (
     build_resolved_card, handle_card_click, parse_dingtalk_card_callback,
 )
 
+from eureka.tasks.group_interaction import accept_group_card, group_continue_feedback, parse_group_click
+from eureka.tasks.onboarding_cards import (
+    ACTION_START_AUTHORIZE, build_welcome_auth_sent_card, handle_onboarding_click, parse_onboarding_click,
+)
+
 logger = logging.getLogger(__name__)
 
 CARD_CALLBACK_PATH = "/callbacks/dingtalk/card"
@@ -101,7 +106,8 @@ def _safe_payload_shape(payload) -> str:
     return f"top={top_keys} content={content_keys}"
 
 
-def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
+def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
+                         group_cipher=None, model_cipher=None):
     router = APIRouter()
     updater = card_updater or RobotReplies(
         settings.client_id, settings.client_secret, settings.binding.robot_code,
@@ -124,13 +130,69 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
             logger.warning("card callback outcome=invalid reason=json_decode")
             return _json_response({"error": "bad_request"}, 400)
         try:
+            group_click = parse_group_click(payload) if group_cipher is not None else None
+        except ValueError:
+            return _json_response({"error": "bad_request"}, 400)
+        if group_click is not None:
+            source_id, actor = group_click
+            if payload.get("corpId") not in (None, settings.binding.tenant_id):
+                return _json_response({"error": "forbidden"}, 403)
+            try:
+                with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
+                    status = accept_group_card(conn, settings.binding, source_id, actor, token, group_cipher)
+            except PermissionError:
+                return _json_response({"error": "forbidden"}, 403)
+            except psycopg.Error:
+                return _json_response({"error": "unavailable"}, 503)
+            updated = updater.update_confirmation_card(
+                card_biz_id=str(source_id),
+                card_data=group_continue_feedback(status, source_id),
+            ) == "ACCEPTED"
+            logger.info("group card callback outcome=%s card_updated=%s", status, updated)
+            return _json_response({"status": status}, 200)
+        try:
+            onboarding_click = parse_onboarding_click(payload)
+        except ValueError as exc:
+            logger.warning("card callback outcome=invalid reason=%s shape=%s", exc, _safe_payload_shape(payload))
+            return _json_response({"error": "bad_request"}, 400)
+        if onboarding_click is not None:
+            try:
+                with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
+                    status = handle_onboarding_click(
+                        conn, settings.binding, token, onboarding_click, settings.cipher,
+                        model_cipher=model_cipher or group_cipher,
+                    )
+            except PermissionError as exc:
+                logger.warning("onboarding card callback outcome=rejected reason=%s shape=%s",
+                               exc, _safe_payload_shape(payload))
+                return _json_response({"error": "forbidden"}, 403)
+            except ValueError as exc:
+                logger.warning("onboarding card callback outcome=invalid reason=%s shape=%s",
+                               exc, _safe_payload_shape(payload))
+                return _json_response({"error": "bad_request"}, 400)
+            except psycopg.Error:
+                logger.warning("onboarding card callback outcome=db_unavailable")
+                return _json_response({"error": "unavailable"}, 503)
+            updated = False
+            if onboarding_click.action == ACTION_START_AUTHORIZE:
+                updated = updater.update_confirmation_card(
+                    card_biz_id=str(onboarding_click.card_biz_id),
+                    card_data=build_welcome_auth_sent_card(),
+                ) == "ACCEPTED"
+            logger.warning("onboarding card callback action=%s outcome=%s card_updated=%s",
+                           onboarding_click.action, status, updated)
+            return _json_response({"status": status}, 200)
+        try:
             parsed = parse_dingtalk_card_callback(payload)
         except ValueError as exc:
             logger.warning("card callback outcome=invalid reason=%s shape=%s", exc, _safe_payload_shape(payload))
             return _json_response({"error": "bad_request"}, 400)
         try:
             with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
-                outcome = handle_card_click(conn, settings.binding, token, parsed, settings.cipher)
+                outcome = handle_card_click(
+                    conn, settings.binding, token, parsed, settings.cipher,
+                    model_cipher=model_cipher or group_cipher,
+                )
                 updated = False
                 # Duplicate confirmations acknowledge the click without competing with progress or terminal delivery.
                 if not outcome.status.startswith("already_") or outcome.status in {"already_cancelled", "already_expired"}:
@@ -144,20 +206,34 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
                                 WHERE (g.tenant_id,g.installation_id,g.actor_ref,g.credential_ref)
                                     = (w.tenant_id,w.installation_id,w.actor_ref,w.credential_ref)
                                   AND g.expires_at>clock_timestamp()
+                            ), (
+                                SELECT o.process_query_key FROM reply_outbox o
+                                WHERE (o.tenant_id,o.installation_id,o.task_id)
+                                    = (w.tenant_id,w.installation_id,w.task_id)
+                                  AND o.template IN ('calendar_confirmation_v1', 'todo_confirmation_v1')
+                                  AND o.process_query_key IS NOT NULL
+                                LIMIT 1
                             ) FROM eureka_secrets.confirmation_cards c
                             JOIN write_operations w USING (operation_id)
                             JOIN tasks t USING (tenant_id, installation_id, task_id)
                             WHERE c.operation_id=%s AND t.status NOT IN ('SUCCEEDED', 'FAILED', 'UNKNOWN')
                             FOR UPDATE OF c
                         """, (outcome.operation_id,)).fetchone()
-                        updated = refresh is not None and updater.update_confirmation_card(
-                            card_biz_id=str(outcome.operation_id),
-                            card_data=build_resolved_card(
-                                outcome.spec, include_details=refresh[0],
-                                status_label=(outcome.status_label if refresh[0]
-                                              else "个人授权已失效，请在钉钉核对操作状态。"),
-                            ),
-                        ) == "ACCEPTED"
+                        recalled = False
+                        if (outcome.status == "rescheduled" and refresh is not None and refresh[1]
+                                and callable(getattr(updater, "recall_private_messages", None))):
+                            recalled = bool(updater.recall_private_messages([refresh[1]]))
+                        if recalled:
+                            updated = True
+                        else:
+                            updated = refresh is not None and updater.update_confirmation_card(
+                                card_biz_id=str(outcome.operation_id),
+                                card_data=build_resolved_card(
+                                    outcome.spec, include_details=refresh[0],
+                                    status_label=(outcome.status_label if refresh[0]
+                                                  else "个人授权已失效，请在钉钉核对操作状态。"),
+                                ),
+                            ) == "ACCEPTED"
         except PermissionError:
             logger.warning("card callback outcome=rejected shape=%s", _safe_payload_shape(payload))
             return _json_response({"error": "forbidden"}, 403)
@@ -165,7 +241,8 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None):
             logger.warning("card callback outcome=db_unavailable")
             return _json_response({"error": "unavailable"}, 503)
 
-        logger.warning("card callback outcome=%s card_updated=%s", outcome.status, updated)
+        logger.warning("card callback outcome=%s card_updated=%s recalled=%s",
+                       outcome.status, updated, recalled if "recalled" in locals() else False)
         return _json_response({"status": outcome.status}, 200)
 
     @router.post(settings.callback_path, include_in_schema=False)

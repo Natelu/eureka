@@ -3,9 +3,11 @@ from datetime import date, datetime
 import re
 from zoneinfo import ZoneInfo
 
+from eureka.tasks.ai_card_stream import numbered, result_count
 from eureka.tasks.contact_read_reply import GROUP_MESSAGES, stage_lookup_reply
-from eureka.tasks.group_read_reply import MAX_DISPLAYED_GROUPS, TEMPLATE as GROUP_READ_TEMPLATE
+from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_TEMPLATE, format_group_candidates
 
+MAX_DISPLAYED_UNREAD_CHATS = 15
 MAX_DISPLAYED_MESSAGES = 15
 MAX_DISPLAYED_HITS = 12
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -35,8 +37,6 @@ _UNCERTAIN = re.compile(r"还没|未定|尚未|暂定|待确认|待定|待讨论
 
 def _summary_section(snippet, labels):
     text = snippet.strip()
-    if any(term in text for term in ("不属实", "并非事实", "已撤回", "已作废")):
-        return "其他线索", False
     for title, prefixes, _ in labels:
         if any(text.startswith(prefix) and text[len(prefix):].strip() for prefix in prefixes):
             return title, False
@@ -124,18 +124,8 @@ def format_group_messages_reply(outcome, *, authorized: bool, today: date | None
             if outcome.status == "clarify_group"
             else f"「{group_title}」的群查询结果不完整，请用更精确的完整群名重试："
         )
-        lines = [header]
-        for cand in outcome.group_candidates[:MAX_DISPLAYED_GROUPS]:
-            hint = f"（{cand.hint}）" if cand.hint else ""
-            lines.append(f"• {cand.label}{hint}")
-        if len(outcome.group_candidates) > MAX_DISPLAYED_GROUPS:
-            lines.append("此处仅显示部分候选群，请补充更准确的群名。")
-        return "\n".join(lines)
+        return format_group_candidates(header, outcome.group_candidates, partial=outcome.status == "group_partial")
 
-    if outcome.sender_filter:
-        group_title += f"（按显示名匹配 {outcome.sender_filter}，可能存在重名）"
-        if not outcome.messages and outcome.status == "no_match":
-            return f"在「{group_title}」{label}未找到匹配的发言。"
     if outcome.status == "no_match" or (outcome.status == "ok" and not outcome.messages):
         return f"群「{group_title}」在 {label} 没有查到历史消息（北京时间）。"
 
@@ -144,30 +134,31 @@ def format_group_messages_reply(outcome, *, authorized: bool, today: date | None
 
     shown = outcome.messages[-MAX_DISPLAYED_MESSAGES:]
     total = len(outcome.messages)
-    count_hint = f"共 {total} 条" if outcome.status == "ok" else f"已拉取 {total} 条"
-    lines = [f"群「{group_title}」{label} 的历史消息（北京时间，{count_hint}）："]
-    if outcome.anchor:
-        lines = [f"群「{group_title}」{label} 的相邻消息（北京时间，不代表同一回复链）"]
-    for index, ev in enumerate(shown, 1):
+    count_hint = result_count(total, "条", partial=outcome.status == "partial")
+    anchor = getattr(outcome, "context_anchor", None)
+    lines = ([f"群「{group_title}」{label} 的消息上下文（北京时间，最多前后各 3 条，{count_hint}）："]
+             if anchor else [f"群「{group_title}」{label} 的历史消息（北京时间，{count_hint}）："])
+    for number, ev in enumerate(shown, 1):
         if isinstance(ev.occurred_at, datetime):
             local = ev.occurred_at.astimezone(SHANGHAI)
             ts = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
         else:
             ts = "--:--"
         sender = ev.title or "成员"
-        marker = "【原消息】" if ev.resource_ref == outcome.anchor else ""
-        lines.append(f"• 〔{index}〕{marker}{ts} {sender}：{ev.snippet}")
+        marker = "（所选消息）" if anchor and ev.resource_ref == anchor else ""
+        lines.append(numbered(number, f"{ts} {sender}{marker}：{ev.snippet}"))
 
     if outcome.status == "partial":
-        lines.append("当前仅显示部分历史消息（超出单次分页上限或上游未返回完整标记），完整记录请查看钉钉群聊。")
-    elif total > MAX_DISPLAYED_MESSAGES:
+        lines.append("仅显示部分历史消息，完整记录请查看钉钉群聊。")
+    if total > MAX_DISPLAYED_MESSAGES:
         lines.append(f"仅展示最近 {MAX_DISPLAYED_MESSAGES} 条，完整记录请查看钉钉群聊。")
     return "\n".join(lines)
 
 
 def _format_history_summary(outcome, group_title, label):
     total = len(outcome.messages)
-    lines = [f"群「{group_title}」{label} 的讨论要点（北京时间，已读取 {total} 条消息）："]
+    count = result_count(total, "条消息", partial=outcome.status == "partial")
+    lines = [f"群「{group_title}」{label} 的讨论要点（北京时间，{count}）："]
     sections = displayed_history_sections(outcome)
     number = 0
     for title, items in sections.items():
@@ -176,7 +167,7 @@ def _format_history_summary(outcome, group_title, label):
         for item in items:
             number += 1
             time = item.occurred_at.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S") if item.occurred_at else "--:--"
-            lines.append(f"• 〔{number}〕{time} {item.title or '成员'}：{item.snippet}")
+            lines.append(numbered(number, f"{time} {item.title or '成员'}：{item.snippet}"))
     if outcome.status == "partial":
         lines.append("部分历史消息未能读取，摘要仅覆盖已取得的消息。")
     if total > number:
@@ -211,6 +202,15 @@ def group_card_summary(status, has_results, success):
 
 def format_message_search_reply(outcome, *, authorized: bool, today: date | None = None,
                                 todo_selection: bool = False) -> str:
+    text = _format_search(outcome, authorized=authorized, today=today, todo_selection=todo_selection)
+    if authorized and getattr(outcome, "sender_name_only", False):
+        return "仅按发送人姓名筛选，无法区分同名同事。\n" + text
+    return text
+
+
+def _format_search(outcome, *, authorized, today, todo_selection):
+    if outcome.keyword is None:
+        return _format_mentions(outcome, authorized=authorized, today=today)
     label, _ = _span_label(outcome.date_range, today)
     keyword = (outcome.keyword or "").strip()
     group_title = (outcome.group_name or "").strip()
@@ -230,13 +230,7 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
             if outcome.status == "clarify_group"
             else f"「{group_title}」的群查询结果不完整，请用更精确的完整群名重试："
         )
-        lines = [header]
-        for cand in outcome.group_candidates[:MAX_DISPLAYED_GROUPS]:
-            hint = f"（{cand.hint}）" if cand.hint else ""
-            lines.append(f"• {cand.label}{hint}")
-        if len(outcome.group_candidates) > MAX_DISPLAYED_GROUPS:
-            lines.append("此处仅显示部分候选群，请补充更准确的群名。")
-        return "\n".join(lines)
+        return format_group_candidates(header, outcome.group_candidates, partial=outcome.status == "group_partial")
 
     scope_desc = f"群「{group_title}」" if group_title else "可见会话"
     sender_desc = f"发件人「{sender_filter}」" if sender_filter else ""
@@ -248,18 +242,18 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
         if outcome.review_unverified:
             return "本次搜索没有可引用的消息，评审结论和异议仍待核实。"
         return (
-            f"在 {label} 的{filter_desc}中暂未命中包含「{keyword}」的消息（搜索超出单次分页上限，结果不完整，"
+            f"在 {label} 的{filter_desc}中暂未命中包含「{keyword}」的消息（结果不完整，"
             "建议缩小日期范围、指定具体群名或换更精确的关键词重试）。"
         )
 
     sections = displayed_message_sections(outcome)
     total = len(outcome.hits)
-    count_hint = f"命中 {total} 条" if outcome.status == "ok" else f"已命中 {total} 条（部分结果）"
+    count_hint = result_count(total, "条", partial=outcome.status == "partial")
     terms = f"「{keyword}」"
     if outcome.followup_keyword:
         terms += f"，并按引用「{outcome.followup_keyword}」续查"
     if todo_selection:
-        lines = [f"{scope_desc}中有 {total} 条可转为待办的相关消息。回复「第 1 条」或其他编号选择："]
+        lines = [f"{scope_desc}中可转为待办的相关消息（{count_hint}）。回复「第 1 条」或其他编号选择："]
     else:
         lines = [f"在 {label} 的{filter_desc}中搜索{terms}（北京时间，{count_hint}）："]
     number = 0
@@ -276,15 +270,20 @@ def format_message_search_reply(outcome, *, authorized: bool, today: date | None
             if not group_title:
                 chat_label = f"单聊·{hit.conversation_title}" if hit.single_chat else hit.conversation_title
                 source_prefix = f"[{chat_label}] "
-            lines.append(f"• 〔{number}〕{ts} {source_prefix}{hit.sender}：{hit.snippet}")
+            lines.append(numbered(number, f"{ts} {source_prefix}{hit.sender}：{hit.snippet}"))
 
+    if (not todo_selection and number > 1 and outcome.status == "ok" and outcome.group_ref
+            and outcome.group_name and outcome.date_range and all(
+                not hit.single_chat and hit.open_conversation_id == outcome.group_ref and hit.open_message_id
+                for hits in sections.values() for hit in hits)):
+        lines.append("如需引用某条消息，请回复「第 1 条」或其他编号选择，并说明要做什么。")
     if outcome.review_unverified:
         lines.append("找到讨论线索，评审结论和异议仍待核实。")
     elif outcome.status == "partial":
         lines.append("当前搜索结果不完整，可缩小时间范围或指定群名以更精准定位。")
     if outcome.summary_kind and total > number:
         lines.append(f"本次展示 {number}/{total} 条命中消息，可补充更具体的关键词或日期缩小范围。")
-    elif total > number and outcome.status == "ok":
+    elif total > number:
         lines.append(f"仅展示最新的 {MAX_DISPLAYED_HITS} 条命中消息，可补充更具体的关键词或日期缩小范围。")
     return "\n".join(lines)
 
@@ -299,3 +298,98 @@ def stage_message_search_reply(conn, lease, principal, outcome, credential_ref, 
         conn, lease, principal, message, credential_ref if authorized else None,
         cipher, template=GROUP_READ_TEMPLATE, group_kind=GROUP_MESSAGES,
     )
+
+
+def _format_mentions(outcome, *, authorized: bool, today: date | None = None) -> str:
+    label, multi_day = _span_label(outcome.date_range, today)
+    mentions_only = outcome.keyword is None
+    keyword = (outcome.keyword or "").strip()
+    group_title = (outcome.group_name or "").strip()
+    sender_filter = (outcome.sender_name or "").strip()
+    query_desc = "查询 @ 你的消息" if mentions_only else "搜索聊天消息"
+
+    if not authorized:
+        if outcome.status == "unavailable":
+            return f"暂时无法{query_desc}，请稍后重试。"
+        return f"{query_desc}需要有效的个人授权，请检查权限或发送 /authorize。"
+
+    if outcome.status == "group_not_found":
+        return f"在你可见的本组织内部群中未找到「{group_title}」，请核对群名后重试。"
+
+    if outcome.status in ("clarify_group", "group_partial"):
+        header = (
+            f"找到多个与「{group_title}」相关的内部群，请明确完整群名后重试："
+            if outcome.status == "clarify_group"
+            else f"「{group_title}」的群查询结果不完整，请用更精确的完整群名重试："
+        )
+        return format_group_candidates(header, outcome.group_candidates, partial=outcome.status == "group_partial")
+
+    scope_desc = f"群「{group_title}」" if group_title else "可见会话"
+    sender_desc = f"发件人「{sender_filter}」" if sender_filter else ""
+    filter_desc = f"{scope_desc}{('中' + sender_desc) if sender_desc else ''}"
+    message_desc = "@ 你的消息" if mentions_only else f"包含「{keyword}」的消息"
+
+    if outcome.status == "no_match" or (outcome.status == "ok" and not outcome.hits):
+        return f"在 {label} 的{filter_desc}中没有找到{message_desc}（北京时间）。"
+    if outcome.status == "partial" and not outcome.hits:
+        return (
+            f"在 {label} 的{filter_desc}中暂未命中{message_desc}（结果不完整，"
+            "可缩小日期范围或指定具体群名重试）。"
+        )
+
+    shown = outcome.hits[:MAX_DISPLAYED_HITS]
+    total = len(outcome.hits)
+    count_hint = result_count(total, "条", partial=outcome.status == "partial")
+    search_label = query_desc if mentions_only else f"搜索「{keyword}」"
+    lines = [f"在 {label} 的{filter_desc}中{search_label}（北京时间，{count_hint}）："]
+    for i, hit in enumerate(shown, 1):
+        local = hit.occurred_at.astimezone(SHANGHAI)
+        ts = local.strftime("%m-%d %H:%M") if multi_day else local.strftime("%H:%M")
+        source_prefix = ""
+        if not group_title:
+            chat_label = f"单聊·{hit.conversation_title}" if hit.single_chat else hit.conversation_title
+            source_prefix = f"[{chat_label}] "
+        lines.append(numbered(i, f"{ts} {source_prefix}{hit.sender}：{hit.snippet}"))
+
+    if outcome.status == "partial":
+        lines.append("当前仅显示部分搜索结果，可缩小时间范围或指定群名重试。")
+    if total > MAX_DISPLAYED_HITS:
+        scope_tip = "指定群名或日期" if mentions_only else "补充更具体的关键词或日期"
+        lines.append(f"仅展示最新的 {MAX_DISPLAYED_HITS} 条命中消息，可{scope_tip}缩小范围。")
+    return "\n".join(lines)
+
+
+def format_unread_chats_reply(outcome, *, authorized: bool, today: date | None = None) -> str:
+    if not authorized:
+        if outcome.status == "unavailable":
+            return "暂时无法查询未读会话，请稍后重试。"
+        return "查询未读会话需要有效的个人授权，请检查权限或发送 /authorize。"
+
+    if outcome.status == "no_match" or not outcome.conversations:
+        if outcome.exclude_muted:
+            return "当前没有未读会话（已排除免打扰会话）。"
+        return "当前没有未读会话。"
+
+    ref_year = today.year if type(today) is date else datetime.now(SHANGHAI).year
+    shown = outcome.conversations[:MAX_DISPLAYED_UNREAD_CHATS]
+    total = len(outcome.conversations)
+    muted_note = "（已排除免打扰）" if outcome.exclude_muted else ""
+    lines = [f"未读会话{muted_note}（{result_count(total, '个')}）："]
+    for i, conv in enumerate(shown, 1):
+        kind = "单聊" if conv.single_chat else "群聊"
+        meta: list[str] = []
+        if conv.unread_count is not None:
+            meta.append(f"{conv.unread_count} 条未读")
+        if conv.muted:
+            meta.append("免打扰")
+        if isinstance(conv.last_message_at, datetime):
+            local = conv.last_message_at.astimezone(SHANGHAI)
+            fmt = "%m-%d %H:%M" if local.year == ref_year else "%Y-%m-%d %H:%M"
+            meta.append(f"最近消息 {local.strftime(fmt)}")
+        suffix = f"（{' · '.join(meta)}）" if meta else ""
+        lines.append(numbered(i, f"[{kind}] {conv.title}{suffix}"))
+
+    if total > MAX_DISPLAYED_UNREAD_CHATS:
+        lines.append(f"仅展示前 {MAX_DISPLAYED_UNREAD_CHATS} 个未读会话。")
+    lines.append("仅展示有未读消息的会话列表，不会将消息标记为已读。")
+    return "\n".join(lines)

@@ -19,7 +19,9 @@ def main():
     dws = DwsMcpSettings.from_env()
     if oauth is None or dws is None:
         raise SystemExit("OAuth and DWS MCP settings are required for the contact search probe")
-    actor = os.getenv("EUREKA_PROBE_ACTOR") or sorted(dws.actors)[0]
+    actor = os.getenv("EUREKA_PROBE_ACTOR")
+    if not actor:
+        raise SystemExit("Set EUREKA_PROBE_ACTOR to the approved test subject")
     principal = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, actor)
     if not dws.allows(principal):
         raise SystemExit("Configured probe actor is not admitted for DWS MCP")

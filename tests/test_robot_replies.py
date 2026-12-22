@@ -70,7 +70,7 @@ def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_pri
         calendar_read_actor="A", calendar_write_actor="A",
         todo_read_actors={"A"}, todo_write_actor="A",
         contact_search_actors={"A"}, group_search_actors={"A"}, group_messages_actors={"A"},
-        form_card_enabled=True,
+        doc_search_actors={"A"}, form_card_enabled=True,
     )
     with patch("requests.post", side_effect=[
         response(200, {"accessToken": "fake"}), response(200, {"processQueryKey": "r1"}),
@@ -85,12 +85,14 @@ def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_pri
     msg_b = json.loads(post.call_args_list[3].kwargs["json"]["msgParam"])["content"]
     msg_g = json.loads(post.call_args_list[5].kwargs["json"]["msgParam"])["content"]
 
-    assert "视频会议" not in msg_b and "视频会议" not in msg_g
     for expected in (
-        "视频会议", "入会信息", "【直接说话就能办】", "查日程", "管日程", "批量操作", "查待办", "建待办", "找同事", "找群", "搜消息", "确认卡片", "/authorize",
+        "【直接说话就能办】", "查日程", "管日程", "批量操作", "查待办", "建待办", "找同事", "找群", "搜消息",
+        "总结讨论", "查 @ 我的消息", "未读会话", "找/读文档", "文件夹检索", "【多轮对话与联动】", "确认卡片", "/authorize",
     ):
         assert expected in msg_a
     assert ("查日程" not in msg_b and "查待办" not in msg_b and "找同事" not in msg_b
-            and "搜消息" not in msg_b and "也可以直接输入办公问题" in msg_b)
+            and "搜消息" not in msg_b and "查 @ 我的消息" not in msg_b and "未读会话" not in msg_b
+            and "找/读文档" not in msg_b and "也可以直接输入办公问题" in msg_b)
     assert ("/authorize" not in msg_g and "查日程" not in msg_g and "找同事" not in msg_g
-            and "搜消息" not in msg_g and "/help" in msg_g)
+            and "搜消息" not in msg_g and "查 @ 我的消息" not in msg_g and "未读会话" not in msg_g
+            and "找/读文档" not in msg_g and "/help" in msg_g)

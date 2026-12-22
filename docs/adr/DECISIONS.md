@@ -18,18 +18,6 @@
 | V2-012 | 已替代：启动期工作日排期 | 2026-12-12 起按 WBS R1–R5 的证据门槛推进，历史日期仅供追溯 |
 | V2-013 | Deferred：全量办公索引、通用 MCP Registry、长期记忆 | 有明确需求、ACL 同步与合规条件后专项评审 |
 
-### R2-B 群读取目标约束（2026-12-17，Proposed）
-
-对群历史和明确指定群及原词的查询，将语义工具 ID、已解析的读取提案、可用的已验证群引用绑定为不可变目标。通用 [run_read_loop](../../src/eureka/agent/runtime.py) 在调用 Handler 前检查决策与目标是否一致，拒绝越界动作。领域层 [run_group_read](../../src/eureka/tasks/group_read.py) 限一次读取，默认搜索日期按原收件时刻的北京时间计算，未命中不换词或跨来源。可选的已读证据分类仍独立受现有模型预算约束。
-
-恢复时从原问题重建有效范围，沿用原固定参数、旧 tool_calls 校验和加密观察，避免修改在途检查点结构。优先比较授权范围和证据引用，群展示名可能与输入别名不同。来源、日期和引用校验由领域 Handler 负责，个人委托与交付检查继续由 Gateway 和任务层执行。开放式补查和组合读保持原策略，后续是否扩大约束覆盖范围取决于兼容验证。
-
-### R2-A 按步骤披露工具（2026-12-17，Proposed）
-
-使用 [ToolSpec 和 ToolSnapshot](../../src/eureka/tools/registry.py) 集中声明函数变体、版本、类别和可用阶段。每步使用同一组已选契约生成模型定义和解析映射。群内续搜、文档线索补查、通讯录核验以及日程提案可复用语义 ID，但同一步内函数名唯一。仅受信代码选择变体。固定决策也核对注册阶段，不增加模型请求。Handler 保留资源、证据和权限判断，Gateway 继续复查委托。
-
-通用首轮保留现有写入提案和旧版今日查询兼容性。先测量剔除提案后的只读候选数量、定义字节数及是否排除当前决策。影子比较复用同一决策，可能包含检查点回放，不能当作额外模型请求或预测替代决策准确率。上线前仍需评估真实漏选和混跑恢复。现阶段不引入模型侧工具搜索、持久化格式变更或新依赖。
-
 ### 混合运行时与渐进迁移（2026-12-12）
 
 负责人明确采用目标驱动的混合 Runtime 方向。内部 Function 是准入后的执行接口，MCP 按能力接入，Skill 提供任务知识。具体 State、Decision、Observation 和 Handler 契约为 Proposed，待 R2 正常入口与恢复验证后复评。复用现有 Worker、Gateway、检查点及操作账本。维持所有场景专用分派会提高接入成本；一次性迁移会增加在途任务回归面。采用单路径试点，先比较固定与动态的同题效果，质量未改善时保留固定路径。V2-007 继续 Pending，本次不新增框架依赖。[设计](../architecture.md) · [验收门槛](../WBS.md)
@@ -83,6 +71,8 @@ E-003 回复采用机器人应用凭证及固定 OpenAPI 路径，只发送经�
 E-003 将目标收件人已读作为私聊送达的充分证据；群内出现一名已读成员即可验证消息到达该群。当前 SDK 仅提供 sendStatus 示例且单聊与群聊示例拼写不同，无法据此认定枚举和终端送达语义。请求绑定 processQueryKey；回查只持久化判定及次数，不保留读者名单。[单聊已读字段](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Models/BatchOTOQueryResponseBody/messageReadInfoList.php) · [群聊回查字段](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/robot_1_0/Models/OrgGroupQueryResponseBody.php)
 
 E-004 先用安装行锁串行化低频授权生命周期变更，避免撤销与旧回调竞争；相比每用户锁，实现较简单，同安装下不同员工的授权会短暂竞争。只在短数据库事务内处理绑定和任务恢复，网络换码应置于事务之外。数据库仅接受 UUID 凭证引用，实际安全存储及刷新方案待联调。
+
+2026-12-10 E-004/C04 将个人授权的两小时闲置时间独立于钉钉令牌有效期。浏览器授权成功后开始计时，窗口内新受理的本人办公请求或有效写入确认延长窗口。消息去重、身份绑定与窗口更新在同一短事务内完成。模型调用、任务重试、回执和 OAuth 换票都无法延长窗口。相比直接以钉钉令牌到期时间作为本地窗口，独立截止时间支持窗口内活动并避免换票恢复旧授权。所有凭证读取、令牌写回和写入派发检查本地截止时间，Worker 依现有周期清理已失效的授权与密文。迁移 0037 将缺少可信活动记录的旧授权视作已失效，上线后须由本人重新授权。钉钉平台级撤权独立验收。
 
 E-004 委托凭证只用于获取授权本人资料。企业员工映射使用同一安装的应用凭证调用通讯录接口，映射结果必须为内部员工且与原请求一致。当前实施按换码响应含 corpId 的模式失败即拒绝。同一安装若在实测返回无 corpId，须重新核实授权模式和可信企业证据。[授权响应模型](https://github.com/alibabacloud-sdk-php/dingtalk/blob/master/src/oauth2_1_0/Models/GetUserTokenResponseBody.php) · [官方员工映射接口](https://developer.alibaba.com/docs/api.htm?apiId=52234)
 
@@ -170,6 +160,8 @@ E-003 首次 V2 真实联调只启用 Stream、Inbox 和公开帮助回复，允
 
 E-003 用户批准将已退役旧服务所用的 Eureka 测试机器人接入 V2。复用现有应用凭证，使用独立 V2 安装记录及数据库运行账号，维持一个 Stream 消费者。revision 12 已用实际客户端回复与服务端受理回执验证私聊；OAuth 与写入试点保持关闭，群聊仍按单独证据验收。
 
+C02 首版使用固定群流程。公开发布以受信的原群 ID、显式群准入和同群来源为前提。历史和搜索继续使用请求人的当前委托。引用及摘要按有限证据处理。个人任务在访问业务数据前转给原提问者，继续凭据绑定员工和安装，十分钟失效。
+
 E-004 回调优先复用现有 Eureka TLS 边缘代理及精确路径。只将回调转发至 V2 API，关闭该路径的访问日志，避免授权码和 state 进入日志。替代方案是新建独立边缘入口，需要额外 DNS、证书及端口配置。当前 Eureka 边缘代理位于 default，变更需与已批准的 eureka-dev 工作负载范围分别确认。实际路由及登记完成前保持 V2 OAuth 关闭。
 
 E-004 开发平台应用已与 V2 实际安装匹配。钉钉安全配置命令更新的是整组重定向 URL，应用详情没有白名单字段。新增回调前必须取得现有列表并保留有效登记，或在用户批准下明确替换范围。对公网回调还需确认访问日志和错误日志均不会留下授权查询参数。
@@ -216,7 +208,54 @@ E-011/C03 批量操作（批量创建、修改、取消）在具备 `Card.Instan
 
 2026-12-08 E-008/C08 消息定位检索基于实测通过的 DWS IM Messages MCP `search_messages_by_keyword` 实现，向模型收敛为单个高内聚只读工具 `search_group_messages`（支持关键词必填 + 可选群名经 C06 消歧 + 可选发件人过滤 + 可选最长 30 天时间窗），同时将裸的 C07「列出最近群历史」工具（`read_group_messages`）从模型工具列表收起、仅保留为内部数据通道供后续 E-009 群聊总结与受控 Agent Loop 补充上下文，减少工具路由冲突并贴合真实「定位指定消息」需求。复用 `dwsMcp.groupMessagesEnabled` 开关、单卡 AI 原位回复与 `group_read_v1` Outbox 降级，零新数据库迁移；真机与 A/B 非成员实测完成前 C08 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c08-message-search.md)
 
+2026-12-08 E-008/C09+C10/V2-006 文档搜索与正文读取选用钉钉官方 DWS Doc MCP（`https://mcp-gw.dingtalk.com/server/doc`）替代此前返回 `HTTP 403 AccessTokenPermissionDenied` 的个人委托 OpenAPI 节点方案。复用 E-004 个人委托与组织 CLI 准入（零新增 OpenAPI 权限），前置 `check_cli_admission` 与 `get_current_user_profile` 核验后，由 `search_documents`（C09）支持可选关键词/扩展名筛选与最近可见文档列表，由 `get_document_info` + `get_document_content(format="markdown")`（C10）在先核验 `nodeId` 与扩展名后读取 `adoc` 在线文档 Markdown 正文（多文档先澄清零正文调用，非 `adoc` 如多维表/文件夹诚实返回 `unsupported_type` 与经 `https://*.dingtalk.com` 校验的原文档链接；Gateway 正文预算 8,000 字供后续受控 Agent Loop 做文档总结，单聊卡片预览截断至前 1,500 字）。复用单卡 AI 原位回复与 `group_read_v1` Outbox 降级、独立默认关闭开关 `dwsMcp.docSearchEnabled`（仅注入 Worker），零新数据库迁移；真机单聊及真实 A/B 文档可见性隔离验收前 V2-006 保持 Conditional，C09/C10 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md)
 
+2026-12-08 E-012/C16 将私聊「@ 我的消息」注册为独立只读工具 `list_my_mentions`，沿用 C07 目录曾发现的 DWS IM Messages MCP `search_at_me_message`，首游标 `"0"`。平台按经 E-004 复核的委托身份匹配提及，模型只可给群名与日期。复用 `dwsMcp.groupMessagesEnabled` 及 C08 的分页、加密私聊 Outbox、AI 卡片和撤权检查。官方 DWS `+at-me` 提供接口参考，Eureka 的查询逻辑由 Worker 内部实现。C16 的未读维度和真机正例仍待验，状态为 `UNVERIFIED`。 [DWS 源码](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/at_me.go)
+
+2026-12-08 E-012/C16 补齐私聊「未读会话」只读工具 `list_unread_chats`（`workplace.messages.list_unread_chats`），直调 `SERVER_IM_MESSAGES` 的 `unread_message_conversation_list`（支持可选 `count` 上限 50 与 `excludeMuted` 排除免打扰），全程纯只读不标记已读/未读。实测 `alpha-eureka-dev` 返回 `conversations` 行含 `openConversationId`、`title`、`singleChat`、`unreadPoint`（红点标记 `0/1`）、`notificationOff` 与 `lastMsgCreateAt`；为保证如实呈现，仅在接口明确提供未读计数键时展示逐会话条数，绝不将 `unreadPoint` 伪造为未读条数，且不在回复中暴露 `openConversationId`。复用 `dwsMcp.groupMessagesEnabled`、单卡 AI 原位回复与 `group_read_v1` 加密 Outbox，零新迁移；真机与双员工 A/B 隔离验收前 C16 保持 `UNVERIFIED`。[DWS 源码](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/unread_chats.go)
+
+2026-12-08 E-008/E-009 补齐消息批量取详情（`workplace.messages.mget` → `SERVER_IM/list_messages_by_ids`）与话题回复读取（`workplace.messages.thread_replies` → `SERVER_IM_MESSAGES/list_topic_replies`，支持由主消息 ID 自动解析 `threadId`）两条内部只读通道。两者与 C07 历史拉取一致，**不直接暴露为单步模型工具**，仅由受控 Agent Loop 在已定位消息或上下文后按需调用，用于补全 2,000 字完整正文、引用关系与话题最终结论，避免首轮路由噪声与模型猜测 ID。复用 `dwsMcp.groupMessagesEnabled`、CLI 准入、本人身份与每步撤权检查，跨会话行与非请求 ID 均失败关闭或丢弃，零新数据库迁移。[mget 参考](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/chat/messages_mget.go) · [thread-replies 参考](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/thread_replies.go)
+
+2026-12-08 E-008/C09+C10 文档侧沿用「对外工具零膨胀 + 对内补齐通道」策略：在现有 `SERVER_DOC` 上实测通过 `get_recent_list`、URL 直传 `get_document_info`/`get_document_content`、`format="jsonml"` 分层 `scope`（`outline`/`section`/`range`）、`list_nodes`、`list_doc_versions` 与 `list_permission`。模型侧仍只保持 `search_my_docs`（无词查询自动切至 `get_recent_list` 区分 `visited`/`edited`）与 `read_my_doc_content`（支持 `https://*.dingtalk.com` 链接直读跳过搜索 + 可选文档内确定性 `keyword` 片段提取）；`outline`/`section` 分层读与目录/版本/权限仅作为内部 Tool Gateway 通道留给后续受控 Agent Loop，零新权限、零新迁移。C09/C10 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md)
+
+2026-12-08 E-008/C10 为支持钉盘常见 PDF / Word（`.docx`）/ TXT / Markdown 文件正文读取与文档内检索，在现有 `SERVER_DOC` 实测通过 `download_file` 后引入纯 Python 轻依赖 `pypdf>=5,<7`（无 C 扩展、不写磁盘，兼容 K8s `readOnlyRootFilesystem: true` 与 `USER 65532`；`.docx`/`.txt`/`.md` 仅用 Python 标准库）。针对 Worker `192Mi` 内存上限实施硬护栏：单文件流式下载上限 `8 MB`、`fileSize` 预检超限直接拒绝、PDF 最多解析 `80` 页且达到字符预算即停、`.docx` 限制 `word/document.xml` 解压体积 `≤ 8 MB`，超大文件与扫描版图片 PDF 分别诚实返回 `file_too_large` 与 `empty_text`。C10 保持 `UNVERIFIED`。
+
+2026-12-09 E-012/C15/V2-006 完成待办写操作闭环并实施同域聚合控量：在 `alpha-eureka-dev` 只读实测 `SERVER_TODO`（29 个工具）确认 `update_todo_done_status`（`isDone` 为字符串 `"true"/"false"`）、`update_todo_task`（包裹 `TodoUpdateRequest`）、`delete_todo` 与 `get_todo_detail`（返回完整 `todoDetailModel`，非法 ID 返回 `bad taskId`；`query_todo_detail` 返回空对象不采用），均复用 E-004 委托与 CLI 准入（零新增 OpenAPI 权限）。为避免单步工具路由稀释，待办域仅维持 3 个顶层工具：`list_my_todos`（读）、原地升级 `propose_my_todo`（兼容单条 `subject` 与 `formCard` 2–10 条 `items` 批量创建，工具数 `+0`）、新增唯一聚合工具 `manage_my_todos`（通过 `action` 统一承接 `complete`/`reopen`/`update`/`delete` 单条与批量操作，工具数 `+1`）。执行侧统一接入既有单条 `StandardCard` 确认卡与原生多选表单卡（新增迁移 `0036_todo_batch_selections` 扩展 `batch_selections.kind` 并按域隔离 `todo_pilot.cipher` 与 `calendar_pilot.cipher`，支持仅启用待办试点独立运行），前置拦截外部系统集成待办（如 `HRM`）与多人协作待办的修改/删除，每次写入后独立调用 `get_todo_detail` 回查并在原卡片原位刷新对应终态文案。远端迁移部署与真机单聊验收前 C15 保持 `UNVERIFIED`，V2-006 保持 Conditional。
+
+2026-12-09 E-006/E-011/E-012 顶层工具面 P0+P1 收敛与写操作 Prompt 范式统一：为降低单步路由干扰并缩短系统提示词，将全功能开启时的顶层暴露工具从 **16 个压缩至 12 个**：(1) 日程写操作由 4 个合并为与待办完全对称的 2 个——批量创建并入 `propose_my_calendar_event`（互斥 `events` 数组），改期与取消合并为 `manage_my_calendar_events`（`action: "update"|"cancel"`），内部仍映射既有 `ToolProposal` 与确认/批量链路；(2) `check_my_directory_permission` 仅在无其他办公工具启用时作为诊断兜底暴露，常规模式由固定命令 `/whoami` 承担；(3) `list_my_mentions` 与 `list_unread_chats` 合并为 `check_my_chat_inbox`（`kind: "mentions"|"unread"`，严格互斥参数校验）；(4) `ChatPlanner` 系统提示词统一为对称的 `list_* / propose_* / manage_*` 范式，字符数降至 `< 1,100`。无数据库迁移，待与 C15 一并部署后用真实模型与真机复测路由准确率。
+
+2026-12-09 E-007/E-008/C02+C13/V2-006 群详情/成员读取与全群拉会复用 `SERVER_IM_MESSAGES`（`get_conversation_info`、`get_group_members`）与 `SERVER_CONTACT`（`get_user_id_by_open_dingtalk_id`、`get_user_info_by_user_ids`），全程基于请求员工 E-004 个人委托与既有 `dwsMcp.groupMessagesEnabled` 开关，零新增 OpenAPI 权限与数据库迁移。为维持单步 Planner 12 工具面不膨胀，群详情读取通过 `search_visible_groups(include_details=true)` 承接，按群全员拉会通过 `propose_my_calendar_event(attendee_group_name=...)` 承接，受控 Agent Loop 另注册 `read_group_detail`。群聊 `@Eureka` 发起全群拉会坚持群内不读个人数据、不露忙闲与确认卡，转入私聊后以服务端可信的原始群 `openConversationId` 解析全群非本人成员、核验同组织身份与 `MAX_ATTENDEES`（10 人）上限（成员列表不完整、超上限或存在无法映射成员时失败关闭、拒绝静默遗漏），随后接入既有 C12 忙闲查询与 C03 `StandardCard` 人工确认卡、单次派发账本和独立 GET 回查。真机群聊与双员工 A/B 验收前 C02/C06/C13 保持 `UNVERIFIED`，V2-006 保持 Conditional。[脱敏证据](../evidence/E-008/c06-group-details.md)
+
+2026-12-09 E-003/E-008/C02+C08 群聊入口路由由堆叠业务正则重构为「确定性硬护栏 → 单次结构化 LLM 路由器 → 受控分发与极简保守兜底」3 层架构，并同步精简单聊 `direct_lookup_kind()` 仅保留显式前缀标签（`找群：` / `找同事：`）。Bot 层（Layer 1，不持有模型密钥与 DWS 权限）仅做空消息/超长拦截、`/continue`、PII/合规红线（`SENSITIVE`）与钉钉 `repliedMsg` 元数据提取；Worker 层（Layer 2）以单次多工具 Function Calling（`tool_choice="required"`、`parallel_tool_calls=False`）统一选路并填槽（`summarize_quote` 仅在存在 `repliedMsg` 时暴露、`summarize_group_history`、`search_group_messages` 承载 `GroupSearchSlots`、`read_group_detail`、`schedule_group_meeting` 同次抽取 `calendar_request`、`handoff_to_private` 显式区分 `current_group`/`personal`）；Layer 3 按结果分发并在 LLM 不可用时仅走 10 行保守兜底（有引用且含「总结」走 `quote`，否则诚实提示重试、绝不猜测写操作）。群内直出默认对所有群开放（`ALL_PUBLIC_GROUPS="*"`），省略时间词默认北京时间本周一 00:00 至当前，个人请求/全群拉会确认卡/敏感词仍强制转私聊，且涉及本群的转私聊通过 `bound_private` 持续锁死原群 `openConversationId` 并过滤 `single_chat`。零新增依赖与迁移，真机复测通过前 C02/C08 维持 `UNVERIFIED`。
+
+
+2026-12-10 E-003/E-004/E-007/E-008/C02/C04/C06–C08/C13。明确的本群主题查询可在模型误转私聊时按原群执行。公开回复继续要求群准入、本人委托与内容检查。搜索用 Stream、DWS 消息 ID 和规范化回显文本剔除触发消息。缺少有效委托时提供重授权指引。群名原词完整空查后，以更短的名字片段发现候选，再对完整群名执行忽略空格的匹配。全群拉会要求从完整群成员列表确认请求者当前仍在群内。入群前历史可见性仍由钉钉本人委托的读取范围决定。双员工真机验收前维持 UNVERIFIED，V2-006 保持 Conditional。[回归记录](../WBS.md#2026-12-10-e-003e-004e-007e-008-群搜回复群名空格与双员工权限回归)
+
+2026-12-10 E-003/E-008/C02/C07/C08。在 DWS 消息读取层排除 Eureka 调用和 Eureka 自身回复，保留其他机器人的业务通知。显式引用使用既有按消息 ID 核验的路径。新增迁移 `0038_inbox_bot_identity`，在 Inbox 保留受信 Stream 回调绑定的机器人用户 ID，供检索匹配。过滤不改变授权、会话边界或分页推进。群允许直出时，普通查询被拒绝可在群内给出权限提示。双账号真机验收前保持 UNVERIFIED。
+
+2026-12-10 E-003/E-008/C02/C08/C16。群 Bot 保持协议入口，Planner 通过固定理由支持群内澄清和已核验的私聊接续，Worker 在渲染后按真实高敏号码决定是否转给原发起人。普通本群主题与结构化实体可留群，群会话范围与本人委托仍由 Tool Gateway 固定。单侧日期统一按北京时间补齐并校验跨度。实体窄扫沿用同群、本人委托及既有消息过滤。既有待办和会议写入确认机制继续使用，真机验收待补。
+
+2026-12-10 E-006。单聊模型任务独立收口只读结果的授权复查、渲染和清理，出站事务根据模板注册表调用投递处理器。写入继续通过原有提案交接与确认流程，确认卡回调绑定先于卡片发送提交。此次重构沿用单次 Planner 工具选择。
+
+2026-12-11 E-006。单聊任务准备可信请求者、委托授权和工具准入条件。Planner 只接收工具可见性配置，校验后的工具提案按执行器注册表分发。个人授权核验显式注册，缺少执行器时返回不支持。执行器沿用 Tool Gateway 与原有写入确认，当前任务继续按单次 Planner 执行。
+
+2026-12-11 E-008/C10/V2-006。按标题读文档时，仅自动读取当前搜索页范围内的唯一精确标题。标题包含、模糊分数及搜索兜底用于消歧。显式扩展名参与定位，标题保留版本号标点。首屏无精确标题时使用现有 DWS 游标最多多查一页，预算用尽时说明搜索覆盖范围。这样可降低读错文档的概率，代价是部分简称或错字请求需要再跟用户确认。继续使用请求者当前委托、每步撤权检查与元数据核验。V2-006 保持 Conditional，命中效果和真机验收待核实。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md#7-2026-12-11-按标题读取的匹配与分页回归)
+
+2026-12-11 E-008/C10。Office 提取器在生成文本时记录幻灯片和工作表范围，文档适配器按清洗和截断后的偏移匹配关键词，避免正文中的标题样式干扰归属。预览裁剪与关键词扫描范围成为独立字段。章节和选区的 JsonML 表格输出为独立 Markdown 块。保留下载及解压预算和读取授权复核，C10 保持 `UNVERIFIED`。[脱敏证据](../evidence/E-008/c09-c10-dws-docs.md#8-2026-12-11-文档摘录表格和下载边界回归)
+
+2026-12-11 E-011。单聊日程提案和群聊全群拉会接续在各自的授权校验后，复用 Inbox 的事务内入队。保留按来源和父任务生成的事件键，重放继续使用已有的子任务及加密请求。子任务入队和父任务结算同事务提交，外部日程写入继续要求单聊确认。
+
+2026-12-11 E-003/E-011/E-012。群聊显式引用可以作为个人待办和日程创建的参考材料。私聊接续绑定原请求人和原群，按消息 ID 补查时同时固定原群并核验本人授权。引用和指令分开封装到加密模型问题，按原请求时间解析指令中的相对时间。模型只可为指定操作生成一份创建提案，引用作为不可信数据处理，执行继续使用已有的私聊确认和写入回查。
+
+2026-12-11 E-010/E-011。引用会议将明确的日期、时间、具名参会人、地点、备注、提醒和线上会议信息作为可提取字段。发起人的显式指令优先。原群按 ID 回查可核实被引用消息的发送时间，供引用内的相对日期解析，引用文本使用发起时保存的快照。参会人和会议参数复用单聊日程的通讯录解析、忙闲和确认流程。
+
+2026-12-11 E-010/E-011/C13。引用会议的 Function Calling 工具必填 `attendee_scope`，模型根据当前请求和引用选择仅本人、指定人员或原群全员。发起人的明确要求优先。服务端校验参会范围和名单，已删除对引用正文和发起指令进行自然语言匹配的正则兜底。范围不明确时请发起人补充。原群会话 ID 只取加密私聊接续中的可信绑定。原群缺失、成员资格或名单无法核验时停止准备确认卡。
+
+2026-12-11 E-012/C15。单聊点名、群聊点名和原群全员可以共建一条钉钉个人待办。沿用 `propose_my_todo` 和群聊私聊接续，模型选择执行范围，服务端复用会议的通讯录、成员名单和组织身份校验。全员范围计入发起人，单条最多 10 位执行人。确认前显示完整名单，服务端用当事人的委托发起一次创建，详情回查核对同一组执行人。成员不可验证、同名未消歧、名单不完整或撤权时不创建。真实钉钉可见性与多人回查仍需验收。[钉钉个人待办创建](https://dingtalk.apifox.cn/api-141426946)
+
+2026-12-11 E-008/C10。补齐 `.pptx` 与 `.xlsx` 本地/内存零依赖 OOXML 解析（复用 Python 标准库 `zipfile` + `xml.etree.ElementTree`，零新增第三方依赖与数据库迁移），并与 `.docx` 统一收口至共享流式解压预算（单包总解压 `≤ 8 MB`、最多读取 `256` 个 XML 条目、单行最多 `256` 列稀疏列保护、阻止 `.rels` 路径穿越）。通过 OLE2 魔数将加密 OOXML 归类为 `unsupported_type`（避免误判损坏），DOCX 按 `w:body` 顺序流式提取普通段落与 `w:tbl` 表格（按 `w:tr`/`w:tc` 拼成 `| 列1 | 列2 |` Markdown 表格行，避免台账/报价/排期表被打散），PPTX 按 `presentation.xml` 还原真实播放顺序并提取组合图形、表格与演讲者备注，XLSX 以 `ET.iterparse` 流式解析并还原内置/自定义日期序列号、过滤 CJK `<rPh>` 拼音注音。提取后的结构化纯文本继续经 C10 Tool Gateway（默认 8,000 字 / 文档内检索 150,000 字）输出，直接服务后续受控 Agent Loop 与文档总结；真实钉盘联调前 C10 保持 `UNVERIFIED`。
+
+2026-12-11 E-008/C10/C03。优化 C10 文档检索召回与耗时并将消歧接入原生交互表单卡：单页检索扩大至 `pageSize=30`（2 页上限 60 条），仅检出 `≥ 2` 篇精确同名才早停以避免跨页漏检同名；同一 Gateway 请求内复用单次鉴权后的 `DwsMcpClient` 并在搜索已返回完整元信息时跳过重复 `get_document_info`；完整搜索下唯一 `title_contains`（折叠 `-`/`_` 分隔符但保留版本号 `.`）放开直读，主搜索 0 命中时依次执行 1 次去噪降级词重搜与 1 次最近访问列表标题兜底（兜底结果仅 `clarify` 不静默误读）。消歧卡片复用既有 `batch_selections` 与公有表单模板 `c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema`（新增迁移 `0039_doc_read_batch_selection` 扩展 `kind='doc_read'`，使用 `EUREKA_MODEL_QUESTION_KEY` 保持 Bot 与 OAuth/DWS 密钥隔离），点击提交后走 `node_id` 旁路直读（强制经 `get_document_info` 重新核验当前授权与可见性，避免同名死循环），完成后原地更新卡片并发送正文/检索片段，关闭 `formCard` 时自动降级纯文本；真机联调前 C10 保持 `UNVERIFIED`。
 
 ### 2026-12-08 V2-007 模型选择的恢复边界
 
@@ -286,26 +325,234 @@ C10 候选使用 DWS 正文读取和既有 OpenAPI 节点权限核验，由服�
 
 E-011/C13 单事件详情 GET 的 `maxAttendees` 使用独立的 500 上限，不复用创建时允许记录的 5000 位参会人业务上限。2026-12-11 真机详情回查实测 `maxAttendees=5000` 被钉钉拒绝为 `invalidParameter`，导致列表可见的日程被误报为“可能已被取消”。详情响应达到 500 位参会人时无法证明列表完整，因此不得生成多人会议变更摘要；无数据库变更，应用回滚不需降级。
 
-### 2026-12-17 R2 办公工具场景与引用查询（Proposed）
+### 2026-12-14 · E-005 / E-008 分支合并（本地候选）
 
-同一语义工具的所有契约共享一个场景。运行时先按身份、权限和阶段确定候选，场景筛选只能缩小集合。显式消息、文档来源限制首步披露，其他路径保留已有候选。消息上下文和日程详情只接收序号，由 Worker 从当前员工原单聊的短期加密记录解析引用并经 Gateway 重读。普通群历史新增的引用只用于查上下文。待办筛选作为列表契约变体，个人空档由主日历区间计算，避免增加重复的外部读接口。Skill 限仓内注册项，依赖工具可见才加载。范围和验证见 [场景工具记录](../evidence/E-005/scene-tools.md)。
+- 统一模型任务入口、任务租约、执行策略、加密检查点和投递。单步、固定流程及限界循环按请求和已有配置选择。保留本地群引用及批量操作，日程追问只允许针对同一会话先前结果提出改期，实际目标由服务端限定。运行时选型状态不变。
+- 个人文档搜索和指定知识库搜索的可见范围不同，保留各自的准入、候选选择和回查。群目录、消息和个人文档的回复分别绑定加密用途。旧版未标明类别的群回复要求三项权限同时有效，以免通过群权限读出旧文档。
+- 保留两套已存在的 Alembic 修订号。交叉升级重建约束时仅保留另一支已准入的已知值，最终由 `0054_merge_agent_loop` 汇合。重编号可能使已有库无法定位版本，直接用任一分支的约束又可能拒绝另一支的在途记录。上线前必须验证目标库版本、备份和在途任务，按 [合并记录](../evidence/E-005/merge-agent-loop.md) 准备回滚。
 
-### 2026-12-17 C18 日历视频会议（Proposed）
+### 2026-12-15 · E-005 私聊短期记忆与顺序（本地候选）
 
-按已预约视频会议的发现和入会信息查询划分 video_meetings 场景。预约继续使用日程写入确认和回查，不引入第二个写入通道。依据[日程资源字段](https://dingtalk.apifox.cn/doc-392499)读取 onlineMeetingInfo。列表仅保留类型标记，入会信息只在用户明确追问时经本人 Gateway 重读。仅展示符合本地规则的 HTTPS 钉钉会议短链接，不跟随跳转，不提取正文中的链接，不把会议 ID 当成数字入会码。筛选后的上下文仅供读取，不能用于修改。待核实真实日历视图字段覆盖及租户授权。
+- 参考 [DSH 的会话投影与压缩](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/compaction.md)，将任务记录、短期加密结果和模型读取视图分离。仅将连续、有效、已受理的最近四次读取压成类型、日程日期、待办筛选和文档数量。按序列化后的字节预算从最早整轮开始移除。沿用输出预算，不额外调用摘要模型，不存整段会话。
+- 每轮以同租户、安装、员工、私聊和原个人委托为界。五分钟自快照落库起算，独立于授权续期。结果必须在追问入库前已被钉钉受理。遇到过期、失败、缺少受理证据、换授权或不可见的轮次即停止回溯。恢复决策核对视图指纹。文档序号只绑定紧邻的成功列表或刚读过的单份文档，服务端解密选择并经 Gateway 按原委托复读。既有日历变更、会议补充、消息转待办及写入确认继续各自校验。
+- 私聊 model_query 入库按会话短事务锁确定顺序，领取时检查同会话在先的排队、执行或暂停任务。保留每员工一个在租模型任务与跨员工 SKIP LOCKED。队首暂停会阻塞该会话直至恢复、撤回或过期。前一条文本仍待发或发送中时，后续普通模型回复走 Outbox 并按入库顺序发送。只约束服务端处理与派发，不推断客户端实际到达顺序。控制命令、群聊、独立写入确认与回查沿用原流程。
+- 这是私聊读取试点。无长期存储、跨群复用或外部原文进入模型。运行时选型状态不变。
 
-### 2026-12-17 C18 原生入会地址补充（Proposed）
+### 2026-12-15 · E-008 / E-005 移除 OpenAPI `documentPilot` 并将 R3 组合 Loop 统一切至 DWS Doc MCP
 
-[实测记录](../evidence/E-005/scene-tools.md)显示，日历详情还会返回钉钉客户端的 videoConfFromCalendar 动作。补充只接受该特定动作、固定顺序参数和与详情一致的会议 ID。沿用原有 HTTPS 短链接校验。仅在本人单聊按序号追问时显示，禁止通用协议转发、自动打开和记录原始地址。
+- 彻底移除旧 OpenAPI `documentPilot` 通道（`document_pilot.py`、`documents.py`、`document_jobs.py`、`/find-doc`、`SERVER_DOCUMENT`/`EUREKA_DWS_MCP_DOCUMENT_URL` 与 Helm `documentPilot` 配置），保留历史 Alembic 迁移表定义以确保既有数据库升级兼容。
+- 将 R3 组合读取 Loop（`group_document_read.py` 群消息→文档及冲突核验、`document_directory_read.py` 文档→通讯录工号核验）统一切换至 DWS Doc MCP（`SERVER_DOC` / `search_my_docs` + `read_my_doc`），复用 `dwsMcp.docSearchEnabled` 准入、E-004 个人委托与每步撤权校验，不再依赖 OpenAPI 知识库权限、`workspaceId` 或额外 Secret。
+- 新增迁移 `0055_composed_reply_kinds` 扩展 `eureka_secrets.contact_read_replies.group_kind` 支持 `group_documents` 与 `document_directory`，投递前分别复核 `messages_allowed & documents_allowed` 及 `contacts_allowed & documents_allowed`。真机组合 Loop 验收前 C09/C10 保持 `UNVERIFIED`。
 
-### 2026-12-18 MEM-01 单聊短追问（Proposed）
+### 2026-12-15 · E-008 / E-005 整合单聊与群聊公共能力（P0 + P1）
 
-以原 Inbox 事件绑定租户、安装、员工和单聊，按任务加密保存日程、视频会议和待办的有效查询条件及结果状态。隐式追问只看上一条办公查询，来源回复须在追问收件前获钉钉受理，有效委托须与原查询一致。已支持的日期和待办条件由程序解析，用原租约、固定决策检查点、当前工具准入和 Gateway 重新读取。该切片不把历史明细加入模型请求。显式回访旧话题、跨轮编号和摘要分别由 MEM-02、MEM-03 推进。
+- **P0 统一请求上下文与回复范围策略**：新增 `src/eureka/tasks/request_context.py`（`RequestContext` 不可变对象，提供 `from_private` / `from_group` 服务端可信工厂，强制校验原发起人、会话类型与群聊 `source_group_id == conversation_id`，并对 `question` / `quoted_message` 做 `repr` 脱敏）与 `src/eureka/tasks/reply_policy.py`（`evaluate_reply_audience`、`parse_public_groups`、`group_allows_public_reply`，统一判定 `private` / `group` / `handoff_private`）。单聊（`model_query.py`）与群聊（`group_interaction.py`）均从可信租约与持久化事件构造 `RequestContext`，保留各自独立的入站适配、权限边界、PII 拦截与私聊交接确认绑定。
+- **P1 统一群消息服务**：新增 `src/eureka/tools/group_message_service.py`（`GroupMessageService`，收口 `resolve_visible_group`、`read_group_history_core`、`filter_scoped_group_hits`、`search_group_slots_core`、`extract_evidence`、`summarize_evidence` 及归一化 `GroupMessageEvidence`），不从 `eureka.agent.*` / `eureka.tasks.*` 引入顶层循环依赖。单聊（`gateway_messages.py`）与群聊（`gateway_group_interaction.py`、`group_interaction.py`）共用同一套群解析、C07 历史分页读取、多关键词/实体/兜底检索与摘要渲染；群聊直接传入可信 `group_id` 跳过 C06 群名解析，单聊按需解析 `group_name`。
+- 本阶段无数据库迁移、无新增第三方依赖；后续按规划推进 P2（统一只读 Agent Loop 与渐进式工具披露）至 P6。真机验收待后续联调，既有能力矩阵状态不变。
 
-`/clear` 与引用写入使用同一会话事务锁。原事件进入 Inbox 后的清除命令阻止迟到卡片和 Outbox 重建旧引用。新表随个人委托删除并由 Worker 周期清理，每轮默认保留 30 分钟，每会话最多保留 10 轮。环境变量 `EUREKA_MEMORY_IDLE_MINUTES`、`EUREKA_MEMORY_MAX_TURNS`、`EUREKA_MEMORY_TOKEN_BUDGET` 控制保留与读取预算，默认预算 4,000，按 UTF-8 字节保守计算。业务编号继续沿用其各自有效期。沿用 PostgreSQL 与受信 Worker，未引入额外依赖。验收见 [WBS](../WBS.md)。
+### 2026-12-15 · E-005 / E-008 统一只读 Agent Loop、动态工具披露与自然语言决策（P2 + P3）
 
-### 2026-12-18 MEM-02 日程与视频会议列表引用（Proposed）
+- **P2 动态/渐进式工具披露与统一只读循环**：新增 `src/eureka/agent/tool_availability.py`（`disclose_tools`、`disclose_private_tools`、`disclose_group_followup_tools`、`disclose_group_chat_tools`、`WRITE_TOOL_IDS`），根据可信 `RequestContext`、已启用能力和 `AgentState` 动态控制模型可见工具；私聊首轮隐藏 `read_group_messages`，仅在 `search_visible_groups` 唯一解析目标群后，通过 `src/eureka/tasks/agent_execution.py`（`execute_group_read_loop`，复用 `run_read_loop` 与分步加密检查点）动态披露服务端绑定 `group_id` 的 `BOUND_GROUP_MESSAGES`（含 `summarize` 标志，无 `group_name` 参数）、`BOUND_GROUP_DETAIL` 与 `BOUND_MESSAGE_SEARCH`，第二步直接复用已核验 `group_id` 跳过 C06 查群。群聊因 `RequestContext.source_group_id` 已知，首轮即省略 `search_visible_groups` 并按引用元数据动态披露 `summarize_quote`。
+- **P3 统一自然语言决策并移除重复意图正则**：在 `src/eureka/agent/runtime.py` 定义 `DecisionKind`（`CALL_TOOL` / `FINISH` / `CLARIFY` / `HANDOFF_PRIVATE` / `PROPOSE_WRITE`）与 `ModelDecision`，在 `ChatPlanner` 新增统一入口 `decide(...)` 同时服务私聊首轮、群聊路由及渐进式续步循环；移除 `model_query.py` 与 `planner.py` 中重复或僵硬的意图正则拦截（`group_history_request`、`direct_lookup_kind`、`is_group_lookup_request`、`is_todo_status_change_request`、`is_meeting_creation_request` 及 `scoped_summary` 工具缩窄锁），权限边界继续由工具可见性控制与 Tool Gateway 双重保障。
+- 本阶段无数据库迁移、无新增第三方依赖；真机验收待部署 `alpha-eureka-v2` 后验证，既有能力矩阵状态不变。
 
-在尚未发布的 0054 中给现有日历快照补充可空列表类型。显式指定「刚才日程」或「刚才视频会议」时，先选该类型最近一次查询，再校验原始授权、平台受理时间、有效期与展示序号。新查询的空结果、部分结果、未知回执或老版本的无类型记录会阻止自动回退到旧列表。显式引用最多追溯至原问题收件前五分钟，沿用原快照过期检查。通过检查点绑定来源任务，详情和入会信息继续走原 Gateway 重读。
+### 2026-12-15 · E-012 / C15 多人待办真机回查 `participantIds` 契约与执行人可见提示修复
 
-日程和视频会议共享列表排序，回复展示的序号与加密引用顺序一致。缺序号时提示补充。保留最近列表的原编号追问入口以及旧记录可读性。显式跨话题引用仅供读取，写入仍走原任务和确认账本。
+- 2026-12-15 真机群聊测试「`@Eureka 为所有人创建待办`」实测钉钉 `POST /v1.0/todo/users/me/personalTasks` 传入多个 `executorIds` 且 `participantIds=[]` 时，创建实际成功（`executors_len=2`），但钉钉详情回查 `GET /v1.0/todo/users/{unionId}/tasks/{taskId}` 会将确认的 `executorIds` 镜像写入 `participantIds`（`participants_len=2`）。原有回查校验仅放行 `[]` 或 `[self.union_id]`，导致所有多人待办回查误判 `mismatch` 并返回 `todo_unknown_v1`。
+- 修正 `OwnTodoSource.read_back`：仅允许 `participantIds` 为 `[]`、`[self.union_id]`、`expected_executor_ids` 或 `expected_executor_ids ∪ {self.union_id}`，继续拒绝任何未确认第三方；同时优化多人/指派待办确认卡标题（`请确认创建协作待办（共 N 人）` / `请确认指派待办`）、人数标注及回查成功卡文案（`已成功为 {执行人名单} 创建待办，并通过钉钉待办详情回查确认执行人名单。`）。无数据库迁移。
+
+### 2026-12-15 · E-008 / E-009 群消息摘要保留同群引用话题与 `@提及` 主体对象
+
+- 2026-12-15 脱敏探测真实 DWS `list_conversation_message_v2` 响应确认：钉钉在回复类消息中返回完整的 `quotedMessage` 字段（含 `openConversationId`/`sender`/`content`），并携带 `atOpenDingTalkIds`。原有解析器仅读取顶层 `content`，导致回复型短句（如「所有人都要参加」）在送入摘要模型前已丢失被回复的话题原文；同时 `GroupSummarizer` 提示词未强制保留被 `@` 主体与接收人（`发我` → `发给发言人`）。
+- 在 `dws_messages.py` 新增 `_extract_quoted_prefix` / `_extract_message_snippet`（严格要求 `quotedMessage.openConversationId == expected_conversation_id`，拒绝跨群/无归属引用泄漏）并补充 `atOpenDingTalkIds` 过滤；在 `group_summary.py` 强化系统提示词要求结论/待办/未决问题必须保留 `[回复 …]` 话题上下文以及「由谁做什么、发给谁/面向谁」主体关系。无数据库迁移。
+
+### 2026-12-15 · E-010/E-011/C13 群引用会议的私聊参数补全（本地候选）
+
+- 信息齐全时沿用原有日程提案。信息不全时，模型通过 update_meeting_draft 返回已知字段。服务端校验字段、计算缺项并在私聊展示。无有效调用时丢弃未校验参数，只保留可信原群，允许从空草案继续。发文件的时间不可推作开会时间。
+- DraftUpdate 提供字段白名单、增量覆盖、显式清除、取消和新请求分流。会议适配器负责时间计算、参会范围、提示和完整提案校验。后续待办可复用更新协议，须另配业务字段、授权与存储边界。本次不改变待办流程。
+- 私聊提示和草案沿用加密存储。从首个私聊草案任务收件起五分钟内有效，补充不续期。仅在同租户、安装、本人、私聊、原委托且紧邻提示在回复前已被平台受理时接续。模型只接收已提取字段和本轮回复。取消或切换任务即停止接续。全群只使用服务端绑定，完整提案仍经过权限、成员、忙闲和确认流程。
+
+### 2026-12-15 · E-005/E-010/E-011/C13 通用 ask_user_question（本地候选，替代上述草案协议）
+
+- 参考 [DeepSeek Harness 工具说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/interaction/tool-ask-user/README.md)。Eureka 在钉钉私聊发送模型生成的问题，随后释放 Worker。下一条合格回复由服务端绑定原问题调用，作为 answer_to_pending_question 恢复 ChatPlanner.decide。一次只受理一个工具调用，用本地任务 ID 绑定问题。未引入 DSH 运行时或其定时执行模式。
+- 只增加 ask_user_question。模型给出已知参数、问题、可选的单选或多选及自由文本补充。服务端按结构和预算校验、渲染，不生成会议问题。普通选项是建议，不能作为人员身份或权限依据。需要真实候选时，调用方传入已授权的候选映射，模型只能选择其中的引用，展示文案来自映射。候选为空时同样拒绝模型自填。会议参会人仍需通讯录解析，群成员由 Gateway 核实。待办、选群和联系人消歧尚未接入此工具。
+- 服务端保留业务工具标识、首轮请求和时间、原群绑定、引用快照、问题与历次回答，沿用加密表 meeting_clarifications 和私聊 Outbox。模型不接收服务端群标识和授权引用。同一安装、租户、私聊、本人、委托且上一条提示已受理方可恢复。首轮五分钟内可连续补充或修正，最多八轮提问，每轮最多六题、每题八项。旧版草案因缺少对应问题不能续接。新旧 Worker 切换应先让旧请求结束或过期。
+- 恢复只开放原业务工具与 ask_user_question。模型可选择继续询问、调用已有提案工具，或无工具返回取消和切换任务控制值。决策检查点绑定上下文摘要，切换任务重新规划。完整日程参数由原有日程解析器校验，仍需确认、幂等和回查。语义归纳和自然语言时间解释需真机验证。
+
+### 2026-12-15 · E-005 / E-008 升级为统一工具执行循环（Unified Agent Loop）
+
+- 在 `src/eureka/agent/runtime.py` 新增 `LoopOutcome` 与 `run_agent_loop(...)`（保留 `run_read_loop` 兼容），将原有只读循环升级为支持全部终态（`CALL_TOOL` / `PROPOSE_WRITE` / `CLARIFY` / `HANDOFF_PRIVATE` / `FINISH`）的统一执行引擎；内置步数预算（`MAX_UNIFIED_LOOP_STEPS = 4`）、重复动作拦截及非正常状态即时止损。写入工具（`PROPOSE_WRITE`）和追问工具（`CLARIFY`）一律作为终态立即退出循环，绝不在循环内自动落库，继续走既有确认卡、幂等写入账本、详情回查及 `ask_user_question` 恢复链路。
+- 在 `src/eureka/agent/tool_availability.py` 新增 `disclose_loop_followup_tools(...)`，根据服务端已核验实体（`verified_groups`、`verified_docs`，原始 `openConversationId` 与 `nodeId` 不进入模型上下文）动态渐进式披露全部后续可用工具；在 `src/eureka/tasks/agent_execution.py` 实现 `execute_unified_agent_loop(...)`（私聊）与 `execute_group_agent_loop(...)`（群聊），将私聊全部只读工具与群聊本群只读工具全部默认接入同一 `run_agent_loop` 引擎，移除了 worker/Helm 的旧循环开关及全部残留专用意图正则路由。`LoopMemory` 跨追问轮次持久化已核实群/人/文档与步数预算，`ask_user_question` 在带已核实候选时允许非实体偏好参数使用 `options`（实体参数仍强制 `candidate_refs` 校验），群聊追问在已有近期私聊会话时直接推私聊。无数据库迁移、无新增依赖。
+
+### 2026-12-15 · E-005 / E-010 追问续接窗口、当前时刻注入与 `read_write_progress` 防误触发修复
+
+- 真实联调（`alpha-eureka-dev`，任务 `d8e051d9` → `12958518`）暴露 4 个叠加问题：(1) 统一循环续步（`unified_agent_step` / `group_loop_step`）仅写入 `today_beijing` 未传入当前北京时间 `now_beijing`，导致模型在 17:38 仍向用户推荐已过期的 `14:00-17:00` 会议选项；(2) `PendingQuestion` 5 分钟 TTL 过期后静默失效，用户 28 分钟后回复「下午3.30，主题用A」进入 Step-0 `plan_tool`，而 `read_write_progress` 工具描述过于宽泛且无负向约束，导致模型误调 `read_write_progress(scope="calendar")` 返回 4 小时前的无关批量日程状态；(3) `_resume_question` 参会人核验仅扫描 `pending.goal`/`ctx.question`/`memory.contacts`/`recent_read_summary`，遗漏 `memory.facts` 中服务端已核验的只读工具观测（如 `step_1_hits` 里的发件人），会误拒跨工具查出的参会人；(4) `_resume_question` 拦截已过期会议时间时抛出通用 `PlanningFailed`，被静默降级为原样重发旧追问而未说明时间已过。
+- 修复措施：`PENDING_QUESTION_TTL` 调整为 30 分钟（仍受同会话紧邻任务、同 `credential_ref` 撤权即失效与加密存储约束）；在 `execute_unified_agent_loop`、`execute_group_agent_loop`、`select_read_tool` 与 `_resume_question` 注入精确当前北京时间 `now_beijing` 并禁止推荐过去时段；收紧 `READ_PROGRESS` 工具描述与 `plan_tool` 规则，并从 `_resume_question` 移除 `read_write_progress`；在 `_resume_question` 将服务端已核验 `memory.facts` 字符串观测纳入参会人/群名证据源，并区分 `PastMeetingTimeError` 以明确提示当前北京时间并要求未来时间。无数据库迁移、无新增依赖。
+- 续步追问校验中断（任务 `db16fb70`）发生在已恢复任务、第二次查询返回同名候选后。保留脱敏校验日志，候选校验及失败处理见 12 月 16 日记录。
+
+### 2026-12-16 · E-005 / E-008 / E-010 追问恢复与候选身份绑定
+
+- 私聊读取后的规划失败时，在原授权和检查点下只开放 `ask_user_question`，让模型重新生成一次问题。仍失败时保存任务并提示继续或取消。服务端不生成联系人或群聊的业务问题。
+- 单个问题的候选必须属于同一类型。有服务端候选时，仅接受可核验引用、唯一匹配的显示文案或可校验的时间、日期、分钟数。其他偏好可用自由文本回答。文档编号随任务保存，缩小候选范围后仍按原编号读取。
+- 同名联系人选择保存在加密任务状态中。会议和待办草稿生成前，网关在原组织、安装和当前个人委托下复查姓名及员工标识。候选缺失、结果不完整或身份不一致时拒绝替换。写入继续使用确认卡和操作账本。
+- 当前消息搜索只按发送人姓名过滤。已选同名联系人时在结果中说明限制，不宣称已精确定位到个人。未增加依赖或迁移。
+
+### 2026-12-16 · E-005 / E-008 应用层按领域延迟加载工具（`enable_tools`，借鉴 DSH `deferLoading`）
+
+- 借鉴 DeepSeek Harness 的 `deferLoading` + 渐进式披露思想，在应用层（不依赖上游 API 协议字段）为私聊多领域场景落地全领域按需解锁：新增 `src/eureka/tools/domain_tools.py`（`enable_tools` 元工具与 6 个能力领域目录 `calendar` / `todo` / `messages` / `docs` / `contacts` / `write_progress`），领域 `enum` 严格由 `ToolCapabilities` 动态裁剪。
+- 多领域员工在私聊 Step 0 仅暴露 `enable_tools` 与 `ask_user_question`（单领域员工跳过该步直接暴露本领域工具）；模型调用 `enable_tools(domains=[...])`（单次 1～2 个领域）为纯服务端内存操作，不调钉钉 API、不触发 AI 进度卡，在 `LoopMemory.unlocked_domains` 记录已解锁领域，并在后续步由 `disclose_loop_followup_tools` + `domain_guidance` 仅披露已解锁领域的工具与规则，同时保留剩余锁定领域的 `enable_tools` 以支持跨领域组合与自纠错。
+- `ChatPlanner.from_env()` 默认开启（`EUREKA_DEFERRED_TOOLS_ENABLED=1`，设 `0` 可即时回退），`MAX_UNIFIED_LOOP_STEPS` 提升至 `8` 以容纳本地解锁步，`PendingQuestion` 跨追问恢复自动保留 `unlocked_domains` 并向后兼容旧版 `LoopMemory` 快照。无数据库迁移、无新增第三方依赖；真机端到端待部署 `alpha-eureka-v2` 复测。
+
+### 2026-12-16 · E-005 私聊双区工作记忆（近区 6 轮 + 远区确定性滚动压缩 + 60 分钟窗口）
+
+- 针对原 `session_turns` 4 轮硬截断、5 分钟过短及中间非只读轮次触发 `break` 丢历史的问题，参考 DeepSeek Harness 的 `deriveMessages` + `compaction` 分层投影模型升级私聊工作记忆：
+  - 新增迁移 `0057_session_turns_ttl_and_index`，将 `eureka_secrets.session_turns.expires_at` 默认值延长至 60 分钟，并补充 `(tenant_id, installation_id, expires_at)` 清理索引以支撑多人并发场景；
+  - `SessionView` 升级为双区投影：最近 6 轮（`WINDOW = 6`）保留结构化明细，第 7～20 轮（`MAX_LOOKBACK = 20`）经 `ReadTurn.compact_line()` 确定性压缩为有界单行滚动摘要（`MAX_COMPACTION_BYTES = 900`，总预算 `MAX_HISTORY_BYTES = 2400`，仍绝不暴露文档标题/节点 ID/原始企业正文）；
+  - 写入提案（`WriteHandoff` / `BatchHandoff`）、通讯录与群目录查询同步记入轻量轨迹；`load_session` 仅在撤权/换授权、过期、未知状态或密文篡改时立即终止回溯，中间闲聊/追问轮次不再清空更早记录；文档 `position` 仍通过 `latest_is_contiguous` 严格锁定紧邻成功文档轮次。无新增第三方依赖。
+
+### 2026-12-16 · E-005 / E-008 / E-010 统一私聊短期上下文与挂起任务
+
+状态为本地实现，真实联调待验。沿用原生 Agent Loop、现有 PostgreSQL 加密存储和工具网关。首轮、按领域解锁工具后的规划、追问恢复都从 `ConversationContext` 取得相同范围的历史和引用。最近读结果可解释“刚才那条”，待答问题单独保留目标、参数、选项、已读证据与剩余步数。用户转去查日程后，仍能接回原来的会议。
+
+- 历史沿用同租户、安装、本人、私聊、授权、投递与有效期边界。最近 6 轮提供受预算约束的结果引用，最多回看 20 条输入，普通历史有效 60 分钟。模型只见短标签与引用，原始资源标识保留在加密快照。执行前重新校验来源和当前准入。旧文档序号仍限紧邻结果。消息精确回查还需未过期的 5 分钟消息凭据，并在原群按原消息 ID 核对唯一命中。
+- 每轮最多呈现 3 项有效追问。由当前模型根据语义决定续办、切换、取消或另起请求。歧义通过已有 `ask_user_question` 从已验证任务中选择。任务选择只重放原先有歧义的输入，不能代替业务选项或写入确认。追问沿用原始 30 分钟期限。迁移 0058 用 `resumed_by` 限制同一追问的消费方，允许同一收件任务重放。新话题保留未完成问题。
+- `context_ref` 只附加在已准入工具上。群、联系人、文档、消息、日程、待办各自仍走原网关。写操作保留用户确认、幂等与回查。消息发送人筛选仍只能按姓名，无法据此证明唯一员工。无新增依赖或长期记忆。
+
+### 2026-12-16 · E-005 / E-008 文件夹范围和卡片交付状态
+
+本地实现，真实联调待验。扩展 `search_my_docs.folder`，复用现有 `list_my_doc_nodes` 与个人委托。仅在上游完整结果中存在唯一同名文件夹或给出合法钉钉链接时列举直接子项。目录检索后收回该轮后续全局文档搜索和读取工具。文件名匹配以外，单次最多尝试 5 份正文，开始扫描 20 秒后停止发起新的正文读取。未检查文件及分页不全标注部分结果。单文档失败按元数据、下载、解析、正文服务及响应校验阶段提示。
+
+业务错误通过卡片正文说明，卡片本身正常结束。最终更新成功才确认交付。明确失败时回退文本，状态未知时不重复发送。两次请求中只有流式部分送达时，客户端可能看到卡片和兜底文本。
+
+### 2026-12-16 · E-005 私聊模型中断与业务追问分离
+
+本地实现，待测试环境验证。模型超时、断连或服务拒绝请求时直接结束当前轮。只有工具提议解析失败才允许在统一循环中限定为一次追问修正。中断记录使用独立载荷标识，复用原有加密存储、授权绑定、私聊投递校验、单次认领和原 30 分钟有效期。读取旧空问题时转为中断。继续时恢复目标、已答内容、可见观察和工具范围，并重新校验权限。继续不代表确认写入。明确取消中断任务无需访问模型。进度卡随阶段切换更新耗时，恢复入口仍走私聊 Outbox。
+
+### 2026-12-16 · E-005 / E-011 来源群待办的引用与授权
+
+本地实现，待联调。历史群引用只在同一私聊的可用上下文中解析，执行前重新加载已交付记录核对授权。当前轮群候选和历史群引用使用不同字段。消息待办保留个人默认值，模型根据用户明确要求选择来源群全员，不能提供群 ID 或成员列表。服务端使用回查命中的消息所属群，沿用原群成员完整性、人数上限、身份映射和确认流程。群详情查无结果时进度卡显示未找到目标群。通用追问仍由模型生成，校验失败走原有受限修正流程。
+
+### 2026-12-17 · E-005 私聊 Goal Controller（本地实现，待联调）
+
+参考 [DeepSeek Harness goal](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/goal/README.md) 对持久目标和自动续跑的职责划分。Eureka 允许同一私聊暂挂多个请求，以初始任务 ID 为 goal_id。新请求单独建目标，任务选择问题只做路由。旧追问首次认领以最近提问任务为根。普通私聊在首轮规划前加密保存原始问题，引用与选择仍由原有受限上下文保存。目标保留当前轮和交接子任务，模型步骤仍由既有检查点保存。
+
+- 恢复沿用本人、同会话、同授权、已投递及一次认领校验。目标密文绑定租户、安装、员工和根任务，核对原文一致后才能推进。认领和目标切换同事务，重放不延长初始 30 分钟期限。过期清理，删除授权记录时级联清理。
+- ACTIVE 可在检查点 PAUSED，恢复回 ACTIVE。追问 WAITING_INPUT，模型中断 INTERRUPTED，取消 CANCELLED。待办或日程子任务入队为 PROPOSAL_QUEUED，批量选择为 WAITING_SELECTION。两者都保留子任务 ID，不能据此推断确认卡送达或业务写入成功。
+- 普通轮次成功进入 REVIEW_REQUIRED，失败或结果未知进入 BLOCKED。后续完成判断须比对原始目标、澄清、工具证据和写入回查。此版不产生目标完成结论，也不启动后台续跑。没有新增办公接口或模型调用。
+- 迁移 0059 后核验运行账号对新表的读写权限，再统一升级 Worker。旧版不识别带 goal_id 的追问，回滚前排空或等待这类追问过期，保留表可避免丢失目标。降级到 0058 会删除目标记录。
+
+### 2026-12-17 · E-005 私聊只读目标的完成判断（本地实现，待联调）
+
+目标表增加 review_step 和 COMPLETED。完成判断复用现有统一循环的后续决策和加密检查点。模型继续调用已准入工具或追问时无需额外评审调用。模型选择结束时必须声明逐项覆盖关系和空的剩余事项列表。程序按次序拼接原文片段核对原目标，检查每项的工具结果类别和步骤号。仅采纳本轮有完整结果的业务读取，合法空查询可以作为证据。加载工具、历史摘要、权限拒绝和部分数据不能用作完成证据。模型负责语义拆分和充分性判断，程序无法单靠片段拼接发现模型把多件事错误合并为一项。
+
+- 无效结束不保存为成功决策。复用同一检查点纠正一次，允许继续读取、提出待确认写入或追问。仍缺证据或动作重复时进入可恢复中断。达到步数上限时提示拆分并阻止完成。限定目录内的部分结果保留原提示且不签发完成结论。
+- 目录消歧只在唯一已选候选与模型明确返回的 DONE 引用一致时认可。多条已核验同群消息需选择待办来源时保留编号，进入 WAITING_SELECTION。写入提议仍走原交接、确认和操作账本，不能以提议入队证明写入完成。
+- 校验通过的决策随加密模型步骤保存。服务端记录当前任务的评审步骤，只有该轮成功结束才将目标设为 COMPLETED。普通文本以事务内回复入队为界，卡片投递未知不完成。COMPLETED 不代表客户端已读。未经过统一循环的独立工具保留 REVIEW_REQUIRED。
+- 迁移 0060 并重新执行 grant_runtime 后再升级 Worker。新旧检查点摘要和结束协议有区别，切换前先排空执行中的任务。回滚时恢复前版 Worker，降级至 0059 会将 COMPLETED 还原为 REVIEW_REQUIRED 并移除评审步骤列。
+
+### 2026-12-17 · E-005 / E-011 私聊多事项连续执行与回查后恢复（本地实现，待联调）
+
+目标在每个通过 WriteHandoff 交接的独立写入前保存一份短期加密快照。沿用原始目标、时间锚点、已答问题、已解锁领域、候选引用、剩余读取步数及先前证据。使用单独加密用途并绑定本人和子任务，不把授权、操作凭据和原始计划传入模型。未引入新依赖。当前单项写入接入待办和日程，下一步由统一工具目录与模型决定，没有预先指定领域顺序。
+
+- Worker 在私聊调度时每次最多认领一个已有终态的写入。锁定目标行并跳过其他 Worker 已锁定行，核实根请求和子任务在同一安装、员工及私聊。仅当子任务 SUCCEEDED、本人同一委托的账本 VERIFIED 且有回查时间，才按操作 ID 幂等创建内部收件任务。入队与推进目标同事务，重启可从账本继续。取消进入 CANCELLED，终态失败、结果未知或缺少证明进入 BLOCKED。等待用户确认、正在回查时不推进。
+- 内部任务不记为新的个人活动。执行前再核对原授权、私聊、目标期限和账本。内部任务直接使用所属目标的快照，不认领用户其他待答问题。使用新的模型检查点，已核实写入用负数步骤区分于只读操作。每次新写入都需单独确认，重复的同领域同参数提议会被拦截。保留原 30 分钟期限，单目标最多 8 个独立写入，快照最多 18000 字节。
+- 完成时除原文分段和读证据外，必须覆盖全部已核实写入。已有写入回执时不额外发送重复成功通知。每次成功回查通常增加一次模型决策，无法通过完成校验可纠正一次。模型仍可能误判语义或以不同参数重复提议。批量表单有独立账本和选择语义，本次不把批量 DONE 当作单项 VERIFIED。
+- 先执行 0061 和 grant_runtime，再升级 Worker。升级前没有快照的历史提议不补跑。回滚前排空内部续跑任务及带新工作记忆的追问，等待未确认提议处理或过期。降至 0060 将丢弃快照，已核实的外部操作不回滚。
+
+### 2026-12-17 · E-005 私聊查询中断后的证据复用（本地实现，待联调）
+
+- 替代同日要求逐字还原请求的完成协议。按需加载工具时由模型声明有序目标，服务端生成 O1 等编号，依据成功或有效空结果、查询范围和已回查写入分配证据。核对时只接受全部编号各一次且无剩余事项。没有显式计划时保留按步骤编号的证据，语义覆盖仍依赖模型。拒绝原因只记录分类和计数。
+- 只读步骤成功后保存参数摘要、范围和有限长度的渲染结果，中断时随原目标加密保存。恢复沿用身份、私聊、授权和有效期校验，返回匹配目标的结果，拦截相同查询。失败和部分结果不能证明完成。独立授权的 Todo MCP 结果不跨轮复用。写入交接清空只读正文和复用标记，防止把写前数据用于写后查询。原有 18000 字节限制仍生效。
+- 复用范围限同一已保存中断目标。旧中断没有留存的结果无法补回。无数据库迁移。升级和回滚前排空或等待使用不同完成协议的在途任务及追问过期，切换 Worker 镜像。真实模型选择、渠道授权及钉钉回显待验证。
+
+### 2026-12-17 · E-005 / E-011 私聊待办工具拆分和参数纠错（本地实现，待联调）
+
+- 测试环境在首次提议、自动纠错和中断恢复时均拒绝了无效执行人范围。原始参数未记录，无法判断漏填还是非法值。原表单模式允许单项与批量共用空必填列表，单项指派解析器却要求显式范围。
+- 私聊个人待办、指派同事和批量创建分别使用 propose_my_todo、propose_assigned_todo 和 propose_my_todo_batch。调用方仍按通讯录权限和表单开关披露工具。批量要求 2 至 10 项。群来源使用受绑定的原有范围校验。沿用待办网关、个人授权、确认绑定、幂等及回查。批量先插入子任务再关联目标，二者同事务。
+- 私聊规划从已准入的工具定义生成字段、类型、枚举、长度和缺失信息。跨字段错误只映射静态提示。纠错报告不包含原始异常、未知键名或业务参数值。同一次选择最多补调两次模型，重复错误要求从原始请求重建调用。重试沿用检查点并重新校验，成功前不保存无效决定。耗尽时将脱敏报告随任务加密留存，继续时复用。纠错只在执行前，不能自动重试外部写入。澄清仍受原有候选范围约束。
+- 仅查通讯录的单一候选问题，若补充文本未映射序号，只接受模型明确返回已展示且仍可验证的联系人编号。普通文本不能直接结束。未将此规则扩展到后续写入。
+- 无数据库迁移。新旧工具名及参数不完全兼容，升级或回滚前先排空旧检查点和在途追问，再切换 Worker 镜像。已有写入不重放。模型纠错会增加时延和输入开销，依然可能需要用户补充或中断恢复。真实模型及钉钉客户端待验。
+
+
+### 2026-12-17 · E-005 私聊工具调用前的目标一致性校验（测试环境）
+
+- 默认私聊规划在首次 enable_tools 用结构化对象声明按顺序执行的目标，写入声明动作，创建再声明接收范围、具名对象和数量。区分通用查询、待办状态和日程日期范围。模型负责理解自然语言，Goal Controller 将经过字段校验的首份计划保存在同一目标的加密续跑状态中。后续加载领域不能覆盖它。模型可能从最初就理解错目标，此校验不替代用户确认、目标证据或网关授权。
+- 办公工具先按当前准入表解析，随后用已核实写入、查询结果定位待办事项，在模型检查点落库前校验。通用规则覆盖日程、待办、文档、联系人、群和消息。只允许显式声明的只读前置步骤，不将它们计作其他事项的结果。纠错反馈包含目标编号和冲突类型，不复制人员名单或工具实参。模型最多纠正两次。主动澄清和工具加载仍可用。没有结构化计划的旧快照、未按需加载的模式及群内独立路径保留原准入和确认逻辑。
+- 无数据库迁移。发布和回滚需排空使用不同工具定义的在途请求，检查未过期目标。测试命名空间沿用现有 Helm 值和发布前迁移钩子，按不可变摘要发布，回退用上一版 Helm revision。外部写入不能通过镜像回退撤销。
+
+- 发布补充。版本 67 的 API 在冷启动期间多次被存活探针重启。版本 68 仅为 API 加入 startupProbe，按 5 秒间隔最多检查 24 次，成功后沿用原有存活和就绪探针。回退若选择版本 66 将同时恢复旧探针配置，需监测冷启动。
+
+### 2026-12-18 · E-005 / E-011 私聊消息引用与待办截止时间（测试环境）
+
+- 仅当目标只有一次消息检索、全局结果唯一且群消息可核实、模型重复提交同一查询时，按已验证的 O1 完成核对，检查点只保存通过校验的结束决策。保留类型化回复，后续引用按原群、消息 ID 和北京时间当天回查，仍要求原回复已送达、同一私聊和有效个人授权。
+- 新建待办的首次规划按事项顺序声明 due_times。模型根据原消息发送时间理解相对日期，无时间要求可明确填空值。服务端将计划与草稿逐项转为毫秒比较，遗漏或不一致返回模型重新提案。原有确认与写后回查不变。规划和提案同时误判仍有风险，不能将一致性校验当作自然语言理解的正确性证明。
+
+### 2026-12-18 · E-005 私聊按步骤装配（本地实现，待验收）
+
+以 [agent-loop fc2c84a 第 3 节](https://github.com/Natelu/eureka/blob/fc2c84a/docs/reviews/office-agent-runtime-proposal.md) 为设计基线。直接复用该分支已有的 group_card_summary 处理消息搜索卡片。保留本分支既有的机器人会话过滤和结构化语义判断。上游最新提交只有评审文档，运行时代码由本项目实现。
+
+| 核对的 MiniMax Code 源码 | Eureka 的实现与边界 |
+|---|---|
+| [assembleTurn](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/agent-runtime/src/registry.ts#L341) | 私聊首轮、续步、追问恢复与写后回查复用 agent/turn.py。按 ToolSpec 过滤本步契约，绑定已有短引用和受限解析器，只注入相关的本地指导。每步重算范围是 Eureka 的业务适配。 |
+| [披露计划](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/agent-tools/src/mcp-disclosure/plan.ts#L95-L191) | 首轮直接提供已准入的读取、澄清与必要的规划入口。沿用 32 KiB 请求上限，不照搬 MCP 搜索、扩展执行及数量阈值。 |
+| [runLoop](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/third_party/pi-mono/packages/agent/src/agent-loop.ts#L171-L288) | 沿用原生有界循环，读取结果只回填必要证据。只读处理器在 tasks/read_registry.py 校验，提案交还个人确认、账本与回查。群聊和已有确定性业务路径保持原入口。 |
+
+单项查询可直接读取。复合请求和写入由模型通过 plan_task 提交结构化目标，不再指定解锁领域。GoalConstraints 按首个未完成目标、动作和缺失的前置证据限制工具。前置证据按目标编号隔离，部分结果不能据此放行后续写提案。日期、对象、数量与截止时间继续在 goal_policy 中校验。每次执行仍由 Gateway 校验委托和资源权限。规划不等于授权，也不能证明模型理解了全部需求。
+
+使用 tests/test_deferred_tools.py 的 _caps()，按 len(json.dumps([t.function_schema() for t in tools], ensure_ascii=True)) 离线统计。原领域首轮 2 项 5241 字节，解锁日历后 5 项 12315 字节。新首轮 11 项 14904 字节，已有 calendar_today 目标时 2 项 2507 字节。首轮更大。定义大小不含对话、提示和结果，无法直接推断实际 Token、时延或成功率。
+
+Worker 通过 ChatPlanner.from_env 创建模型客户端。未设置 EUREKA_DEFERRED_TOOLS_ENABLED 时采用新装配，显式 1 保留领域加载，显式 0 保留旧的直接装配。切换前先排空使用旧协议的目标、追问和检查点，避免在途任务用另一套工具快照重放。回退同理，排空后设置为 1 并重启 Worker。尚未验证混合版本恢复，不重放结果未知的写入。
+
+### 2026-12-18 · E-005 多目标遗漏与模型自修复（alpha 试点）
+
+版本 72 的首轮允许直接查询，首个结果又将后续工具限制在同领域。未声明目标时，完成核对只能看到已执行的读取，可能漏掉其他请求。重复调用进入检查点后才被循环拒绝，用户收到中断通知。
+
+- 多个业务领域可用时，首轮只给 plan_task、澄清和获准的写入进度查询。由模型声明完整目标，不根据关键词或正则判断是否复合请求。运行时仍按当前目标、已验证证据和权限装配后续步骤。多领域账号的单项查询也会多一次规划。单一业务领域保留直接读取。
+- 当前私聊运行时对同一决策共用首次选择加至多两次修复。重复读取、未开放工具、目标冲突、无效参数、无效 JSON 和提前结束均在保存决策前处理。反馈仅使用已知字段、目标编号及受控提示，规划日期和创建字段按目标位置反馈。已执行的业务结果继续使用，不重放外部写入。权限、接口失败和未知写入结果不交给模型重试。修复用尽后保留中断恢复。
+- 版本 72 遗留的无计划中断读取恢复时，先要求补全原始目标，复用已验证读取。该迁移只覆盖保存了读取证据且没有已执行写入的情况。模型仍可能一开始就漏填目标，真实调用次数与耗时需继续观察。
+
+### 2026-12-18 · E-005 可选规划、按需发现和直接读取（alpha 试点）
+
+本条取代版本 74 多领域首轮强制 plan_task 的策略。参考 [agent-loop 的 ReadHandler.available](https://github.com/Natelu/eureka/blob/fc2c84a/src/eureka/tasks/composed_read.py) 和[简单任务策略](https://github.com/Natelu/eureka/blob/fc2c84a/docs/reviews/office-agent-runtime-proposal.md)，结合 MiniMax Code [plan.ts](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/agent-tools/src/mcp-disclosure/plan.ts) 与 [loading.ts](https://github.com/MiniMax-AI/minimax-code/blob/787f87af8420e55fb7f3c51e254db696e6eb3ab2/packages/agent-tools/src/mcp-disclosure/loading.ts) 中常用工具直接提供、延迟工具通过受限目录加载的机制。
+
+- 允许直接读取或显式规划。首轮读取参数 remaining 只声明尚欠的结果类型，不指定执行顺序或接口。运行时把这份声明与已验证证据分开。工具参数解析后移除该元数据，不传给钉钉，不改变读取去重键。旧响应缺失该字段时保留跨域工具，并要求终态核对 requested 与证据，不能仅凭已有步骤 ID 收尾。
+- 每步按能力、绑定实体、文件夹范围、任务状态和前置证据过滤 Handler。单项日程或待办显式声明无后续目标且查询完整时，用本地固定核对检查点结束，无需额外模型核对。无计划首读不再锁死后续领域。明确依赖计划仍执行原有作用域、目标、人员和日期校验。
+- 未规划时，tool_search 从当前授权的提案目录按确切名称选择一个工具，后续步骤重新装配并重新检查权限。查询不完整时不开放依赖它的已声明写入。目录选择不能批准业务写入，原确认卡、幂等和结果回查保持。这里未接入任意 MCP 服务器、语义检索或用户脚本。
+- 继续使用同一次决策首次调用加至多两次修复。模型仍可能错误地把复合需求声明为单项。实际测试关注漏项、完成核对、确认卡执行人和端到端耗时。保留仍有调用者的旧模式开关，删除未使用的 initial_tools、副本导入和强制补计划路径。
+
+### 2026-12-21 · E-005 单聊首轮工具精简（本地验证）
+
+将未规划时的 tool_search 目录扩展到查询、操作进度和写入提案。全能力普通单聊首轮只直接提供日程、待办、关键词消息搜索、澄清、可选规划和目录发现。目录仅列当前允许的名称，显式计划按当前目标和前置条件直接装配。三项常用查询是初始选择，尚无生产使用频次统计。
+
+同一任务可保留多个已加载名称，每步和重放仍检查当前权限、已验证群、文档及文件夹范围。加载不产生业务证据，第一次业务读取仍需声明 remaining。进度工具仅在业务操作前按需加载。写入确认和每次模型决策最多两次修复保持不变。每次发现占用一步，长链路可能更早达到八步上限。
+
+### 2026-12-21 · E-004 / E-005 按安装开启功能，员工分别授权
+
+负责人明确允许当前企业安装内能使用机器人的员工使用已开启的功能。移除私聊、日程、待办及 DWS 的员工名单配置。应用范围由钉钉侧管理。群聊公开回复范围独立，不能由个人授权推断公开访问权限。
+
+服务端验证企业、安装、机器人和员工身份。功能开关显式开启后采用安装级范围，内部定向操作仍能收窄到指定主体。任务领取不再按部署名单过滤。个人授权、令牌身份和资源访问检查、撤权、卡片与请求者绑定、幂等及回查继续生效。原有授权缺少新增范围时引导重新授权，独立 Todo MCP 仍单独授权。名单为空或旧 Secret 存在均不能限制新版员工范围，发布前须核对应用范围和写入开关。
+
+## E-OPS-001 · 内网只读运维台与可重复回归（Accepted：选型；alpha 启用待验证）
+
+React/TypeScript/Vite/Ant Design 作为内网运维工具，复用同镜像 FastAPI 静态服务及 PostgreSQL 独立 ops schema；不改变 V2-001 所定义的用户业务入口。采集有界、可关闭、异步写入；评测由独立本机/CI Runner 执行，禁止生产重放。替代方案为复用现成 Grafana；首版以可排查的 QA/过程/结果轨迹和逐条回归对比优先。Ant Design 复用表格及时间线，Vite 只在构建期增加 Node。部署前需批准内网路由、角色及隔离测试范围。见 [设计与操作说明](../ops-admin.md)。
+
+### 2026-12-21 · E-005 进度卡恢复与日程参数纠错（本地实现，联调待验）
+
+- 以任务 ID 定位原进度卡。更换执行者时重新校验安装、任务和租约，在事务中消费进度卡收尾资格，事务外只发送固定中断提示。恢复任务通过已有 Outbox 交付，不新建进度卡。撤回、主动暂停和已预留最终投递的任务沿用各自路径。异常仍向上抛出，保留原有检查点。没有新增表、依赖或权限。
+- 收尾请求响应未知时不盲重试。事务提交后进程若在发送前退出，或钉钉未接受更新，客户端仍可能显示旧占位卡。已结束的历史任务不会自动补发。
+- 同一决策最多三次请求。优先反馈已提供字段的问题，再列缺失的必填键（含可空键），最多五项。仅使用可信字段名和固定提示。单条日程参数连续两次校验报告相同时，最后一轮仅保留原已准入的日程创建和澄清工具，并拒绝范围外调用。目标冲突和权限失败不走该分支。
+
+### 2026-12-21 · E-005 换时间卡重置（本地实现，钉钉待验）
+
+- 公有表单沿用 MULTI_CHECKBOX_GROUP 提供重置选项。独立按钮版使用 scripts/build_reschedule_template.py，在钉钉搭建器导入生成的 JSON，预览并发布后仅给 Worker 配置 formCard.rescheduleTemplateId（EUREKA_RESCHEDULE_TEMPLATE_ID）。基于 https://github.com/soimy/openclaw-channel-dingtalk/blob/main/docs/assets/dingtalk-ask-user-card-template.json 的 MIT 授权设计，分发时保留上游许可。
+- 模板关闭外层点击回调，复用确定和取消事件，新增重置请求携带 reset_time。服务端核验原卡、当前委托及专用签名。原卡一次性消费，沿用原草稿、推荐时段和绝对到期时间，经已有私聊 Outbox 发出空白选择卡，不依赖客户端重置本地控件的能力。重置不授权任何日程写入。
+
+## MERGE-01
+
+2026-12-22 · 本地合并决策，待集成验证。第一父提交为 `agent-loop@3586b04`，第二父提交为 `codex/merge-agent-loop@3811b4c`。
+
+- 统一采用现有 Goal Controller、按需工具披露、私聊会话引用和写入确认。固定步骤只接受本次提供的工具，回放时再次比对工具和参数。保留统一流程中的群消息、文档、视频会议、选人和改期实现。场景工具试验记录见 [历史验收](../evidence/E-005/scene-tools.md)。
+- 将指定群检索的证据校验移入统一循环。直接读取和检查点回放复用相同的日期计算，校验原词、发送人、日期、绑定群和各命中会话。拒绝不匹配的结果，保留部分覆盖标识。任务可以在获准范围内发起下一次独立检索。
+- 记忆使用 `session_turns`、`agent_goals` 与 `clear_private_memory`。保留 `0054_merge_agent_loop` 到 `0063_ops_admin` 的既有链及配套权限，避免并行清理命令和互相覆盖的数据库约束。原有部署的已发布迁移不作改写。
+- 发布前先只读核对目标库的 `alembic_version`。如果已有 `0054_conversation_memory`，停止该环境的升级，保留对应镜像、迁移历史和备份，先在数据库副本验证数据转换、清理屏障、角色授权和回滚。禁止用 stamp 跳过迁移。此合并仅覆盖 0063 所在的版本链。
+- 未增加依赖、部署或写入办公数据。0063 环境回滚须选择与数据库兼容的已验证镜像，不能直接切回第一父版本的 0054 代码。后续变更用独立提交保留历史。

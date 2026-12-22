@@ -20,12 +20,20 @@ def close_cancelled_progress_card(sender, task_id, content_key):
     _close_progress_card(sender, f"ai-{task_id}", content_key, CANCELLED_CARD_TEXT, failed=True)
 
 
+def close_interrupted_progress_card(sender, task_id, content_key):
+    # A recovered job can still produce a result. Never imply a business outcome here.
+    content = f"进度更新已中断。请以本次请求的后续回复为准。\n\n{AI_SIGNATURE}"
+    _close_progress_card(sender, f"ai-{task_id}", content_key, content, failed=False)
+
+
 def _close_progress_card(sender, out_track_id, content_key, content, *, failed):
     finish = getattr(sender, "finish_ai_card", None)
     if not callable(finish):
         return
     try:
-        finish(out_track_id=out_track_id, content_key=content_key, content=content, failed=failed)
+        status = finish(out_track_id=out_track_id, content_key=content_key, content=content, failed=failed)
+        if status != "ACCEPTED":
+            logger.warning("Progress card close not confirmed")
     except Exception as exc:
         logger.warning("Stopped AI card update failed (%s)", type(exc).__name__)
 
@@ -49,6 +57,53 @@ _MARKDOWN_ESCAPES = str.maketrans({char: "\\" + char for char in r"\`*_[]<>!~&#|
 def escape_card_markdown(text: str) -> str:
     """Render provider-supplied text without honoring explicit markup."""
     return text.translate(_MARKDOWN_ESCAPES)
+
+
+def result_count(total: int, unit: str, *, partial: bool = False) -> str:
+    """A partial page cannot establish the total number of matches."""
+    return f"已查到 {total} {unit}，部分结果" if partial else f"共 {total} {unit}"
+
+
+def numbered(position: int, text: str) -> str:
+    return f"〔{position}〕{text}"
+
+
+def query_summary(subject, status, authorized, *, success=None):
+    if not authorized:
+        return f"{subject}查询未完成"
+    if status in {"partial", "group_partial"}:
+        return f"{subject}查询结果不完整"
+    if status == "group_not_found":
+        return "未找到目标群"
+    if status == "no_match":
+        return "未找到匹配同事" if subject == "通讯录" else f"未找到匹配{subject}"
+    if status in {"clarify", "clarify_group"}:
+        return "请确认目标同事" if subject == "通讯录" else f"请确认目标{subject}"
+    return success or f"已查询{subject}"
+
+
+def interruption_notice(reason, *, saved_results="", verified_writes=0):
+    """Keep diagnostic codes in the checkpoint, never in the user's recovery message."""
+    detail = {
+        "incomplete_goal": "还有部分要求未能核实。",
+        "goal_conflict": "下一步操作与原请求不符，已暂停。",
+        "repeated_write": "为避免重复操作，已暂停提交。",
+        "continuation_limit": "本次请求较长，建议分成几步处理。",
+        "timeout": "处理超时，请稍后再试。",
+        "response_deadline_exceeded": "处理超时，请稍后再试。",
+        "transport_error": "服务连接失败，请稍后再试。",
+        "rate_limited": "服务繁忙，请稍后再试。",
+        "access_denied": "当前服务无法访问，请联系管理员。",
+        "invalid_proposal": "暂时无法确认下一步需要的信息。",
+    }.get(reason, "服务暂时不可用，请稍后再试。")
+    parts = []
+    if verified_writes:
+        parts.append(f"此前已确认完成 {verified_writes} 项写入。")
+    if saved_results:
+        parts.append("已查到的结果如下。\n" + saved_results)
+    parts.append(detail + "本轮未执行写入。")
+    parts.append("已保存进度。回复“继续”重试，或回复“取消”结束任务。")
+    return "\n\n".join(parts)
 
 
 def render_result_markdown(*, summary_label: str, elapsed_s: float, body: str, failed: bool = False) -> str:
@@ -118,6 +173,15 @@ class AICardStreamReporter:
             and callable(getattr(self._sender, "finish_ai_card", None))
         )
 
+    def silence_unstarted(self) -> None:
+        # Reuse the existing interaction; never abandon a card already shown.
+        if not self._attempted:
+            self._disabled = True
+
+    @property
+    def attempted(self) -> bool:
+        return self._attempted
+
     @property
     def started(self) -> bool:
         return self._started
@@ -129,7 +193,8 @@ class AICardStreamReporter:
             return
         if self._before_step is not None:
             self._before_step(first=not self._started)
-        content = render_loading_markdown(label)
+        elapsed = format_duration(max(0.0, self._clock() - self._origin))
+        content = render_loading_markdown(f"{label} · 已用 {elapsed}")
         try:
             if not self._started:
                 self._attempted = True
@@ -142,7 +207,9 @@ class AICardStreamReporter:
                 )
                 if status == "ACCEPTED":
                     self._started = True
-                elif status == "FAILED":
+                else:
+                    # An ambiguous create may already have delivered the placeholder.
+                    self._attempted = status != "FAILED"
                     self._disabled = True
             else:
                 status = self._sender.stream_ai_card(
@@ -162,7 +229,7 @@ class AICardStreamReporter:
         if self._closed:
             return False
         self._closed = True
-        if not self._started or self._disabled:
+        if not self._started:
             return False
         elapsed_s = max(0.0, self._clock() - self._origin)
         content = render_result_markdown(
@@ -176,7 +243,9 @@ class AICardStreamReporter:
                 out_track_id=self.out_track_id,
                 content_key=self._content_key,
                 content=content,
-                failed=failed,
+                # The body already explains a business failure. Finish the transport normally
+                # so DingTalk can still render that explanation.
+                failed=False,
             )
         except Exception as exc:
             # The transport may have accepted the final payload before raising.

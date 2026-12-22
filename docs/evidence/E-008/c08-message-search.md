@@ -19,6 +19,7 @@
    - 翻页验证：带入 `nextCursor` 查询第 2 页返回 `ok`，两页各 5 条、`overlap=0`。
    - 空命中验证（合成未出现关键词）：返回 `success=true, hasMore=false` 且省略 `conversationMessagesList` 字段。
    - 限定会话验证（传入有效 `openConversationId`）：返回 `ok`，全部命中行满足 `openConversationId` 精确匹配。
+   - **重要边界实测（未来 `endTime` 陷阱）**：传入次日零点（未来时间戳）时，钉钉 `search_messages_by_keyword` 静默返回 `success=true, hasMore=false`（0 命中）；将 `endTime` 截断为 `min(end_day+1 00:00, now)` 后，同群同关键词立即精确命中全部目标消息（`1/1` 与 `6/6`）。
    - 非法会话验证（传入无效 `openConversationId`）：返回失败关闭（`unavailable`）。
 
 ## 3. 安全边界与实现要点
@@ -40,3 +41,18 @@
 - 真实双员工 A/B 非成员跨群隔离实测。
 
 群组查找、群历史及关键词搜索在解析个人凭证时核对任务绑定的委托引用。若员工撤权后重新授权，旧任务在 OAuth 刷新前被拒绝。原委托仍有效时可以在同一引用下刷新。临时 PostgreSQL 与合成 HTTP 验证了引用不匹配时无出站请求，并验证同一引用下仍可刷新和撤权。
+
+## 2026-12-14 · E-008 / C08 / C16 单聊与群聊的检索边界
+
+在全局关键词搜索和个人提及搜索中，DWS 可能只召回员工此前发给机器人的问句。此时没有机器人发件人或群内 @ 标记，旧的逐条过滤无法识别这条消息。
+
+- `gateway_messages.py` 从任务租约传递当前私聊的会话 ID。`dws_messages.py` 汇总各页命中，排除当前机器人私聊，以及明确为单聊且出现本机器人发件人或完整标题匹配 Eureka、EurekaLocal 的会话。会话名忽略大小写和首尾空格。名称兜底会影响恰好同名的单聊，不能用它推断身份或授予权限。
+- 同一群内逐条剔除结构化或文本 @ 触发和机器人回复。保留正常讨论、同名群和其他机器人的通知。在普通同事私聊中提到 @Eureka 不会导致整个会话被排除。显式引用路径不变。
+- `agent_message_search.py` 对旧检查点重新过滤。完整结果被全部排除时返回无匹配，部分结果保持部分状态。
+
+使用合成消息与临时 PostgreSQL 验证。未调用真实钉钉接口，未部署。
+
+| 本地命令 | 结果 |
+|---|---|
+| `python -m pytest -q --tb=short tests/test_dws_messages.py` | 34 项通过。覆盖仅问句、跨页、名称兜底、同名群、旧检查点和普通私聊。 |
+| `python -m pytest -q -ra --tb=short --basetemp=<独立临时目录> tests/test_dws_messages_postgres.py tests/test_group_details_postgres.py tests/test_group_interaction_postgres.py` | 116 项通过。验证全局搜索的卡片输出、群内问答过滤、成员权限、撤权和恢复。测试客户端有一条 Starlette 依赖弃用警告。 |

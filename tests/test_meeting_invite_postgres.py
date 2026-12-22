@@ -27,8 +27,9 @@ from eureka.tasks.batch_selection import ParsedFormCallback, handle_batch_form_c
 from eureka.integrations.dingtalk.calendar_write import CALENDAR_DETAIL_ATTENDEE_LIMIT
 from eureka.tasks.calendar_request import serialize_calendar_request
 from eureka.tasks.delivery import deliver_one
+from eureka.tasks.pending_question import PENDING_QUESTION_TTL
 from eureka.tasks.inbox import InboundEvent, receive
-from eureka.tasks.profile_check import process_model_query
+from eureka.tasks.model_query import process_model_query
 from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot
 
 REDIRECT = "https://test.invalid/callbacks/dingtalk/oauth"
@@ -74,7 +75,7 @@ def _json_resp(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_: iter([text.encode("utf-8")])),
         json=Mock(return_value=payload),
         close=Mock(),
     )
@@ -106,16 +107,16 @@ def _grant_actor(conn, principal: Principal, cipher: CredentialCipher, *, access
 @pytest.mark.parametrize("case", [
     "accepted", "different_chat", "late", "changed_time", "ambiguous", "restart_after_expiry", "reply_after_expiry",
     "cancel_before_handoff", "reauthorized_before_confirmation", "date_then_time", "time_then_date",
-    "duration_date_time", "semantic_time",
+    "duration_date_time", "new_request",
 ])
 def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeypatch, caplog, case):
     import logging
 
     from eureka.agent.planner import CALENDAR_ZONE, ChatPlanner
     from eureka.tasks.calendar_request import parse_calendar_request
-    from eureka.tasks.profile_check import discard_expired_questions
+    from eureka.tasks.model_query import discard_expired_questions
 
-    caplog.set_level(logging.INFO, logger="eureka.tasks.meeting_clarification")
+    caplog.set_level(logging.INFO, logger="eureka.tasks.pending_question")
     cipher, question_cipher = _cipher(b"a"), _cipher(b"b")
     binding = StreamBinding("T", "I", "bot")
     oauth = OAuthSettings(binding, REDIRECT, "fixture-app", "fixture-secret", database, cipher)
@@ -134,27 +135,46 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
     end = start + timedelta(minutes=90 if case == "time_then_date" else 45)
 
     def model(_url, *, json, **_kwargs):
-        if case == "semantic_time" and json["messages"][1]["content"] != first_question:
-            assert "edit_pending_meeting" in {t["function"]["name"] for t in json["tools"]}
+        from json import dumps, loads
+
+        def call(name, args):
             return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-                "type": "function", "function": {"name": "edit_pending_meeting",
-                "arguments": '{"clock":"14:00","duration_minutes":45}'},
+                "type": "function", "function": {"name": name, "arguments": dumps(args)},
             }]}}]})
-        assert first_question == json["messages"][1]["content"]
-        assert start.isoformat() in json["messages"][0]["content"]
-        assert end.isoformat() in json["messages"][0]["content"]
-        assert [tool["function"]["name"] for tool in json["tools"]] == ["propose_my_calendar_event"]
+
+        def ask(prompt):
+            return call("ask_user_question", {"known": [{"label": "主题", "value": "讨论上线"}],
+                                              "questions": [{"question": prompt, "parameter": "start_at"}]})
+
+        content = json["messages"][1]["content"]
+        names = [tool["function"]["name"] for tool in json["tools"]]
+        assert "ask_user_question" in names
+        if content == first_question:
+            return ask("这场会议几点开始？")
+        if case == "new_request" and content == reply_text:
+            assert "李明" not in dumps(json["messages"], ensure_ascii=False)
+            return call("ask_user_question", {"questions": [{"question": "新计划想安排在哪天？"}]})
+        if case in {"different_chat", "late", "reply_after_expiry"}:
+            assert content == reply_text
+            return _json_resp({"choices": [{"finish_reason": "stop", "message": {}}]})
+        data = loads(content)
+        assert data["request"] == first_question and data["current"]["known"] == {"主题": "讨论上线"}
+        assert {"propose_my_calendar_event", "ask_user_question"} <= set(names)
+        turns = intermediate.get(case, ())
+        n = len(data["history"])
+        if n < len(turns):
+            assert data["current"]["answer"] == turns[n][0]
+            return ask(turns[n][1])
+        assert data["current"]["answer"] == reply_text
+        if case == "new_request":
+            return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": "NEW_REQUEST"}}]})
+        if case == "ambiguous":
+            return ask("请确认是上午还是下午？")
         draft_start = start + timedelta(hours=1) if case == "changed_time" else start
-        arguments = {
+        return call("propose_my_calendar_event", {
             "summary": "讨论上线", "start_at": draft_start.isoformat(),
             "end_at": (draft_start + (end - start)).isoformat(), "attendee_names": ["李明"],
-        }
-        from json import dumps
-
-        return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-            "type": "function",
-            "function": {"name": "propose_my_calendar_event", "arguments": dumps(arguments)},
-        }]}}]})
+        })
 
     post = Mock(side_effect=model)
     monkeypatch.setattr("requests.post", post)
@@ -166,7 +186,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         return "proposal", args[3]
 
     resolve = Mock(side_effect=prepare_meeting)
-    monkeypatch.setattr("eureka.tasks.agent_calendar.resolve_meeting_proposal", resolve)
+    monkeypatch.setattr("eureka.tasks.model_tool_executors.resolve_meeting_proposal", resolve)
 
     def run(worker=conn):
         return process_model_query(
@@ -174,11 +194,12 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         )
 
     assert run() == first
-    post.assert_not_called()
+    post.assert_called_once()
+    post.reset_mock()
     sealed, expires_at = conn.execute("""
         SELECT ciphertext, expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s
     """, (first,)).fetchone()
-    assert first_question.encode() not in sealed and expires_at - original_received == timedelta(minutes=5)
+    assert first_question.encode() not in sealed and expires_at - original_received == PENDING_QUESTION_TTL
     assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
     sender = Mock()
     sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
@@ -200,10 +221,11 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert row == (expires_at,)
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_pilot_actor=pilot.actor)
         assert prompt in sender.send_calendar_read_result.call_args.args[1]
-        post.assert_not_called()
+        post.assert_called_once()
+        post.reset_mock()
         resolve.assert_not_called()
     reply_text = {
-        "semantic_time": "那就下午两点开始吧，开三刻钟", "ambiguous": "2点", "date_then_time": "下午2点，45分钟", "time_then_date": start.date().isoformat(),
+        "new_request": "另外给我安排一个个人会议", "changed_time": "14:00", "ambiguous": "2点", "date_then_time": "下午2点，45分钟", "time_then_date": start.date().isoformat(),
         "duration_date_time": "下午2点",
     }.get(case, "下午 2 点，45分钟")
     reply = receive(conn, InboundEvent(
@@ -213,7 +235,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_pilot_actor=pilot.actor)
     if case in {"restart_after_expiry", "reply_after_expiry"}:
         cutoff, = conn.execute("SELECT clock_timestamp() - interval '1 second'").fetchone()
-        first_received = cutoff - timedelta(minutes=5)
+        first_received = cutoff - PENDING_QUESTION_TTL
         start = (first_received.astimezone(CALENDAR_ZONE) + timedelta(days=1)).replace(
             hour=14, minute=0, second=0, microsecond=0,
         )
@@ -235,8 +257,17 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert exists == ((1,) if case == "restart_after_expiry" else None)
     with psycopg.connect(database, autocommit=True) as replacement:
         assert run(replacement) == (None if case == "cancel_before_handoff" else reply)
-    if multi_part or case in {"semantic_time", "accepted", "restart_after_expiry", "reauthorized_before_confirmation"}:
-        assert post.call_count == (2 if case == "semantic_time" else 1)
+    if case == "new_request":
+        assert post.call_count == 2
+        resolve.assert_not_called()
+        saved, = conn.execute("SELECT ciphertext FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+                              (reply,)).fetchone()
+        data = cipher.open_meeting_clarification(ACTOR_A, reply, saved)
+        assert reply_text in data and "李明" not in data and "讨论上线" not in data
+        assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
+        return
+    if multi_part or case in {"accepted", "restart_after_expiry", "reauthorized_before_confirmation"}:
+        post.assert_called_once()
         assert resolve.call_count == (2 if case == "restart_after_expiry" else 1)
         assert resolve.call_args.args[4] == ("李明",)
         draft = parse_calendar_request(resolve.call_args.args[3])
@@ -257,7 +288,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
             assert conn.execute("SELECT 1 FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
                                 (first,)).fetchone() is None
             events = [record.agent_event for record in caplog.records
-                      if record.name == "eureka.tasks.meeting_clarification"]
+                      if record.name == "eureka.tasks.pending_question"]
             assert len(events) == 2
             assert {event["task_id"] for event in events} == {str(reply)}
             assert {event["source_task_id"] for event in events} == {str(first)}
@@ -271,7 +302,7 @@ def test_meeting_resumes_from_delivered_time_prompt_only(conn, database, monkeyp
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
     else:
         resolve.assert_not_called()
-        assert post.call_count == int(case == "changed_time")
+        post.assert_called_once()
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (0,)
         renewed = conn.execute("SELECT expires_at FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
                                (reply,)).fetchone()
@@ -495,8 +526,9 @@ def test_meeting_invite_unique_attendees_dws_freebusy_card_and_attendee_readback
     assert "发出邀请" not in terminal
 
 
-@pytest.mark.parametrize("edit", [False, True])
-def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch, edit):
+@pytest.mark.parametrize("draft_case", ("normal", "shift", "duration", "append", "callback_wins", "delivery_failed", "directory_first", "legacy_selection", "plain_refresh", "semantic_refresh", "duplicate_card",
+                                        "delivery_unknown", "wrong_chat", "bound_continuation", "cleared"))
+def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn, database, monkeypatch, draft_case):
     import requests
 
     binding = StreamBinding("T", "I", "bot")
@@ -534,6 +566,12 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
             tool = json["params"]["name"]
             if tool == "get_current_user_profile":
                 return _mcp_resp(req_id, {"success": True, "result": [{"orgEmployeeModel": {"corpId": "T", "orgUserId": "A"}}]})
+            if tool == "search_user_by_key_word" and draft_case == "append" and len(sent_form_cards) == 1:
+                return _mcp_resp(req_id, {"userId": ["s-zs"]})
+            if tool == "get_user_info_by_user_ids" and draft_case == "append" and len(sent_form_cards) == 1:
+                return _mcp_resp(req_id, {"success": True, "result": [
+                    {"orgEmployeeModel": {"orgUserId": "s-zs", "orgUserName": "张三", "depts": [{"deptName": "财务部"}]}},
+                ]})
             if tool == "search_user_by_key_word":
                 return _mcp_resp(req_id, {"userId": ["s-lm-rd", "s-lm-ops"]})
             if tool == "get_user_info_by_user_ids":
@@ -570,19 +608,60 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
         "summary": "需求对齐会", "is_all_day": False,
         "start": "2026-12-08T15:00:00+08:00", "end": "2026-12-08T16:00:00+08:00", "time_zone": "Asia/Shanghai",
     })
-    planner = SimpleNamespace(
-        plan_tool=lambda q, **kw: ToolProposal(
-            CALENDAR_PROPOSE_TOOL, calendar_request=base_req, calendar_attendee_names=("李明",),
-        ),
-    )
+    if draft_case != "normal":
+        start_time = datetime.now(timezone(timedelta(hours=8))).replace(hour=15, minute=0, second=0, microsecond=0)
+        start_time += timedelta(days=2)
+        base_req = serialize_calendar_request({
+            "summary": "需求对齐会", "is_all_day": False, "location": "第七会议室",
+            "start": start_time.isoformat(), "end": (start_time + timedelta(hours=1)).isoformat(),
+            "time_zone": "Asia/Shanghai",
+        })
+
+    def plan_tool(q, **kw):
+        assert "选人草稿" not in q
+        return ToolProposal(CALENDAR_PROPOSE_TOOL, calendar_request=base_req, calendar_attendee_names=("李明",))
+
+    planner = SimpleNamespace(plan_tool=plan_tool)
+    question = "明天下午3点约李明开需求对齐会"
+    if draft_case in ("directory_first", "legacy_selection", "semantic_refresh"):
+        from eureka.agent.planner import ChatPlanner
+
+        planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture")
+        question = f"在 {start_time.year} 年 {start_time.month} 月 {start_time.day} 日北京时间下午 3 点和李明开 60 分钟的会，标题叫「需求对齐会」"
+        choice_response = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "ask_user_question", "arguments":
+                '{"questions":[{"question":"请选择要邀请哪一位？","candidate_refs":["C1","C2"]}]}'},
+        }]}}]}
+        lookup = Mock(side_effect=[{"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "search_org_contacts", "arguments": '{"name":"李明"}'},
+        }]}}]}, choice_response, choice_response])
+        if draft_case == "semantic_refresh":
+            def interpret(data, instructions, tools, *, phase, **kwargs):
+                assert phase == "meeting_draft_edit"
+                assert [tool.name for tool in tools] == ["edit_active_attendee_card"]
+                assert "挪到四点一刻" in data
+                return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                    "type": "function", "function": {"name": "edit_active_attendee_card",
+                                                      "arguments": '{"clock":"16:15"}'},
+                }]}}]}
+            lookup = Mock(side_effect=interpret)
+        monkeypatch.setattr(planner, "_request_selection", lookup)
 
     sent_form_cards = []
     updated_form_cards = []
     sent_confirm_cards = []
+    fallback_notices = []
+    def send_form_card(emp, *, out_track_id, template_id, card_param_map):
+        sent_form_cards.append({"out_track_id": out_track_id, "params": card_param_map})
+        if len(sent_form_cards) == 2:
+            if draft_case == "delivery_failed":
+                return "FAILED", None
+            if draft_case == "delivery_unknown":
+                return "UNKNOWN", None
+        return "ACCEPTED", None
+
     sender = SimpleNamespace(
-        send_form_card=lambda emp, *, out_track_id, template_id, card_param_map: (
-            sent_form_cards.append({"out_track_id": out_track_id, "params": card_param_map}) or ("ACCEPTED", None)
-        ),
+        send_form_card=send_form_card,
         update_form_card=lambda *, out_track_id, card_param_map: (
             updated_form_cards.append({"out_track_id": out_track_id, "params": card_param_map}) or "ACCEPTED"
         ),
@@ -591,16 +670,67 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
             or ("ACCEPTED", "rcpt-confirm")
         ),
         send_calendar_confirmation=lambda emp, msg: ("ACCEPTED", "fb"),
-        send_batch_result_text=lambda emp, msg: ("ACCEPTED", "txt"),
+        send_batch_result_text=lambda emp, msg: fallback_notices.append(msg) or ("ACCEPTED", "txt"),
     )
+
+    if draft_case == "legacy_selection":
+        from eureka.tasks.question_card import handle_question_form_callback
+
+        def receive_text(key, body):
+            return receive(conn, InboundEvent("T", "I", key, "A", "dm-A", "private", "model_query"),
+                           question=body, cipher=q_cipher)
+
+        def process(task, progress=None):
+            assert process_model_query(
+                conn, "T", "I", oauth_cipher, planner, q_cipher, oauth=oauth, calendar_pilot=pilot,
+                dws_mcp=dws, form_card_enabled=True, ai_card_sender=progress,
+            ) == task
+
+        def deliver():
+            return deliver_one(
+                conn, "T", "I", sender, calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+                oauth=oauth, card_callback=card_cb, form_card_enabled=True, question_card_cipher=q_cipher,
+            )
+
+        process(receive_text("legacy-meeting", "想和李明开会"))
+        assert deliver()
+        process(receive_text("legacy-explicit-answer", question))
+        assert deliver()
+        assert len(sent_form_cards) == 2
+        track = sent_form_cards[-1]["out_track_id"]
+        parent, proof = track.split("-", 1)
+        value = json.loads(sent_form_cards[-1]["params"]["form"])["fields"][0]["options"][0]["value"]
+        selected = handle_question_form_callback(conn, binding, ParsedFormCallback(
+            "T", uuid4().__class__(parent[1:]), "A", False, (value,), question_proof=proof,
+        ), q_cipher)
+        assert selected.status == "submitted"
+        callback, = conn.execute(
+            "SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s",
+            (uuid4().__class__(parent[1:]),),
+        ).fetchone()
+        progress = Mock()
+        process(callback, progress)
+        progress.start_ai_card.assert_not_called()
+        assert lookup.call_count == 3
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        assert run_calendar_pilot(conn, oauth, pilot)
+        while deliver():
+            pass
+        assert len(sent_confirm_cards) == 1 and len(sent_form_cards) == 2
+        data = json.dumps(sent_confirm_cards[0]["card_data"], ensure_ascii=False)
+        assert "李明（研发一部）" in data and "运营部" not in data
+        return
 
     # 1. Two 李明 found -> stages meeting_attendees FormCard (ZERO write yet)
     task_id = receive(conn, InboundEvent("T", "I", "m-homonym", "A", "dm-A", "private", "model_query"),
-                      question="明天下午3点约李明开需求对齐会", cipher=q_cipher)
+                      question=question, cipher=q_cipher)
+    progress = Mock() if draft_case == "directory_first" else None
     assert process_model_query(
         conn, "T", "I", oauth_cipher, planner, q_cipher,
-        oauth=oauth, calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
+        oauth=oauth, calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True, ai_card_sender=progress,
     ) == task_id
+    if progress is not None:
+        progress.start_ai_card.assert_not_called()
     assert deliver_one(
         conn, "T", "I", sender,
         calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
@@ -610,44 +740,176 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     form_json = sent_form_cards[0]["params"]["form"]
     assert "李明（研发一部）" in form_json
     assert "李明（运营部）" in form_json
+    from eureka.tasks.calendar_request import meeting_card_time, parse_calendar_request as parse_preview
 
-    if edit:
-        from eureka.agent.planner import ChatPlanner
-        from eureka.tasks.batch_selection import take_batch_selection_card
-        from eureka.tasks.calendar_request import parse_calendar_request
-        from types import SimpleNamespace as NS
-
-        model = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture")
-        def choose(q, prompt, tools):
-            assert "edit_pending_meeting" in {t.name for t in tools}
-            return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
-                "type": "function", "function": {"name": "edit_pending_meeting",
-                    "arguments": json.dumps({"append": ["测试甲"], "date": "2099-01-02", "duration_minutes": 30})}
-            }]}}]}
-        monkeypatch.setattr(model, "_request_selection", choose)
-        monkeypatch.setattr("eureka.tools.gateway_meeting.resolve_contact_search",
-                            lambda *a: NS(status="resolved", candidates=[NS(ref="s-extra", label="测试甲", hint="")]))
-        task = receive(conn, InboundEvent("T", "I", "edit", "A", "dm-A", "private", "model_query"),
-                       question="再加上测试甲吧，改到2099年1月2日，半小时", cipher=q_cipher)
-        assert process_model_query(conn, "T", "I", oauth_cipher, model, q_cipher, oauth=oauth,
-                                   calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True) == task
-        child, = conn.execute("SELECT task_id FROM batch_selections WHERE status='WAITING'").fetchone()
-        version, spec = take_batch_selection_card(conn, ACTOR_A, child, cal_cipher)
-        assert str(version) != sent_form_cards[0]["out_track_id"]
-        assert len(spec.items) == 2
-        for item in spec.items:
-            data = json.loads(item.request_json)
-            assert data["fixed_attendees"][0]["staff_id"] == "s-extra"
-            req = parse_calendar_request(data["meeting_request"])
-            assert req["end"] - req["start"] == timedelta(minutes=30)
-        old = uuid4().__class__(sent_form_cards[0]["out_track_id"])
-        outcome = handle_batch_form_callback(conn, binding, ParsedFormCallback("T", old, "A", False, ("opt_1",)), cal_cipher)
-        assert outcome.status == "already_expired"
-        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
-        return
+    initial_time_line = meeting_card_time(parse_preview(base_req))
+    assert sent_form_cards[0]["params"]["question_title"] == "请选择参会人：需求对齐会"
+    assert sent_form_cards[0]["params"]["question_desc"].splitlines()[0] == initial_time_line
+    assert "北京时间" in initial_time_line
+    assert json.loads(form_json)["fields"][0]["type"] == "MULTI_CHECKBOX_GROUP"
 
     # 2. User picks opt_1 (李明·研发一部) on the FormCard via Stream callback
     batch_id = uuid4().__class__(sent_form_cards[0]["out_track_id"])
+    if draft_case != "normal":
+        from eureka.tasks.batch_selection import take_batch_selection_card
+        from eureka.tasks.calendar_request import parse_calendar_request
+        import eureka.tasks.meeting_draft as meeting_draft
+
+        def click(version):
+            return handle_batch_form_callback(
+                conn, binding,
+                ParsedFormCallback(corp_id="T", batch_id=version, user_id="A", cancelled=False,
+                                   selected_indices=("opt_1",)),
+                cal_cipher,
+            ).status
+
+        if draft_case in ("plain_refresh", "semantic_refresh", "duplicate_card"):
+            text = {"plain_refresh": "日期提起1天，提前1h。", "semantic_refresh": "把开始时间挪到四点一刻",
+                    "duplicate_card": "明天下午另开一场需求会"}[draft_case]
+            new_task = receive(conn, InboundEvent("T", "I", "next-meeting-command", "A", "dm-A",
+                                                  "private", "model_query"),
+                               question=text, cipher=q_cipher)
+            assert process_model_query(
+                conn, "T", "I", oauth_cipher, planner, q_cipher, oauth=oauth,
+                calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
+            ) == new_task
+            assert conn.execute("SELECT batch_id,status FROM batch_selections").fetchall() == [(batch_id, "WAITING")]
+            if draft_case == "duplicate_card":
+                assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (new_task,)).fetchone() == ("FAILED",)
+                assert click(batch_id) == "confirmed"
+                return
+            assert click(batch_id) == "stale_selection"
+            assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+            assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                               calendar_pilot_actor="A", oauth=oauth, card_callback=card_cb, form_card_enabled=True)
+            assert len(sent_form_cards) == 1  # no second bubble
+            assert len(updated_form_cards) == 1
+            assert click(batch_id) == "stale_selection"
+            refresh = updated_form_cards[0]
+            assert refresh["out_track_id"] == str(batch_id)
+            choices = json.loads(refresh["params"]["form"])["fields"][0]["options"]
+            assert len(choices) == 2 and all(c["value"].startswith("v") for c in choices)
+            expected = "16:15–17:15" if draft_case == "semantic_refresh" else "14:00–15:00"
+            assert expected in refresh["params"]["question_desc"]
+            if draft_case == "semantic_refresh":
+                lookup.assert_called_once()
+            again = handle_batch_form_callback(conn, binding, ParsedFormCallback(
+                "T", batch_id, "A", False, (choices[0]["value"], "opt_2"),
+            ), cal_cipher)
+            assert again.status == "stale_selection" and again.card_params == {}
+            good = handle_batch_form_callback(conn, binding, ParsedFormCallback(
+                "T", batch_id, "A", False, (choices[0]["value"],),
+            ), cal_cipher)
+            assert good.status == "confirmed"
+            assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+            return
+
+        if draft_case == "callback_wins":
+            gateway = meeting_draft.resolve_meeting_proposal
+
+            def click_during_edit(*args, **kwargs):
+                outcome = gateway(*args, **kwargs)
+                assert click(batch_id) == "confirmed"
+                return outcome
+
+            monkeypatch.setattr(meeting_draft, "resolve_meeting_proposal", click_during_edit)
+
+        old_child = conn.execute("SELECT task_id FROM batch_selections WHERE batch_id=%s", (batch_id,)).fetchone()[0]
+        if draft_case == "bound_continuation":
+            conn.execute("UPDATE eureka_secrets.agent_goals SET continuation=%s WHERE goal_id=%s", (b"bound", task_id))
+        if draft_case == "cleared":
+            from eureka.tasks.memory_clear import COMMAND as CLEAR_MEMORY
+            receive(conn, InboundEvent("T", "I", "clear-before-edit", "A", "dm-A", "private", CLEAR_MEMORY))
+
+
+        question = {
+            "append": "选人草稿加上张三",
+            "duration": "选人草稿时长改为45分钟",
+        }.get(draft_case, "选人草稿顺延30分钟")
+        edit_task = receive(conn, InboundEvent(
+            "T", "I", "m-edit", "A", "dm-other" if draft_case == "wrong_chat" else "dm-A",
+            "private", "model_query",
+        ), question=question, cipher=q_cipher)
+        assert process_model_query(
+            conn, "T", "I", oauth_cipher, planner, q_cipher,
+            oauth=oauth, calendar_pilot=pilot, dws_mcp=dws, form_card_enabled=True,
+        ) == edit_task
+        cards = dict(conn.execute("SELECT batch_id, status FROM batch_selections").fetchall())
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        if draft_case in ("callback_wins", "wrong_chat", "bound_continuation", "cleared"):
+            assert conn.execute("""
+                SELECT child_task,state,continuation FROM eureka_secrets.agent_goals WHERE goal_id=%s
+            """, (task_id,)).fetchone() == (old_child, "WAITING_SELECTION",
+                                           b"bound" if draft_case == "bound_continuation" else None)
+            assert cards == {batch_id: "CONFIRMED" if draft_case == "callback_wins" else "WAITING"}
+            assert click(batch_id) == ("already_confirmed" if draft_case == "callback_wins" else "confirmed")
+            assert len(sent_form_cards) == 1
+            return
+
+        replacement = next(version for version in cards if version != batch_id)
+        assert cards == {batch_id: "EXPIRED", replacement: "WAITING"}
+        new_task = conn.execute("SELECT task_id FROM batch_selections WHERE batch_id=%s", (replacement,)).fetchone()[0]
+        assert conn.execute("""
+            SELECT child_task,state,continuation FROM eureka_secrets.agent_goals WHERE goal_id=%s
+        """, (task_id,)).fetchone() == (new_task, "WAITING_SELECTION", None)
+        assert click(batch_id) == "already_expired"
+        assert conn.execute("""
+            SELECT count(*) FROM eureka_secrets.batch_selection_payloads WHERE batch_id=%s
+        """, (batch_id,)).fetchone() == (0,)
+        assert deliver_one(
+            conn, "T", "I", sender, calendar_confirmation_cipher=cal_cipher, calendar_pilot_actor="A",
+            oauth=oauth, card_callback=card_cb, form_card_enabled=True,
+        ) is True
+        assert len(sent_form_cards) == 2
+        assert sent_form_cards[1]["out_track_id"] == str(replacement)
+        if draft_case == "delivery_failed":
+            assert len(fallback_notices) == 1
+            assert "新选人卡未送达，旧卡已失效" in fallback_notices[0]
+            assert click(replacement) == "already_expired"
+            assert conn.execute("""
+                SELECT child_task,state FROM eureka_secrets.agent_goals WHERE goal_id=%s
+            """, (task_id,)).fetchone() == (new_task, "BLOCKED")
+            assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
+            return
+        assert fallback_notices == []
+        if draft_case == "delivery_unknown":
+            assert conn.execute("""
+                SELECT o.delivery_status FROM reply_outbox o JOIN batch_selections b
+                USING (tenant_id, installation_id, task_id) WHERE b.batch_id=%s
+            """, (replacement,)).fetchone() == ("UNKNOWN",)
+            # The provider may actually have sent the card. Never reactivate old or duplicate-send.
+            assert deliver_one(conn, "T", "I", sender) is False
+            assert click(replacement) == "confirmed"
+            return
+        _, spec = take_batch_selection_card(conn, ACTOR_A, new_task, cal_cipher)
+        assert spec.replacement and len(spec.items) == 2
+        for option in spec.items:
+            data = json.loads(option.request_json)
+            changed = parse_calendar_request(data["meeting_request"])
+            assert changed["summary"] == "需求对齐会"
+            assert changed.get("location") == (None if draft_case == "directory_first" else "第七会议室")
+            assert sent_form_cards[1]["params"]["question_desc"].splitlines()[0] == meeting_card_time(changed)
+            assert "旧卡已失效" in sent_form_cards[1]["params"]["question_desc"]
+            assert changed["start"] == start_time + timedelta(minutes=30 if draft_case in ("shift", "directory_first") else 0)
+            assert changed["end"] - changed["start"] == timedelta(minutes=45 if draft_case == "duration" else 60)
+            assert [person["name"] for person in data["fixed_attendees"]] == (["张三"] if draft_case == "append" else [])
+        assert click(replacement) == "confirmed"
+        assert click(replacement) == "already_confirmed"
+        assert conn.execute("SELECT count(*) FROM jobs").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+        if draft_case == "directory_first":
+            lookup.assert_not_called()
+            assert run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws, sender=sender)
+            assert run_calendar_pilot(conn, oauth, pilot)
+            while deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_cipher,
+                              calendar_pilot_actor="A", oauth=oauth, card_callback=card_cb,
+                              form_card_enabled=True):
+                pass
+            assert len(sent_confirm_cards) == 1
+            card = json.dumps(sent_confirm_cards[0]["card_data"], ensure_ascii=False)
+            assert "李明（研发一部）" in card and "运营部" not in card
+        return
+
     cb_outcome = handle_batch_form_callback(
         conn, binding,
         ParsedFormCallback(corp_id="T", batch_id=batch_id, user_id="A", cancelled=False, selected_indices=("opt_1",)),
@@ -655,6 +917,7 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     )
     assert cb_outcome.status == "confirmed"
     assert "查询忙闲并生成最终确认卡片" in cb_outcome.card_params["question_desc"]
+    assert cb_outcome.card_params["question_desc"].splitlines()[0] == initial_time_line
 
     # 3. Worker runs meeting_attendees batch -> streams FormCard % progress + checks DWS MCP freebusy -> hands off calendar_write
     batch_task = run_calendar_batch_pilot(conn, oauth, pilot, dws_mcp=dws, sender=sender)
@@ -675,6 +938,8 @@ def test_meeting_invite_homonym_disambiguation_form_card_then_busy_warning(conn,
     assert "查询参会人忙闲（本人、李明）" in updated_form_cards[1]["params"]["question_desc"]
     assert "生成会议确认卡片" in updated_form_cards[2]["params"]["question_desc"]
     assert updated_form_cards[3]["params"]["form_btn_text"] == "已完成"
+    assert all(card["params"]["question_desc"].splitlines()[0] == initial_time_line for card in updated_form_cards)
+    assert "最终确认卡" in updated_form_cards[3]["params"]["question_desc"]
     assert len(sent_confirm_cards) == 1
     confirm_md = json.dumps(sent_confirm_cards[0]["card_data"], ensure_ascii=False)
     assert "李明（研发一部）" in confirm_md
@@ -823,6 +1088,27 @@ def test_read_query_overwrites_ai_card_in_place_without_duplicate_outbox(conn, d
     unknown_sender.finish_ai_card.assert_called_once()
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (interrupted,)).fetchone() == ("UNKNOWN",)
     assert not deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    with monkeypatch.context() as during_fallback:
+        def reject_after_revoke(**kwargs):
+            during_fallback.setattr(oauth_cipher, "credential_is_current", lambda *_: False)
+            return "FAILED"
+
+        during_fallback.setattr(fallback_sender, "finish_ai_card", reject_after_revoke)
+        task_id_fallback = receive(
+            conn, InboundEvent("T", "I", "m-read-revoked-fallback", "A", "dm-A", "private", "model_query"),
+            question="帮我找李明", cipher=q_cipher,
+        )
+        assert process_model_query(
+            conn, "T", "I", oauth_cipher, planner, q_cipher,
+            oauth=oauth, dws_mcp=dws, ai_card_sender=fallback_sender,
+        ) == task_id_fallback
+        assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task_id_fallback,)).fetchone() == ("FAILED",)
+        assert conn.execute("""
+            SELECT 1 FROM eureka_secrets.model_questions WHERE task_id=%s
+        """, (task_id_fallback,)).fetchone() is None
+        assert deliver_one(conn, "T", "I", fallback_sender, oauth=oauth, dws_mcp_actors=dws.actors)
+        assert len(text_replies) == 2
+        assert "李明" not in text_replies[-1] and "研发一部" not in text_replies[-1]
 
     # 3. Mid-flight revocation right before AI card finalize -> MUST NOT leak colleague data!
     revoked_events = []

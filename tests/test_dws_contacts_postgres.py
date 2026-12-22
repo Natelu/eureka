@@ -28,7 +28,7 @@ from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
-from eureka.tasks.profile_check import process_model_query
+from eureka.tasks.model_query import process_model_query
 from eureka.tools.gateway import CONTACT_SEARCH_TOOL
 from eureka.tools.group_tools import GROUP_SEARCH
 from eureka.tools.profile_tools import CONTACT_SEARCH
@@ -103,7 +103,7 @@ def _json_resp(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_: iter([text.encode("utf-8")])),
         json=Mock(return_value=payload),
         close=Mock(),
     )
@@ -293,14 +293,20 @@ def test_group_search_private_delivery_isolated_by_org_employee_and_revocation(c
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors=dws.actors)
     assert len(delivered) == 2
 
-    for suffix, both_enabled in [("one-capability", False), ("both-capabilities", True)]:
+    # Before group_kind, either branch could enqueue a group_read_v1 reply.
+    # Only the union of all possible data permissions is sufficient for those rows.
+    for suffix, messages, documents in [
+        ("one-capability", False, False), ("both-group-capabilities", True, False),
+        ("all-capabilities", True, True),
+    ]:
         task = enqueue("B", "legacy-" + suffix)
         legacy_body = cipher.seal_contact_reply(ACTOR_B, task, "旧版群回复")
         conn.execute("UPDATE eureka_secrets.contact_read_replies SET group_kind=NULL, ciphertext=%s WHERE task_id=%s",
                      (legacy_body, task))
         assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_search_actors=dws.actors,
-                           group_messages_actors=dws.actors if both_enabled else ())
-        assert len(delivered) == (3 if both_enabled else 2)
+                           group_messages_actors=dws.actors if messages else (),
+                           doc_search_actors=dws.actors if documents else ())
+        assert len(delivered) == (3 if messages and documents else 2)
     assert delivered.pop() == ("B", "旧版群回复")
 
     revoked_task = enqueue("A", "revoked-search")
@@ -321,7 +327,7 @@ def test_direct_group_lookup_when_disabled_replies_without_contact_or_model_call
     planner = Mock(spec=ChatPlanner)
     _grant_employee(conn, ACTOR_A, cipher, access="token-A")
     task_id = receive(conn, InboundEvent("T", "I", "disabled-group", "A", "dm-A", "private", "model_query"),
-                      question="帮我找 示例测试团队", cipher=question_cipher)
+                      question="找群：示例测试团队", cipher=question_cipher)
     assert process_model_query(conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws) == task_id
     planner.plan_tool.assert_not_called()
     sender = Mock()
@@ -367,7 +373,7 @@ def test_directory_checkpoint_worker_takeover(conn, database, monkeypatch, tool,
         if scenario == "interrupted":
             lookup.side_effect = error
         else:
-            interrupted.setattr(f"eureka.tasks.profile_check.{stage}", Mock(side_effect=error))
+            interrupted.setattr(f"eureka.tasks.model_query.{stage}", Mock(side_effect=error))
         with pytest.raises(RuntimeError, match="synthetic worker interruption"):
             run(conn)
 

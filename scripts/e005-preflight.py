@@ -10,23 +10,20 @@ def enabled(name):
     return os.getenv(name) == "1"
 
 
-def roster(prefix):
-    from eureka.identity.admission import employee_roster
-
-    return employee_roster(os.getenv(prefix + "_ACTOR"), os.getenv(prefix + "_ACTORS"), prefix + "_ACTORS")
-
-
 def readiness(conn, scope):
     from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 
     dws = DwsMcpSettings.from_env()
-    calendar = roster("EUREKA_CALENDAR_READ")
-    writer = roster("EUREKA_CALENDAR_PILOT") if enabled("EUREKA_CALENDAR_PILOT_ENABLED") else set()
-    direct_todo = roster("EUREKA_TODO_PILOT") if enabled("EUREKA_TODO_PILOT_ENABLED") else set()
-    mcp_todo = os.getenv("EUREKA_TODO_MCP_ACTOR") if enabled("EUREKA_TODO_MCP_ENABLED") else None
+    calendar = enabled("EUREKA_CALENDAR_READ_ENABLED")
+    writer = enabled("EUREKA_CALENDAR_PILOT_ENABLED")
+    direct_todo = enabled("EUREKA_TODO_PILOT_ENABLED")
+    mcp_todo = enabled("EUREKA_TODO_MCP_ENABLED")
     schema_ready, = conn.execute("""
         SELECT to_regclass('eureka_secrets.agent_model_steps') IS NOT NULL
            AND to_regclass('eureka_secrets.calendar_context') IS NOT NULL
+           AND to_regclass('eureka_secrets.session_turns') IS NOT NULL
+           AND EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema='eureka_secrets' AND table_name='agent_goals' AND column_name='continuation')
     """).fetchone()
     active, = conn.execute("""
         SELECT EXISTS (
@@ -34,31 +31,30 @@ def readiness(conn, scope):
         )
     """, scope).fetchone()
     valid = {row[0] for row in conn.execute("""
-        SELECT actor_ref FROM personal_grants g
+        SELECT g.actor_ref FROM personal_grants g
         JOIN eureka_secrets.delegated_tokens s USING (credential_ref)
         WHERE (g.tenant_id,g.installation_id)=(%s,%s) AND g.expires_at>clock_timestamp()
+          AND g.idle_expires_at>clock_timestamp()
     """, scope)}
-    todo = set(dws.actors) if dws else set()
-    if direct_todo:
-        todo.update(direct_todo)
-    if mcp_todo and conn.execute("""
-        SELECT 1 FROM mcp_grants g JOIN eureka_secrets.mcp_tokens s USING (credential_ref)
-        WHERE (g.tenant_id,g.installation_id)=(%s,%s) AND g.actor_ref=%s
-          AND g.provider='todo_mcp' AND g.expires_at>clock_timestamp()
-    """, (*scope, mcp_todo)).fetchone():
-        todo.add(mcp_todo)
+    todo = valid if dws or direct_todo else set()
+    if mcp_todo and not (dws or direct_todo):
+        todo = {row[0] for row in conn.execute("""
+            SELECT g.actor_ref FROM mcp_grants g JOIN eureka_secrets.mcp_tokens s USING (credential_ref)
+            WHERE (g.tenant_id,g.installation_id)=(%s,%s)
+              AND g.provider='todo_mcp' AND g.expires_at>clock_timestamp()
+        """, scope)}
     return {
         "candidate_schema_present": schema_ready,
         "installation_active": active,
         "model_enabled": enabled("EUREKA_MODEL_ASK_ENABLED"),
         "active_delegations": len(valid),
-        "calendar_roster_size": len(calendar),
-        "calendar_with_active_delegation": len(valid & calendar),
+        "calendar_read_enabled": calendar,
+        "calendar_with_active_delegation": len(valid) if calendar else 0,
         "todo_with_active_delegation_and_channel": len(valid & todo),
-        "calendar_and_todo_with_active_delegation": len(valid & calendar & todo),
-        "calendar_write_actor_has_active_delegation": bool(writer & valid),
-        "calendar_write_with_active_delegation": len(writer & valid),
-        "todo_write_with_active_delegation": len(direct_todo & valid),
+        "calendar_and_todo_with_active_delegation": len(valid & todo) if calendar else 0,
+        "calendar_write_actor_has_active_delegation": bool(writer and valid),
+        "calendar_write_with_active_delegation": len(valid) if writer else 0,
+        "todo_write_with_active_delegation": len(valid) if direct_todo else 0,
         "form_card_enabled": enabled("EUREKA_FORM_CARD_ENABLED"),
         "confirmation_card_enabled": enabled("EUREKA_CARD_CALLBACK_ENABLED"),
     }
@@ -66,38 +62,36 @@ def readiness(conn, scope):
 
 def r3_readiness(conn, scope):
     """Return only configuration presence and counts for the installed test scope."""
-    from eureka.apps.document_pilot import DocumentPilot
-    from eureka.identity.admission import actor_admitted
     from eureka.identity.authorization import Principal
     from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
 
     dws = DwsMcpSettings.from_env()
-    pilot = DocumentPilot.from_env()
     actors = (row[0] for row in conn.execute("""
         SELECT g.actor_ref FROM personal_grants g
         JOIN eureka_secrets.delegated_tokens s USING (credential_ref)
         WHERE (g.tenant_id,g.installation_id)=(%s,%s) AND g.expires_at>clock_timestamp()
+          AND g.idle_expires_at>clock_timestamp()
     """, scope))
     overlap = 0
-    if dws and pilot:
-        overlap = sum(actor_admitted(actor, pilot.actor) and dws.allows_group_messages(Principal(*scope, actor))
-                      for actor in actors)
+    if dws:
+        overlap = sum(
+            dws.allows_group_messages(Principal(*scope, actor)) and dws.allows_doc_search(Principal(*scope, actor))
+            for actor in actors
+        )
     return {
         "composed_read_enabled": bool(getattr(dws, "composed_read_enabled", False)),
         "evidence_comparison_enabled": bool(getattr(dws, "evidence_comparison_enabled", False)),
         "dynamic_message_read_enabled": (enabled("EUREKA_MESSAGE_SEARCH_FOLLOWUP_ENABLED")
                                          and os.getenv("EUREKA_MESSAGE_SEARCH_FOLLOWUP_MODE", "loop") == "loop"),
-        "document_body_channel_configured": bool(dws and dws.document_url),
-        "document_pilot_configured": pilot is not None,
+        "doc_search_enabled": bool(getattr(dws, "doc_search_enabled", False)),
         "approved_group_configured": bool(getattr(dws, "composed_group_ref", None)),
-        "approved_document_nodes": len(getattr(pilot, "allowed_nodes", None) or ()),
-        "active_delegations_with_both_rosters": overlap,
+        "active_delegations_with_both_channels": overlap,
         **rollback_workload(conn, scope),
     }
 
 
 def rollback_workload(conn, scope):
-    """Count live records that may carry a checkpoint or reply from the newer Worker."""
+    """Count live records that may carry a checkpoint from the newer Worker."""
     checkpoints, = conn.execute("""
         SELECT count(*) FROM tasks t
         JOIN eureka_secrets.model_questions q USING (tenant_id, installation_id, task_id)
@@ -108,13 +102,7 @@ def rollback_workload(conn, scope):
             WHERE (s.tenant_id,s.installation_id,s.task_id)=(t.tenant_id,t.installation_id,t.task_id)
           )
     """, scope).fetchone()
-    replies, = conn.execute("""
-        SELECT count(*) FROM reply_outbox o
-        JOIN eureka_secrets.document_payloads p USING (tenant_id, installation_id, task_id)
-        WHERE (o.tenant_id,o.installation_id)=(%s,%s) AND o.template='document_reply_v1'
-          AND o.delivery_status IN ('PENDING', 'SENDING') AND p.reply AND p.expires_at>clock_timestamp()
-    """, scope).fetchone()
-    return {"resumable_checkpoint_tasks": checkpoints, "pending_document_payloads": replies}
+    return {"resumable_checkpoint_tasks": checkpoints}
 
 
 def authorization_progress(conn, scope):

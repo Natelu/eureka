@@ -1,8 +1,11 @@
 """Model-facing tools for reading and proposing changes to the employee's calendar."""
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 import re
+from zoneinfo import ZoneInfo
 
+from eureka.integrations.dingtalk.dws_groups import MAX_GROUP_NAME
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS
 from eureka.tasks.calendar_request import (
     MAX_ALL_DAY_SPAN, MAX_ATTENDEES, MAX_REMINDER_MINUTES, TIMESTAMP,
@@ -10,7 +13,7 @@ from eureka.tasks.calendar_request import (
 )
 from eureka.tools.gateway import CALENDAR_RANGE_TOOL, MAX_CALENDAR_DAYS
 from eureka.tools.proposals import ModelTool, ToolProposal
-from eureka.workplace.query import name_key
+from eureka.workplace.query import parse_people_names
 
 
 CALENDAR_FUNCTION = "list_my_calendar_today"
@@ -23,19 +26,16 @@ CALENDAR_UPDATE_FUNCTION = "propose_my_calendar_update"
 CALENDAR_UPDATE_TOOL = "workplace.calendar.propose_update"
 CALENDAR_CANCEL_FUNCTION = "propose_my_calendar_cancel"
 CALENDAR_CANCEL_TOOL = "workplace.calendar.propose_cancel"
+CALENDAR_MANAGE_FUNCTION = "manage_my_calendar_events"
+CALENDAR_MANAGE_TOOL = "workplace.calendar.manage_events"
 DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TIME_HM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
-MAX_OFFSET_MINUTES = 7 * 24 * 60
-
-
-_CREATE_MEETING = re.compile(
-    r"^(?:请\s*)?(?:(?:麻烦|帮|给|替)我\s*)?(?:安排|预约|创建|组织|约)"
-    r"(?:[^。！!？?\n]{0,80})(?:会议|开会)"
+FLEXIBLE_TIMESTAMP = re.compile(
+    r"^([0-9]{4})[-/]([0-9]{1,2})[-/]([0-9]{1,2})[T ]([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,6})?)?\s*(Z|[+-][0-9]{2}:?[0-9]{2})?$"
 )
-
-
-def is_meeting_creation_request(question: str) -> bool:
-    return _CREATE_MEETING.match(question.strip()) is not None
+SHANGHAI_ZONE = ZoneInfo("Asia/Shanghai")
+DEFAULT_EVENT_DURATION = timedelta(minutes=30)
+MAX_OFFSET_MINUTES = 7 * 24 * 60
 
 
 def _parse_calendar_dates(arguments) -> ToolProposal:
@@ -56,9 +56,8 @@ CALENDAR_RANGE = ModelTool(
     CALENDAR_RANGE_FUNCTION,
     CALENDAR_RANGE_TOOL,
     "Read-only query: list events in the current employee's main calendar for an inclusive Beijing date range "
-    f"(YYYY-MM-DD, up to {MAX_CALENDAR_DAYS} days). Use the same start_date and end_date for a single day. "
-    "Use ONLY when the user wants to view/check their schedule; NEVER call this to look up an event before "
-    "modifying or cancelling it (call propose_my_calendar_update or propose_my_calendar_cancel directly instead).",
+    f"(YYYY-MM-DD, up to {MAX_CALENDAR_DAYS} days). Same date for one day. "
+    "View schedule ONLY; NEVER call before creating/modifying/cancelling events.",
     {
         "type": "object",
         "properties": {
@@ -76,27 +75,43 @@ ALLOWED_CALENDAR_PROPOSE_KEYS = frozenset({
     "summary", "is_all_day", "start_at", "end_at", "start_date", "end_date",
     "location", "description", "reminder_minutes", "online_meeting",
 })
-ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS = ALLOWED_CALENDAR_PROPOSE_KEYS | frozenset({"attendee_names"})
+ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS = ALLOWED_CALENDAR_PROPOSE_KEYS | frozenset({
+    "attendee_names", "attendee_group_name",
+})
 
 
-def _parse_attendee_names(raw) -> tuple[str, ...]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, list) or len(raw) > MAX_ATTENDEES:
-        raise ValueError("invalid attendee_names list")
-    names: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str) or "\n" in item or "\r" in item:
-            raise ValueError("invalid attendee name")
-        cleaned = item.strip()
-        key = name_key(cleaned) if cleaned else ""
-        if not cleaned or len(cleaned) > 60 or not key:
-            raise ValueError("invalid attendee name")
-        if key not in seen:
-            seen.add(key)
-            names.append(cleaned)
-    return tuple(names)
+def _parse_attendee_group_name(raw) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or "\n" in raw or "\r" in raw:
+        raise ValueError("invalid attendee_group_name")
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_GROUP_NAME or not cleaned.isprintable():
+        raise ValueError("invalid attendee_group_name")
+    return cleaned
+
+
+def _parse_calendar_datetime(raw, *, field_name: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"missing calendar {field_name}")
+    match = FLEXIBLE_TIMESTAMP.fullmatch(raw.strip())
+    if not match:
+        raise ValueError(f"invalid calendar {field_name} format")
+    year_s, month_s, day_s, hour_s, min_s, sec_s, offset_part = match.groups()
+    if offset_part and offset_part != "Z" and ":" not in offset_part:
+        offset_part = f"{offset_part[:3]}:{offset_part[3:]}"
+    iso_text = (
+        f"{int(year_s):04d}-{int(month_s):02d}-{int(day_s):02d}"
+        f"T{int(hour_s):02d}:{int(min_s):02d}:{int(sec_s or 0):02d}"
+        f"{offset_part or '+08:00'}"
+    )
+    try:
+        dt = datetime.fromisoformat(iso_text).astimezone(SHANGHAI_ZONE)
+    except (ValueError, OverflowError):
+        raise ValueError(f"invalid calendar {field_name} format") from None
+    if not 2000 <= dt.year <= 2100:
+        raise ValueError(f"invalid calendar {field_name} format")
+    return dt
 
 
 def _parse_single_calendar_request(arguments) -> str:
@@ -106,6 +121,8 @@ def _parse_single_calendar_request(arguments) -> str:
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("invalid calendar summary")
     summary = summary.strip()
+    if len(summary) > 120 or not all(ch.isprintable() for ch in summary):
+        raise ValueError("invalid calendar summary")
     is_all_day = arguments.get("is_all_day", False)
     if type(is_all_day) is not bool:
         raise ValueError("invalid calendar is_all_day flag")
@@ -128,13 +145,19 @@ def _parse_single_calendar_request(arguments) -> str:
     else:
         if any(arguments.get(k) not in (None, "") for k in ("start_date", "end_date")):
             raise ValueError("timed event must not specify start_date/end_date")
-        start_at, end_at = arguments.get("start_at"), arguments.get("end_at")
-        if not isinstance(start_at, str) or not isinstance(end_at, str):
-            raise ValueError("invalid calendar proposal times")
-        start_at, end_at = start_at.strip(), end_at.strip()
-        if any(any(ch.isspace() for ch in value) for value in (start_at, end_at)):
-            raise ValueError("invalid calendar proposal times")
-        payload.update({"start": start_at, "end": end_at, "time_zone": "Asia/Shanghai"})
+        start_dt = _parse_calendar_datetime(arguments.get("start_at"), field_name="start_at")
+        raw_end = arguments.get("end_at")
+        if raw_end in (None, ""):
+            end_dt = start_dt + DEFAULT_EVENT_DURATION
+        else:
+            end_dt = _parse_calendar_datetime(raw_end, field_name="end_at")
+        if end_dt <= start_dt:
+            raise ValueError("calendar end_at must be after start_at")
+        payload.update({
+            "start": start_dt.isoformat(timespec="seconds"),
+            "end": end_dt.isoformat(timespec="seconds"),
+            "time_zone": "Asia/Shanghai",
+        })
 
     # Keep optional fields strictly absent unless explicitly populated by the model.
     if arguments.get("location") not in (None, ""):
@@ -167,14 +190,25 @@ def _parse_single_calendar_request(arguments) -> str:
 
 
 def _parse_calendar_proposal(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS):
+    if not isinstance(arguments, dict):
         raise ValueError("unexpected calendar proposal arguments")
-    attendee_names = _parse_attendee_names(arguments.get("attendee_names"))
-    event_args = {k: v for k, v in arguments.items() if k != "attendee_names"}
+    if "events" in arguments and arguments["events"] is not None:
+        if set(arguments.keys()) != {"events"}:
+            raise ValueError("calendar batch events cannot be combined with top-level event fields")
+        return _parse_calendar_batch_create(arguments)
+    if not set(arguments.keys()).issubset(ALLOWED_CALENDAR_MEETING_PROPOSE_KEYS):
+        raise ValueError("unexpected calendar proposal arguments")
+    attendee_names = parse_people_names(arguments.get("attendee_names"), max_people=MAX_ATTENDEES)
+    attendee_group_name = _parse_attendee_group_name(arguments.get("attendee_group_name"))
+    event_args = {
+        k: v for k, v in arguments.items()
+        if k not in ("attendee_names", "attendee_group_name")
+    }
     return ToolProposal(
         CALENDAR_PROPOSE_TOOL,
         calendar_request=_parse_single_calendar_request(event_args),
         calendar_attendee_names=attendee_names,
+        calendar_attendee_group_name=attendee_group_name,
     )
 
 
@@ -195,16 +229,16 @@ _CALENDAR_EVENT_ITEM_SCHEMA = {
     "properties": {
         "summary": {"type": "string", "description": "Concise single-line event title (1-120 chars)"},
         "is_all_day": {"type": "boolean", "description": "Set true ONLY if the user explicitly asks for an all-day event; otherwise false"},
-        "start_at": {"type": "string", "description": "Required when is_all_day=false: start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-02T10:00:00+08:00. Omit when is_all_day=true."},
-        "end_at": {"type": "string", "description": "Required when is_all_day=false: end datetime ISO 8601 with +08:00 offset, after start_at. Omit when is_all_day=true."},
-        "start_date": {"type": "string", "description": "Required when is_all_day=true: inclusive start date YYYY-MM-DD. Omit when is_all_day=false."},
-        "end_date": {"type": "string", "description": "Required when is_all_day=true: inclusive end date YYYY-MM-DD (same as start_date for one day). Omit when is_all_day=false."},
+        "start_at": {"type": ["string", "null"], "description": "Required when is_all_day=false: start datetime ISO 8601 with +08:00 offset, e.g. 2026-12-22T15:00:00+08:00. Set null when is_all_day=true."},
+        "end_at": {"type": ["string", "null"], "description": "End datetime ISO 8601 with +08:00 offset after start_at (e.g. 2026-12-22T16:00:00+08:00) when is_all_day=false; null if omitted or is_all_day=true."},
+        "start_date": {"type": ["string", "null"], "description": "Required when is_all_day=true: inclusive start date YYYY-MM-DD. Omit/null when is_all_day=false."},
+        "end_date": {"type": ["string", "null"], "description": "Required when is_all_day=true: inclusive end date YYYY-MM-DD (same as start_date for one day). Omit/null when is_all_day=false."},
         "location": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly specifies a place/room/address; otherwise OMIT."},
         "description": {"type": "string", "description": "OPTIONAL. Fill ONLY if user explicitly provides agenda/notes/description; otherwise OMIT."},
         "reminder_minutes": {"type": "integer", "description": f"OPTIONAL. Fill ONLY if user explicitly requests a reminder (0-{MAX_REMINDER_MINUTES} minutes before start); otherwise OMIT."},
-        "online_meeting": {"type": "boolean", "description": "OPTIONAL. Set true ONLY if user explicitly asks for a DingTalk video/online meeting; otherwise OMIT."},
+        "online_meeting": {"type": ["boolean", "null"], "description": "Set true ONLY if user explicitly asks for a DingTalk video/online meeting; otherwise null."},
     },
-    "required": ["summary", "is_all_day"],
+    "required": ["summary", "is_all_day", "start_at", "end_at", "online_meeting"],
     "additionalProperties": False,
 }
 
@@ -213,16 +247,23 @@ _CALENDAR_MEETING_SCHEMA = {
     "properties": {
         **_CALENDAR_EVENT_ITEM_SCHEMA["properties"],
         "attendee_names": {
-            "type": "array",
+            "type": ["array", "null"],
             "maxItems": MAX_ATTENDEES,
             "items": {"type": "string", "description": "Colleague's name (e.g. '李明', '王芳')"},
             "description": (
-                "OPTIONAL. Fill ONLY when the user explicitly asks to invite specific colleagues to this meeting "
-                "(e.g. '约李明和王芳明天下午3点开评审会' -> ['李明', '王芳']); otherwise OMIT."
+                "Fill ONLY when the user explicitly asks to invite specific colleagues to this meeting "
+                "(e.g. '约李明和王芳明天下午3点开评审会' -> ['李明', '王芳']); otherwise null."
+            ),
+        },
+        "attendee_group_name": {
+            "type": ["string", "null"],
+            "description": (
+                "OPTIONAL. Fill ONLY when the user explicitly asks to invite ALL members of a named internal group "
+                "(e.g. '明天下午3点给机器人测试群的所有人拉个交流会' -> '机器人测试群'); otherwise OMIT/null."
             ),
         },
     },
-    "required": ["summary", "is_all_day"],
+    "required": ["summary", "is_all_day", "start_at", "end_at", "online_meeting", "attendee_names"],
     "additionalProperties": False,
 }
 
@@ -251,14 +292,104 @@ CALENDAR_MEETING_PROPOSE = ModelTool(
     CALENDAR_PROPOSE_FUNCTION,
     CALENDAR_PROPOSE_TOOL,
     "Prepare a confirmation draft to create ONE calendar event on the requester's own main calendar, "
-    "optionally inviting organization colleagues via `attendee_names` (the server resolves names in the directory, "
-    "handles homonym selection, checks freebusy, and shows a confirmation card before sending invites). "
+    "optionally inviting organization colleagues via `attendee_names` (pass names directly without calling "
+    "search_org_contacts or list_my_calendar_events first; the server resolves names, homonyms, and freebusy). "
     "Call ONLY when the user wants to create a SINGLE event with a clear title and either "
     "(a) a timed date+start time (default 30 min duration if end time is omitted; do NOT call if start time is missing) or "
     "(b) an explicit all-day event (is_all_day=true with inclusive start_date and end_date). "
-    "STRICT NO-GUESSING RULE: OMIT optional fields (attendee_names, description, location, reminder_minutes, online_meeting) "
-    "unless the user EXPLICITLY mentions them.",
+    "STRICT NO-GUESSING RULE: set unmentioned optional fields to null or omit them.",
     _CALENDAR_MEETING_SCHEMA,
+    strict=False,
+    parse_arguments=_parse_calendar_proposal,
+)
+
+
+def quoted_calendar_tool(*, meeting_invite_enabled: bool) -> ModelTool:
+    """Require an explicit audience decision for a single event drafted from a quote."""
+    fields = dict(_CALENDAR_EVENT_ITEM_SCHEMA["properties"])
+    scopes = ["organizer_only", "current_group"]
+    if meeting_invite_enabled:
+        scopes.append("named")
+        fields["attendee_names"] = {
+            **_CALENDAR_MEETING_SCHEMA["properties"]["attendee_names"],
+            "description": "Names of explicitly requested invitees. Required for named, optional for "
+                           "current_group when the request adds specific people, omitted for organizer_only.",
+        }
+    fields["attendee_scope"] = {
+        "type": "string", "enum": scopes,
+        "description": "Explicit decision about who should attend the event.",
+    }
+
+    def parse(arguments) -> ToolProposal:
+        if not isinstance(arguments, dict) or not arguments.keys() <= fields.keys():
+            raise ValueError("unexpected quoted calendar proposal arguments")
+        scope = arguments.get("attendee_scope")
+        if scope not in scopes:
+            raise ValueError("invalid quoted meeting attendee scope")
+        proposal = _parse_calendar_proposal({k: v for k, v in arguments.items() if k != "attendee_scope"})
+        if (scope == "named" and not proposal.calendar_attendee_names
+                or scope == "organizer_only" and proposal.calendar_attendee_names):
+            raise ValueError("attendee names conflict with quoted meeting attendee scope")
+        return replace(proposal, calendar_invite_source_group=scope == "current_group")
+
+    return replace(
+        CALENDAR_PROPOSE,
+        description="Prepare one calendar confirmation from the request and its quoted message.",
+        parameters={
+            **_CALENDAR_EVENT_ITEM_SCHEMA,
+            "properties": fields,
+            "required": [*_CALENDAR_EVENT_ITEM_SCHEMA["required"], "attendee_scope"],
+        },
+        parse_arguments=parse,
+    )
+
+
+_CALENDAR_BATCH_EVENTS_PROPERTY = {
+    "type": "array",
+    "minItems": 2,
+    "maxItems": MAX_BATCH_ITEMS,
+    "items": _CALENDAR_EVENT_ITEM_SCHEMA,
+    "description": (
+        f"OPTIONAL. Use ONLY when creating 2 to {MAX_BATCH_ITEMS} single-person events in one request; "
+        "omit top-level event fields when setting `events`."
+    ),
+}
+
+CALENDAR_PROPOSE_WITH_BATCH = ModelTool(
+    CALENDAR_PROPOSE_FUNCTION,
+    CALENDAR_PROPOSE_TOOL,
+    "Prepare a confirmation card to create ONE single-person event or a native multi-select card to batch-create "
+    f"2 to {MAX_BATCH_ITEMS} single-person events on the requester's own main calendar (no other attendees). "
+    "For ONE event: provide `summary` + `is_all_day` + time/date fields and OMIT `events`. "
+    "For MULTIPLE events in one message: provide ONLY `events` and OMIT top-level fields. "
+    "Default 30 min duration if end time is omitted. STRICT NO-GUESSING RULE for optional fields.",
+    {
+        "type": "object",
+        "properties": {
+            **_CALENDAR_EVENT_ITEM_SCHEMA["properties"],
+            "events": _CALENDAR_BATCH_EVENTS_PROPERTY,
+        },
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_calendar_proposal,
+)
+
+CALENDAR_MEETING_PROPOSE_WITH_BATCH = ModelTool(
+    CALENDAR_PROPOSE_FUNCTION,
+    CALENDAR_PROPOSE_TOOL,
+    "Prepare a confirmation card for ONE event (optionally with `attendee_names`; server resolves names & freebusy directly — "
+    f"do NOT call search_org_contacts or list_my_calendar_events first) or batch-create 2-{MAX_BATCH_ITEMS} single-person events. "
+    "ONE event: top-level `summary`+`is_all_day`+time/date (omit `events`). "
+    "MULTIPLE events: ONLY `events`. Default 30m if `end_at` omitted. STRICT NO-GUESSING for optional fields.",
+    {
+        "type": "object",
+        "properties": {
+            **_CALENDAR_MEETING_SCHEMA["properties"],
+            "events": _CALENDAR_BATCH_EVENTS_PROPERTY,
+        },
+        "additionalProperties": False,
+    },
     strict=False,
     parse_arguments=_parse_calendar_proposal,
 )
@@ -294,7 +425,8 @@ ALLOWED_CALENDAR_CANCEL_KEYS = frozenset({
 })
 ALLOWED_CALENDAR_UPDATE_KEYS = ALLOWED_CALENDAR_CANCEL_KEYS | frozenset({
     "new_summary", "new_is_all_day", "new_start_at", "new_end_at",
-    "new_start_date", "new_end_date", "offset_minutes", "new_location", "new_description", "select_one",
+    "new_start_date", "new_end_date", "offset_minutes", "new_location", "new_description",
+    "new_online_meeting", "select_one",
 })
 
 
@@ -357,6 +489,11 @@ def _parse_calendar_update(arguments) -> ToolProposal:
         if not isinstance(desc, str) or not desc.strip() or len(desc.strip()) > 1000 or not all(ch.isprintable() or ch == "\n" for ch in desc):
             raise ValueError("invalid new_description")
         changes["new_description"] = desc.strip()
+    if arguments.get("new_online_meeting") is not None:
+        if type(arguments["new_online_meeting"]) is not bool:
+            raise ValueError("invalid new_online_meeting")
+        if arguments["new_online_meeting"] is True:
+            changes["new_online_meeting"] = True
 
     offset = arguments.get("offset_minutes")
     if offset is not None:
@@ -436,6 +573,10 @@ CALENDAR_UPDATE = ModelTool(
             "offset_minutes": {"type": "integer", "description": "OPTIONAL. Relative time shift in minutes for timed event(s) (positive=later e.g. 60 for 延后1小时, negative=earlier e.g. -30 for 提前30分钟). Do not combine with new_start_at/new_start_date."},
             "new_location": {"type": "string", "description": "OPTIONAL. New location ONLY if explicitly requested"},
             "new_description": {"type": "string", "description": "OPTIONAL. New description ONLY if explicitly requested"},
+            "new_online_meeting": {
+                "type": "boolean",
+                "description": "OPTIONAL. Set true ONLY if user explicitly asks to enable/convert to a DingTalk video meeting",
+            },
         },
         "required": ["target_start_date", "target_end_date"],
         "additionalProperties": False,
@@ -470,38 +611,45 @@ CALENDAR_CANCEL = ModelTool(
 )
 
 
-def _parse_edit(args):
-    if not isinstance(args, dict) or not args or args.keys() - _EDIT_FIELDS.keys():
-        raise ValueError("invalid draft changes")
-    names = _parse_attendee_names(args.get("append"))
-    changes = {k: v for k, v in args.items() if k != "append"}
-    if not names and (not changes or changes == {"shift_minutes": 0}):
-        raise ValueError("empty edit")
-    if "shift_minutes" in changes and ("date" in changes or "clock" in changes):
-        raise ValueError("conflicting time anchors")
-    for key, value in changes.items():
-        if key == "date":
-            if not isinstance(value, str) or not DATE_TEXT.fullmatch(value):
-                raise ValueError("invalid date")
-            date.fromisoformat(value)
-        elif key == "clock":
-            if not isinstance(value, str) or not TIME_HM.fullmatch(value):
-                raise ValueError("invalid clock")
-        elif type(value) is not int or not _EDIT_FIELDS[key]["minimum"] <= value <= _EDIT_FIELDS[key]["maximum"]:
-            raise ValueError("invalid minutes")
-    return ToolProposal("workplace.calendar.edit_draft", calendar_attendee_names=names, calendar_modify=changes)
+def _parse_calendar_manage(arguments) -> ToolProposal:
+    if not isinstance(arguments, dict):
+        raise ValueError("unexpected calendar manage arguments")
+    action = arguments.get("action")
+    if action not in ("update", "cancel"):
+        raise ValueError("invalid calendar manage action")
+    previous = arguments.get("previous_calendar", False)
+    if type(previous) is not bool:
+        raise ValueError("invalid calendar reference")
+    rest = {k: v for k, v in arguments.items() if k not in ("action", "previous_calendar")}
+    proposal = _parse_calendar_cancel(rest) if action == "cancel" else _parse_calendar_update(rest)
+    return replace(proposal, previous_calendar=previous)
 
 
-_EDIT_FIELDS = {
-    "append": {"type": "array", "items": {"type": "string"}, "description": "Only new names verbatim"},
-    "date": {"type": "string", "description": "YYYY-MM-DD"},
-    "clock": {"type": "string", "description": "24h HH:MM Beijing"},
-    "shift_minutes": {"type": "integer", "minimum": -10080, "maximum": 10080},
-    "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 720},
-}
-EDIT_DRAFT = ModelTool(
-    "edit_pending_meeting", "workplace.calendar.edit_draft",
-    "Modify the pending attendee selection only. For 再加上某人 append names. 推迟 moves start, 开半小时 "
-    "changes duration. Omit unchanged fields. No call if negative, ambiguous or unsupported.",
-    {"type": "object", "properties": _EDIT_FIELDS, "additionalProperties": False}, _parse_edit, strict=False,
+CALENDAR_MANAGE = ModelTool(
+    CALENDAR_MANAGE_FUNCTION,
+    CALENDAR_MANAGE_TOOL,
+    "DIRECTLY prepare a confirmation or multi-select batch card to update (action='update') or cancel/delete "
+    "(action='cancel') one or multiple existing events on the requester's main calendar (including nonrecurring "
+    "meetings organized by the requester). NEVER call list_my_calendar_events first — the server finds matches and "
+    "shows a selectable card if multiple match. Omit target_summary for generic phrases like '明天的会议'/'所有日程'. "
+    "For action='update', provide ONLY the changed field(s): use offset_minutes for relative shifts (+60 延后1小时, "
+    "-30 提前30分钟), new_start_at without new_end_at to keep original duration, or new_online_meeting=true to "
+    "convert an existing event/meeting to a DingTalk video meeting. "
+    "For action='cancel', omit all new_* and offset_minutes fields.",
+    {
+        "type": "object",
+        "properties": {
+            "previous_calendar": {"type": "boolean", "description": "True only for an explicit reference to the previous calendar result. Server pins matching events."},
+            "action": {
+                "type": "string",
+                "enum": ["update", "cancel"],
+                "description": "'update' to reschedule/modify event(s), or 'cancel' to cancel/delete event(s).",
+            },
+            **CALENDAR_UPDATE.parameters["properties"],
+        },
+        "required": ["action", "target_start_date", "target_end_date"],
+        "additionalProperties": False,
+    },
+    strict=False,
+    parse_arguments=_parse_calendar_manage,
 )

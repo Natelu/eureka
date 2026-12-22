@@ -1,5 +1,6 @@
 """Add private pause and resume controls for unclaimed Agent requests."""
 from alembic import op
+from migrations.branch_checks import sibling_values
 
 revision = "0046_pause_model_query"
 down_revision = "0045_task_trace"
@@ -22,17 +23,21 @@ _REPLIES = "'model_query_paused_v1','model_query_not_paused_v1','model_query_res
 
 
 def upgrade():
+    extra_command = sibling_values("event_inbox", "command", ['group_interaction'])
+    extra_template = sibling_values("reply_outbox", "template", ['group_interaction_v1', 'group_private_notice_v1', 'group_handoff_v1'])
     op.execute(f"""
         ALTER TABLE public.event_inbox DROP CONSTRAINT event_inbox_command_check,
-        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({_COMMANDS},'cancel_model_query',{_ACTIONS})),
+        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({_COMMANDS},'cancel_model_query',{_ACTIONS}{extra_command})),
         ADD CONSTRAINT pause_model_query_private CHECK (command NOT IN ({_ACTIONS}) OR conversation_kind='private');
         ALTER TABLE public.reply_outbox DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES},{_CANCEL_TEMPLATES},{_REPLIES})),
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES},{_CANCEL_TEMPLATES},{_REPLIES}{extra_template})),
         ADD CONSTRAINT pause_model_query_reply_private CHECK (template NOT IN ({_REPLIES}) OR conversation_kind='private');
     """)
 
 
 def downgrade():
+    extra_command = sibling_values("event_inbox", "command", ['group_interaction'])
+    extra_template = sibling_values("reply_outbox", "template", ['group_interaction_v1', 'group_private_notice_v1', 'group_handoff_v1'])
     op.execute(f"""
         DELETE FROM public.jobs j USING public.tasks t
         WHERE (j.tenant_id,j.installation_id,j.task_id)=(t.tenant_id,t.installation_id,t.task_id)
@@ -45,8 +50,8 @@ def downgrade():
         UPDATE public.event_inbox SET command=NULL WHERE command IN ({_ACTIONS});
         ALTER TABLE public.event_inbox DROP CONSTRAINT pause_model_query_private,
         DROP CONSTRAINT event_inbox_command_check,
-        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({_COMMANDS},'cancel_model_query'));
+        ADD CONSTRAINT event_inbox_command_check CHECK (command IN ({_COMMANDS},'cancel_model_query'{extra_command}));
         ALTER TABLE public.reply_outbox DROP CONSTRAINT pause_model_query_reply_private,
         DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES},{_CANCEL_TEMPLATES}));
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_TEMPLATES},{_CANCEL_TEMPLATES}{extra_template}));
     """)

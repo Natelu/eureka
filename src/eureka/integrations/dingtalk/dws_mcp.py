@@ -9,6 +9,7 @@ from uuid import UUID
 
 import requests
 
+from eureka.identity.admission import INSTALLATION, FeatureScope, actor_admitted, valid_employee
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.todo import MAX_LIST_PAGES, TodoItem, TodoListResult, TodoPageResults
 from eureka.integrations.dingtalk.todo_mcp import MCP_TOOL_LIST_ORG, _parse_mcp_todo_card
@@ -33,7 +34,8 @@ SERVER_TODO = "todo"
 SERVER_CALENDAR = "calendar"
 SERVER_IM = "im"
 SERVER_IM_MESSAGES = "im_messages"
-SERVER_DOCUMENT = "doc"
+SERVER_DOC = "doc"
+DEFAULT_DOC_MCP_URL = "https://mcp-gw.dingtalk.com/server/doc"
 IM_MCP_URL = (
     "https://mcp-gw.dingtalk.com/server/"
     "450eede6b54d83e030140e66ec77c98a2e89a0869ef4db481f8217a98a42f821"
@@ -72,40 +74,19 @@ def _validate_dingtalk_https_url(value: str, label: str) -> None:
         raise ValueError(f"invalid {label}: must be an https *.dingtalk.com URL")
 
 
-def _parse_admitted_actors(raw_actors: str | None, single_actor: str | None) -> frozenset[str]:
-    actors: set[str] = set()
-    if raw_actors is not None and raw_actors.strip():
-        try:
-            parsed = json.loads(raw_actors)
-        except ValueError:
-            raise ValueError("EUREKA_DWS_MCP_ACTORS must be a JSON list of staff IDs") from None
-        if not isinstance(parsed, list) or not all(
-            isinstance(a, str) and a.strip() and not any(c.isspace() for c in a)
-            for a in parsed
-        ):
-            raise ValueError("EUREKA_DWS_MCP_ACTORS must be a JSON list of staff IDs")
-        actors.update(parsed)
-    if single_actor is not None and single_actor.strip():
-        if any(c.isspace() for c in single_actor):
-            raise ValueError("invalid EUREKA_DWS_MCP_ACTOR")
-        actors.add(single_actor)
-    if not actors:
-        raise ValueError("at least one admitted DWS MCP actor is required")
-    return frozenset(actors)
-
-
 @dataclass(frozen=True)
 class DwsMcpSettings:
     binding: object
-    actors: frozenset[str]
+    actors: FeatureScope | frozenset[str] = INSTALLATION
     admission_url: str = DEFAULT_ADMISSION_URL
     contact_url: str = DEFAULT_CONTACT_MCP_URL
     todo_url: str = DEFAULT_TODO_MCP_URL
     calendar_url: str = DEFAULT_CALENDAR_MCP_URL
+    doc_url: str = DEFAULT_DOC_MCP_URL
     extra_servers: tuple[tuple[str, str], ...] = ()
     group_search_enabled: bool = False
     group_messages_enabled: bool = False
-    document_url: str | None = field(default=None, repr=False)
+    doc_search_enabled: bool = False
     group_summary_model_enabled: bool = False
     composed_read_enabled: bool = False
     evidence_comparison_enabled: bool = False
@@ -117,10 +98,6 @@ class DwsMcpSettings:
             return None
         from eureka.integrations.dingtalk.inbound import StreamBinding
 
-        actors = _parse_admitted_actors(
-            os.getenv("EUREKA_DWS_MCP_ACTORS"),
-            os.getenv("EUREKA_DWS_MCP_ACTOR"),
-        )
         composed = os.getenv("EUREKA_COMPOSED_READ_ENABLED") == "1"
         group_ref = os.getenv("EUREKA_COMPOSED_GROUP_REF")
         if composed and (not group_ref or not group_ref.isprintable() or any(c.isspace() for c in group_ref)):
@@ -131,14 +108,14 @@ class DwsMcpSettings:
                 os.environ["DINGTALK_INSTALLATION_ID"],
                 os.environ["DINGTALK_ROBOT_CODE"],
             ),
-            actors=actors,
             admission_url=os.getenv("EUREKA_DWS_MCP_ADMISSION_URL") or DEFAULT_ADMISSION_URL,
             contact_url=os.getenv("EUREKA_DWS_MCP_CONTACT_URL") or DEFAULT_CONTACT_MCP_URL,
             todo_url=os.getenv("EUREKA_DWS_MCP_TODO_URL") or DEFAULT_TODO_MCP_URL,
             calendar_url=os.getenv("EUREKA_DWS_MCP_CALENDAR_URL") or DEFAULT_CALENDAR_MCP_URL,
+            doc_url=os.getenv("EUREKA_DWS_MCP_DOC_URL") or DEFAULT_DOC_MCP_URL,
             group_search_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_SEARCH_ENABLED") == "1",
             group_messages_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED") == "1",
-            document_url=os.getenv("EUREKA_DWS_MCP_DOCUMENT_URL") or None,
+            doc_search_enabled=os.getenv("EUREKA_DWS_MCP_DOC_SEARCH_ENABLED") == "1",
             group_summary_model_enabled=os.getenv("EUREKA_GROUP_SUMMARY_MODEL_ENABLED") == "1",
             composed_read_enabled=composed,
             composed_group_ref=group_ref,
@@ -146,21 +123,16 @@ class DwsMcpSettings:
         )
 
     def __post_init__(self):
-        if not isinstance(self.actors, frozenset) or not self.actors or not all(
-            isinstance(a, str) and a.strip() and not any(c.isspace() for c in a)
-            for a in self.actors
+        if self.actors is not INSTALLATION and (
+            not isinstance(self.actors, frozenset) or not self.actors or not all(map(valid_employee, self.actors))
         ):
-            raise ValueError("invalid DWS MCP actors allowlist")
+            raise ValueError("invalid DWS MCP subject restriction")
         _validate_dingtalk_https_url(self.admission_url, "DWS MCP admission_url")
         _validate_dingtalk_https_url(self.contact_url, "DWS MCP contact_url")
         _validate_dingtalk_https_url(self.todo_url, "DWS MCP todo_url")
         _validate_dingtalk_https_url(self.calendar_url, "DWS MCP calendar_url")
-        if self.document_url is not None:
-            _validate_dingtalk_https_url(self.document_url, "DWS MCP document_url")
-            route = urlsplit(self.document_url)
-            if route.netloc != "mcp-gw.dingtalk.com" or not route.path.startswith("/server/"):
-                raise ValueError("document_url must be an approved DingTalk MCP gateway route")
-        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES, SERVER_DOCUMENT}
+        _validate_dingtalk_https_url(self.doc_url, "DWS MCP doc_url")
+        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES, SERVER_DOC}
         for name, url in self.extra_servers:
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ValueError("invalid DWS MCP extra server name")
@@ -171,7 +143,7 @@ class DwsMcpSettings:
         return (
             principal.tenant == self.binding.tenant_id
             and principal.installation == self.binding.installation_id
-            and principal.actor in self.actors
+            and actor_admitted(principal.actor, self.actors)
         )
 
     def server_url(self, server_key: str) -> str | None:
@@ -185,8 +157,8 @@ class DwsMcpSettings:
             return IM_MCP_URL if (self.group_search_enabled or self.group_messages_enabled) else None
         if server_key == SERVER_IM_MESSAGES:
             return IM_MESSAGES_MCP_URL if self.group_messages_enabled else None
-        if server_key == SERVER_DOCUMENT:
-            return self.document_url
+        if server_key == SERVER_DOC:
+            return self.doc_url if self.doc_search_enabled else None
         for name, url in self.extra_servers:
             if name == server_key:
                 return url
@@ -197,6 +169,9 @@ class DwsMcpSettings:
 
     def allows_group_messages(self, principal: Principal) -> bool:
         return self.group_messages_enabled and self.allows(principal)
+
+    def allows_doc_search(self, principal: Principal) -> bool:
+        return self.doc_search_enabled and self.allows(principal)
 
 
 def _error_code(obj: dict) -> str | None:

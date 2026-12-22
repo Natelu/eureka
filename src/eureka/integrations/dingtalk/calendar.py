@@ -143,7 +143,7 @@ def _event(item):
         raise ValueError("invalid event range")
     info = item.get("onlineMeetingInfo")
     video = isinstance(info, dict) and info.get("type") == "dingtalk"
-    return CalendarEvent(ref, start, end, summary, video)
+    return CalendarEvent(ref, start, end, summary, video_meeting=video)
 
 
 def _time(value, all_day):

@@ -1,5 +1,6 @@
 """Identify private todo replies that require the original Todo MCP grant."""
 from alembic import op
+from migrations.branch_checks import sibling_values
 
 revision = "0051_todo_mcp_reply"
 down_revision = "0050_checkpoint_pause"
@@ -18,14 +19,16 @@ _REPLIES = (
 
 
 def upgrade():
+    extra_template = sibling_values("reply_outbox", "template", ['group_interaction_v1', 'group_private_notice_v1', 'group_handoff_v1'])
     op.execute(f"""
         ALTER TABLE public.reply_outbox DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_REPLIES},'todo_read_mcp_v1')),
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_REPLIES},'todo_read_mcp_v1'{extra_template})),
         ADD CONSTRAINT todo_mcp_read_reply_private CHECK (template<>'todo_read_mcp_v1' OR conversation_kind='private');
     """)
 
 
 def downgrade():
+    extra_template = sibling_values("reply_outbox", "template", ['group_interaction_v1', 'group_private_notice_v1', 'group_handoff_v1'])
     op.execute(f"""
         DELETE FROM eureka_secrets.todo_read_replies p USING public.reply_outbox o
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(o.tenant_id,o.installation_id,o.task_id)
@@ -33,5 +36,5 @@ def downgrade():
         DELETE FROM public.reply_outbox WHERE template='todo_read_mcp_v1';
         ALTER TABLE public.reply_outbox DROP CONSTRAINT todo_mcp_read_reply_private,
         DROP CONSTRAINT reply_outbox_template_check,
-        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_REPLIES}));
+        ADD CONSTRAINT reply_outbox_template_check CHECK (template IN ({_REPLIES}{extra_template}));
     """)

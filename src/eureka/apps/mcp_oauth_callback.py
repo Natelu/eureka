@@ -31,7 +31,7 @@ def todo_mcp_oauth_router(settings: TodoMcpSettings):
                     provider=PROVIDER_TODO_MCP, state=state,
                     redirect_uri=settings.redirect_uri, cipher=settings.cipher,
                 )
-                if principal.actor != settings.actor:
+                if not settings.allows(principal):
                     return _response(rejected, 400)
                 token = exchange_todo_mcp_code(settings, code, verifier)
                 ref = uuid4()

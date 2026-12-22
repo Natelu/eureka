@@ -1,6 +1,8 @@
 # Eureka V2.0 技术架构、详细设计与研发实施基线
 
-2026-12-12 修订 · agent-loop 分支 · 当前工程基线为 9066a57。第 6 节为目标设计，实施状态见 WBS。
+2026-12-22 修订 · 将 `codex/merge-agent-loop@3811b4c` 合入 `agent-loop@3586b04`。实施状态见 [WBS](WBS.md)，早期合并记录保留作历史证据。
+
+私聊由 `tasks/model_query.py` 加载有效委托、目标和会话引用，`agent/turn.py` 按步骤装配工具，`tasks/agent_execution.py` 通过 `run_agent_loop` 处理读取、澄清和写入提案。写入仍由独立确认、账本及回查流程处理。指定群消息搜索在展示证据或转为待办前复核检索范围。合并取舍及数据库版本边界见 [ADR](adr/DECISIONS.md#merge-01)。
 
 ## 0. 研发目标
 

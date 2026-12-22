@@ -129,7 +129,7 @@ def test_fully_admitted_tools_fit_model_request_budget(monkeypatch):
         "测试" * 341, calendar_enabled=True, calendar_write_enabled=True,
         todo_read_enabled=True, todo_write_enabled=True, contact_search_enabled=True,
         meeting_invite_enabled=True, group_search_enabled=True, group_messages_enabled=True,
-        form_card_enabled=True, document_search_enabled=True,
+        form_card_enabled=True, doc_search_enabled=True,
     ) is None
     assert len(post.call_args.kwargs["json"]["tools"]) >= 10
 

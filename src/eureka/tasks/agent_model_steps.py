@@ -11,11 +11,8 @@ from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 from eureka.agent.telemetry import agent_step_log_context, log_fields
 from eureka.tasks.leases import profile_subject, remaining_agent_seconds
 from eureka.tasks.request_cancellation import CheckpointPaused, park_at_checkpoint
-from eureka.tools.document_tools import DOCUMENT_CONTENT_TOOL, DOCUMENT_SEARCH_TOOL, REPORT_EXCERPT_CONFLICT_TOOL
 
 logger = logging.getLogger(__name__)
-
-_WORKSPACE_TOOLS = {DOCUMENT_SEARCH_TOOL, DOCUMENT_CONTENT_TOOL, REPORT_EXCERPT_CONFLICT_TOOL}
 
 
 class DelegationChanged(PermissionError):
@@ -28,7 +25,7 @@ def _check_step(step_no, step_limit):
         raise PlanningFailed("agent step budget exceeded")
 
 
-def take_model_input(conn, lease, principal, cipher, credential_ref, *, document_workspace=None):
+def take_model_input(conn, lease, principal, cipher, credential_ref):
     """Claim the first model step or recover its input after a worker restart."""
     with conn.transaction():
         if principal.scope[:2] != lease.key[:2] or profile_subject(conn, lease) != principal.actor:
@@ -58,12 +55,12 @@ def take_model_input(conn, lease, principal, cipher, credential_ref, *, document
                 # The previous model request may already have been billed.
                 return None, None
             question = cipher.open_question(principal, lease.task_id, ciphertext)
-    return question, partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, 1, result,
-                             document_workspace=document_workspace)
+    return question, partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, 1, result)
 
 
-def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispatch=True, document_workspace=None,
-                  observation_key=None, step_no=2, step_limit=MAX_AGENT_STEPS):
+def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispatch=True,
+                  observation_key=None, step_no=2, step_limit=MAX_AGENT_STEPS,
+                  enforce_token_budget: bool | None = None):
     """Reserve a continuation or recover it without repeating the model call."""
     _check_step(step_no, step_limit)
     if step_no == 1:
@@ -97,8 +94,8 @@ def take_followup(conn, lease, principal, cipher, credential_ref, *, model_dispa
             if result is None:
                 return None
     return partial(checkpoint_model_selection, conn, lease, principal, cipher, credential_ref, step_no, result,
-                   model_dispatch=model_dispatch, document_workspace=document_workspace, observation_key=observation_key,
-                   step_limit=step_limit)
+                   model_dispatch=model_dispatch, observation_key=observation_key,
+                   step_limit=step_limit, enforce_token_budget=enforce_token_budget)
 
 
 def has_dispatch_time(conn, lease, minimum_seconds):
@@ -134,11 +131,15 @@ def _log_input_budget(step_no, outcome):
 
 
 def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, step_no, result, dispatch, parse,
-                               *, document_workspace=None, model_dispatch=True, observation_key=None,
-                               fixed_action=None, step_limit=MAX_AGENT_STEPS):
+                               *, model_dispatch=True, observation_key=None,
+                               fixed_action=None, step_limit=MAX_AGENT_STEPS,
+                               enforce_token_budget: bool | None = None):
     _check_step(step_no, step_limit)
     remaining_tokens = None
-    enforce_input_budget = step_limit > MAX_AGENT_STEPS and model_dispatch and fixed_action is None
+    enforce_input_budget = (
+        (step_limit > MAX_AGENT_STEPS if enforce_token_budget is None else enforce_token_budget)
+        and model_dispatch and fixed_action is None
+    )
     with conn.transaction():
         if profile_subject(conn, lease) != principal.actor:
             raise PermissionError("model step requires the original requester")
@@ -167,9 +168,6 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
             proposal = dispatch()
         else:
             proposal = parse(envelope["response"])
-        if (proposal is not None and proposal.tool_id in _WORKSPACE_TOOLS
-                and (not document_workspace or envelope.get("document_workspace") != document_workspace)):
-            raise PlanningFailed("document checkpoint workspace changed")
         logger.info("agent_decision_checkpoint", extra=log_fields(
             "agent_decision_checkpoint", step_id=step_no, outcome="replayed",
             tool_id=proposal.tool_id if proposal else None,
@@ -189,15 +187,22 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         # Persist only the gateway arguments that passed the tool parser.
         calls = [
             {"type": call["type"], "function": {key: call["function"][key] for key in ("name", "arguments")}}
-            for call in choice["message"].get("tool_calls", [])
+            for call in (choice["message"].get("tool_calls") or [])
         ]
-        envelope["response"] = {"choices": [{"finish_reason": choice["finish_reason"], "message": {"tool_calls": calls}}]}
+        finish = choice["finish_reason"]
+        if getattr(proposal, "review", None):
+            # A redundant tool call can resolve to a validated review. Replay only the accepted decision.
+            calls, finish = [], "stop"
+        envelope["response"] = {"choices": [{"finish_reason": finish, "message": {"tool_calls": calls}}]}
+        if getattr(proposal, "review", None):
+            envelope["response"]["choices"][0]["message"]["content"] = proposal.review
+        if not calls and (getattr(proposal, "reason", None) in ("CANCEL", "NEW_REQUEST", "SELECT_MESSAGE_FOR_TODO")
+                          or getattr(proposal, "reason", "").startswith(("SWITCH Q", "DONE "))):
+            envelope["response"]["choices"][0]["message"]["content"] = proposal.reason
     else:
         proposal = dispatch()
         envelope["fixed_action"] = fixed_action
         envelope["prompt_tokens"] = 0
-    if proposal is not None and proposal.tool_id in _WORKSPACE_TOOLS:
-        envelope["document_workspace"] = document_workspace
     if observation_key is not None:
         envelope["observation_key"] = observation_key
     encrypted = cipher.seal_model_step(principal, lease.task_id, step_no, json.dumps(envelope))

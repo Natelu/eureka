@@ -8,6 +8,7 @@ from uuid import UUID
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.private_confirmation import NONCE, store_confirmation_message
 from eureka.tasks.write_operations import (
     WriteConfirmation, _grant_current, cancel_write, confirm_write_digest,
@@ -16,17 +17,26 @@ from eureka.tasks.write_operations import (
 AI_SIGNATURE = "由 AI 代发"
 ACTION_CONFIRM = "eureka_confirm"
 ACTION_CANCEL = "eureka_cancel"
+ACTION_RESCHEDULE = "eureka_reschedule"
+RESCHEDULE_EVENT_PREFIX = "reschedule:"
+RESCHEDULE_PAYLOAD_PREFIX = "EUREKA_RESCHEDULE_V1\n"
 PAYLOAD_VERSION = 1
 
 STATUS_CONFIRMED = "✅ **已确认**，正在执行并回查结果…"
 STATUS_ALREADY_CONFIRMED = "✅ **该操作已确认处理**，无需重复点击。"
 STATUS_CANCELLED = "🚫 **已取消**，未执行任何写入操作。"
+STATUS_RESCHEDULING = "🕒 **正在调整时间**，请查看下一条空闲时段选择卡片。"
 STATUS_EXPIRED = "⌛ **该确认已过期**，如需继续请重新发起请求。"
 STATUS_GRANT_REVOKED = "⚠️ **个人授权已失效或已撤销**，未能执行。请发送 `/authorize` 重新授权后再试。"
 
 VERIFIED_CARD_LABELS = {
     "calendar.update": "日程已修改，并通过钉钉日历回查确认。",
     "calendar.delete": "日程已取消，并通过钉钉日历回查确认。",
+    "todo.create": "个人待办已创建，并通过钉钉待办详情回查确认。",
+    "todo.complete": "待办已标记完成，并通过钉钉待办详情回查确认。",
+    "todo.reopen": "待办已重新标为未完成，并通过钉钉待办详情回查确认。",
+    "todo.update": "待办已修改，并通过钉钉待办详情回查确认。",
+    "todo.delete": "待办已删除，并通过钉钉待办详情回查确认。",
 }
 
 
@@ -43,6 +53,7 @@ class ConfirmationCardSpec:
     notice: str
     confirm_command: str
     attention: str | None = None
+    reschedule_draft: dict | None = None
 
     def to_dict(self) -> dict:
         data = {
@@ -57,6 +68,8 @@ class ConfirmationCardSpec:
         }
         if self.attention:
             data["attention"] = self.attention
+        if self.reschedule_draft:
+            data["reschedule_draft"] = dict(self.reschedule_draft)
         return data
 
     @classmethod
@@ -75,7 +88,10 @@ class ConfirmationCardSpec:
         attention = data.get("attention")
         if attention is not None and (not isinstance(attention, str) or not attention.strip()):
             raise ValueError("invalid confirmation card attention")
-        return cls(details=tuple(details), attention=attention, **fields)
+        reschedule_draft = data.get("reschedule_draft")
+        if reschedule_draft is not None and not isinstance(reschedule_draft, dict):
+            raise ValueError("invalid confirmation card reschedule_draft")
+        return cls(details=tuple(details), attention=attention, reschedule_draft=reschedule_draft, **fields)
 
 
 @dataclass(frozen=True)
@@ -163,7 +179,48 @@ def _body_markdown(spec: ConfirmationCardSpec, *, footer: str) -> str:
 
 
 def build_pending_card(spec: ConfirmationCardSpec) -> dict:
-    """Build a DingTalk StandardCard JSON payload with Confirm and Cancel request buttons."""
+    """Build a DingTalk StandardCard JSON payload with Confirm/Cancel (and Reschedule on conflict)."""
+    can_reschedule = bool(spec.attention and spec.reschedule_draft)
+    confirm_label = "强行确认" if can_reschedule else "确认执行"
+    actions = [
+        {
+            "type": "button",
+            "label": {
+                "type": "text",
+                "text": confirm_label,
+                "id": "label_confirm",
+            },
+            "actionType": "request",
+            "status": "primary",
+            "id": ACTION_CONFIRM,
+            "params": {"action": "confirm"},
+        },
+    ]
+    if can_reschedule:
+        actions.append({
+            "type": "button",
+            "label": {
+                "type": "text",
+                "text": "换时间",
+                "id": "label_reschedule",
+            },
+            "actionType": "request",
+            "status": "normal",
+            "id": ACTION_RESCHEDULE,
+            "params": {"action": "reschedule"},
+        })
+    actions.append({
+        "type": "button",
+        "label": {
+            "type": "text",
+            "text": "取消",
+            "id": "label_cancel",
+        },
+        "actionType": "request",
+        "status": "normal",
+        "id": ACTION_CANCEL,
+        "params": {"action": "cancel"},
+    })
     return {
         "config": {
             "autoLayout": True,
@@ -187,32 +244,8 @@ def build_pending_card(spec: ConfirmationCardSpec) -> dict:
             },
             {
                 "type": "action",
-                "actions": [
-                    {
-                        "type": "button",
-                        "label": {
-                            "type": "text",
-                            "text": "确认执行",
-                            "id": "label_confirm",
-                        },
-                        "actionType": "request",
-                        "status": "primary",
-                        "id": ACTION_CONFIRM,
-                        "params": {"action": "confirm"},
-                    },
-                    {
-                        "type": "button",
-                        "label": {
-                            "type": "text",
-                            "text": "取消",
-                            "id": "label_cancel",
-                        },
-                        "actionType": "request",
-                        "status": "normal",
-                        "id": ACTION_CANCEL,
-                        "params": {"action": "cancel"},
-                    },
-                ],
+                "actions": actions,
+                **({"actionOrientation": "HORIZONTAL"} if can_reschedule else {}),
                 "id": "action_confirm_cancel",
             },
         ],
@@ -287,17 +320,23 @@ def parse_dingtalk_card_callback(payload: dict) -> ParsedCardCallback:
                 actions.add("confirm")
             elif item == ACTION_CANCEL:
                 actions.add("cancel")
+            elif item == ACTION_RESCHEDULE:
+                actions.add("reschedule")
     if isinstance(single_action_id, str):
         if single_action_id == ACTION_CONFIRM:
             actions.add("confirm")
         elif single_action_id == ACTION_CANCEL:
             actions.add("cancel")
+        elif single_action_id == ACTION_RESCHEDULE:
+            actions.add("reschedule")
     if isinstance(params, dict):
         param_action = params.get("action")
         if param_action in ("confirm", ACTION_CONFIRM):
             actions.add("confirm")
         elif param_action in ("cancel", ACTION_CANCEL):
             actions.add("cancel")
+        elif param_action in ("reschedule", ACTION_RESCHEDULE):
+            actions.add("reschedule")
     if len(actions) != 1:
         raise ValueError("missing or ambiguous card action")
     return ParsedCardCallback(
@@ -393,8 +432,9 @@ def _resolved_label_for_status(status: str) -> str:
     return STATUS_ALREADY_CONFIRMED
 
 
-def handle_card_click(conn, binding, token: str, callback: ParsedCardCallback, card_cipher) -> CardClickOutcome:
-    """Authenticate and atomically process a Confirm or Cancel button click."""
+def handle_card_click(conn, binding, token: str, callback: ParsedCardCallback, card_cipher, *,
+                      model_cipher=None) -> CardClickOutcome:
+    """Authenticate and atomically process a Confirm, Reschedule, or Cancel button click."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("card callback must own its transaction")
     if not isinstance(token, str) or not NONCE.fullmatch(token):
@@ -472,6 +512,42 @@ def handle_card_click(conn, binding, token: str, callback: ParsedCardCallback, c
             return CardClickOutcome(
                 status="cancelled", spec=spec, task_id=task_id,
                 operation_id=operation_id, status_label=STATUS_CANCELLED,
+            )
+
+        if callback.action == "reschedule":
+            if not spec.reschedule_draft:
+                raise PermissionError("reschedule not enabled for this card")
+            if not _grant_current(conn, principal, credential_ref):
+                return CardClickOutcome(
+                    status="grant_revoked", spec=spec, task_id=task_id,
+                    operation_id=operation_id, status_label=STATUS_GRANT_REVOKED,
+                )
+            if model_cipher is None:
+                raise PermissionError("reschedule model key unavailable")
+            if not cancel_write(conn, principal, conversation_ref, WriteConfirmation(operation_id, nonce)):
+                return CardClickOutcome(
+                    status="already_processed", spec=spec, task_id=task_id,
+                    operation_id=operation_id, status_label=STATUS_ALREADY_CONFIRMED,
+                )
+            conn.execute("UPDATE eureka_secrets.confirmation_cards SET sealed_context=%s WHERE operation_id=%s",
+                         (scrubbed, operation_id))
+            payload_text = RESCHEDULE_PAYLOAD_PREFIX + json.dumps(
+                spec.reschedule_draft, ensure_ascii=False, separators=(",", ":"),
+            )
+            _receive(
+                conn,
+                InboundEvent(
+                    binding.tenant_id, binding.installation_id,
+                    RESCHEDULE_EVENT_PREFIX + str(operation_id),
+                    actor_ref, conversation_ref, "private", "model_query",
+                ),
+                question=payload_text,
+                cipher=model_cipher,
+                user_action=True,
+            )
+            return CardClickOutcome(
+                status="rescheduled", spec=spec, task_id=task_id,
+                operation_id=operation_id, status_label=STATUS_RESCHEDULING,
             )
 
         if not _grant_current(conn, principal, credential_ref):

@@ -11,4 +11,6 @@ __pycache__/
 /environment.md
 /deploy/eureka-dev.settings.local.yaml
 make.local.mk
+/web/admin/node_modules/
+/web/admin/dist/
 /reports/*

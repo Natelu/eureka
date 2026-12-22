@@ -33,7 +33,7 @@ def build_read_context(state: AgentState, handlers: dict[str, ReadHandler]) -> D
     return DecisionContext(state.goal, facts)
 
 
-def execute_composed_read(conn, lease, execution, cipher, planner, initial, handlers, *, workspace):
+def execute_composed_read(conn, lease, execution, cipher, planner, initial, handlers):
     def decide(state):
         contracts = tuple(handler.tool for handler in handlers.values() if handler.available(state))
         if not contracts:
@@ -42,7 +42,7 @@ def execute_composed_read(conn, lease, execution, cipher, planner, initial, hand
         evidence_key = sha256(json.dumps(context.observations, sort_keys=True).encode()).hexdigest()
         checkpoint = take_followup(
             conn, lease, execution.principal, cipher, execution.credential_ref,
-            document_workspace=workspace, observation_key=evidence_key,
+            observation_key=evidence_key,
             step_no=len(state.observations) + 1, step_limit=MAX_COMPOSED_READ_STEPS,
         )
         if checkpoint is None:

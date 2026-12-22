@@ -20,8 +20,6 @@ oauth:
   # Enable only after approving Contact.User.Read on the dedicated installation.
   selfProfile: false
   calendarRead: false
-  conditionalTodo: false
-  calendarReadSecretName: ""
   # This separate existing Secret holds the callback URI and encryption key.
   secretName: ""
 migration:
@@ -34,6 +32,7 @@ migration:
   secretName: ""
 model:
   askEnabled: false
+  disableThinking: false
   questionSecretName: ""
   providerSecretName: ""
 calendarPilot:
@@ -54,23 +53,24 @@ dwsMcp:
   enabled: false
   groupSearchEnabled: false
   groupMessagesEnabled: false
+  docSearchEnabled: false
   # Enable after the configured model is approved to process bounded group-message excerpts.
   groupSummaryModelEnabled: false
   composedReadEnabled: false
   evidenceComparisonEnabled: false
-  messageSearchFollowup: false
-  messageSearchFollowupMode: loop
   secretName: ""
+groupInteraction:
+  enabled: false
+  # Optional Secret with a JSON list of groups allowed for public results; omit (or "*") to allow all groups.
+  publicConversationsSecretName: ""
 confirmationCard:
   # Enable interactive confirmation cards with Confirm/Cancel buttons (requires /callbacks/dingtalk/card route).
   enabled: false
 formCard:
   # Enable DingTalk native multi-select form cards over Stream callback (requires Card.Instance.Write).
   enabled: false
-documentPilot:
-  # Enable only after verifying delegated access to the configured test knowledge base.
-  enabled: false
-  secretName: ""
+  # Optional published template built by scripts/build_reschedule_template.py.
+  rescheduleTemplateId: ""
 
 edgeNginx:
   enabled: false
@@ -80,3 +80,11 @@ edgeNginx:
   nodeSelector:
     eureka-edge: "true"
   tlsHostPath: /opt/eureka/nginx/tls
+
+opsAdmin:
+  # Alpha: expose only via an approved private HTTPS route. Never publish through the bot ingress.
+  enabled: false
+  captureEnabled: false
+  adminSecretName: ""
+  collectorSecretName: ""
+  buildSha: ""

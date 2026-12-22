@@ -8,13 +8,12 @@ from uuid import UUID
 from eureka.agent.budget import MIN_TOOL_DISPATCH_SECONDS
 from eureka.agent.planner import ChatPlanner, PlanningFailed, parse_tool_proposal
 from eureka.agent.telemetry import log_fields
-from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.agent_model_steps import DelegationChanged, has_dispatch_time, take_model_input
 from eureka.tasks.leases import profile_subject
 from eureka.tools.gateway import resolve_active_delegated_token
-from eureka.tools.registry import snapshot
+from eureka.tools.registry import admitted_tools
 
 
 logger = logging.getLogger(__name__)
@@ -31,25 +30,29 @@ class AgentContext:
     question: str = field(repr=False)
     checkpoint: Callable | None = field(repr=False)
     received_at: datetime
+    event_key: str = ""
 
 
 def checkpoint_fixed_tool(checkpoint, tool, arguments):
     """Use the same validated checkpoint for a deterministic workflow decision."""
-    step = snapshot("fixed", (tool,))
+    allowed = admitted_tools(tool)
     expected = tool.parse_arguments(arguments)
     if expected.tool_id != tool.tool_id:
         raise PlanningFailed("fixed workflow tool changed")
 
     def parse_legacy(body):
-        selected = parse_tool_proposal(body, step.allowed, require_exact_tool=True)
+        selected = parse_tool_proposal(body, allowed, require_exact_tool=True)
         if selected != expected:
             raise PlanningFailed("fixed workflow tool or scope changed")
         return selected
 
-    return checkpoint(
+    replayed = checkpoint(
         lambda: expected, parse_legacy,
         fixed_action={"tool_id": tool.tool_id, "arguments": arguments},
     )
+    if replayed != expected:
+        raise PlanningFailed("fixed workflow tool or scope changed")
+    return replayed
 
 
 def require_tool_dispatch(conn, lease, execution: AgentContext, cipher):
@@ -62,12 +65,12 @@ def require_tool_dispatch(conn, lease, execution: AgentContext, cipher):
             raise PlanningFailed("insufficient task time for tool dispatch")
 
 
-def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, document_pilot=None) -> AgentContext:
+def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth) -> AgentContext:
     with conn.transaction():
         actor = profile_subject(conn, lease)
         principal = Principal(lease.tenant, lease.installation, actor)
-        received_at, = conn.execute("""
-            SELECT e.received_at FROM tasks t
+        received_at, event_key = conn.execute("""
+            SELECT e.received_at, e.event_key FROM tasks t
             JOIN event_inbox e USING (tenant_id, installation_id, event_key)
             WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
         """, lease.key).fetchone()
@@ -86,10 +89,8 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, 
     checkpoint = None
     try:
         if isinstance(planner, ChatPlanner):
-            workspace = (document_pilot.workspace
-                         if document_pilot and actor_admitted(actor, document_pilot.actor) else None)
             question, checkpoint = take_model_input(
-                conn, lease, principal, question_cipher, credential_ref, document_workspace=workspace,
+                conn, lease, principal, question_cipher, credential_ref,
             )
         else:
             with conn.transaction():
@@ -101,4 +102,4 @@ def open_agent_context(conn, lease, cipher, planner, question_cipher, oauth, *, 
     logger.info("agent_input_opened", extra=log_fields(
         "agent_input_opened", received_at=received_at.isoformat(),
     ))
-    return AgentContext(principal, credential_ref, question, checkpoint, received_at)
+    return AgentContext(principal, credential_ref, question, checkpoint, received_at, event_key)

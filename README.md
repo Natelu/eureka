@@ -14,7 +14,7 @@ Kubernetes 使用同一镜像运行三个进程：
 
 ## 1. 机器人与模型配置
 
-复制 [配置模板](deploy/eureka-dev.settings.example.yaml)，填写机器人、员工名单和模型信息，沿用现有租户及安装 ID。
+复制 [配置模板](deploy/eureka-dev.settings.example.yaml)，填写机器人和模型信息，沿用现有租户及安装 ID。
 
 ```bash
 cp -n deploy/eureka-dev.settings.example.yaml deploy/eureka-dev.settings.local.yaml
@@ -32,13 +32,13 @@ OAuth、数据库连接、问句密钥和日历试点可在同一配置文件中
 | `BOT_CONFIG.clientId` | `DINGTALK_CLIENT_ID` |
 | 无对应字段 | `DINGTALK_INSTALLATION_ID`：沿用已登记的安装 ID |
 | 无对应字段 | `DINGTALK_ROBOT_CODE`：填写钉钉应用的机器人编码 |
-| `BOT_CONFIG.members` | `EUREKA_PRIVATE_MEMBERS` |
 | `personalScopes` | 通过 Helm OAuth 功能开关选择已获批权限 |
 
-`EUREKA_PRIVATE_MEMBERS` 使用员工 staffId 的 JSON 数组：
+当前企业安装内能使用机器人的员工均可发起请求，无需预先收集员工 ID。应用可见范围由钉钉侧管理。旧的私聊及各业务员工名单不再生效，升级前请核对钉钉应用范围和写入开关。群内公开回复仍由 groupInteraction 单独控制。
 
-- 省略：沿用现有部署行为。
-- `[]`：禁止全部私聊请求。
+- 日程读取由 oauth.calendarRead 控制，直接启动 Worker 时对应 EUREKA_CALENDAR_READ_ENABLED=1。日程和待办写入由 calendarPilot.enabled 和 todoPilot.enabled 控制，保留各自加密密钥。
+- DWS 按 dwsMcp 及子功能开关启用，保留 dwsMcp.secretName。每位员工自行完成个人 OAuth，旧授权缺少新增权限时发送 /authorize。单独启用的 Todo MCP 通道仍需 /authorize-todo。
+- API、Bot、Worker 和 Helm 模板按同一版本更新。回滚时需恢复上一版本的部署配置及原名单 Secret。只读探测脚本必须显式指定获准测试主体，不能从员工列表自动选人。
 
 ## 2. 本地开发与部署
 

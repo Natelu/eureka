@@ -1,5 +1,6 @@
 """Prepare and consume an explicitly enabled private calendar confirmation."""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_freebusy import CONFLICT_NOTE_PREFIX, POSSIBLE_CONFLICT_NOTE_PREFIX
@@ -60,12 +61,13 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
     is_update = plan.tool == UPDATE_TOOL
     details = ["日历：本人主日历"]
     freebusy_note = ctx.get("freebusy_note")
+    plan_attendees = plan.arguments.get("attendees") or []
     attention = None
     if freebusy_note:
         if freebusy_note.startswith(CONFLICT_NOTE_PREFIX):
-            attention = "⚠️ 有参会人存在时间冲突"
+            attention = "⚠️ 有参会人存在时间冲突" if plan_attendees else "⚠️ 本人在该时段存在时间冲突"
         elif freebusy_note.startswith(POSSIBLE_CONFLICT_NOTE_PREFIX):
-            attention = "⚠️ 有参会人可能存在时间冲突"
+            attention = "⚠️ 有参会人可能存在时间冲突" if plan_attendees else "⚠️ 本人在该时段可能存在时间冲突"
         details.insert(0, f"忙闲核验：{freebusy_note}")
     if is_update:
         orig_summary = ctx.get("original_summary")
@@ -95,7 +97,6 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         details.append("提醒：开始时提醒（钉钉提醒）" if minutes == 0 else f"提醒：提前 {minutes} 分钟（钉钉提醒）")
     if "onlineMeetingInfo" in body:
         details.append("视频会议：钉钉视频会议")
-    plan_attendees = plan.arguments.get("attendees") or []
     if plan_attendees:
         labels = [
             f"{a['name']}（{a['hint']}）" if a.get("hint") else a["name"]
@@ -115,6 +116,28 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
     else:
         card_title = "请确认创建日程"
         card_notice = "不会邀请其他人。请在 5 分钟内确认。"
+    reschedule_draft = None
+    if attention and not is_update and not body["isAllDay"]:
+        start_raw = body["start"]["dateTime"]
+        end_raw = body["end"]["dateTime"]
+        start_dt = datetime.fromisoformat(start_raw) if isinstance(start_raw, str) else start_raw
+        end_dt = datetime.fromisoformat(end_raw) if isinstance(end_raw, str) else end_raw
+        tz_name = body["start"]["timeZone"]
+        duration_minutes = max(15, int((end_dt - start_dt).total_seconds() // 60))
+        reschedule_draft = {
+            "summary": title,
+            "date": start_dt.astimezone(ZoneInfo(tz_name)).date().isoformat(),
+            "duration_minutes": duration_minutes,
+            "time_zone": tz_name,
+            "online_meeting": bool(plan.arguments.get("online_meeting")),
+            "attendees": [
+                {"name": a["name"], **({"hint": a["hint"]} if a.get("hint") else {})}
+                for a in plan_attendees
+            ],
+        }
+        for opt in ("location", "description", "reminder_minutes"):
+            if plan.arguments.get(opt) is not None:
+                reschedule_draft[opt] = plan.arguments[opt]
     spec = ConfirmationCardSpec(
         task_command=COMMAND,
         tool=plan.tool,
@@ -125,6 +148,7 @@ def prepare_calendar_confirmation(conn, lease, source, plan, credential_ref, cip
         notice=card_notice,
         confirm_command=CONFIRM_COMMAND,
         attention=attention,
+        reschedule_draft=reschedule_draft,
     )
     store_confirmation_card_message(conn, lease, source.principal, offer, spec, cipher, template=TEMPLATE)
 

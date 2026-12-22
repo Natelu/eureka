@@ -1,33 +1,31 @@
 from datetime import date, datetime, timezone
-from unittest.mock import Mock
 
-import pytest
-
-from eureka.agent.planner import PlanningFailed
 from eureka.integrations.dingtalk.dws_messages import MessageSearchHit
-from eureka.tasks import agent_message_search
+from eureka.tasks.agent_message_search import merge_scoped_message_evidence, restrict_group_search_outcome
 from eureka.tools.gateway import MessageSearchOutcome
-from eureka.tools.proposals import ToolProposal
 
 
-@pytest.mark.parametrize("reason", ["no_checkpoint", "planner_stops", "planner_fails"])
-def test_unresolved_decision_reference_is_partial(monkeypatch, reason):
+def test_merge_scoped_message_evidence_keeps_distinct_hits_and_marks_conflicts():
     day = date(2026, 12, 9)
-    hit = MessageSearchHit("message", "group", "评审群", False, datetime.now(timezone.utc), "员工", "见 DEC-42")
-    first = MessageSearchOutcome("ok", keyword="评审", hits=(hit,), date_range=(day, day), group_ref="group")
-    observe = Mock(return_value=first)
-    monkeypatch.setattr(agent_message_search, "_checkpoint_search", observe)
-    monkeypatch.setattr(agent_message_search, "take_followup", Mock(return_value=None if reason == "no_checkpoint" else Mock()))
-    planner = Mock()
-    planner.select_read_tool.return_value = None
-    if reason == "planner_fails":
-        planner.select_read_tool.side_effect = PlanningFailed
-    on_followup = Mock()
-    result = agent_message_search.search_with_followup(
-        None, None, None, None, None, planner=planner, question="找评审结论和异议",
-        proposal=ToolProposal("fixture", message_keyword="评审", group_query="评审群"),
-        oauth=None, dws_mcp=None, on_followup=on_followup,
-    )
-    assert result.status == "partial" and result.hits == (hit,) and not result.followup_keyword
-    observe.assert_called_once()
-    on_followup.assert_not_called()
+    t1 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 9, 11, 0, tzinfo=timezone.utc)
+    h1 = MessageSearchHit("m1", "cid-1", "评审群", False, t1, "张三", "见 DEC-42")
+    h2 = MessageSearchHit("m2", "cid-1", "评审群", False, t2, "李四", "DEC-42 结论：通过")
+
+    first = MessageSearchOutcome("ok", keyword="评审", hits=(h1,), date_range=(day, day), group_ref="cid-1")
+    second = MessageSearchOutcome("ok", keyword="DEC-42", hits=(h2,), date_range=(day, day), group_ref="cid-1")
+    merged = merge_scoped_message_evidence(first, second, "DEC-42")
+    assert merged.status == "ok"
+    assert merged.hits == (h2, h1)
+    assert merged.followup_keyword == "DEC-42"
+
+    # Cross-group merge is rejected fail-closed
+    other = MessageSearchOutcome("ok", keyword="DEC-42", hits=(h2,), date_range=(day, day), group_ref="cid-2")
+    assert merge_scoped_message_evidence(first, other, "DEC-42").status == "unavailable"
+
+
+def test_restrict_group_search_outcome_blocks_other_groups():
+    day = date(2026, 12, 9)
+    out = MessageSearchOutcome("ok", keyword="评审", hits=(), date_range=(day, day), group_ref="cid-2")
+    assert restrict_group_search_outcome(out, "cid-1").status == "unavailable"
+    assert restrict_group_search_outcome(out, "cid-2") == out

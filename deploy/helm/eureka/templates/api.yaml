@@ -35,11 +35,26 @@ spec:
           {{- else }}
           imagePullPolicy: IfNotPresent
           {{- end }}
-          {{- if .Values.oauth.enabled }}
+          {{- if or .Values.oauth.enabled .Values.opsAdmin.enabled .Values.opsAdmin.captureEnabled }}
           env:
+            {{- include "eureka.installationEnv" . | nindent 12 }}
+            {{- if .Values.opsAdmin.enabled }}
+            - name: EUREKA_OPS_ADMIN_ENABLED
+              value: "1"
+            {{- range $key := list "EUREKA_OPS_ADMIN_PASSWORD" "EUREKA_OPS_READ_DSN" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "opsAdmin.adminSecretName is required for the dashboard" $.Values.opsAdmin.adminSecretName | quote }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.opsAdmin.captureEnabled }}
+            {{- include "eureka.opsCaptureEnv" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.oauth.enabled }}
             - name: EUREKA_OAUTH_ENABLED
               value: "1"
-            {{- include "eureka.installationEnv" . | nindent 12 }}
             {{- include "eureka.oauthSecrets" . | nindent 12 }}
             {{- if .Values.todoMcp.enabled }}
             {{- include "eureka.todoMcpSecrets" . | nindent 12 }}
@@ -47,8 +62,18 @@ spec:
             {{- if .Values.confirmationCard.enabled }}
             - name: EUREKA_CARD_CALLBACK_ENABLED
               value: "1"
+            {{- if .Values.groupInteraction.enabled }}
+            - name: EUREKA_GROUP_INTERACTION_ENABLED
+              value: "1"
+            - name: EUREKA_MODEL_QUESTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "model.questionSecretName is required" .Values.model.questionSecretName | quote }}
+                  key: EUREKA_MODEL_QUESTION_KEY
+            {{- end }}
             {{- end }}
           {{- end }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080
@@ -60,6 +85,11 @@ spec:
           resources:
             requests: {cpu: 25m, memory: 64Mi}
             limits: {cpu: 250m, memory: 192Mi}
+          # Keep liveness from killing a cold, CPU-limited Python process during imports.
+          startupProbe:
+            httpGet: {path: /health/live, port: http}
+            periodSeconds: 5
+            failureThreshold: 24
           livenessProbe:
             httpGet: {path: /health/live, port: http}
           readinessProbe:

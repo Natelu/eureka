@@ -2,6 +2,7 @@
 import base64
 import binascii
 import hashlib
+import hmac
 import json
 import secrets
 
@@ -20,6 +21,11 @@ class CredentialCipher:
         if len(key) != 32:
             raise ValueError("expected a 256-bit credential encryption key")
         self._cipher = AESGCM(key)
+        self._group_card_key = hmac.digest(key, b"eureka-group-card-key-v1", "sha256")
+        self._onboarding_card_key = hmac.digest(key, b"eureka-onboarding-card-key-v1", "sha256")
+
+    def onboarding_card_mac(self, message: bytes) -> str:
+        return hmac.digest(self._onboarding_card_key, message, "sha256")[:16].hex()
 
     def seal_calendar_reply(self, principal, task_id, message):
         return self._seal("calendar-read-reply", principal, task_id, message)
@@ -75,6 +81,18 @@ class CredentialCipher:
     def open_document_context(self, principal, task_id, ciphertext, *, workspace):
         return self._open(f"document-context:{workspace}", principal, task_id, ciphertext)
 
+    def seal_goal_continuation(self, principal, child, text):
+        return self._seal("goal-continuation", principal, child, text)
+
+    def open_goal_continuation(self, principal, child, ciphertext):
+        return self._open("goal-continuation", principal, child, ciphertext)
+
+    def seal_goal(self, principal, goal_id, text):
+        return self._seal("private-goal", principal, goal_id, text)
+
+    def open_goal(self, principal, goal_id, ciphertext):
+        return self._open("private-goal", principal, goal_id, ciphertext)
+
     def seal_meeting_clarification(self, principal, task_id, text):
         return self._seal("meeting-clarification", principal, task_id, text)
 
@@ -100,6 +118,20 @@ class CredentialCipher:
 
     def seal_state(self, principal: Principal, task_id, state: str) -> bytes:
         return self._seal("oauth-state", principal, task_id, state)
+
+    def group_card_token(self, principal, task_id):
+        digest = hmac.digest(self._group_card_key, _binding("group-card-click", principal, task_id), "sha256")
+        return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+    def question_card_token(self, principal, task_id, purpose):
+        digest = hmac.digest(self._group_card_key, _binding(f"private-question-card:{purpose}", principal, task_id), "sha256")
+        return base64.urlsafe_b64encode(digest[:16]).decode("ascii").rstrip("=")
+
+    def seal_group_payload(self, principal, task_id, part, value):
+        return self._seal(f"group-interaction-{part}", principal, task_id, value)
+
+    def open_group_payload(self, principal, task_id, part, ciphertext):
+        return self._open(f"group-interaction-{part}", principal, task_id, ciphertext)
 
     def seal_question(self, principal: Principal, task_id, question: str) -> bytes:
         return self._seal("model-question", principal, task_id, question)
@@ -153,11 +185,11 @@ class CredentialCipher:
     def open_model_step(self, principal: Principal, task_id, step_no: int, ciphertext: bytes) -> str:
         return self._open(f"agent-model-step:{step_no}", principal, task_id, ciphertext)
 
-    def seal_conversation_turn(self, principal, task_id, conversation, payload):
-        return self._seal("conversation-turn", principal, (conversation, task_id), payload)
+    def seal_session_turn(self, principal, task_id, payload):
+        return self._seal("session-turn-v1", principal, task_id, payload)
 
-    def open_conversation_turn(self, principal, task_id, conversation, payload):
-        return self._open("conversation-turn", principal, (conversation, task_id), payload)
+    def open_session_turn(self, principal, task_id, ciphertext):
+        return self._open("session-turn-v1", principal, task_id, ciphertext)
 
     def seal_calendar_context(self, principal, task_id, payload):
         return self._seal("calendar-context", principal, task_id, payload)
@@ -223,7 +255,7 @@ class CredentialCipher:
                 JOIN installations i USING (tenant_id, installation_id)
                 JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
                 WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
-                  AND i.active AND g.expires_at>clock_timestamp()
+                  AND i.active AND g.expires_at>clock_timestamp() AND g.idle_expires_at>clock_timestamp()
             """, principal.scope).fetchone()
             if row is None:
                 raise PermissionError("delegated credential unavailable")
@@ -231,7 +263,7 @@ class CredentialCipher:
             return ref, self._open("delegated-token", principal, ref, value)
 
     def read_delegated_grant(self, conn, principal: Principal):
-        """Read the user's current delegated grant including optional refresh token (even if access expired)."""
+        """Read credentials within the active grant's idle window, including a refresh token if present."""
         with conn.transaction():
             row = conn.execute("""
                 SELECT g.credential_ref, g.expires_at, c.sealed_token, c.sealed_refresh_token
@@ -239,6 +271,7 @@ class CredentialCipher:
                 JOIN installations i USING (tenant_id, installation_id)
                 JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
                 WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND i.active
+                  AND g.idle_expires_at>clock_timestamp()
             """, principal.scope).fetchone()
             if row is None:
                 raise PermissionError("delegated credential unavailable")
@@ -254,7 +287,7 @@ class CredentialCipher:
             JOIN installations i USING (tenant_id, installation_id)
             JOIN eureka_secrets.delegated_tokens c USING (credential_ref)
             WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s AND g.credential_ref=%s
-              AND i.active AND g.expires_at>clock_timestamp()
+              AND i.active AND g.expires_at>clock_timestamp() AND g.idle_expires_at>clock_timestamp()
         """, (*principal.scope, credential_ref)).fetchone() is not None
 
 
