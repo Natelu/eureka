@@ -34,3 +34,7 @@ P0：零工具聊天、实际任务不被闲聊错过、确认与权限零回归
 - 用户单聊发「你好」返回帮助卡，点击查询按钮无响应；仅查看脱敏回调状态，10 次回调被拒绝（model question cipher unavailable）。API 部署缺少 EUREKA_MODEL_QUESTION_KEY 环境变量，Worker 有对应变量，群交互关闭。未读取密钥或业务数据。
 - 根因：api.yaml 将问题密钥引用错误地绑定到 groupInteraction.enabled；已修正为 model.askEnabled 且启用卡片回调时注入，群交互开关保持独立。另修正授权后 runtime_turns 路径把问候直接转 help 的历史分支，保留 /welcome 与未授权引导。
 - 定向回归：tests/test_helm_image_placement.py、tests/test_onboarding_cards.py、tests/test_unified_agent_loop_postgres.py，101 passed / 2 skipped；Helm lint 通过。未改动集群。发布后用 /help 卡两个查询按钮验证回调入队和结果交付，再验「你好」，不得将本地测试等同于真机复验。
+
+- 用户授权发布：d18b4b1 完整回归 1115 passed / 51 skipped，Helm lint 通过，镜像 20261222-d18b（digest sha256:64b46d39874a4ea77cc9f4694dea2d4c92eeb04372334878f85b914113cd111c）推送，eureka-dev/eureka-v2 revision 48 deployed。live/ready smoke 通过，API/Bot/Worker 1/1、1/1、2/2 Ready、零重启；确认 API 与 Bot/Worker 的 EUREKA_MODEL_QUESTION_KEY Secret 引用存在且群交互标志未启用。未读取 Secret。邀请用户重新 /help 点按，尚未取得实际按钮复验证据。
+
+- 19:11:45 / 19:11:52 真机 API 收到 try_calendar / try_todos 回调，均为 query_queued，说明先前缺少密钥引用的拒绝已解除；未独立核实两条最终客户端回复。

@@ -5,10 +5,13 @@ import os
 import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
+from time import monotonic
 
 import psycopg
 from fastapi import APIRouter, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 
 from eureka.apps.oauth_callback import CALLBACK_PATH as OAUTH_CALLBACK_PATH
 from eureka.identity.vault import CredentialCipher
@@ -106,6 +109,70 @@ def _safe_payload_shape(payload) -> str:
     return f"top={top_keys} content={content_keys}"
 
 
+def _refresh_resolved_card(conn, updater, outcome):
+    updated = recalled = False
+    # Duplicate confirmations acknowledge without competing with terminal delivery.
+    if outcome.status.startswith("already_") and outcome.status not in {"already_cancelled", "already_expired"}:
+        return updated, recalled
+    # Use the same card-row lock as terminal delivery; never overwrite terminal state.
+    with conn.transaction():
+        refresh = conn.execute("""
+            SELECT EXISTS (
+                SELECT 1 FROM personal_grants g
+                JOIN eureka_secrets.delegated_tokens d USING (credential_ref)
+                WHERE (g.tenant_id,g.installation_id,g.actor_ref,g.credential_ref)
+                    = (w.tenant_id,w.installation_id,w.actor_ref,w.credential_ref)
+                  AND g.expires_at>clock_timestamp()
+            ), (
+                SELECT o.process_query_key FROM reply_outbox o
+                WHERE (o.tenant_id,o.installation_id,o.task_id)
+                    = (w.tenant_id,w.installation_id,w.task_id)
+                  AND o.template IN ('calendar_confirmation_v1', 'todo_confirmation_v1')
+                  AND o.process_query_key IS NOT NULL
+                LIMIT 1
+            ) FROM eureka_secrets.confirmation_cards c
+            JOIN write_operations w USING (operation_id)
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
+            WHERE c.operation_id=%s AND t.status NOT IN ('SUCCEEDED', 'FAILED', 'UNKNOWN')
+            FOR UPDATE OF c
+        """, (outcome.operation_id,)).fetchone()
+        recalled = False
+        if (outcome.status == "rescheduled" and refresh is not None and refresh[1]
+                and callable(getattr(updater, "recall_private_messages", None))):
+            recalled = bool(updater.recall_private_messages([refresh[1]]))
+        if recalled:
+            updated = True
+        else:
+            updated = refresh is not None and updater.update_confirmation_card(
+                card_biz_id=str(outcome.operation_id),
+                card_data=build_resolved_card(
+                    outcome.spec, include_details=refresh[0],
+                    status_label=(outcome.status_label if refresh[0]
+                                  else "个人授权已失效，请在钉钉核对操作状态。"),
+                ),
+            ) == "ACCEPTED"
+    return updated, recalled
+
+
+def _refresh_confirmed_card(settings, updater, outcome):
+    """Best-effort processing card, after HTTP acknowledgement.
+
+    The confirmed write is already committed. Its terminal reply is durable in
+    the existing worker/outbox path even if this refresh is interrupted.
+    """
+    start = monotonic()
+    try:
+        with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
+            updated, _ = _refresh_resolved_card(conn, updater, outcome)
+        logger.info("confirmation card refresh outcome=%s elapsed_ms=%d",
+                    "accepted" if updated else "skipped_or_unconfirmed",
+                    int((monotonic() - start) * 1000))
+    except Exception as exc:
+        # Never turn a committed click into a failed HTTP response.
+        logger.warning("confirmation card refresh failed type=%s elapsed_ms=%d",
+                       type(exc).__name__, int((monotonic() - start) * 1000))
+
+
 def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
                          group_cipher=None, model_cipher=None):
     router = APIRouter()
@@ -187,53 +254,22 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
         except ValueError as exc:
             logger.warning("card callback outcome=invalid reason=%s shape=%s", exc, _safe_payload_shape(payload))
             return _json_response({"error": "bad_request"}, 400)
-        try:
+        start = monotonic()
+
+        def process_click():
             with psycopg.connect(settings.dsn, connect_timeout=5) as conn:
                 outcome = handle_card_click(
                     conn, settings.binding, token, parsed, settings.cipher,
                     model_cipher=model_cipher or group_cipher,
                 )
-                updated = False
-                # Duplicate confirmations acknowledge the click without competing with progress or terminal delivery.
-                if not outcome.status.startswith("already_") or outcome.status in {"already_cancelled", "already_expired"}:
-                    # Lock the same card row as terminal delivery so an in-flight progress refresh
-                    # finishes before the Worker updates the card to its final state.
-                    with conn.transaction():
-                        refresh = conn.execute("""
-                            SELECT EXISTS (
-                                SELECT 1 FROM personal_grants g
-                                JOIN eureka_secrets.delegated_tokens d USING (credential_ref)
-                                WHERE (g.tenant_id,g.installation_id,g.actor_ref,g.credential_ref)
-                                    = (w.tenant_id,w.installation_id,w.actor_ref,w.credential_ref)
-                                  AND g.expires_at>clock_timestamp()
-                            ), (
-                                SELECT o.process_query_key FROM reply_outbox o
-                                WHERE (o.tenant_id,o.installation_id,o.task_id)
-                                    = (w.tenant_id,w.installation_id,w.task_id)
-                                  AND o.template IN ('calendar_confirmation_v1', 'todo_confirmation_v1')
-                                  AND o.process_query_key IS NOT NULL
-                                LIMIT 1
-                            ) FROM eureka_secrets.confirmation_cards c
-                            JOIN write_operations w USING (operation_id)
-                            JOIN tasks t USING (tenant_id, installation_id, task_id)
-                            WHERE c.operation_id=%s AND t.status NOT IN ('SUCCEEDED', 'FAILED', 'UNKNOWN')
-                            FOR UPDATE OF c
-                        """, (outcome.operation_id,)).fetchone()
-                        recalled = False
-                        if (outcome.status == "rescheduled" and refresh is not None and refresh[1]
-                                and callable(getattr(updater, "recall_private_messages", None))):
-                            recalled = bool(updater.recall_private_messages([refresh[1]]))
-                        if recalled:
-                            updated = True
-                        else:
-                            updated = refresh is not None and updater.update_confirmation_card(
-                                card_biz_id=str(outcome.operation_id),
-                                card_data=build_resolved_card(
-                                    outcome.spec, include_details=refresh[0],
-                                    status_label=(outcome.status_label if refresh[0]
-                                                  else "个人授权已失效，请在钉钉核对操作状态。"),
-                                ),
-                            ) == "ACCEPTED"
+                if outcome.status == "confirmed":
+                    # Acknowledge the durable confirmation before the remote card PUT.
+                    return outcome, False, False
+                updated, recalled = _refresh_resolved_card(conn, updater, outcome)
+                return outcome, updated, recalled
+
+        try:
+            outcome, updated, recalled = await run_in_threadpool(process_click)
         except PermissionError:
             logger.warning("card callback outcome=rejected shape=%s", _safe_payload_shape(payload))
             return _json_response({"error": "forbidden"}, 403)
@@ -241,9 +277,15 @@ def card_callback_router(settings: CardCallbackSettings, *, card_updater=None,
             logger.warning("card callback outcome=db_unavailable")
             return _json_response({"error": "unavailable"}, 503)
 
-        logger.warning("card callback outcome=%s card_updated=%s recalled=%s",
-                       outcome.status, updated, recalled if "recalled" in locals() else False)
-        return _json_response({"status": outcome.status}, 200)
+        response = _json_response({"status": outcome.status}, 200)
+        ack_ms = int((monotonic() - start) * 1000)
+        if outcome.status == "confirmed":
+            response.background = BackgroundTask(_refresh_confirmed_card, settings, updater, outcome)
+            logger.warning("card callback outcome=confirmed card_updated=pending ack_ms=%d", ack_ms)
+        else:
+            logger.warning("card callback outcome=%s card_updated=%s recalled=%s ack_ms=%d",
+                           outcome.status, updated, recalled, ack_ms)
+        return response
 
     @router.post(settings.callback_path, include_in_schema=False)
     async def card_callback_query(request: Request):

@@ -4,7 +4,9 @@
 
 ### 下次先做
 
-- **CHAT-02**：待获准发布含修复的 chart 和镜像，重新发送 /help，分别点击查今天日程、查未完成待办，核验回调 200、任务入队和结果送达；已授权发送「你好」应进入 REPLY。
+- **IM-02**：待授权发布确认回执解耦修复，用户在 Eureka 单聊对合法测试草稿仅点击一次确认，检查 ack_ms、确认账本仅一次、最终卡片状态和回查；不要重复真实写入。
+
+- **CHAT-02**：revision 48 两个查询按钮已在 19:11 真机返回 query_queued；最终客户端显示和已授权问候另行核实。
 
 - **CHAT-01**：待用户确认发布后，用真实模型在 Eureka 单聊执行 [CHAT-01 验收语料](evidence/E-005/chat-01-conversation.md)，先测零工具闲聊、日程概览、多轮续接和写入确认边界，再决定其他领域综述范围。
 
@@ -13,7 +15,9 @@
 
 ### 当前状态
 
-- CHAT-02 真机：测试集群 API 日志 10 次 onboarding 回调拒绝，原因 model question cipher unavailable；仅核对环境变量名发现 API 缺少 EUREKA_MODEL_QUESTION_KEY，Worker 已具备，群交互关闭。修复 API Helm 注入条件与已授权问候绕过模型的问题。定向 101 passed / 2 skipped，Helm lint 通过。未部署。
+- IM-02：revision 48 用户反馈确认需点击两次；API 19:13:15.903 confirmed / card_updated=True，19:13:15.942 already_confirmed，Worker 19:13:16.848 VERIFIED。没有第二次确认。回调原来同步等待刷新卡片，可能影响交互感受（未记录首次请求起始时间，不能断言端到端原因）。本地修改为已提交确认后先 ACK、后台刷新，保持卡行锁和终态保护；相关回归 244 passed / 3 skipped，未部署。
+
+- CHAT-02 真机：测试集群 API 日志 10 次 onboarding 回调拒绝，原因 model question cipher unavailable；仅核对环境变量名发现 API 缺少 EUREKA_MODEL_QUESTION_KEY，Worker 已具备，群交互关闭。修复 API Helm 注入条件与已授权问候绕过模型的问题。本地提交 d18b4b1，定向 101 passed / 2 skipped。用户授权发布后全量 1115 passed / 51 skipped，Helm lint、build/push、rollout 及 live/ready smoke 通过；eureka-dev/eureka-v2 revision 48，镜像 20261222-d18b，API 1/1、Bot 1/1、Worker 2/2 Ready、0 重启。三个 Deployment 都注入了问题密钥引用，群交互关闭。尚待用户真机复验。
 
 - CHAT-01 基于本地 `ca27daf` 实现：REPLY、统一系统提示词、短期对话历史和日程分析展示。本地完整回归 1106 passed / 51 skipped；随后补旧读取身份哈希兼容性，定向 16 passed。本次提交收录代码、测试与文档；未推送、未部署。真机待验。
 
@@ -29,7 +33,12 @@
 - 已适配：统一 Agent Loop 的 goal review（测试模型需回 `{"completed":…,"remaining":[]}`）、新的文档 AI 卡片文案与编号、PII/引用分类检查点步号、`plan_tool`-only 旧 planner 的单次读取收尾。
 - 112 项对照中的 50 项 skip 覆盖 d1483be 统一 Loop 重构删掉的旧流程。后续恢复功能时重新评估对应测试。
 
+
 ### 本日记录
+
+- 19:16 · IM-02 分析真机重复点击并修复确认 HTTP 回执关键路径，保留原写账本和终态交付，相关回归通过。
+
+- 18:47 · CHAT-02 经用户授权发布 revision 48（d18b4b1），全量回归和 smoke 通过，核对 API 问题密钥引用及四个 Pod 就绪。待用户点击卡片复验。
 
 - 18:42 · CHAT-02 真机帮助卡片无反应，定位回调 403 根因，已本地修复并验证 Helm 配置与私聊问候路径，待发布复验。
 

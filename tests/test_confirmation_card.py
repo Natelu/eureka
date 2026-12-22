@@ -231,3 +231,60 @@ def test_card_callback_http_route(refresh, click_status):
         res = client.post("/alpha/callbacks/dingtalk/card/" + "B" * 43, json=valid_body)
     assert res.status_code == 403
     updater.update_confirmation_card.assert_not_called()
+
+
+@pytest.mark.parametrize("refresh_fails", [False, True])
+def test_confirm_ack_is_sent_before_processing_card_refresh(refresh_fails):
+    """The HTTP response must not wait for an upstream card PUT or fail on it."""
+    cipher = CredentialCipher(b64encode(bytes(32)).decode())
+    settings = CardCallbackSettings(
+        binding=StreamBinding("T", "I", "bot"),
+        callback_url="https://example.test/alpha/callbacks/dingtalk/card",
+        callback_path="/alpha/callbacks/dingtalk/card",
+        client_id="cid", client_secret="sec", dsn="postgresql://u@h/d", cipher=cipher,
+    )
+    updater = Mock()
+    app = FastAPI()
+    app.include_router(card_callback_router(settings, card_updater=updater))
+    events = []
+    async def track_response(scope, receive, send):
+        async def tracked_send(message):
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                events.append("ack")
+        await app(scope, receive, tracked_send)
+
+    def refresh(**kwargs):
+        assert events == ["committed", "ack"]
+        events.append("refresh")
+        if refresh_fails:
+            raise requests.Timeout("fixture")
+        return "ACCEPTED"
+
+    updater.update_confirmation_card.side_effect = refresh
+    op_id = uuid4()
+    outcome = CardClickOutcome(
+        status="confirmed", spec=_sample_spec(), task_id=uuid4(),
+        operation_id=op_id, status_label=STATUS_CONFIRMED,
+    )
+    confirm_conn, refresh_conn = Mock(), Mock()
+    confirm_conn.__enter__ = Mock(return_value=confirm_conn)
+    def commit(*args):
+        events.append("committed")
+        return False
+    confirm_conn.__exit__ = Mock(side_effect=commit)
+    refresh_conn.__enter__ = Mock(return_value=refresh_conn)
+    refresh_conn.__exit__ = Mock(return_value=False)
+    refresh_conn.transaction.return_value = refresh_conn
+    refresh_conn.execute.return_value.fetchone.return_value = (True, None)
+    body = {"corpId": "T", "outTrackId": str(op_id), "userId": "A",
+            "content": json.dumps({"cardPrivateData": {"actionIds": [ACTION_CONFIRM]}})}
+    with (patch("eureka.apps.card_callback.psycopg.connect", side_effect=[confirm_conn, refresh_conn]),
+          patch("eureka.apps.card_callback.handle_card_click", return_value=outcome) as click):
+        response = TestClient(track_response).post(
+            "/alpha/callbacks/dingtalk/card/" + "A" * 43, json=body)
+    assert response.status_code == 200 and response.json() == {"status": "confirmed"}
+    assert events == ["committed", "ack", "refresh"]
+    click.assert_called_once()
+    confirm_conn.execute.assert_not_called()
+    updater.update_confirmation_card.assert_called_once()
