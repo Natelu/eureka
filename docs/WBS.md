@@ -6,6 +6,7 @@
 
 | 优先级 | 任务 | 状态和验收条件 |
 |---|---|---|
+| P0 | MEM-04 已回查写入和联系人短期续接 | IN_PROGRESS（本地 387 passed / 6 skipped，最新定向 7 passed）。修复文本选人模板、已建会议写入结果引用和能力缺口反馈；仍需真机验证。已创建会议追加参会人、电话号码查询需单独评估和准入。 |
 | P0 | IM-02 确认卡首次点击回执 | IN_PROGRESS（本地相关回归 244 passed / 3 skipped）。真机首次 confirmed、重复 already_confirmed、随后 VERIFIED；确认提交后立即 ACK、后台安全刷新卡片，终态 Outbox 不变。待真机单次确认验收。 |
 | P0 | CHAT-02 帮助卡片回调与问候回归 | IN_PROGRESS（本地修复通过）。实测 API 回调缺少问题加密组件；model.askEnabled 且确认卡启用时 API 独立注入问题密钥引用，不开启群交互；保留未授权引导与显式 /welcome。revision 48 已发布，两种查询按钮真机返回 query_queued，客户端最终展示和问候待单独核实。 |
 | P0 | CHAT-01 对话决策与自然回复 | IN_PROGRESS（本地实现和模拟验收通过）。新增 REPLY、统一提示词、有效短期对话续接、日程概览首样板；真实模型路由及钉钉验收待进行。其他领域证据综述待评估，见 [验收记录](evidence/E-005/chat-01-conversation.md)。 |

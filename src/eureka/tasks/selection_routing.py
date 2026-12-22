@@ -65,6 +65,60 @@ def resolve_recent_contact_disambiguation(question: str, session, principal) -> 
     return to_candidate(matched[0]) if len(matched) == 1 else None
 
 
+def latest_verified_calendar_turn(session):
+    """Only the newest relevant, delivered calendar turn can be a recent write target."""
+    for task, turn in getattr(session, "turns", ()):
+        if turn.topic not in {"calendar", "calendar_write"}:
+            continue
+        if (turn.topic == "calendar_write" and len(turn.references) == 1
+                and turn.references[0][0] == "E" and len(turn.dates) == 2):
+            return task, turn
+        return None
+    return None
+
+
+def contextual_capability_limit(question, session):
+    """Two intentionally unsupported follow-ups; answer the limit without losing the referent."""
+    if not isinstance(question, str) or not session or not session.turns:
+        return None
+    cleaned = re.sub(r"[\s，,。.!！?？]+", "", question)
+    _, latest = session.turns[0]
+    if (session.latest_is_contiguous and latest.topic == "contacts"
+            and len(latest.references) == 1 and latest.references[0][0] == "C"
+            and re.fullmatch(r"(?:他|她|这位(?:同事)?|那位(?:同事)?)?的?(?:办公)?(?:电话|电话号码|手机号|手机号码)(?:是)?(?:多少|什么|呢|是多少)?", cleaned)):
+        row = latest.references[0]
+        label = str(row[2])
+        hint = str(row[3]) if len(row) > 3 else ""
+        who = f"{label}（{hint}）" if hint else label
+        return f"你指的是{who}。目前我能查姓名和部门，尚不能读取同事的电话号码。可在钉钉通讯录打开他的名片查看。"
+    if (latest_verified_calendar_turn(session) and len(cleaned) <= 80
+            and (re.match(r"^(?:这个|那场|刚才的|刚创建的)(?:视频)?会议(?:再)?(?:添加|加上|增加|补充)", cleaned)
+                 or re.match(r"^再(?:加|添加|增加)(?:一个|一位|一名|个|位)(?:参会人|人员)?", cleaned))):
+        return ("我知道你是想给刚才已创建的会议追加参会人。目前 Eureka 仅支持修改待确认会议草稿的参会名单，"
+                "还不能向已创建的会议追加参会人。请在钉钉日历打开原会议编辑参会人；本次没有重新创建会议。")
+    return None
+
+
+def refers_to_recent_meeting(question):
+    return isinstance(question, str) and bool(re.search(
+        r"(?:刚才|刚刚|刚创建|刚建)(?:的|创建的)?(?:视频)?(?:会议|日程)", question,
+    ))
+
+
+def recent_calendar_reference(question, conversation):
+    """A legacy previous-calendar request must not pick an old list for the just-created event."""
+    if not conversation or not isinstance(question, str):
+        return None
+    if not refers_to_recent_meeting(question):
+        return None
+    latest = latest_verified_calendar_turn(conversation.session)
+    if latest is None:
+        return None
+    task, turn = latest
+    return next((key for key, ref in conversation.references().items()
+                 if ref.task == task and ref.kind == "E" and ref.resource == turn.references[0][1]), None)
+
+
 # Only this complete, explicit single-meeting form may bypass further model planning.
 # Everything else uses the normal planner, then the verified-choice repair below.
 _EXPLICIT_MEETING = re.compile(

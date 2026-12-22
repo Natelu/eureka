@@ -1425,7 +1425,8 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     monkeypatch.setattr("requests.post", post_http)
     monkeypatch.setattr("requests.get", get_http)
 
-    assert process_calendar_write(conn, "T", "I", cal_vault, lambda _p, _pl: cal_source, pilot_actor="A") == child_task
+    assert process_calendar_write(conn, "T", "I", cal_vault, lambda _p, _pl: cal_source, pilot_actor="A",
+                                  session_cipher=vault) == child_task
     post_http.assert_called_once()
     sent_body = post_http.call_args.kwargs["json"]
     if scenario == "calendar_confirmed":
@@ -1446,9 +1447,47 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     if scenario == "calendar_extras_readback_mismatch":
         assert conn.execute("SELECT status FROM write_operations WHERE task_id=%s", (child_task,)).fetchone() == ("VERIFYING",)
         sender.send_calendar_verified.assert_not_called()
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.session_turns WHERE task_id=%s", (child_task,)).fetchone() == (0,)
         return
     assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A")
     sender.send_calendar_verified.assert_called_once_with("A")
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.session_turns WHERE task_id=%s",
+                           (child_task,)).fetchone()
+    conversation_id, grant_ref, template, turn = json.loads(vault.open_session_turn(principal, child_task, sealed))
+    assert conversation_id == "private" and grant_ref == str(ref) and template == "calendar_verified_v1"
+    assert turn["references"][0][:2] == ["E", event_id] and turn["topic"] == "calendar_write"
+    expected_day = "2026-12-02" if scenario == "calendar_confirmed" else "2026-12-03"
+    assert turn["dates"] == [expected_day, expected_day]
+    if scenario == "calendar_confirmed":
+        # The model uses the older previous_calendar contract. Server must choose the
+        # delivered verified write reference, not a prior calendar listing.
+        def next_model(content, prompt, tools, **kwargs):
+            if kwargs.get("phase") == "after_write":
+                items = json.loads(content)["observations"]["goal_items"]
+                review = {"completed": list(items), "requested": [item["kind"] for item in items.values()],
+                          "remaining": []}
+                return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(review)}}]}
+            context = kwargs["session"].prompt()
+            assert "已创建并回查确认" in context and event_id not in prompt + content + context
+            assert any(t.name == "manage_my_calendar_events" for t in tools)
+            return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": "manage_my_calendar_events",
+                    "arguments": json.dumps({"action": "cancel", "previous_calendar": True,
+                                             "target_start_date": "2026-12-01", "target_end_date": "2026-12-01"})},
+            }]}}]}
+        planner.runtime_turns = True
+        monkeypatch.setattr(planner, "_request_selection", next_model)
+        resolved = Mock(return_value=("notice", "已找到原会议，测试不发起业务写入。"))
+        monkeypatch.setattr("eureka.tasks.model_tool_executors.resolve_calendar_modification", resolved)
+        follow = dict(msg, msgId="nl-follow-created", text={"content": "撤销刚才的会议吧"})
+        next_task = accept_callback(conn, binding, BOT_TOPIC, follow,
+                                    authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault)
+        assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
+                                   oauth=oauth, calendar_actor="A", calendar_pilot=cal_pilot) == next_task
+        resolved.assert_called_once()
+        spec = resolved.call_args.args[3]
+        assert spec["context_refs"] == [event_id]
+        assert spec["target_start_date"] == spec["target_end_date"] == expected_day
 
 
 @pytest.mark.parametrize("scenario", ["todo_rich_confirmed", "todo_rich_mismatch", "todo_list_ok", "todo_list_empty",

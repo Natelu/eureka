@@ -148,7 +148,8 @@ def run_calendar_pilot(conn, oauth, pilot):
                                     and actor_admitted(principal.actor, pilot.actor)),
                           **({"expected_ref": expected_ref} if expected_ref is not None else {}))
 
-    return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
+    return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor,
+                                  session_cipher=oauth.cipher)
 
 
 MAX_DOC_CARD_SELECTIONS = 3

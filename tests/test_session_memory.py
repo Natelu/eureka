@@ -398,3 +398,45 @@ def test_clear_is_private_idempotent_and_old_document_handles_do_not_revive(conn
     assert stale not in str(followup) and scenario.reads == reads_before
     # It is a projection cutoff, not deletion of the retained encrypted/auditable history.
     assert conn.execute("SELECT 1 FROM eureka_secrets.session_turns WHERE task_id=%s", (t1,)).fetchone()
+
+
+def test_selected_contact_text_reply_preserves_focus_for_phone_followup(conn, database, monkeypatch):
+    from unittest.mock import Mock
+    from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
+    from eureka.tasks.contact_read_reply import stage_contact_reply
+    from eureka.tasks.session_memory import store_turn
+    from eureka.workplace.entities import Candidate, Resolution
+
+    cipher, questions = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    ref = _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}))
+    candidates = (Candidate("T", "I", "person", "staff-1", "测试同事", "部门一"),
+                  Candidate("T", "I", "person", "staff-2", "测试同事", "部门二"))
+    initial = enqueue(conn, chat="dm-A", question="找测试同事")
+    with conn.transaction():
+        lease = claim(conn, "T", "I", command="model_query")
+        assert lease.task_id == initial
+        turn = ReadTurn("contacts", references=tuple(("C", c.ref, c.label, c.hint) for c in candidates))
+        store_turn(conn, lease, ACTOR_A, cipher, ref, turn, "contact_read_v1")
+        stage_contact_reply(conn, lease, ACTOR_A, ContactSearchResult(Resolution("clarify", candidates)),
+                            ref, cipher, query_name="测试同事")
+    sender = Mock()
+    sender.send_contact_read_result.return_value = ("ACCEPTED", "receipt")
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", "receipt")
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    model = Mock(side_effect=AssertionError("known selection/unsupported follow-up should not need a model"))
+    monkeypatch.setattr(planner, "_request_selection", model)
+    selected = enqueue(conn, chat="dm-A", question="第二个")
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == selected
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    assert "部门二" in sender.send_contact_read_result.call_args.args[1]
+    assert "部门一" not in sender.send_contact_read_result.call_args.args[1]
+    phone = enqueue(conn, chat="dm-A", question="他电话多少")
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, dws_mcp=dws) == phone
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, dws_mcp_actors=dws.actors)
+    body = sender.send_calendar_read_result.call_args.args[1]
+    assert "测试同事（部门二）" in body and "尚不能读取" in body
+    assert "staff-" not in body and "部门一" not in body
+    model.assert_not_called()

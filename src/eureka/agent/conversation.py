@@ -138,7 +138,9 @@ def _with_reference(tool, refs):
         description += " Use G- references in context_ref only. Omit group_name for a referenced group."
         params["required"] = [k for k in params.get("required", []) if k != "group_name"]
     if cal_manage:
-        description += " When using E- context_ref, omit target_start_date and target_end_date."
+        description += (" When referring to the just-created or modified meeting, use its newest verified E- context_ref "
+                        "(label 已创建并回查确认 or 已修改并回查确认), not previous_calendar from an older listing. "
+                        "When using E- context_ref, omit target_start_date and target_end_date.")
         params["required"] = [k for k in params.get("required", []) if k not in ("target_start_date", "target_end_date")]
     if exact or doc or todo:
         params["required"] = []

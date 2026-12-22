@@ -166,3 +166,30 @@ def test_cross_group_message_context_stores_and_resolves_per_hit_group_scope(mon
         "message_id": "m3",
     }
     assert mc.read_message_context(fake_conn, lease, execution, fake_cipher, position=2) is None
+
+
+def test_verified_meeting_add_attendee_limitation_keeps_followup_reference():
+    from uuid import uuid4
+    from eureka.agent.conversation import ConversationContext
+    from eureka.agent.session import ReadTurn, SessionView
+    from eureka.tasks.selection_routing import contextual_capability_limit, recent_calendar_reference
+
+    ref_task = uuid4()
+    stale = ReadTurn("calendar", dates=("2026-12-21", "2026-12-21"),
+                     references=(("E", "old-event", "旧会议"),))
+    verified = ReadTurn("calendar_write", dates=("2026-12-23", "2026-12-23"),
+                        references=(("E", "new-event", "已创建并回查确认：评审会"),))
+    session = SessionView(((ref_task, verified), (uuid4(), stale)))
+    limitation = contextual_capability_limit("这个视频会议再添加一个人员 测试同事", session)
+    assert "还不能向已创建的会议追加参会人" in limitation
+    assert "本次没有重新创建会议" in limitation
+    after = ConversationContext(SessionView(((uuid4(), ReadTurn("conversation", summary=limitation)),
+                                            *session.turns)))
+    reference = recent_calendar_reference("撤销刚才的会议吧", after)
+    assert after.references()[reference].resource == "new-event"
+    assert recent_calendar_reference("撤销刚才查询的会议", after) is None
+    # A pending proposal or a later cancellation is not a verified event reference.
+    for status in ("已提议确认卡", "已取消并回查确认的日程"):
+        pending = ConversationContext(SessionView(((uuid4(), ReadTurn("calendar_write", summary=status)), *session.turns)))
+        assert recent_calendar_reference("撤销刚才的会议吧", pending) is None
+        assert contextual_capability_limit("再加一个 测试同事", pending.session) is None

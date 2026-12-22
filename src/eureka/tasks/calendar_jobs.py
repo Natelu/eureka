@@ -78,7 +78,7 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source, expected
                 _park(conn, lease, "FAILED")
 
 
-def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *, pilot_actor=None):
+def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *, pilot_actor=None, session_cipher=None):
     """Prepare a private proposal or resume a confirmed job with a verified calendar binding."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("calendar worker requires its own transactions")
@@ -154,7 +154,8 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
             _park(conn, lease, "UNKNOWN")
             return lease.task_id
 
-    if not verify_calendar_write(conn, lease, source, plan, operation_id):
+    if not verify_calendar_write(conn, lease, source, plan, operation_id,
+                                 session_cipher=session_cipher):
         with conn.transaction():
             _park(conn, lease, "QUEUED" if attempt[0] < MAX_READBACK_ATTEMPTS else "UNKNOWN")
     return lease.task_id

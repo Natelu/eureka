@@ -8,12 +8,23 @@ from eureka.tasks.leases import _require_owner
 from eureka.tasks import memory_clear
 
 
-def store_turn(conn, lease, principal, cipher, credential_ref, turn, template, *, card=False):
+def store_turn(conn, lease, principal, cipher, credential_ref, turn, template, *, card=False,
+               verified_calendar=False):
     """Called in the same transaction as text staging, write handoff, or final card completion."""
     actor, chat, kind, command = _require_owner(conn, lease)
     if (actor != principal.actor or principal.scope[:2] != lease.key[:2]
-            or kind != "private" or command != "model_query"):
+            or kind != "private" or command != ("calendar_write" if verified_calendar else "model_query")):
         raise PermissionError("private session owner required")
+    if verified_calendar:
+        if turn.topic != "calendar_write" or template != "calendar_verified_v1" or card:
+            raise PermissionError("verified calendar session turn required")
+        row = conn.execute("""
+            SELECT 1 FROM write_operations
+            WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
+              AND actor_ref=%s AND credential_ref=%s AND status='VERIFIED'
+        """, (*lease.key, principal.actor, credential_ref)).fetchone()
+        if not row:
+            raise PermissionError("calendar reference requires verified write evidence")
     if not cipher.credential_is_current(conn, principal, credential_ref):
         return
     data = json.dumps([chat, str(credential_ref), template, asdict(turn)])
@@ -50,10 +61,12 @@ def load_session(conn, lease, execution, cipher, caps):
         # context, while strictly gating document `position` on `latest_is_contiguous`.
         rows = conn.execute(f"""
             WITH recent AS (
-                SELECT t.tenant_id,t.installation_id,t.task_id,t.status,e.received_at
+                SELECT t.tenant_id,t.installation_id,t.task_id,t.status,e.received_at,e.command
                 FROM event_inbox e JOIN tasks t USING (tenant_id,installation_id,event_key)
                 WHERE (e.tenant_id,e.installation_id,e.actor_ref,e.conversation_ref)=(%s,%s,%s,%s)
-                  AND e.command='model_query' AND e.conversation_kind='private' AND e.received_at<%s
+                  AND e.command IN ('model_query','calendar_write') AND e.conversation_kind='private' AND e.received_at<%s
+                  AND (e.command='model_query' OR EXISTS (SELECT 1 FROM eureka_secrets.session_turns st
+                      WHERE (st.tenant_id,st.installation_id,st.task_id)=(t.tenant_id,t.installation_id,t.task_id)))
                   AND {memory_clear.after_latest_clear("e")}
                 ORDER BY e.received_at DESC,t.task_id DESC LIMIT %s
             )
@@ -70,6 +83,7 @@ def load_session(conn, lease, execution, cipher, caps):
               ON (o.tenant_id,o.installation_id,o.task_id)=(s.tenant_id,s.installation_id,s.task_id)
               AND s.card_accepted_at IS NULL AND o.destination_ref=%s AND o.conversation_kind='private'
               AND o.delivery_status IN ('ACCEPTED','DELIVERED')
+              AND (r.command='model_query' OR o.template='calendar_verified_v1')
             ORDER BY r.received_at DESC,r.task_id DESC
         """, (*principal.scope, chat, execution.received_at, MAX_LOOKBACK, actor)).fetchall()
     turns = []

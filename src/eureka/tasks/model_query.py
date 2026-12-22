@@ -45,7 +45,8 @@ from eureka.tasks.question_card import (
     RESET_TIME_ANSWER, question_card_params, question_choice_source, question_reset_source,
 )
 from eureka.tasks.selection_routing import (
-    explicit_meeting_choice, resolve_recent_contact_disambiguation, selected_meeting_proposal,
+    contextual_capability_limit, explicit_meeting_choice, recent_calendar_reference, refers_to_recent_meeting,
+    resolve_recent_contact_disambiguation, selected_meeting_proposal,
 )
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tasks.agent_outcomes import BatchHandoff, ConversationReplyOutcome, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
@@ -97,6 +98,7 @@ from eureka.tasks.group_messages_reply import (
     stage_message_search_reply,
 )
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY, format_group_reply, stage_group_reply
+from eureka.tasks.contact_read_reply import TEMPLATE as CONTACT_READ_REPLY
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, profile_subject
 from eureka.tasks.todo_read_reply import format_todo_reply, stage_todo_reply, todo_result_is_authorized
 from eureka.tasks.write_progress import read_write_progress
@@ -182,7 +184,7 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
                 )
         turn = ReadTurn("messages", dates=dates, groups=groups, summary=summary, references=tuple(refs))
     elif isinstance(result, ContactReadOutcome) and result.result.status in {"resolved", "clarify"}:
-        template = GROUP_READ_REPLY
+        template = CONTACT_READ_REPLY
         turn = ReadTurn("contacts", summary=_short_text(result.query_name, limit=48),
                         references=tuple(("C", c.ref, c.label, c.hint) for c in result.result.candidates[:8]))
     elif isinstance(result, GroupReadOutcome) and result.enabled and result.result.status in {"resolved", "clarify"}:
@@ -1156,6 +1158,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     # Keep explicit onboarding and legacy flows; unauthenticated greeting
                     # continues through the authorization onboarding path.
                     return ReadResult(ProfileCheck("Unsupported")), None
+                if not suspended and getattr(planner, "runtime_turns", False):
+                    limitation = contextual_capability_limit(question, session)
+                    if limitation:
+                        return ConversationReplyOutcome(limitation, credential_ref, template=PRIVATE_NOTICE), None
                 if not suspended and caps.contact_search_enabled:
                     chosen = resolve_recent_contact_disambiguation(question, session, principal)
                     if chosen is not None:
@@ -1193,6 +1199,21 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             def run_tool(proposal, *, recent_node_id=None, message_step=None):
                 require_tool_dispatch(conn, lease, execution, cipher)
                 prior = lookup(proposal.context_ref) if proposal.context_ref else None
+                if proposal.calendar_modify and refers_to_recent_meeting(question) and conversation:
+                    recent = recent_calendar_reference(question, conversation)
+                    if recent:
+                        prior = lookup(recent)
+                        proposal = replace(proposal, context_ref=recent, calendar_modify={
+                            k: v for k, v in proposal.calendar_modify.items() if k != "target_summary"
+                        })
+                    elif proposal.previous_calendar:
+                        latest_calendar = next((turn for _, turn in session.turns
+                                                if turn.topic in {"calendar", "calendar_write"}), None)
+                        if latest_calendar is not None and latest_calendar.topic == "calendar_write":
+                            return OfficeNoticeOutcome(
+                                "找不到刚才会议已核验的引用。请提供会议标题和日期，或重新查询后修改；本次未执行操作。",
+                                credential_ref, ok=False, template=PRIVATE_NOTICE,
+                            ), None
                 if prior and prior.kind == "D":
                     if proposal.recent_doc_position not in (None, prior.position):
                         raise PlanningFailed("conflicting document position")

@@ -375,7 +375,32 @@ def submit_calendar_write(conn, lease, source, plan):
     return operation_id
 
 
-def verify_calendar_write(conn, lease, source, plan, operation_id):
+def _store_verified_calendar_context(conn, lease, source, plan, receipt, session_cipher):
+    if session_cipher is None or source.credential_ref is None:
+        return
+    from eureka.agent.session import ReadTurn
+    from eureka.tasks.session_memory import store_turn
+
+    if plan.tool == DELETE_TOOL:
+        turn = ReadTurn("calendar_write", summary="已取消并回查确认的日程")
+    else:
+        args = plan.arguments
+        zone = ZoneInfo("Asia/Shanghai")
+        if args.get("is_all_day"):
+            first = date.fromisoformat(args["start_date"])
+            last = date.fromisoformat(args["end_date"]) - timedelta(days=1)
+        else:
+            first = datetime.fromisoformat(args["start"]).astimezone(zone).date()
+            last = (datetime.fromisoformat(args["end"]) - timedelta(microseconds=1)).astimezone(zone).date()
+        summary = " ".join(args["summary"].split())[:75]
+        label = ("已创建并回查确认" if plan.tool == CREATE_TOOL else "已修改并回查确认") + "：" + summary
+        turn = ReadTurn("calendar_write", dates=(first.isoformat(), last.isoformat()),
+                        summary=label, references=(("E", receipt, label),))
+    store_turn(conn, lease, source.principal, session_cipher, source.credential_ref, turn,
+               "calendar_verified_v1", verified_calendar=True)
+
+
+def verify_calendar_write(conn, lease, source, plan, operation_id, *, session_cipher=None):
     """Read the provider resource and compare only values actually observed in the response."""
     _request_body(source, plan)
     with conn.transaction():
@@ -407,6 +432,7 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
                 conn, lease, plan, operation_id, WriteReadback(receipt, observed),
             ):
                 return False
+            _store_verified_calendar_context(conn, lease, source, plan, receipt, session_cipher)
             finish_with_reply(conn, lease, template="calendar_verified_v1")
         verified_write(lease, operation_id, plan.tool)
         return True
@@ -420,6 +446,7 @@ def verify_calendar_write(conn, lease, source, plan, operation_id):
             conn, lease, plan, operation_id, WriteReadback(receipt, observed),
         ):
             return False
+        _store_verified_calendar_context(conn, lease, source, plan, receipt, session_cipher)
         finish_with_reply(conn, lease, template="calendar_verified_v1")
     verified_write(lease, operation_id, plan.tool)
     return True
