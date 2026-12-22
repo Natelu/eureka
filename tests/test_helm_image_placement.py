@@ -296,3 +296,22 @@ def test_api_cold_start_is_separate_from_liveness_and_readiness():
     startup, runtime = rendered.split("startupProbe:", 1)[1].split("livenessProbe:", 1)
     assert "/health/live" in startup and "periodSeconds: 5" in startup and "failureThreshold: 24" in startup
     assert "/health/live" in runtime and "readinessProbe:" in runtime and "/health/ready" in runtime
+
+
+@pytest.mark.parametrize("ask, group, callback", [
+    (True, False, True), (True, True, True), (False, False, True), (True, False, False),
+])
+def test_private_card_callbacks_get_question_key_independently_of_group_interaction(ask, group, callback):
+    rendered = _run([
+        "helm", "template", "fixture", str(ROOT / "deploy/helm/eureka"),
+        "--set", "runtime.bot=true,runtime.worker=true,oauth.enabled=true,oauth.selfProfile=true",
+        "--set", f"model.askEnabled={str(ask).lower()},groupInteraction.enabled={str(group).lower()},confirmationCard.enabled={str(callback).lower()}",
+        "--set-string", "image.repository=registry.invalid/eureka,image.digest=sha256:" + "a" * 64,
+        "--set-string", "installationSecretName=fixture-install,oauth.secretName=fixture-oauth,model.questionSecretName=fixture-question,model.providerSecretName=fixture-provider",
+    ], text=True, check=True, capture_output=True, timeout=15).stdout
+    docs = rendered.split("\n---\n")
+    api = next(doc for doc in docs if "kind: Deployment" in doc and "name: fixture-api\n" in doc)
+    assert ("name: EUREKA_MODEL_QUESTION_KEY" in api) is (ask and callback)
+    assert ("name: EUREKA_GROUP_INTERACTION_ENABLED" in api) is (group and callback)
+    assert ("name: \"fixture-question\"" in api) is (ask and callback)
+    assert "fixture-provider" not in api

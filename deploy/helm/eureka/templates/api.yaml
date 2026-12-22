@@ -65,6 +65,9 @@ spec:
             {{- if .Values.groupInteraction.enabled }}
             - name: EUREKA_GROUP_INTERACTION_ENABLED
               value: "1"
+            {{- end }}
+            {{- if .Values.model.askEnabled }}
+            # Private welcome/help buttons and clarification callbacks also enqueue encrypted questions.
             - name: EUREKA_MODEL_QUESTION_KEY
               valueFrom:
                 secretKeyRef:

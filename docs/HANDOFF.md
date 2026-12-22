@@ -4,12 +4,16 @@
 
 ### 下次先做
 
+- **CHAT-02**：待获准发布含修复的 chart 和镜像，重新发送 /help，分别点击查今天日程、查未完成待办，核验回调 200、任务入队和结果送达；已授权发送「你好」应进入 REPLY。
+
 - **CHAT-01**：待用户确认发布后，用真实模型在 Eureka 单聊执行 [CHAT-01 验收语料](evidence/E-005/chat-01-conversation.md)，先测零工具闲聊、日程概览、多轮续接和写入确认边界，再决定其他领域综述范围。
 
 1. **C09 文档联调**。部分结果交付已完成本地修复，等待用户发布后在 Eureka 单聊用「找下周报相关的文档」人工复验。验收可见候选列表及部分结果提示。
 2. **MSG-01** 从 `src/eureka/tools/group_tools.py` 和 `src/eureka/tasks/agent_message_search.py` 验证单聊历史澄清和检索范围。
 
 ### 当前状态
+
+- CHAT-02 真机：测试集群 API 日志 10 次 onboarding 回调拒绝，原因 model question cipher unavailable；仅核对环境变量名发现 API 缺少 EUREKA_MODEL_QUESTION_KEY，Worker 已具备，群交互关闭。修复 API Helm 注入条件与已授权问候绕过模型的问题。定向 101 passed / 2 skipped，Helm lint 通过。未部署。
 
 - CHAT-01 基于本地 `ca27daf` 实现：REPLY、统一系统提示词、短期对话历史和日程分析展示。本地完整回归 1106 passed / 51 skipped；随后补旧读取身份哈希兼容性，定向 16 passed。本次提交收录代码、测试与文档；未推送、未部署。真机待验。
 
@@ -26,6 +30,8 @@
 - 112 项对照中的 50 项 skip 覆盖 d1483be 统一 Loop 重构删掉的旧流程。后续恢复功能时重新评估对应测试。
 
 ### 本日记录
+
+- 18:42 · CHAT-02 真机帮助卡片无反应，定位回调 403 根因，已本地修复并验证 Helm 配置与私聊问候路径，待发布复验。
 
 - 18:33 · CHAT-01 按用户要求创建本地提交，复用已通过的测试记录，仅包含本次对话决策改造；未推送或部署。
 

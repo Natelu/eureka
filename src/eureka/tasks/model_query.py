@@ -1148,7 +1148,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         request_ctx = replace(request_ctx, question=question)
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
-                if not suspended and is_onboarding_greeting(question):
+                if not suspended and is_onboarding_greeting(question) and (
+                    not getattr(planner, "runtime_turns", False)
+                    or question.strip().casefold() == "/welcome"
+                ):
+                    # An authorized unified-runtime greeting is a normal REPLY decision.
+                    # Keep explicit onboarding and legacy flows; unauthenticated greeting
+                    # continues through the authorization onboarding path.
                     return ReadResult(ProfileCheck("Unsupported")), None
                 if not suspended and caps.contact_search_enabled:
                     chosen = resolve_recent_contact_disambiguation(question, session, principal)

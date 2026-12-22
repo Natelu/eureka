@@ -1734,12 +1734,16 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
 
 
 @pytest.mark.parametrize("restart", [False, True])
-def test_private_conversation_reply_through_worker_and_outbox(conn, database, monkeypatch, restart):
+@pytest.mark.parametrize("utterance, text", [
+    ("谢谢，辛苦了", "不客气，有事随时找我。"),
+    ("你好", "你好，有什么我能帮你的吗？"),
+    ("你能帮我做什么", "我能帮你查日程和待办。"),
+])
+def test_private_conversation_reply_through_worker_and_outbox(conn, database, monkeypatch, restart, utterance, text):
     cipher, questions = _cipher(b"5"), _cipher(b"6")
     oauth = _oauth(database, cipher)
     _grant(conn, ACTOR_A, cipher)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
-    text = "不客气，有事随时找我。"
     def fake_post(url, **kwargs):
         assert url == "https://model.invalid/v1/chat/completions"
         return _json_resp({"choices": [{"finish_reason": "stop", "message": {
@@ -1747,7 +1751,7 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
     http = Mock(side_effect=fake_post)
     monkeypatch.setattr("requests.post", http)
     task = receive(conn, InboundEvent("T", "I", "chat-reply", "A", "dm-A", "private", "model_query"),
-                   question="谢谢，辛苦了", cipher=questions)
+                   question=utterance, cipher=questions)
     if restart:
         from eureka.tasks import model_query
         original = model_query._read

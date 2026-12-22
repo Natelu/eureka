@@ -28,3 +28,9 @@
 | 搜不到文档/部分返回 | 区分空、部分、权限不足和失败，不假装得到完整证据 |
 
 P0：零工具聊天、实际任务不被闲聊错过、确认与权限零回归。P1：隐含上下文与澄清正确性。P2：先在日程样板真实验证后，扩展待办、文档、群消息的证据驱动综述；当前不宣称通用自由文本生成已完成。记录正确交付率、正确停止率、工具误触发率、澄清轮次及端到端耗时；合成 mock 结果不能代表模型能力收益。
+
+## CHAT-02 · 2026-12-22 真机回归
+
+- 用户单聊发「你好」返回帮助卡，点击查询按钮无响应；仅查看脱敏回调状态，10 次回调被拒绝（model question cipher unavailable）。API 部署缺少 EUREKA_MODEL_QUESTION_KEY 环境变量，Worker 有对应变量，群交互关闭。未读取密钥或业务数据。
+- 根因：api.yaml 将问题密钥引用错误地绑定到 groupInteraction.enabled；已修正为 model.askEnabled 且启用卡片回调时注入，群交互开关保持独立。另修正授权后 runtime_turns 路径把问候直接转 help 的历史分支，保留 /welcome 与未授权引导。
+- 定向回归：tests/test_helm_image_placement.py、tests/test_onboarding_cards.py、tests/test_unified_agent_loop_postgres.py，101 passed / 2 skipped；Helm lint 通过。未改动集群。发布后用 /help 卡两个查询按钮验证回调入队和结果交付，再验「你好」，不得将本地测试等同于真机复验。
