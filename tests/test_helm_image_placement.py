@@ -3,7 +3,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from textwrap import dedent
 
 import pytest
 
@@ -91,11 +90,10 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
     hook = next(doc for doc in result.stdout.split("\n---") if "kind: Job\n" in doc)
     assert "name: custom-db-upgrade" in hook
     assert "helm.sh/hook: pre-install,pre-upgrade" in hook
-    assert 'command: ["/bin/sh", "-ec"]' in hook
+    assert 'command: ["/app/.venv/bin/python", "-m", "migrations.upgrade", "--grant-runtime"]' in hook
     assert result.stdout.count('name: "fixture-owner"') == 1
     assert 'name: "fixture-owner"' in hook and 'value: "fixture_runtime"' in hook
-    script = dedent(hook.split("            - |\n")[1].split("          env:")[0])
-    script = script.replace("/app/.venv/bin/", Path(sys.executable).parent.as_posix() + "/")
+    upgrade = [sys.executable, "-m", "migrations.upgrade", "--grant-runtime"]
 
     server = pgserver.get_server(tmp_path / "db", cleanup_mode="stop")
     try:
@@ -121,16 +119,19 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
                     (tenant_id, installation_id, task_id, template, destination_ref, conversation_kind, delivery_status)
                 VALUES ('T','I',%s,'help_v1','A','private','ACCEPTED')
             """, (history,))
-        # Grant failure must fail the hook even when the upgrade succeeded.
-        failed = _run(["/bin/sh", "-ec", script], capture_output=True, text=True)
+        # Grant failure must roll back the upgrade.
+        failed = _run(upgrade, capture_output=True, text=True)
         assert failed.returncode and "Runtime role is missing" in failed.stderr
         with psycopg.connect(server.get_uri(), autocommit=True) as conn:
             assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
-                ScriptDirectory.from_config(config).get_current_head(),
+                "0028_todo_read_reply",
             )
             conn.execute("CREATE ROLE fixture_runtime LOGIN")
             for _ in range(2):
-                _run(["/bin/sh", "-ec", script], check=True, capture_output=True)
+                _run(upgrade, check=True, capture_output=True)
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
+                ScriptDirectory.from_config(config).get_current_head(),
+            )
             conn.execute("SET ROLE fixture_runtime")
             assert conn.execute("""
                 SELECT t.status, t.accepted_read_card, o.delivery_status, o.accepted_at
@@ -151,9 +152,8 @@ def test_release_hook_upgrades_0028_and_grants_worker_access(tmp_path, monkeypat
                 conn.execute("ALTER TABLE eureka_secrets.contact_read_replies ADD COLUMN extra text")
         # A migration error must stop the job before grant_runtime starts.
         monkeypatch.setenv("DATABASE_URL", "invalid")
-        failed = _run(["/bin/sh", "-ec", script], capture_output=True, text=True)
-        assert failed.returncode and "alembic" in failed.stderr
-        assert "Could not grant runtime" not in failed.stderr
+        failed = _run(upgrade, capture_output=True, text=True)
+        assert failed.returncode and "Missing or invalid migration configuration" in failed.stderr
     finally:
         server.cleanup()
 

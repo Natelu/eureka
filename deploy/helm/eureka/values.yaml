@@ -53,6 +53,7 @@ dwsMcp:
   enabled: false
   groupSearchEnabled: false
   groupMessagesEnabled: false
+  # DWS Doc MCP uses the built-in Doc route. Override via EUREKA_DWS_MCP_DOC_URL in the DWS Secret.
   docSearchEnabled: false
   # Enable after the configured model is approved to process bounded group-message excerpts.
   groupSummaryModelEnabled: false

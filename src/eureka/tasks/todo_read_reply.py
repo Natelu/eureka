@@ -8,6 +8,7 @@ from eureka.tasks.leases import finish_with_reply
 
 TEMPLATE = "todo_read_v1"
 MCP_TEMPLATE = "todo_read_mcp_v1"
+MAX_TODO_DISPLAY = 15
 SCOPE_NOTE = "钉钉开放平台接口仅覆盖企业集成待办，不含客户端手建的纯个人待办"
 
 
@@ -33,7 +34,8 @@ def _due_range_label(due_range) -> str:
 
 
 def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False,
-                      due_range=None, filter_label: str = "") -> str:
+                      due_range=None, filter_label: str = "",
+                      display_limit: int = MAX_TODO_DISPLAY, titles_only: bool = False) -> str:
     label = _status_label(is_done) + filter_label
     date_label = _due_range_label(due_range)
     coverage = getattr(result, "coverage", "org_only")
@@ -45,18 +47,22 @@ def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False,
         elif result.status == "no_match":
             if personal_org:
                 prefix = f"你在本组织{date_label}" if date_label else "你在本组织的"
-                lines = [f"当前未查到{prefix}{label}待办。"]
+                lines = [f"当前未查到{prefix}{label}待办（共 0 项）。"]
             else:
-                lines = [f"当前未查到你的{date_label}{label}企业待办（{SCOPE_NOTE}）。"]
+                lines = [f"当前未查到你的{date_label}{label}企业待办（{SCOPE_NOTE}，共 0 项）。"]
         else:
             count = result_count(len(result.items), "项", partial=result.status == "partial")
             if personal_org:
                 prefix = f"你在本组织{date_label}" if date_label else "你在本组织的"
-                lines = [f"{prefix}{label}待办（{count}）："]
+                header = f"{prefix}{label}待办（{count}）"
             else:
-                lines = [f"你的{date_label}{label}企业待办（{SCOPE_NOTE}，{count}）："]
-            for position, item in enumerate(result.items[:15], 1):
+                header = f"你的{date_label}{label}企业待办（{SCOPE_NOTE}，{count}）"
+            lines = [header + ("：" if display_limit else "。")]
+            for position, item in enumerate(result.items[:display_limit], 1):
                 title = "".join(c if c.isprintable() else " " for c in item.subject)[:100].strip() or "未命名待办"
+                if titles_only:
+                    lines.append(numbered(position, title))
+                    continue
                 state = "已完成" if item.done else "未完成"
                 extras = []
                 if item.due_time is not None:
@@ -65,8 +71,8 @@ def format_todo_reply(result, *, authorized: bool, is_done: bool | None = False,
                     extras.append(f"优先级：{PRIORITY_LABELS[item.priority]}")
                 suffix = f"（{'，'.join(extras)}）" if extras else ""
                 lines.append(numbered(position, f"[{state}] {title}{suffix}"))
-            if len(result.items) > 15:
-                lines.append("仅展示前 15 项，完整待办请查看钉钉待办。")
+            if 0 < display_limit < len(result.items):
+                lines.append(f"仅展示前 {display_limit} 项，完整待办请查看钉钉待办。")
             elif result.status == "partial":
                 lines.append("这里只显示部分结果，完整待办请查看钉钉待办。")
     elif result.status == "denied":
@@ -97,10 +103,12 @@ def todo_result_is_authorized(conn, principal, result, credential_ref, cipher):
 
 
 def stage_todo_reply(conn, lease, principal, result, credential_ref, cipher, *,
-                     is_done: bool | None = False, due_range=None, filter_label: str = ""):
+                     is_done: bool | None = False, due_range=None, filter_label: str = "",
+                     display_limit: int = MAX_TODO_DISPLAY, titles_only: bool = False):
     authorized = todo_result_is_authorized(conn, principal, result, credential_ref, cipher)
     message = format_todo_reply(result, authorized=authorized, is_done=is_done,
-                                due_range=due_range, filter_label=filter_label)
+                                due_range=due_range, filter_label=filter_label,
+                                display_limit=display_limit, titles_only=titles_only)
     template = TEMPLATE
     if authorized and result.coverage == "personal_org":
         template = MCP_TEMPLATE

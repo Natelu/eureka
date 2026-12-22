@@ -10,6 +10,7 @@ from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.todo import TodoItem, TodoListResult
 from eureka.tasks.agent_model_steps import checkpoint_observation
 from eureka.tasks.todo_filters import filter_todos
+from eureka.tasks.todo_read_reply import MAX_TODO_DISPLAY
 from eureka.tools.gateway import TODO_LIST_TOOL, read_todo_list
 from eureka.tools.gateway_todo import filter_todos_by_due_date
 
@@ -23,6 +24,8 @@ class TodoReadOutcome:
     is_done: bool | None = False
     filter_label: str = ""
     due_range: tuple[date | None, date | None] | None = None
+    display_limit: int = MAX_TODO_DISPLAY
+    titles_only: bool = False
 
 
 def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, todo_mcp, dws_mcp, enabled,
@@ -83,4 +86,8 @@ def execute_todo_read(conn, lease, execution, proposal, *, oauth, pilot_actor, t
         result = checkpoint_observation(conn, lease, execution.principal, question_cipher, ref, step_no,
                                         observe, encode=encode, decode=decode, failed=failed, step_limit=step_limit)
     result, label = filter_todos(result, proposal, execution.received_at)
-    return TodoReadOutcome(result, ref, is_done, label, due_range=due_range), stream
+    limit = proposal.todo_display_limit
+    return TodoReadOutcome(
+        result, ref, is_done, label, due_range=due_range,
+        display_limit=MAX_TODO_DISPLAY if limit is None else limit, titles_only=proposal.todo_titles_only,
+    ), stream

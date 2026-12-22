@@ -86,6 +86,7 @@ from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, bind_cale
 from eureka.tasks.contact_read_reply import format_contact_reply, stage_contact_reply
 from eureka.tasks.document_content import DocumentReadOutcome, format_composed_document_reply
 from eureka.tools.group_tools import GROUP_MESSAGES, MESSAGE_SEARCH
+from eureka.tools.doc_tools import DOC_SEARCH, FIND_DOC_COMMAND
 from eureka.tasks.group_history_summary import GroupHistoryOutcome, read_group_history, read_referenced_message
 from eureka.tasks.group_messages_reply import (
     displayed_message_sections, displayed_history_sections,
@@ -126,7 +127,8 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
         template = TODO_MCP_REPLY if result.result.coverage == "personal_org" else TODO_REPLY
         todo_dates = tuple(day.isoformat() for day in (result.due_range or ()) if day is not None)
         turn = ReadTurn("todos", done=result.is_done, dates=todo_dates,
-                        references=tuple(("T", item.ref, item.subject) for item in result.result.items[:10])
+                        references=tuple(("T", item.ref, item.subject)
+                                         for item in result.result.items[:min(result.display_limit, 10)])
                         if result.result.mcp_credential_ref is None else ())
     elif isinstance(result, GroupHistoryOutcome) and result.outcome.status in {"ok", "partial"}:
         template = GROUP_READ_REPLY
@@ -484,6 +486,7 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         body = escape_card_markdown(format_todo_reply(
             result.result, authorized=authorized, is_done=result.is_done,
             due_range=result.due_range, filter_label=result.filter_label,
+            display_limit=result.display_limit, titles_only=result.titles_only,
         ))
         summary = query_summary("待办", result.result.status, authorized)
         if not stream.finish_with_result(summary, body, failed=(not authorized)):
@@ -771,7 +774,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 return lease.task_id
             if isinstance(result, TodoReadOutcome):
                 stage_todo_reply(conn, lease, principal, result.result, result.credential_ref, cipher,
-                                 is_done=result.is_done, due_range=result.due_range, filter_label=result.filter_label)
+                                 is_done=result.is_done, due_range=result.due_range, filter_label=result.filter_label,
+                                 display_limit=result.display_limit, titles_only=result.titles_only)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -1002,6 +1006,25 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 question, quote = decode_question(question)
             except ValueError:
                 return ReadResult(ProfileCheck("InvalidArgument")), None
+            doc_command, _, doc_keyword = question.partition(" ")
+            fixed_doc = (
+                quote is None and doc_command == FIND_DOC_COMMAND
+                and question_choice_source(execution.event_key) is None
+                and question_reset_source(execution.event_key) is None
+            )
+            if fixed_doc:
+                if not doc_keyword.strip():
+                    return OfficeNoticeOutcome("请输入文档关键词，例如 /find-doc 周报。", credential_ref,
+                                               ok=False, template=PRIVATE_NOTICE), None
+                try:
+                    doc_proposal = DOC_SEARCH.parse_arguments({"keyword": doc_keyword.strip()})
+                except ValueError:
+                    return OfficeNoticeOutcome("文档关键词无效，请缩短后重试。", credential_ref,
+                                               ok=False, template=PRIVATE_NOTICE), None
+                if not caps.doc_search_enabled:
+                    message = ("当前环境未启用文档搜索。" if not dws_mcp or not dws_mcp.doc_search_enabled
+                               else "当前账号未获准使用文档搜索。")
+                    return OfficeNoticeOutcome(message, credential_ref, ok=False, template=PRIVATE_NOTICE), None
             if is_reschedule_event(execution.event_key) and quote is None:
                 return build_reschedule_question(
                     conn, lease, execution, question, oauth=oauth, dws_mcp=dws_mcp, caps=caps,
@@ -1064,7 +1087,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 received_at=execution.received_at, quoted_write=quote,
             )
 
-            if checkpoint and quote is None and not card_source and not resumed:
+            if checkpoint and quote is None and not card_source and not resumed and not fixed_doc:
                 scene = read_calendar_scene(
                     conn, lease, replace(execution, question=question), oauth=oauth, cipher=cipher,
                     question_cipher=question_cipher, calendar_actor=calendar_actor,
@@ -1081,7 +1104,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     return ReadResult(ProfileCheck("CredentialRevoked")), None
                 if quote.kind != "clarify" and not (caps.calendar_write_enabled if quote.kind == "calendar" else caps.todo_write_enabled):
                     return ReadResult(ProfileCheck("PermissionDenied")), None
-            elif checkpoint and not resumed:
+            elif checkpoint and not resumed and not fixed_doc:
                 session = load_session(conn, lease, execution, cipher, caps)
                 tasks, picker = load_pending(conn, lease, execution, cipher, source_task=card_source)
                 enabled = {k for k, v in caps.to_planner_kwargs().items() if v}
@@ -1387,7 +1410,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     request_ctx = replace(request_ctx, question=json.dumps(
                         previous.context(question, execution.received_at), ensure_ascii=False,
                     ), source_group_id=previous.source_group)
-            if decision is None:
+            if fixed_doc:
+                proposal = doc_proposal
+            elif decision is None:
                 if (checkpoint and previous is None and not (card_source or quote or resumed)
                         and caps.calendar_write_enabled and caps.meeting_invite_enabled and caps.form_card_enabled):
                     draft = explicit_meeting_choice(question, None, execution.received_at.astimezone(CALENDAR_ZONE))
@@ -1419,11 +1444,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     caps=caps, oauth=oauth, dws_mcp=dws_mcp,
                     calendar_actor=calendar_actor, calendar_pilot=calendar_pilot,
                     todo_pilot=todo_pilot, todo_mcp=todo_mcp,
-                    question_cipher=question_cipher, planner=planner,
+                    question_cipher=question_cipher, planner=None if fixed_doc else planner,
                     stream=stream, dispatch=dispatch, ask=ask,
                     message_search_outcome_factory=_MessageSearchOutcome,
                     memory=memory, step_offset=step_offset,
-                    original_goal=previous.goal if previous else question,
+                    original_goal=None if fixed_doc else (previous.goal if previous else question),
                     resuming_question=previous is not None,
                     session_doc_count=session.document_count if session else 0, lookup=lookup,
                 )

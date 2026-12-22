@@ -1452,7 +1452,7 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
 
 
 @pytest.mark.parametrize("scenario", ["todo_rich_confirmed", "todo_rich_mismatch", "todo_list_ok", "todo_list_empty",
-                                        "todo_list_restart"])
+                                        "todo_list_restart", "todo_list_limit", "todo_list_limit_card"])
 def test_natural_language_todo_read_and_optional_fields_create(conn, database, monkeypatch, scenario):
     import json
     from base64 import b64encode
@@ -1492,7 +1492,15 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, database, m
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture-model", "fixture-key")
 
     if scenario.startswith("todo_list_"):
-        text = "我有什么未完成的待办？"
+        limited = scenario.startswith("todo_list_limit")
+        card_sender = None
+        if scenario == "todo_list_limit_card":
+            card_sender = Mock()
+            card_sender.start_ai_card.return_value = "ACCEPTED"
+            card_sender.stream_ai_card.return_value = "ACCEPTED"
+            card_sender.finish_ai_card.return_value = "ACCEPTED"
+        text = ("我有哪些未完成的待办？只列数量和最多三条标题。"
+                if limited else "我有什么未完成的待办？")
         msg = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
                    senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId=f"nl-{scenario}",
                    conversationId="private", msgtype="text", text={"content": text})
@@ -1505,6 +1513,9 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, database, m
         ]}}]}
         cards = ([{"taskId": "org-t1", "subject": "审批报销单", "isDone": False, "dueTime": 1796288400000, "priority": 30}]
                  if scenario != "todo_list_empty" else [])
+        if limited:
+            cards.extend({"taskId": f"org-t{i}", "subject": f"合成待办 {i}", "isDone": False}
+                         for i in range(2, 6))
         monkeypatch.setattr("eureka.tools.gateway.resolve_employee_union_id", Mock(return_value="union-a"))
         review_reply = {"choices": [{"finish_reason": "stop", "message": {
             "content": json.dumps({"completed": ["R1"], "remaining": []}),
@@ -1518,7 +1529,7 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, database, m
 
         def run(connection):
             return process_model_query(connection, "T", "I", vault, planner, prompt_vault,
-                                       oauth=oauth, todo_pilot=todo_pilot)
+                                       oauth=oauth, todo_pilot=todo_pilot, ai_card_sender=card_sender)
 
         if scenario == "todo_list_restart":
             with monkeypatch.context() as interrupted:
@@ -1537,13 +1548,22 @@ def test_natural_language_todo_read_and_optional_fields_create(conn, database, m
         assert post.call_count == (3 if scenario == "todo_list_restart" else 3)
         assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task_id,)).fetchone() == ("SUCCEEDED",)
 
-        sender = Mock()
-        sender.send_todo_read_result.return_value = ("ACCEPTED", "todo-read-receipt")
-        assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_pilot_actor="A")
-        recipient, reply_text = sender.send_todo_read_result.call_args.args
-        assert recipient == "A"
+        if card_sender is not None:
+            assert card_sender.start_ai_card.call_args.args == ("A",)
+            card_sender.finish_ai_card.assert_called_once()
+            reply_text = card_sender.finish_ai_card.call_args.kwargs["content"]
+        else:
+            sender = Mock()
+            sender.send_todo_read_result.return_value = ("ACCEPTED", "todo-read-receipt")
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth, todo_pilot_actor="A")
+            recipient, reply_text = sender.send_todo_read_result.call_args.args
+            assert recipient == "A"
         assert "不含客户端手建的纯个人待办" in reply_text
-        if scenario != "todo_list_empty":
+        if limited:
+            assert "共 5 项" in reply_text and "仅展示前 3 项" in reply_text
+            assert all(title in reply_text for title in ("审批报销单", "合成待办 2", "合成待办 3"))
+            assert all(text not in reply_text for text in ("合成待办 4", "合成待办 5", "优先级", "截止"))
+        elif scenario != "todo_list_empty":
             assert "审批报销单" in reply_text and "紧急" in reply_text
         else:
             assert "未查到你的未完成企业待办" in reply_text

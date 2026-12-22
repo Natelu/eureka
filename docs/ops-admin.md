@@ -10,7 +10,7 @@
 
 ## 配置与验证
 
-1. 本机：`cd web/admin && npm ci && npm run build`。迁移用 `alembic upgrade head`，只使用已授权的目标。开发运行 FastAPI 时将 `EUREKA_OPS_STATIC_DIR` 指向绝对路径 `web/admin/dist`。
+1. 本机：`cd web/admin && npm ci && npm run build`。在仓库根目录用 `PYTHONPATH=src uv run --locked python -m migrations.upgrade` 迁移已授权的目标。开发运行 FastAPI 时将 `EUREKA_OPS_STATIC_DIR` 指向绝对路径 `web/admin/dist`。
 2. 用 Secret Manager 注入独立凭证。读取角色只 SELECT 三张 ops 表；采集角色只 INSERT events、INSERT/UPDATE/SELECT collector_health；评测角色只 INSERT eval_runs。三者都需 schema USAGE，不授业务表、秘密表、DDL 或 owner 权限。保留与删除由独立维护任务处理；alpha 正式开启前配置明细 30 天、评测报告 180 天的保留清理，使用管理连接离峰分批删除。以下为角色权限模板，先由 DB 管理员创建登录角色再使用：
 
 ```sql

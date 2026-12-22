@@ -51,17 +51,13 @@ spec:
           imagePullPolicy: IfNotPresent
           {{- end }}
           {{- if $beforeRollout }}
-          command: ["/bin/sh", "-ec"]
-          args:
-            - |
-              /app/.venv/bin/alembic upgrade head
-              exec /app/.venv/bin/python -m eureka.apps.grant_runtime
+          command: ["/app/.venv/bin/python", "-m", "migrations.upgrade", "--grant-runtime"]
           {{- else if .Values.migration.registerInstallation }}
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.register_installation"]
           {{- else if .Values.migration.runtimeRole }}
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.grant_runtime"]
           {{- else }}
-          command: ["/app/.venv/bin/alembic", "upgrade", "head"]
+          command: ["/app/.venv/bin/python", "-m", "migrations.upgrade"]
           {{- end }}
           env:
             - name: DATABASE_URL

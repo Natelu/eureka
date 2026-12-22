@@ -14,6 +14,7 @@ from eureka.integrations.dingtalk.todo import (
     _validate_due_time, parse_todo_request, serialize_todo_request,
 )
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS
+from eureka.tasks.todo_read_reply import MAX_TODO_DISPLAY
 from eureka.tools.gateway import TODO_LIST_TOOL
 from eureka.tools.proposals import ModelTool, ToolProposal
 from eureka.workplace.query import parse_people_names
@@ -27,6 +28,13 @@ TODO_MANAGE_TOOL = "workplace.todo.manage_tasks"
 TODO_STATUS_FILTER = {"undone": False, "done": True, "all": None}
 TODO_DUE_FILTERS = ("any", "today", "tomorrow", "week", "overdue", "unknown")
 TODO_PRIORITY_FILTERS = ("any", "high")
+_SMALL_NUMBERS = {digit: index for index, digit in enumerate("零一二三四五六七八九")}
+_SMALL_NUMBERS.update({"〇": 0, "两": 2, "十": 10})
+_SMALL_NUMBERS.update({f"十{digit}": 10 + number for digit, number in _SMALL_NUMBERS.items() if 1 <= number <= 9})
+_TODO_DISPLAY_COUNT = re.compile(
+    r"(?:最多(?:只)?(?:列出?|显示|展示)?|只(?:列出?|显示|展示)|(?:列出?|显示|展示)?前)\s*"
+    r"([0-9０-９]{1,4}|十[一二三四五六七八九]?|[零〇一二两三四五六七八九])\s*[条项](\s*(?:待办)?标题)?"
+)
 
 _DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _TITLE_QUOTES = "《》「」『』“”\"'‘’"
@@ -50,7 +58,21 @@ def _strip_quotes(value: str) -> str:
     return unquoted or stripped
 
 
-_ALLOWED_LIST_KEYS = frozenset({"status", "due", "priority", "due_after", "due_before"})
+_ALLOWED_LIST_KEYS = frozenset({"status", "due", "priority", "due_after", "due_before",
+                                "display_limit", "titles_only"})
+
+
+def bind_todo_display(proposal, question):
+    """Apply literal display constraints without restricting provider pagination."""
+    if proposal.tool_id != TODO_LIST_TOOL or "待办" not in question:
+        return proposal
+    matches = list(_TODO_DISPLAY_COUNT.finditer(question))
+    if len(matches) != 1:
+        return proposal
+    raw, titles = matches[0].groups()
+    limit = int(raw) if raw.isdecimal() else _SMALL_NUMBERS[raw]
+    return replace(proposal, todo_display_limit=min(limit, MAX_TODO_DISPLAY),
+                   todo_titles_only=proposal.todo_titles_only or bool(titles))
 
 
 def _parse_optional_iso_date(raw, label: str) -> date | None:
@@ -77,6 +99,12 @@ def _parse_todo_list_args(arguments) -> ToolProposal:
     due_before = _parse_optional_iso_date(arguments.get("due_before"), "due_before")
     if due_after is not None and due_before is not None and due_after > due_before:
         raise ValueError("invalid todo due date range")
+    display_limit = arguments.get("display_limit")
+    titles_only = arguments.get("titles_only", False)
+    if display_limit is not None and (type(display_limit) is not int or not 0 <= display_limit <= MAX_TODO_DISPLAY):
+        raise ValueError("invalid todo display limit")
+    if type(titles_only) is not bool:
+        raise ValueError("invalid todo titles_only")
     return ToolProposal(
         TODO_LIST_TOOL,
         todo_is_done=TODO_STATUS_FILTER[status],
@@ -84,6 +112,8 @@ def _parse_todo_list_args(arguments) -> ToolProposal:
         todo_due_before=due_before,
         todo_due=due,
         todo_priority=priority,
+        todo_display_limit=display_limit,
+        todo_titles_only=titles_only,
     )
 
 
@@ -93,7 +123,9 @@ TODO_LIST = ModelTool(
     "List requester's todos (status='undone' default, 'done', or 'all'). "
     "Use due (any/today/tomorrow/week/overdue/unknown) and priority (any/high) for relative deadline or urgent filters, "
     "or inclusive Beijing YYYY-MM-DD due_after/due_before for explicit dates. "
-    "overdue requires status='undone'. Read-only; call manage_my_todos directly for changes.",
+    "overdue requires status='undone'. Set display_limit for a requested number of rows (clamp to 15), "
+    "or 0 for count only. Set titles_only when the user asks for titles without details. "
+    "Read-only; call manage_my_todos directly for changes.",
     {
         "type": "object",
         "properties": {
@@ -102,6 +134,8 @@ TODO_LIST = ModelTool(
             "priority": {"type": "string", "enum": list(TODO_PRIORITY_FILTERS)},
             "due_after": {"type": ["string", "null"], "description": "Inclusive Beijing due date start (YYYY-MM-DD), or null."},
             "due_before": {"type": ["string", "null"], "description": "Inclusive Beijing due date end (YYYY-MM-DD), or null."},
+            "display_limit": {"type": "integer", "minimum": 0, "maximum": MAX_TODO_DISPLAY},
+            "titles_only": {"type": "boolean"},
         },
         "required": ["status"],
         "additionalProperties": False,

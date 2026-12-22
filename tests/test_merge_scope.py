@@ -12,7 +12,7 @@ from eureka.integrations.dingtalk.dws_messages import DEFAULT_SEARCH_DAYS, Messa
 from eureka.tasks.agent_message_search import validate_search_observation
 from eureka.tasks.agent_runtime import checkpoint_fixed_tool
 from eureka.tools.gateway import MessageSearchOutcome
-from eureka.tools.group_tools import MESSAGE_SEARCH
+from eureka.tools.group_tools import MESSAGE_SEARCH, bind_explicit_message_keyword
 
 DAY = date(2026, 12, 18)
 SPAN = (DAY - timedelta(days=DEFAULT_SEARCH_DAYS - 1), DAY)
@@ -27,6 +27,13 @@ def test_single_migration_line_keeps_goal_and_clear_history():
     assert {"0059_agent_goals", "0062_clear_private_memory", "0063_ops_admin"} <= {
         rev.revision for rev in script.walk_revisions()
     }
+
+
+def test_followup_search_cannot_replace_an_explicit_term_with_a_group_name():
+    proposal = MESSAGE_SEARCH.parse_arguments({"group_name": "机器人测试群", "keyword": "机器人"})
+    request = "在「机器人测试群」里搜索包含「测试」的消息"
+    assert bind_explicit_message_keyword(proposal, request).message_keyword == "测试"
+    assert bind_explicit_message_keyword(proposal, "看看「机器人测试群」里关于机器人部署的消息") == proposal
 
 
 @pytest.mark.parametrize("change", [

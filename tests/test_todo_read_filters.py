@@ -71,3 +71,16 @@ def test_legacy_arguments_and_distinct_read_identities():
         TODO_LIST.parse_arguments({"status": "all", "due": "overdue"})
     with pytest.raises(ValueError):
         TODO_LIST.parse_arguments({"status": "undone", "priority": ["high"]})
+
+
+def test_display_limit_counts_all_filtered_items_without_inventing_a_partial_total():
+    full = TodoListResult("ok", ROWS, "personal_org_delegated")
+    count_only = format_todo_reply(full, authorized=True, display_limit=0)
+    assert "共 8 项" in count_only and "〔1〕" not in count_only
+
+    partial = TodoListResult("partial", ROWS, "personal_org_delegated")
+    excerpt = format_todo_reply(partial, authorized=True, display_limit=3, titles_only=True)
+    assert "已查到 8 项，部分结果" in excerpt and "共 8 项" not in excerpt
+    assert "〔3〕tomorrow" in excerpt and "〔4〕" not in excerpt and "截止 " not in excerpt
+    with pytest.raises(ValueError):
+        TODO_LIST.parse_arguments({"status": "undone", "display_limit": True})

@@ -1,12 +1,12 @@
 # 研发 WBS 与验收清单
 
-## 2026-12-22 · MERGE-01 · 本地合并完成，集成验收待做
+## 2026-12-22 · MERGE-01 · 兼容迁移本地验证完成，发布挂起
 
 将 `codex/merge-agent-loop@3811b4c` 合入本地 `agent-loop@3586b04`。采用 [合并决策](adr/DECISIONS.md#merge-01)，保留统一运行时、个人委托、日程与待办确认、视频会议及短期记忆。原分支进度见 [历史归档](WBS-archive.md)，当时的单员工真机证据不计入合并版验收。用 `git log --first-parent --merges -1 --format="%h %p %s"` 定位合并提交。
 
 | 优先级 | 任务 | 状态和验收条件 |
 |---|---|---|
-| P0 | MERGE-01 迁移与回归 | 仅验证迁移图单头 0063，需在隔离 PostgreSQL 验证升级、降级、授权与清除屏障。已运行 0054_conversation_memory 的环境单独评估，禁止直接升级。 |
+| P0 | MERGE-01 兼容迁移与回归 | DONE（本地范围）。`0054_conversation_memory` 至 `0064_legacy_clear_history` 的数据、权限、失败回滚、备份恢复及并发重试均通过隔离验收。按用户要求暂缓发布。 |
 | P0 | MSG-01 单聊历史 | 已拒绝未指定群的“的”加发送人占位搜索，并补充工具说明。仍需验证单聊解析、完整分页和澄清，不得声称已支持完整历史。 |
 | P0 | E-004 / MEM-03A | 两名员工隔离、撤权、确认卡换版并发、投递失败恢复和重启续接待验。沿用现有选人卡和确认卡用例。 |
 | P1 | R3 / C18–C21 | 复验群消息到文档的取证范围、视频会议引用、跨话题编号、选人和草稿修改。 |
@@ -17,6 +17,31 @@
 - 当前虚拟环境缺少 pypdf。该选集临时使用本机已有的 6.9.2，未修改依赖锁。受本地共享内存和端口权限限制，未验证 PostgreSQL、真实进程监听和完整回归。FastAPI TestClient 检查 live、ready 返回 200，内部任务路径 404。
 - 代码统计和质量报告脚本可运行。未执行部署、生产数据库变更或钉钉读写。历史开发记录和待验证项如下。
 - MERGE-02 本地对照（`check-eureka.sh`，112 项）修复完成：**62 passed / 50 skipped / 0 failed**。50 项旧流程测试按用户确认标为 obsolete skip（统一 Loop 重构 d1483be 已删除对应旧流程），原因在各测试 `pytest.skip` 与 [HANDOFF](HANDOFF.md)。
+
+### 发布核查
+
+- 发布候选 `a7f2e50`，镜像 `20261222-a7f2`，digest `sha256:1d19e0ba75d0e1c6f28690a510b53a046f679d47b385c20ab6a1a6c9bdbb34ae`。发布记录为全量 1081 passed / 51 skipped、Helm lint 通过、镜像已推送。以本机推送记录和失败 Job 的镜像引用交叉核对 digest。
+- `kubernetes-admin@kubernetes` / `eureka-dev` / `eureka-v2`。Helm revision 40 的 pre-upgrade Job 报 `Can't locate revision identified by '0054_conversation_memory'`，发布流程未进入 smoke。经 `helm history` 确认 revision 41 已回滚至 revision 39。经 `kubectl get deployments` 核对旧镜像的 API 1/1、Bot 1/1、Worker 2/2 Ready。
+- 旧链文件在合并前的 `3586b04` 中存在，失败候选的 `alembic heads` 输出 `0063_ops_admin`。用 `3586b04` 的真实迁移在本地独立 PostgreSQL 建库，并加入合成清除事件及回复。候选复现同一错误。临时补回旧文件后 `upgrade head` 因双头失败，`upgrade heads` 因旧 `clear_memory` 事件触发约束失败。隔离库确认事务回滚，版本和旧事件保留。
+
+### 兼容迁移验收
+
+- 变更包括 [发布迁移入口](../migrations/upgrade.py)、[原发布脚本](../migrations/legacy_versions/0054_conversation_memory.py)、[0064](../migrations/versions/0064_legacy_clear_history.py)、Helm 迁移 Job、清除边界和 PostgreSQL 集成用例。迁移与授权同一事务提交。原发布脚本与 `3586b04` 的 Git blob 一致。统一链单一 head 为 0064。
+- 在隔离 PostgreSQL 用原始 Git 历史建库后补入合成历史，再执行升级。清除标记改名，任务状态、原回执及回查调度字段保留。清除前及同一时刻的上下文被拦截，清除后的同单聊和其他单聊仍可继续。两个并发迁移请求均成功收敛。运行角色可读新投影并复用回复，禁止修改清除历史或执行 DDL。
+- 用缺失运行角色模拟授权阶段失败，事务保留旧 revision、清除事件、回执和旧短期密文。使用 `pg_dump` 与 `pg_restore` 将升级前备份恢复到独立数据库，核对 0054 revision、清除历史、原回执和旧授权。升级成功时旧短期会话密文不迁入统一投影。正式环境回滚边界见 [ADR](adr/DECISIONS.md#0054-兼容迁移)。
+- `make test` 使用锁定依赖，全量 **1082 passed / 51 skipped**。旧库迁移、部署钩子、统一链与记忆定向复跑 **47 passed**。使用合成镜像引用执行 Helm lint 通过。改动保留在工作树，按用户要求未重发、未连接目标数据库、未执行钉钉真机验证。
+
+### eureka-dev revision 41 真机验收
+
+- 旧版单聊验证通过本人委托、日程、视频会议日期过滤的空结果、精确找群、联系人及日程跨轮追问。待办取数成功，返回 5 条，未满足最多 3 条的要求。
+- 群消息工具已执行，但丢失了用户明确指定的关键词。文档自然语言与 `/ask` 均返回帮助，运行进程缺少文档端点变量。候选版本及写入验收仍待授权环境和资源。见 [真机证据](evidence/E-005/live-2026-12-22-r41.md)。
+
+### E-005 / C08、C09、C14 · 真机问题本地修复
+
+- **C08 单聊查群消息**。当前分支已有结果范围复核，但比较基准是模型提议的关键词。统一循环在执行首轮和续搜前，绑定「包含」「关键词」等标记后的引号原词，分开处理群名及检索词。有多个显式原词时，仅接受其中一个作为本次关键词。模型误用群名片段时，PostgreSQL 集成测试仍以用户原词和原群查询。
+- **C14 待办**。当前分支已能按覆盖情况显示数量，展示仍固定为 15 条以内。新增模型展示参数，显式条数由服务端约束。完整分页按筛选后的去重条目计总数，部分查询只报已查到的数量。展示上限不影响分页，AI 卡片及加密 Outbox 使用同一格式，短期引用仅保留已展示的条目。集成测试五条待办，要求最多三条标题时两种交付均展示总数 5 和三条标题。
+- **C09 文档**。旧环境仅引用旧键名，实际进程未加载文档端点，且当前仓库已退役原 `/find-doc` 实现。恢复该命令作为统一只读 Loop 的确定性搜索入口，复用自然语言和 `/ask` 的 DWS Doc MCP 准入。测试模拟覆盖 Secret 可配置端点、授权执行、开关关闭零上游调用及可见提示。Helm 本地渲染验证 `EUREKA_DWS_MCP_DOC_SEARCH_ENABLED`、可选 Secret 键 `EUREKA_DWS_MCP_DOC_URL` 和遗漏依赖时失败。见 [文档入口及配置](message-processing-architecture.md#5-其他入站路由)。
+- `make test` 按锁定依赖全量通过 **1088 passed / 51 skipped**，Helm lint 和文档开关正反渲染通过。改动保留在 `agent-loop@a7f2e50` 工作树，没有新增迁移或外部依赖。按用户要求暂不重发，端点的现网授权和三项真机复验仍待验证。
 
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
 

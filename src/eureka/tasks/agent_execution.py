@@ -28,7 +28,8 @@ from eureka.agent.goal_policy import (
     prerequisite,
     read_identity as _read_identity,
 )
-from eureka.tools.group_tools import is_group_reference
+from eureka.tools.group_tools import bind_explicit_message_keyword, is_group_reference
+from eureka.tools.todo_tools import bind_todo_display
 from eureka.agent.planner import CALENDAR_ZONE, WEEKDAYS, IncompleteGoal, InvalidToolProposal, ModelCallFailed, PlanningFailed, validate_completion
 from eureka.agent.runtime import (
     AgentState,
@@ -122,6 +123,7 @@ _UNIFIED_FOLLOWUP_GUIDANCE = (
     "Pass ONLY the bare verified ref (e.g. 'G2') or exact group name as group_name (never 'G2 · name'). "
     "If the user's request is already completely satisfied by the observations so far, STOP and call NO tool. "
     "Never call the same read tool with the same arguments twice; once a read step already succeeded (status='ok' or 'no_match') and satisfies the request, STOP and call NO tool. "
+    "A complete empty result for an explicit message keyword is valid evidence. Preserve that keyword in follow-ups. "
     "If the user asked for a follow-up action — such as reading/summarizing messages from a found or unread group, "
     "reading a listed document, checking another domain (calendar/todo/contacts), creating a todo/meeting draft "
     "(which only opens a confirmation card for user approval), or clarifying which of multiple targets to pick — "
@@ -150,6 +152,7 @@ def _format_step_text(outcome) -> str | None:
         return format_todo_reply(
             outcome.result, authorized=True, is_done=outcome.is_done,
             due_range=outcome.due_range, filter_label=outcome.filter_label,
+            display_limit=outcome.display_limit, titles_only=outcome.titles_only,
         )
     if isinstance(outcome, ContactReadOutcome):
         return format_contact_reply(outcome.result, authorized=True, query_name=outcome.query_name)
@@ -263,6 +266,14 @@ def execute_unified_agent_loop(
         else datetime.now(CALENDAR_ZONE)
     )
     today = now_local.date()
+    user_request = original_goal if original_goal is not None else request_ctx.question
+
+    def bind_read_arguments(proposal):
+        try:
+            proposal = bind_explicit_message_keyword(proposal, user_request)
+        except ValueError as error:
+            raise PlanningFailed(str(error)) from None
+        return bind_todo_display(proposal, user_request)
 
     # Server-owned verified entity tables (raw DingTalk IDs never leak into model context).
     conversation = getattr(request_ctx, "conversation", None)
@@ -686,8 +697,10 @@ def execute_unified_agent_loop(
             da, db = outcome.due_range
             projected_steps[f"step_{prior_steps + step}_due_range"] = f"{da or '*'}..{db or '*'}"
         if res is not None and res.status in {"ok", "partial"}:
-            items = [f"{idx}. [{'已完成' if t.done else '未完成'}] {_trim(t.subject, 60)}" for idx, t in enumerate(res.items[:10], 1)]
-            projected_steps[f"step_{prior_steps + step}_todos"] = " | ".join(items) or "无待办"
+            items = [f"{idx}. [{'已完成' if t.done else '未完成'}] {_trim(t.subject, 60)}"
+                     for idx, t in enumerate(res.items[:min(outcome.display_limit, 10)], 1)]
+            projected_steps[f"step_{prior_steps + step}_todos"] = " | ".join(items)
+            projected_steps[f"step_{prior_steps + step}_todo_count"] = len(res.items)
         return Observation(status, status in {"ok", "no_match"}, (TODO_LIST_TOOL, outcome))
 
     def handle_contact_search(decision, state: AgentState):
@@ -1026,11 +1039,13 @@ def execute_unified_agent_loop(
             logger.info("unified_loop_decision", extra=log_fields(
                 "agent_tool_decision", tool_id=decision.tool_id, step_id=next_step, decision_source="model",
             ))
+        if decision.proposal is not None:
+            decision = replace(decision, proposal=bind_read_arguments(decision.proposal))
         return decision
 
     outcome = run_agent_loop(
         AgentState(original_goal or request_ctx.question, remaining_steps=max_steps),
-        ModelDecision("CALL_TOOL", proposal=initial_proposal),
+        ModelDecision("CALL_TOOL", proposal=bind_read_arguments(initial_proposal)),
         read_handlers,
         decide_next,
         write_tool_ids=WRITE_TOOL_IDS | frozenset({PROGRESS}),

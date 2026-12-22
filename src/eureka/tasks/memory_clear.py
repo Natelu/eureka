@@ -20,7 +20,7 @@ def after_latest_clear(alias):
         WHERE (reset.tenant_id,reset.installation_id,reset.actor_ref,reset.conversation_ref)=
               ({alias}.tenant_id,{alias}.installation_id,{alias}.actor_ref,{alias}.conversation_ref)
           AND reset.conversation_kind='private' AND reset.command='{COMMAND}'
-          AND reset.received_at>{alias}.received_at
+          AND reset.received_at>={alias}.received_at
     )"""
 
 

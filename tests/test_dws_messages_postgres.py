@@ -822,14 +822,15 @@ def test_c08_message_search_ai_card_scoped_global_disambiguation_isolation_and_r
     assert "算力方案最终版已发文档" not in ai_cards.updates[-1][1]
 
     # 2. Scoped group + sender search -> passes openConversationId and filters to 张三 only
-    model_response_args = {"keyword": "算力方案", "group_name": "项目评审群", "sender_name": "张三"}
+    model_response_args = {"keyword": "评审", "group_name": "项目评审群", "sender_name": "张三"}
     t2 = receive(conn, InboundEvent("T", "I", "c08-a2", "A", "dm-A", "private", "model_query"),
-                 question="找一下项目评审群张三发的算力方案", cipher=question_cipher)
+                 question="在「项目评审群」找张三发的包含「算力方案」的消息", cipher=question_cipher)
     assert process_model_query(
         conn, "T", "I", cipher, planner, question_cipher,
         oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
     ) == t2
     assert search_calls[-1][1].get("openConversationId") == "cid-review"
+    assert search_calls[-1][1]["keyword"] == "算力方案"
     # Verify endTime is clamped to <= now (DingTalk returns empty for future endTime)
     assert search_calls[-1][1]["endTime"] <= int(datetime.now(timezone.utc).timestamp() * 1000) + 5000
     card2 = ai_cards.updates[-1][1]

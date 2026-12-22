@@ -26,6 +26,8 @@ class ToolProposal:
     todo_due_before: date | None = None
     todo_due: str = "any"
     todo_priority: str = "any"
+    todo_display_limit: int | None = None
+    todo_titles_only: bool = False
     todo_batch_create: tuple[str, ...] | None = None
     todo_manage: dict | None = None
     contact_query: str | None = None

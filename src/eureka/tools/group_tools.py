@@ -1,4 +1,5 @@
 """Model-facing tools for group discovery, message search and personal mentions."""
+from dataclasses import replace
 from datetime import date
 import re
 from typing import Literal
@@ -22,6 +23,11 @@ from eureka.tools.gateway_messages import (
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 _DATE_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_EXPLICIT_MESSAGE_TERM = re.compile(
+    r'(?:包含|含有|关键词(?:为|是)?\s*[:：]?|containing\b|keyword\s*[:=])\s*'
+    r'(?:「([^」]+)」|『([^』]+)』|“([^”]+)”|"([^"]+)")',
+    re.IGNORECASE,
+)
 GROUP_DETAIL_FUNCTION = "read_group_detail"
 GROUP_MESSAGES_FUNCTION = "read_group_messages"
 MESSAGE_SEARCH_FUNCTION = "search_group_messages"
@@ -196,6 +202,26 @@ def _parse_mentions_args(arguments) -> ToolProposal:
     return _parse_message_search_args(arguments, mentions_only=True)
 
 
+def bind_explicit_message_keyword(proposal, question):
+    """Bind quoted text-match operands separately from the inferred topic."""
+    if proposal.tool_id != MESSAGE_SEARCH_TOOL or (proposal.context_ref or "").startswith("M-"):
+        return proposal
+    terms = tuple(dict.fromkeys(
+        next(term for term in match.groups() if term is not None).strip()
+        for match in _EXPLICIT_MESSAGE_TERM.finditer(question)
+    ))
+    if any(not term or len(term) > MAX_SEARCH_KEYWORD or not term.isprintable() for term in terms):
+        raise ValueError("invalid explicit message keyword")
+    if not terms:
+        return proposal
+    if len(terms) > 1:
+        if proposal.message_keyword not in terms:
+            raise ValueError("message search must use one of the specified keywords")
+        return proposal
+    term, = terms
+    return replace(proposal, message_keyword=term)
+
+
 def _parse_unread_chats_args(arguments) -> ToolProposal:
     if not isinstance(arguments, dict) or not arguments.keys() <= _ALLOWED_UNREAD_CHATS_KEYS:
         raise ValueError("unexpected unread chats arguments")
@@ -351,7 +377,8 @@ BOUND_GROUP_DETAIL = ModelTool(
 BOUND_MESSAGE_SEARCH = ModelTool(
     MESSAGE_SEARCH_FUNCTION,
     MESSAGE_SEARCH_TOOL,
-    "Search messages by keyword strictly inside the ALREADY VERIFIED group (server pins group ID).",
+    "Search messages by keyword strictly inside the ALREADY VERIFIED group (server pins group ID). "
+    "Preserve an explicitly specified keyword verbatim.",
     {
         "type": "object",
         "properties": {
@@ -383,7 +410,8 @@ MESSAGE_SEARCH = ModelTool(
     "decision, or someone's remark (e.g. '上周谁在项目群发过算力方案', '找一下张三昨天发的回调地址', '搜一下测试群关于部署的消息'). "
     "A sender filter is one-way, never a private conversation. For a request to summarize an entire "
     "one-to-one chat, explain the limitation and ask for a concrete topic, never invent a keyword. "
-    "Extract a concise, distinctive keyword (2-12 chars); OMIT group_name, sender_name, start_date, and end_date "
+    "Preserve an explicitly specified keyword verbatim. Otherwise extract a concise, distinctive topic (2-12 chars). "
+    "OMIT group_name, sender_name, start_date, and end_date "
     "unless the user explicitly mentions them.",
     {
         "type": "object",

@@ -13,6 +13,7 @@ from eureka.tasks.group_intent import HELP_CMD, GroupRequest, parse_group_reques
 from eureka.tasks.group_interaction import COMMAND as GROUP_INTERACTION, resume_group_request
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks import memory_clear
+from eureka.tools.doc_tools import FIND_DOC_COMMAND
 from eureka.workplace.message_text import strip_eureka_address
 from eureka.tasks.request_cancellation import COMMAND_WORDS
 from eureka.tasks.todo_confirmation import (
@@ -181,6 +182,13 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         if kind != "private":
             return None
         command = "self_profile"
+    elif (authorization_enabled and profile_enabled and model_cipher is not None
+          and (command == FIND_DOC_COMMAND or command.startswith(FIND_DOC_COMMAND + " "))
+          and len(command.encode()) <= 2048):
+        if kind != "private":
+            return None
+        question = command
+        command = "model_query"
     elif authorization_enabled and profile_enabled and model_cipher is not None and command.startswith("/ask "):
         if kind != "private":
             return None

@@ -360,7 +360,7 @@ def test_todo_list_supports_beijing_due_date_filtering_and_partial_preservation(
 
     empty = gateway_todo.filter_todos_by_due_date(raw, due_after=date(2026, 12, 20), due_before=date(2026, 12, 20))
     assert empty.status == "no_match" and empty.items == ()
-    assert "当前未查到你在本组织 2026-12-20 截止的未完成待办。" in format_todo_reply(
+    assert "当前未查到你在本组织 2026-12-20 截止的未完成待办（共 0 项）。" in format_todo_reply(
         empty, authorized=True, is_done=False, due_range=(date(2026, 12, 20), date(2026, 12, 20)),
     )
 

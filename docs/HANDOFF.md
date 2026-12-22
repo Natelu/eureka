@@ -4,21 +4,29 @@
 
 ### 下次先做
 
-1. **MERGE-02** 112 项对照已无 failed：62 passed / 50 skipped。50 项旧流程测试（composed_read、message_todo、R3 双对照、文档批量选择、旧三模式对照等）按用户决定标为 obsolete skip，原因写在各自函数第一行。后续若恢复这些功能再迁回测试；未推送、未部署。
-2. **MERGE-01** 在支持 PostgreSQL 的环境用锁定依赖复跑迁移、清除屏障和并发窗口；0054_conversation_memory 环境独立演练。
-3. **MSG-01** 从 `src/eureka/tools/group_tools.py` 和 `src/eureka/tasks/agent_message_search.py` 验证单聊历史澄清和检索范围。
+1. **MERGE-01** 兼容迁移本地验收通过，按用户要求暂停发布。后续获准后从 `migrations/upgrade.py` 和 [ADR](adr/DECISIONS.md#0054-兼容迁移) 核对发布计划，先检查目标库 revision、备份和旧实例排空。进入新版本前核实迁移授权、服务 rollout 与 smoke。
+2. **MSG-01** 从 `src/eureka/tools/group_tools.py` 和 `src/eureka/tasks/agent_message_search.py` 验证单聊历史澄清和检索范围。
+3. **E-005 / C08 / C09 / C14** 三项修复本地回归已过。获准上线后，从 [WBS](WBS.md#e-005--c08c09c14--真机问题本地修复) 复测原提示词。C09 需先确认 Doc MCP 开关及个人委托，验收自然语言、`/ask` 与 `/find-doc`。
 
 ### 当前状态
 
-- 修复副本 `/Users/lu/Documents/Codex/2026-12-22/new-chat/work/eureka` 在 `agent-loop@99b943d` 上加了两个修复提交，工作树还有未提交的测试夹具调整；主仓 `/Users/lu/code/eureka` 仍是 99b943d。未推送、未部署。
+- 主仓 `agent-loop@a7f2e50` 已包含 MERGE-02 修复。发布候选 `20261222-a7f2` 全量 1081 passed / 51 skipped，Helm lint 和镜像推送通过。候选未上线。
+- `eureka-dev/eureka-v2` revision 40 的 pre-upgrade Job 找不到 `0054_conversation_memory`，Helm 自动回滚。当前 revision 41 对应回滚至 39，旧版 API、Bot 和 Worker 副本全部 Ready。发布未进入 smoke，未做真实钉钉验证。见 [WBS](WBS.md)。
+- 本地工作树新增到 `0064_legacy_clear_history` 的兼容路径。隔离 PostgreSQL 从原始 `3586b04` 迁移历史建库后验证清除屏障、完整回执、运行权限、并发升级、授权失败回滚和升级前备份恢复。全量 1082 passed / 51 skipped，定向 47 passed，Helm lint 通过。未提交、未重发，实际业务库未验证。
+- 已在 revision 41 的旧版用本机钉钉 Eureka 单聊完成只读抽测。本人委托、日程、视频会议列表空结果、找群、通讯录与日程续接可用。待办条数未遵循指令，群消息关键词偏离，文档查询回帮助。未执行真实业务写操作。见 [验收明细](evidence/E-005/live-2026-12-22-r41.md)。
+- 工作树已修复单聊群消息显式关键词、待办展示限制与总数、DWS Doc MCP 的 `/find-doc` 入口和 Helm 配置联动。全量 1088 passed / 51 skipped，Helm lint 与文档开关正反渲染通过。候选未重发，现网未改。
 - 对照：base3811 111 failed/1 passed，merge99 112 failed，修复副本从 78 failed/34 passed 降为 **0 failed / 62 passed / 50 skipped**（12:11 复跑，50 项旧流程测试按用户确认标 skip）。
 - 已适配：统一 Agent Loop 的 goal review（测试模型需回 `{"completed":…,"remaining":[]}`）、新的文档 AI 卡片文案与编号、PII/引用分类检查点步号、`plan_tool`-only 旧 planner 的单次读取收尾。
-- 50 项 skip 覆盖的是 d1483be 统一 Loop 重构删掉的旧流程，不代表已验证；完整回归、迁移、真实模型与部署均未执行。
+- 112 项对照中的 50 项 skip 覆盖 d1483be 统一 Loop 重构删掉的旧流程。后续恢复功能时重新评估对应测试。
 
 ### 本日记录
 
-- 12:11 · MERGE-02 按用户确认把 50 项旧流程测试标为 pytest.skip 并写明 d1483be 统一 Loop 重构原因（composed_read/message_todo/R3/document_directory/旧三模式/文档批量选择等）。112 项对照：62 passed / 50 skipped / 0 failed。
+- 15:55 · E-005 / C08 / C09 / C14 修复旧版真机发现的问题及当前分支兼容入口，隔离 PostgreSQL 回归通过。按要求暂停发布。
+- 15:41 · E-004 / E-005 完成旧版 revision 41 的 Eureka 单聊只读实测，记录通过项及群消息、文档和待办偏差。候选未部署。
+- 15:22 · MERGE-01 完成旧版 0054 兼容迁移及隔离验收，Helm 迁移与运行授权同一事务提交。用户要求先不重发，停在本地工作树。
+- 15:01 · MERGE-01 核查 `a7f2e50` 发布中的旧迁移缺失与 Helm 回滚。在隔离 PostgreSQL 复现并确认仅补文件也不能完成升级。未修改集群或业务库，迁移修复待做。
 - 12:20 · MERGE-02 群消息卡片用例续修：摘要恢复改走文本 Outbox、B 无群结果走 goal review、摘要转待办补 propose 工具调用；仍卡在“群替换后旧引用不得再生成待办”的安全断言，未通过。剩余 50 项几乎都指向 d1483be 统一 Loop 重构删除的旧流程（composed_read 已无调用方、message_todo.py 已删、document_directory_read.py 已删、旧执行模式/文档批量选择已删），待决定标记 obsolete 还是恢复旧实现。
+- 12:11 · MERGE-02 按用户确认把 50 项旧流程测试标为 pytest.skip 并写明 d1483be 统一 Loop 重构原因（composed_read/message_todo/R3/document_directory/旧三模式/文档批量选择等）。112 项对照：62 passed / 50 skipped / 0 failed。
 - 12:05 · MERGE-02 修复撤权后 AI 卡片断言：`finish_ai_card` 现在固定 `failed=False`，失败标记只体现在正文的 ✕ 文案；全量 50 failed / 62 passed。日历与身份 25 项已全通过。
 - 12:04 · MERGE-02 `test_model_tool_path_keeps_identity_outside_the_model` 全 25 项通过：非法参数/未注册工具/并行调用/超时改为按三次校验或中断路径断言，不再期待旧 Transient profile 结果；日历读取补 goal review，前一天场景补目标 TTL，meeting_disabled 改测统一 Loop 不提供写工具、只读日历。全量 51 failed / 61 passed。
 - 12:01 · MERGE-02 继续按统一 Loop 协议修测试模拟：单条消息搜索恢复改走 goal review 与文本 Outbox，暂停卡断言按是否已开始卡片区分，编号追问补同群同日期范围，日程冲突卡用新文案；全量 63 failed / 49 passed。

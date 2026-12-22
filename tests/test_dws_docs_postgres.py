@@ -24,7 +24,7 @@ from eureka.integrations.dingtalk.dws_mcp import (
     DEFAULT_DOC_MCP_URL,
     DwsMcpSettings,
 )
-from eureka.integrations.dingtalk.inbound import StreamBinding
+from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.tasks.delivery import deliver_one
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim
@@ -130,6 +130,69 @@ class _FakeAICardSender:
     def finish_ai_card(self, *, out_track_id, content_key="msgContent", content="", failed=False):
         self.updates.append((out_track_id, content, True))
         return "ACCEPTED"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_find_doc_uses_only_the_admitted_doc_endpoint(conn, database, monkeypatch, enabled):
+    import requests
+
+    cipher, question_cipher = _cipher(b"1"), _cipher(b"2")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="token-A")
+    endpoint = "https://mcp-gw.dingtalk.com/server/fixture-doc"
+    env = {
+        "DINGTALK_TENANT_ID": "T", "DINGTALK_INSTALLATION_ID": "I", "DINGTALK_ROBOT_CODE": "bot",
+        "EUREKA_DWS_MCP_ENABLED": "1", "EUREKA_DWS_MCP_DOC_SEARCH_ENABLED": str(int(enabled)),
+        "EUREKA_DWS_MCP_DOC_URL": endpoint, "EUREKA_COMPOSED_READ_ENABLED": "0",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    dws = DwsMcpSettings.from_env()
+    requests_seen = []
+
+    def fake_get(url, **kwargs):
+        assert url == DEFAULT_ADMISSION_URL
+        return _json_resp({"success": True, "result": {"cliAuthEnabled": True}})
+
+    def fake_post(url, *, headers, json, **kwargs):
+        assert headers["x-user-access-token"] == "token-A"
+        requests_seen.append(url)
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _mcp_resp(json["id"], {"result": [{"orgEmployeeModel": {
+                "corpId": "T", "orgUserId": "A",
+            }}]})
+        assert url == endpoint and json["params"]["name"] == "search_documents"
+        assert json["params"]["arguments"]["keyword"] == "北辰方案"
+        return _mcp_resp(json["id"], {"success": True, "documents": [{
+            "nodeId": "n-beichen", "name": "北辰方案",
+            "docUrl": "https://alidocs.dingtalk.com/i/nodes/n-beichen",
+            "extension": "adoc", "nodeType": "file",
+        }], "hasMore": False})
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(requests, "post", fake_post)
+    task_id = accept_callback(
+        conn, oauth.binding, BOT_TOPIC,
+        dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", conversationType="1",
+             senderId="sender", chatbotUserId="robot", senderStaffId="A", msgId="find-doc",
+             conversationId="dm-A", msgtype="text", text={"content": "/find-doc 北辰方案"}),
+        authorization_enabled=True, profile_enabled=True, model_cipher=question_cipher,
+    )
+    assert task_id
+    ai_cards = _FakeAICardSender()
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key", runtime_turns=True)
+    assert process_model_query(
+        conn, "T", "I", cipher, planner, question_cipher, oauth=oauth, dws_mcp=dws, ai_card_sender=ai_cards,
+    ) == task_id
+    if enabled:
+        assert endpoint in requests_seen
+        assert "已搜索文档" in ai_cards.updates[-1][1] and "北辰方案" in ai_cards.updates[-1][1]
+    else:
+        assert requests_seen == []
+        sender = Mock()
+        sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+        assert "当前环境未启用文档搜索" in sender.send_calendar_read_result.call_args.args[1]
 
 
 def test_c09_c10_docs_ai_card_clarify_unsupported_isolation_outbox_and_revocation(

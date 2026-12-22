@@ -13,6 +13,9 @@
 {{- if and .Values.dwsMcp.enabled (not (and .Values.oauth.enabled .Values.runtime.bot .Values.runtime.worker)) }}
 {{- fail "dwsMcp.enabled requires oauth.enabled, runtime.bot and runtime.worker" }}
 {{- end }}
+{{- if and .Values.dwsMcp.docSearchEnabled (not (and .Values.dwsMcp.enabled .Values.model.askEnabled)) }}
+{{- fail "dwsMcp.docSearchEnabled requires dwsMcp.enabled and model.askEnabled" }}
+{{- end }}
 {{- if and .Values.confirmationCard.enabled (not .Values.oauth.enabled) }}
 {{- fail "confirmationCard.enabled requires oauth.enabled" }}
 {{- end }}

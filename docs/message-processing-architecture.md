@@ -163,10 +163,12 @@ sequenceDiagram
 | `/whoami` | `profile_check.process_profile_check()` → `gateway_delegated.invoke()` |
 | 「查我的待办」 | `ChatPlanner.plan_tool()` → `gateway_todo.read_todo_list()`（DWS MCP 优先 / OAuth 2.1 MCP / OpenAPI 降级）→ `todo_read_reply.stage_todo_reply()`，详见 [Eureka DWS MCP 通道架构](dws-mcp-architecture.md) |
 | 「帮我找某某群」 | `ChatPlanner.plan_tool()` → `gateway_groups.search_visible_groups()` → DWS IM MCP 与 `EntitySource` → `group_read_reply.stage_group_reply()` → 加密私聊 Outbox。按员工与 `dwsMcp.groupSearchEnabled` 准入 |
-| `/find-doc 关键词` | `document_jobs.process_document_search()` → `gateway_documents.search_document_pilot()` |
+| `/find-doc 关键词` | Eureka 单聊显式搜索。入站进入 `model_query`，统一 Agent Loop 固定执行 `workplace.docs.search`，经 Tool Gateway 调用 DWS Doc MCP。自然语言与 `/ask` 在同一准入下由模型选用该工具 |
 | `/propose-calendar`、`/propose-todo` | 直接创建对应待确认子任务，进入第 4 节通用确认分支 |
 | 卡片回调（HTTP 确认卡 / Stream 表单卡） | `card_callback.card_callback_router()`（`POST /callbacks/dingtalk/card/{token}`）、`bot.FormCardCallbackHandler`（Stream `/v1.0/card/instances/callback`） |
 
 命令识别及启用条件见 [inbound.py](../src/eureka/integrations/dingtalk/inbound.py#L59)。Worker 各任务入口见 [worker.py](../src/eureka/apps/worker.py#L90)。
+
+文档搜索需要 `dwsMcp.enabled=true`、`dwsMcp.docSearchEnabled=true`、`model.askEnabled=true` 和有效的个人委托及组织 CLI 准入。DWS Secret 可通过 `EUREKA_DWS_MCP_DOC_URL` 覆盖仓库记录的官方 Doc 路由 `https://mcp-gw.dingtalk.com/server/doc`。旧版变量 `EUREKA_DWS_MCP_DOCUMENT_URL` 已退役。文档开关关闭时，显式命令给出功能未启用的提示。
 
 

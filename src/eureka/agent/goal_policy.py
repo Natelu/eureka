@@ -47,12 +47,16 @@ def read_identity(action, today):
         data = [scope, action.todo_due_after, action.todo_due_before]
         if (action.todo_due, action.todo_priority) != ("any", "any"):
             data.extend((action.todo_due, action.todo_priority))
+        if action.todo_display_limit is not None or action.todo_titles_only:
+            data.extend((action.todo_display_limit, action.todo_titles_only))
     else:
         scope = None
         data = asdict(action)
         # Disclosure metadata is not part of the business operation or legacy cache key.
         data.pop("remaining_outcomes")
         data.pop("discovered_tool")
+        data.pop("todo_display_limit")
+        data.pop("todo_titles_only")
     return sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest(), scope
 
 

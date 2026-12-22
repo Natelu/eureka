@@ -151,6 +151,8 @@ class RobotReplies:
                 if self.profile_enabled:
                     commands.append("/clear  重置当前私聊的短期上下文")
             if nl_ready:
+                if actor_admitted(destination, self.doc_search_actors):
+                    commands.append("/find-doc <关键词>  搜索可见文档")
                 commands.extend((
                     "/pause-request /resume-request  暂停或继续上一条办公请求",
                     "/cancel-request  撤回上一条尚未提交结果的请求",

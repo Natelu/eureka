@@ -11,6 +11,7 @@ from eureka.tools.gateway_documents import DOC_READ_TOOL, DOC_SEARCH_TOOL
 from eureka.tools.proposals import ModelTool, ToolProposal
 
 DOC_SEARCH_FUNCTION = "search_my_docs"
+FIND_DOC_COMMAND = "/find-doc"
 DOC_READ_FUNCTION = "read_my_doc_content"
 
 _ALLOWED_DOC_SEARCH_KEYS = frozenset({"keyword", "extensions", "recent_mode", "folder"})
