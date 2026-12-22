@@ -1731,3 +1731,97 @@ def test_resume_calendar_and_undone_todos_once(conn, database, monkeypatch, runt
     if mode == "different_filter":
         assert "wrong_todo_filter" in model.call_args_list[3].args[1]
     assert goal not in caplog.text and "模拟交周报" not in caplog.text
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_private_conversation_reply_through_worker_and_outbox(conn, database, monkeypatch, restart):
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    text = "不客气，有事随时找我。"
+    def fake_post(url, **kwargs):
+        assert url == "https://model.invalid/v1/chat/completions"
+        return _json_resp({"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"reply": text}, ensure_ascii=False)}}]})
+    http = Mock(side_effect=fake_post)
+    monkeypatch.setattr("requests.post", http)
+    task = receive(conn, InboundEvent("T", "I", "chat-reply", "A", "dm-A", "private", "model_query"),
+                   question="谢谢，辛苦了", cipher=questions)
+    if restart:
+        from eureka.tasks import model_query
+        original = model_query._read
+        def stop_after_checkpoint(*args, **kwargs):
+            original(*args, **kwargs)
+            raise SystemExit()
+        with monkeypatch.context() as scoped:
+            scoped.setattr(model_query, "_read", stop_after_checkpoint)
+            with pytest.raises(SystemExit):
+                process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth)
+        conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth) == task
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == ("SUCCEEDED",)
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+    assert sender.send_calendar_read_result.call_args.args[1] == text
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+    http.assert_called_once()
+    def second_post(url, **kwargs):
+        assert "conversation" in kwargs["json"]["messages"][0]["content"]
+        assert text in kwargs["json"]["messages"][0]["content"]
+        return _json_resp({"choices": [{"finish_reason": "stop", "message": {
+            "content": json.dumps({"reply": "好的。"}, ensure_ascii=False)}}]})
+    monkeypatch.setattr("requests.post", second_post)
+    follow = receive(conn, InboundEvent("T", "I", "chat-reply-2", "A", "dm-A", "private", "model_query"),
+                     question="好", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth) == follow
+
+
+@pytest.mark.parametrize("card", [False, True])
+def test_calendar_overview_through_worker_preserves_verified_list(conn, database, monkeypatch, card):
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture", runtime_turns=True)
+    day = datetime.now(SHANGHAI).date()
+    start = datetime.combine(day, datetime.min.time(), tzinfo=SHANGHAI) + timedelta(hours=9)
+    read = Mock(return_value=CalendarResult("ok", (
+        CalendarEvent("hidden-event-1", start, start + timedelta(hours=2), "项目会"),
+        CalendarEvent("hidden-event-2", start + timedelta(hours=1), start + timedelta(hours=3), "评审会"),
+    )))
+    monkeypatch.setattr("eureka.tasks.agent_calendar.read_calendar_range", read)
+    def selection(content, prompt, tools, *, phase="initial", **kwargs):
+        assert "hidden-event-" not in content + prompt
+        if phase == "initial":
+            return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+                "type": "function", "function": {"name": "list_my_calendar_events",
+                     "arguments": json.dumps({"start_date": str(day), "end_date": str(day), "remaining": [],
+                                             "presentation": "calendar_overview"})},
+            }]}}]}
+        assert "calendar_overview" in prompt
+        items = json.loads(content)["observations"]["goal_items"]
+        review = {"completed": list(items), "requested": [item["kind"] for item in items.values()],
+                  "remaining": [], "presentation": "calendar_overview"}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(review)}}]}
+    monkeypatch.setattr(planner, "_request_selection", selection)
+    task = receive(conn, InboundEvent("T", "I", "calendar-overview", "A", "dm-A", "private", "model_query"),
+                   question="今天忙不忙？", cipher=questions)
+    sender = Mock()
+    sender.start_ai_card.return_value = "ACCEPTED"
+    sender.update_ai_card.return_value = "ACCEPTED"
+    sender.finish_ai_card.return_value = "ACCEPTED"
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth, calendar_actor="A",
+                               ai_card_sender=sender if card else None) == task
+    if card:
+        body = sender.finish_ai_card.call_args.kwargs["content"]
+    else:
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+        body = sender.send_calendar_read_result.call_args.args[1]
+    assert "3小时0分钟" in body and "项目会" in body and "评审会" in body
+    assert "hidden-event-" not in body
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == ("SUCCEEDED",)
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+    read.assert_called_once()

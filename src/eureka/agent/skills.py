@@ -33,7 +33,7 @@ def turn_guidance(domains, *, planning=False, discovery=False):
                      "Use [] only for a standalone lookup.")
     if planning:
         parts.append(
-            "Choose a business tool directly whenever possible. plan_task is optional for complex dependencies. "
+            "When a tool is necessary, choose the simplest admitted business tool; plan_task is optional for complex dependencies. "
             "If planning, include all outcomes in order, including reads already performed. "
             "Read objectives need only kind. Only calendar accepts start_date and end_date as a pair. "
             "Use requires only for prerequisite reads. For creation include audience, exact targets, "

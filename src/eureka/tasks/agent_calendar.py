@@ -36,6 +36,7 @@ class CalendarReadOutcome:
     result: CalendarResult = field(repr=False)
     credential_ref: UUID = field(repr=False)
     date_range: tuple[date, date] | None
+    presentation: str | None = None
 
 
 def _log(lease, tool_id, started, outcome, step_no=1):

@@ -61,6 +61,7 @@ class ToolProposal:
     objectives: tuple[str, ...] = ()
     goal_plan: tuple[dict, ...] = field(default=(), repr=False)
     context_ref: str | None = None
+    presentation: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

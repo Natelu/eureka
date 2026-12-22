@@ -85,16 +85,28 @@ def _direct_read(tool, kinds):
         "description": "Other requested results still owed after this read. [] only for a standalone lookup.",
     }
 
+    calendar_view = tool.name == CALENDAR_RANGE.name
+    if calendar_view:
+        params["properties"]["presentation"] = {
+            "type": "string", "enum": ["list", "calendar_overview"],
+            "description": "Choose calendar_overview for a question about how busy/scheduled the time is; list for a simple listing.",
+        }
+
     def parse(args):
-        if not isinstance(args, dict) or "remaining" not in args:
+        if not isinstance(args, dict):
             return tool.parse_arguments(args)
         args = dict(args)
+        presentation = args.pop("presentation", None) if calendar_view else None
+        if presentation not in (None, "list", "calendar_overview"):
+            raise ValueError("invalid calendar presentation")
+        if "remaining" not in args:
+            return replace(tool.parse_arguments(args), presentation=presentation)
         rest = args.pop("remaining")
         if not isinstance(rest, list) or len(rest) > 7 or any(
             not isinstance(k, str) or k not in kinds for k in rest
         ):
             raise ValueError("invalid remaining outcomes")
-        return replace(tool.parse_arguments(args), remaining_outcomes=tuple(rest))
+        return replace(tool.parse_arguments(args), remaining_outcomes=tuple(rest), presentation=presentation)
 
     return replace(tool, parameters=params, parse_arguments=parse)
 

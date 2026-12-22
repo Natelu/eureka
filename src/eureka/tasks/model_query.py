@@ -48,7 +48,7 @@ from eureka.tasks.selection_routing import (
     explicit_meeting_choice, resolve_recent_contact_disambiguation, selected_meeting_proposal,
 )
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
-from eureka.tasks.agent_outcomes import BatchHandoff, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
+from eureka.tasks.agent_outcomes import BatchHandoff, ConversationReplyOutcome, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
 from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop, saved_reply
 from eureka.tasks.agent_message_search import observe_scoped_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged, take_followup
@@ -209,6 +209,10 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
         turn = ReadTurn(f"{domain}_write", summary="已提议批量确认卡")
         store_turn(conn, lease, principal, cipher, result.credential_ref, turn, template, card=True)
         return
+    elif isinstance(result, ConversationReplyOutcome):
+        # A conversation reply is not a verified office read or reference.
+        template = result.template
+        turn = ReadTurn("conversation", summary=_short_text(result.message))
     elif isinstance(result, OfficeNoticeOutcome) and not isinstance(result, CalendarSceneNotice) \
             and result.ok and result.pending_question is None and result.message:
         template = result.template
@@ -580,7 +584,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         with conn.transaction():
             authorized = (calendar.status in {"ok", "no_match", "partial"}
                           and cipher.credential_is_current(conn, principal, credential_ref))
-        body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range, card=True)
+        body = format_calendar_reply(calendar, authorized=authorized, date_range=date_range, card=True,
+                                     presentation=result.presentation)
         summary = query_summary("视频会议" if getattr(calendar, "video_only", False) else "日程", calendar.status, authorized)
         def reserve_calendar_context():
             if command == "model_query" and date_range is not None:
@@ -824,7 +829,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 if date_range is not None:
                     store_calendar_context(conn, lease, principal, calendar, credential_ref, cipher, date_range)
                 stage_calendar_reply(conn, lease, principal, calendar, credential_ref, cipher,
-                                     date_range=date_range)
+                                     date_range=date_range, presentation=result.presentation)
                 conn.execute("""
                     DELETE FROM eureka_secrets.model_questions
                     WHERE tenant_id=%s AND installation_id=%s AND task_id=%s
@@ -1433,6 +1438,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 else:
                     proposal = planner.plan_tool(question, now=execution.received_at, **caps.to_planner_kwargs())
             if decision is not None:
+                if (decision.kind == "REPLY" and decision.reply and previous is None
+                        and not (quote or card_source or resumed)):
+                    return ConversationReplyOutcome(
+                        decision.reply, credential_ref, template=PRIVATE_NOTICE,
+                    ), None
                 proposal = decision.proposal
             if proposal is None:
                 return ReadResult(ProfileCheck("Unsupported")), None

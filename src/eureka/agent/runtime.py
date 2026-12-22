@@ -5,7 +5,7 @@ from typing import Generic, Literal, TypeVar
 
 Payload = TypeVar("Payload")
 Action = TypeVar("Action")
-DecisionKind = Literal["CALL_TOOL", "FINISH", "CLARIFY", "HANDOFF_PRIVATE", "PROPOSE_WRITE"]
+DecisionKind = Literal["CALL_TOOL", "FINISH", "CLARIFY", "HANDOFF_PRIVATE", "PROPOSE_WRITE", "REPLY"]
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,8 @@ class ModelDecision:
     handoff_scope: str | None = None
     handoff_reason: str | None = None
     review: str | None = field(default=None, repr=False)
+    reply: str | None = field(default=None, repr=False)
+    presentation: str | None = None
 
     @property
     def tool_id(self):
@@ -121,6 +123,8 @@ def run_agent_loop(
             return LoopOutcome(replace(state, stop_reason="clarify"), terminal_decision=decision)
         if decision.kind == "HANDOFF_PRIVATE":
             return LoopOutcome(replace(state, stop_reason="handoff_private"), terminal_decision=decision)
+        if decision.kind == "REPLY":
+            return LoopOutcome(replace(state, stop_reason="reply"), terminal_decision=decision)
         if decision.kind == "FINISH" or decision.proposal is None or decision.tool_id is None:
             return LoopOutcome(replace(state, stop_reason="finish"), terminal_decision=decision)
 

@@ -663,3 +663,79 @@ def test_unified_loop_repairs_invalid_business_tool_proposal_without_forcing_que
     assert len(dispatched) == 1 and dispatched[0].tool_id == TODO_PROPOSE_TOOL
     assert not asked
     assert [phase for phase, _, _ in seen] == ["unified_agent_step", "repair_tool"]
+
+
+@pytest.mark.parametrize("question, reply", [
+    ("谢谢，辛苦了", "不客气，有事随时找我。"),
+    ("你能帮我做什么", "我可以协助查询日程、待办和群消息。"),
+    ("你能直接控制服务器吗", "我不能直接控制服务器。"),
+])
+def test_private_conversation_reply_is_first_class(monkeypatch, question, reply):
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "key", runtime_turns=True)
+    http = Mock(return_value=_streamed({
+        "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({"reply": reply})}}],
+    }))
+    monkeypatch.setattr(requests, "post", http)
+    decision = planner.decide(_dm_ctx(question), caps=_caps())
+    assert decision.kind == "REPLY" and decision.reply == reply
+    assert decision.proposal is None and decision.tool_id is None
+    http.assert_called_once()
+    prompt = http.call_args.kwargs["json"]["messages"][0]["content"]
+    assert "You are Eureka" in prompt and "No invented business facts" in prompt
+    assert "call NO tool" in prompt
+
+
+@pytest.mark.parametrize("content", [
+    "untrusted model text", "", '{"reply":""}', '{"reply":42}', '{"reply":"x","tool":"write"}',
+    '{"reply":"a","reply":"b"}', '{"completed":["R1"],"remaining":[]}',
+])
+def test_private_reply_does_not_reinterpret_old_or_unvalidated_stops(content):
+    from eureka.agent.planner import parse_private_reply
+    assert parse_private_reply({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}) is None
+
+
+def test_calendar_overview_review_requires_verified_coverage():
+    from eureka.agent.planner import IncompleteGoal, validate_completion
+    data = {"completed": ["R1"], "remaining": [], "requested": ["calendar"],
+            "presentation": "calendar_overview"}
+    decision = validate_completion(json.dumps(data), "今天忙不忙", {"1": "calendar"},
+                                   require_coverage=True, allow_calendar_overview=True)
+    assert decision.presentation == "calendar_overview"
+    assert json.loads(decision.review) == data
+    with pytest.raises(IncompleteGoal):
+        validate_completion(json.dumps(data), "今天忙不忙", {}, require_coverage=True,
+                            allow_calendar_overview=True)
+    with pytest.raises(IncompleteGoal):
+        validate_completion(json.dumps(data), "今天忙不忙", {"1": "calendar"}, require_coverage=True)
+
+
+def test_calendar_overview_uses_verified_intervals_without_double_counting():
+    from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
+    from eureka.tasks.calendar_read_reply import format_calendar_reply
+    from datetime import timedelta
+    day = date(2026, 12, 22)
+    start = datetime(2026, 12, 22, 9, tzinfo=SHANGHAI)
+    events = (CalendarEvent("ref1", start, start + timedelta(hours=2), "会议一"),
+              CalendarEvent("ref2", start + timedelta(hours=1), start + timedelta(hours=3), "会议二"),
+              CalendarEvent("ref3", day, day + timedelta(days=1), "全天事项"))
+    result = CalendarResult("ok", events)
+    kwargs = {"date_range": (day, day), "today": day, "presentation": "calendar_overview"}
+    body = format_calendar_reply(result, authorized=True, **kwargs)
+    assert "3小时0分钟" in body and "全天" in body and "会议一" in body
+    assert "其他日历" in body
+    assert "合计占用" not in format_calendar_reply(result, authorized=False, **kwargs)
+    assert "合计占用" not in format_calendar_reply(CalendarResult("partial", events), authorized=True, **kwargs)
+
+
+def test_reply_presentation_does_not_change_business_read_identity():
+    from dataclasses import asdict, replace
+    from hashlib import sha256
+    from eureka.agent.goal_policy import read_identity
+    from eureka.tools.proposals import ToolProposal
+    action = ToolProposal(GROUP_SEARCH_TOOL, group_query="测试群")
+    old_data = asdict(action)
+    for key in ("remaining_outcomes", "discovered_tool", "todo_display_limit", "todo_titles_only", "presentation"):
+        old_data.pop(key)
+    expected = sha256(json.dumps(old_data, sort_keys=True, default=str).encode()).hexdigest()
+    assert read_identity(action, date(2026, 12, 22))[0] == expected
+    assert read_identity(replace(action, presentation="calendar_overview"), date(2026, 12, 22))[0] == expected

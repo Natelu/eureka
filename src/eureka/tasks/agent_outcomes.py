@@ -51,3 +51,8 @@ class OfficeNoticeOutcome:
     template: str = CALENDAR_READ_REPLY
     pending_question: PendingQuestion | None = field(default=None, repr=False)
     cancelled: bool = False
+
+
+@dataclass(frozen=True)
+class ConversationReplyOutcome(OfficeNoticeOutcome):
+    """Text-only private response; never an office evidence or write receipt."""

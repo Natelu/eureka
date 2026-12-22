@@ -196,6 +196,11 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         envelope["response"] = {"choices": [{"finish_reason": finish, "message": {"tool_calls": calls}}]}
         if getattr(proposal, "review", None):
             envelope["response"]["choices"][0]["message"]["content"] = proposal.review
+        if not calls and getattr(proposal, "kind", None) == "REPLY" and proposal.reply:
+            # Replay the validated text via the encrypted, principal-bound checkpoint.
+            envelope["response"]["choices"][0]["message"]["content"] = json.dumps(
+                {"reply": proposal.reply}, ensure_ascii=False,
+            )
         if not calls and (getattr(proposal, "reason", None) in ("CANCEL", "NEW_REQUEST", "SELECT_MESSAGE_FOR_TODO")
                           or getattr(proposal, "reason", "").startswith(("SWITCH Q", "DONE "))):
             envelope["response"]["choices"][0]["message"]["content"] = proposal.reason

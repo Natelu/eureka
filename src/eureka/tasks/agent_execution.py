@@ -973,8 +973,18 @@ def execute_unified_agent_loop(
             return ModelDecision("FINISH")
         if simple:
             items = goal_items(facts["goal_evidence"], facts["objectives"], facts.get("read_scopes"))
-            review = json.dumps({"completed": list(items), "remaining": []})
-            decision = validate_completion(review, original_goal, facts["goal_evidence"], items)
+            review_data = {"completed": list(items), "remaining": []}
+            calendar_overview = (
+                last_tool == CALENDAR_RANGE_TOOL
+                and initial_proposal.presentation == "calendar_overview"
+                and isinstance(last_result, CalendarReadOutcome)
+                and last_result.result.status in {"ok", "no_match"}
+            )
+            if calendar_overview:
+                review_data["presentation"] = "calendar_overview"
+            review = json.dumps(review_data)
+            decision = validate_completion(review, original_goal, facts["goal_evidence"], items,
+                                           allow_calendar_overview=calendar_overview)
             return step_checkpoint(lambda: decision, None, fixed_action={"review": decision.review})
         if stream is not None and stream.started:
             stage = "选择工具" if not has_business_obs else "核对查询结果并规划下一步"
@@ -1128,6 +1138,11 @@ def execute_unified_agent_loop(
         final_outcome = replace(final_outcome, outcome=labeled)
     if reviewed:
         goal_controller.record_review(conn, lease, _step_no(outcome.state))
+        if (isinstance(final_outcome, CalendarReadOutcome)
+                and final_outcome.result.status in {"ok", "no_match"}
+                and not final_outcome.result.video_only
+                and outcome.terminal_decision.presentation == "calendar_overview"):
+            final_outcome = replace(final_outcome, presentation="calendar_overview")
     return final_outcome, stream
 
 

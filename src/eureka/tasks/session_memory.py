@@ -27,6 +27,7 @@ def store_turn(conn, lease, principal, cipher, credential_ref, turn, template, *
 def load_session(conn, lease, execution, cipher, caps):
     principal, ref = execution.principal, execution.credential_ref
     allowed = {
+        "conversation": True,  # no business resource references
         "calendar": caps.calendar_enabled,
         "todos": caps.todo_read_enabled,
         "messages": caps.group_messages_enabled,

@@ -54,6 +54,7 @@ def read_identity(action, today):
         data = asdict(action)
         # Disclosure metadata is not part of the business operation or legacy cache key.
         data.pop("remaining_outcomes")
+        data.pop("presentation")
         data.pop("discovered_tool")
         data.pop("todo_display_limit")
         data.pop("todo_titles_only")
