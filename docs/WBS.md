@@ -43,6 +43,19 @@
 - **C09 文档**。旧环境仅引用旧键名，实际进程未加载文档端点，且当前仓库已退役原 `/find-doc` 实现。恢复该命令作为统一只读 Loop 的确定性搜索入口，复用自然语言和 `/ask` 的 DWS Doc MCP 准入。测试模拟覆盖 Secret 可配置端点、授权执行、开关关闭零上游调用及可见提示。Helm 本地渲染验证 `EUREKA_DWS_MCP_DOC_SEARCH_ENABLED`、可选 Secret 键 `EUREKA_DWS_MCP_DOC_URL` 和遗漏依赖时失败。见 [文档入口及配置](message-processing-architecture.md#5-其他入站路由)。
 - `make test` 按锁定依赖全量通过 **1088 passed / 51 skipped**，Helm lint 和文档开关正反渲染通过。改动保留在 `agent-loop@a7f2e50` 工作树，没有新增迁移或外部依赖。按用户要求暂不重发，端点的现网授权和三项真机复验仍待验证。
 
+### eureka-dev revision 42 发布故障
+
+- `1e48c66` 对应已推送镜像 `20261222-1e48`，digest `sha256:35ed003b9a45e2bbf183ce3cd00b3a305e5e7ac8bffd55f760bbeacb4d233f4f`。集群事件确认 16:01:06 迁移 Job 完成。应用阶段超时，Helm revision 43 回滚至 revision 41 的镜像。首轮应用 rollout 超时的直接原因未确认。
+- 当前 API、Bot 均 1/1 Ready，API live 与 ready 返回 200。两个 Worker 使用旧镜像，均因启动时清理缺失的 `eureka_secrets.conversation_turns` 而 CrashLoopBackOff。运行账号只读核对库目录，`session_turns`、`agent_goals` 和统一清除约束存在，`conversation_turns` 已移除。运行账号不能读取 `alembic_version`。核查时没有排队、运行或等待确认的任务。
+- 只读核查使用 `helm history`、`helm get values`、`kubectl get`、Worker 上轮日志和 API 的数据库只读会话。待授权后恢复与统一库相容的工作负载。revision 42 的 Doc MCP 搜索开关关闭，恢复服务和核验文档准入需要各自取证。
+- 对 `20261222-1e48` 执行服务器端预演，使用 `--reset-then-reuse-values` 合并现有值与新 Chart 默认值。预演三类 Deployment 均指向同一候选 digest。实际部署和联调未执行。
+
+### eureka-dev revision 44 恢复与人工复验
+
+- 服务恢复已完成。获授权对 `kubernetes-admin@kubernetes` 的 `eureka-dev/eureka-v2` 执行 `helm upgrade`，复用已推送的 `20261222-1e48`，启用 rollout 前迁移。迁移与授权 Job 成功，数据库保留统一迁移链。
+- `kubectl rollout status` 验证 API 1/1、Bot 1/1、Worker 2/2 Ready，四个 Pod 重启数均为 0。`make smoke KUBE_CONTEXT=kubernetes-admin@kubernetes NAMESPACE=eureka-dev RELEASE_NAME=eureka-v2` 的 live 和 ready 检查通过。
+- 钉钉单聊收到 `/whoami` 的个人授权提示和日程请求的授权入口。用户确认个人授权、日程、待办条数及总数、群消息关键词和文档关闭提示人工核验通过。revision 44 的 `dwsMcp.docSearchEnabled=false`。后续 eureka-dev 部署默认加载集成配置并启用文档搜索，真实检索待重新部署后核验。
+
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
 
 - 隔离分支：`codex/eureka-ops-admin`，基于 `714af9e`；React/Vite 界面、同源只读接口、独立统计 schema 和二元评测 CLI。默认关闭；部署/回滚和统计口径见 [运维说明](ops-admin.md)。

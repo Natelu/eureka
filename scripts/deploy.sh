@@ -24,6 +24,9 @@ fi
 if [ -n "${IMAGE_PULL_SECRET_NAME:-}" ]; then
   set -- "$@" --set-string "image.pullSecretName=$IMAGE_PULL_SECRET_NAME"
 fi
+if [ "$KUBE_CONTEXT" = kubernetes-admin@kubernetes ] && [ "$NAMESPACE" = eureka-dev ] && [ "$release" = eureka-v2 ]; then
+  set -- "$@" --values deploy/eureka-dev.tools.yaml
+fi
 if [ -n "${DEPLOY_VALUES:-}" ]; then
   set -- "$@" --values "$DEPLOY_VALUES"
 fi
