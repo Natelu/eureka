@@ -5,9 +5,9 @@ from uuid import uuid4
 import requests
 
 from eureka.identity.admission import actor_admitted
+from eureka.integrations.dingtalk.presentation import plain_attribution
 
 ORIGIN = "https://api.dingtalk.com"
-AI_SIGNATURE = "由 AI 代发"
 PROFILE_REPLIES = {
     "profile_ok_v1": "已验证可以用你的委托授权读取本人资料。来源为钉钉通讯录。",
     "profile_denied_v1": "本次读取缺少有效的个人授权。请先检查权限或发送 /authorize。",
@@ -532,8 +532,7 @@ class RobotReplies:
             return "FAILED", None
 
         # Older queued replies can still contain the attribution on its own line.
-        text = text.rstrip().removesuffix("\n" + AI_SIGNATURE).rstrip()
-        text = f"{text}\n\n{AI_SIGNATURE}"
+        text = plain_attribution(text)
         body = {"robotCode": self.robot_code, "msgKey": "sampleText",
                 "msgParam": json.dumps({"content": text}, ensure_ascii=False)}
         if kind == "private":

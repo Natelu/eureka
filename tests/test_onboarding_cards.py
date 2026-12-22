@@ -47,7 +47,9 @@ def test_welcome_and_help_cards_render_expected_sections_and_buttons():
     welcome = oc.build_welcome_card(sender, "A")
     assert welcome["header"]["title"]["text"] == "👋 欢迎使用 Eureka 个人办公助手"
     body = welcome["contents"][0]["text"]
-    assert "确认卡" in body and "个人授权" in body
+    assert "先请你确认" in body and "个人授权" in body
+    assert "由 AI 代发" not in body
+    assert welcome["contents"][-1]["id"] == "eureka_ai_attribution"
     actions = [a["params"]["onboarding_action"] for a in welcome["contents"][2]["actions"]]
     assert actions == [oc.ACTION_START_AUTHORIZE, oc.ACTION_OPEN_HELP]
 
@@ -59,12 +61,21 @@ def test_welcome_and_help_cards_render_expected_sections_and_buttons():
     help_auth = oc.build_help_card(sender, "A", authorized=True)
     help_body = help_auth["contents"][0]["text"]
     assert "视频会议" in help_body and "/authorize" not in help_body and "确认卡" not in help_body
-    assert len(help_body) < 180
+    assert len(help_body) < 220
+    assert "直接告诉我" in help_body and "今天有什么安排" in help_body
+    assert help_auth["header"]["title"]["text"] == "我能帮你做什么？"
+    assert "由 AI 代发" not in help_body and "由 AI 代发</font>" in help_auth["contents"][-1]["text"]
     assert [a["params"]["onboarding_action"] for a in help_auth["contents"][2]["actions"]] == [
         oc.ACTION_TRY_CALENDAR,
         oc.ACTION_TRY_TODOS,
         oc.ACTION_CLEAR_MEMORY,
     ]
+
+    # Never advertise colleague lookup, participant changes or todo updates without the capability.
+    basic = oc.build_help_card(_sender(contact_search_actors=()), "A", authorized=True)
+    basic_body = basic["contents"][0]["text"]
+    assert "增删参会人" not in basic_body and "查邮箱" not in basic_body and "指派" not in basic_body
+    assert "日程" in basic_body and "待办" in basic_body
 
     # Unauthorized / non-admitted actor gets only admitted buttons
     limited = _sender(calendar_read_actor="OTHER", calendar_write_actor=None, todo_read_actors=(), todo_write_actor=None)

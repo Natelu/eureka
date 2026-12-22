@@ -172,3 +172,14 @@ sequenceDiagram
 文档搜索需要 `dwsMcp.enabled=true`、`dwsMcp.docSearchEnabled=true`、`model.askEnabled=true` 和有效的个人委托及组织 CLI 准入。DWS Secret 可通过 `EUREKA_DWS_MCP_DOC_URL` 覆盖仓库记录的官方 Doc 路由 `https://mcp-gw.dingtalk.com/server/doc`。旧版变量 `EUREKA_DWS_MCP_DOCUMENT_URL` 已退役。文档开关关闭时，显式命令给出功能未启用的提示。
 
 
+
+
+## IM-03 · 对话式呈现及 AI 署名（2026-12-22）
+
+消息呈现独立于 Agent Runtime 和业务确认：简单问候/感谢用自然短句和普通消息；用户询问能力或使用 /help 时给办公场景与权限筛选后的快捷操作；任务查询才使用进度及结果卡；消歧和真实写入继续复用原来的选人/确认卡和回查账本。
+
+- 入站消息上的「收到」是文字表情回应，不是出站消息副标题。钉钉 [渠道 SDK 规范](https://github.com/DingTalk-Real-AI/dingtalk-channel-sdk-python/blob/main/SPEC.zh-CN.md) 指出文字回应只能附在人发送的消息上，机器人消息不支持。现有 [普通单聊发送接口](https://dingtalk.apifox.cn/api-140273128) 没有独立副标题参数，仅用 sampleText 保留紧凑一行署名。不可将发送回执 processQueryKey 冒充可加表情的消息 ID。
+- [钉钉 Markdown 变量](https://s.apifox.cn/apidoc/docs-site/467052/doc-3596136) 支持主题色及辅助字号；StandardCard 在正文、操作区之后独立追加小号主题灰色「由 AI 代发」，AI 流式卡以同一辅助样式收尾；共享表单卡的 question_desc 保留文本署名，不向未经核实的模板注入变量或 HTML。统一常量及展示函数位于 presentation.py。PC、手机实际样式待发布后真机检查；不是原生气泡外副标题。
+- 状态与来源分开：收到仅意味着任务持久化；将来如增设「处理中 / 等待补充 / 待确认 / 完成」，必须来自既有任务/业务账本及投递的事实，不将普通问候或发送受理当成业务已完成。本次不改变状态回执时序。
+
+本地全量 `make test` 1159 passed / 51 skipped；之后补充帮助例子和群续接卡署名，定向 84 passed。无数据库迁移，未推送或部署。

@@ -8,11 +8,11 @@ import logging
 import time
 from uuid import UUID
 
-AI_SIGNATURE = "由 AI 代发"
+from eureka.integrations.dingtalk.presentation import AI_SIGNATURE_MARKDOWN
 DEFAULT_AI_CARD_TEMPLATE_ID = "382e4302-551d-4880-bf29-a30acfab2e71.schema"
 DEFAULT_AI_CARD_CONTENT_KEY = "msgContent"
-CANCELLED_CARD_TEXT = f"办公请求已撤回。\n\n{AI_SIGNATURE}"
-PAUSED_CARD_TEXT = f"办公请求已暂停，可发送 /resume-request 继续。\n\n{AI_SIGNATURE}"
+CANCELLED_CARD_TEXT = f"办公请求已撤回。\n\n{AI_SIGNATURE_MARKDOWN}"
+PAUSED_CARD_TEXT = f"办公请求已暂停，可发送 /resume-request 继续。\n\n{AI_SIGNATURE_MARKDOWN}"
 logger = logging.getLogger(__name__)
 
 
@@ -22,7 +22,7 @@ def close_cancelled_progress_card(sender, task_id, content_key):
 
 def close_interrupted_progress_card(sender, task_id, content_key):
     # A recovered job can still produce a result. Never imply a business outcome here.
-    content = f"进度更新已中断。请以本次请求的后续回复为准。\n\n{AI_SIGNATURE}"
+    content = f"进度更新已中断。请以本次请求的后续回复为准。\n\n{AI_SIGNATURE_MARKDOWN}"
     _close_progress_card(sender, f"ai-{task_id}", content_key, content, failed=False)
 
 
@@ -48,7 +48,7 @@ def format_duration(seconds: float) -> str:
 
 def render_loading_markdown(step_label: str) -> str:
     cleaned = step_label.strip().rstrip("….")
-    return f"- ● {cleaned}…\n\n{AI_SIGNATURE}"
+    return f"- ● {cleaned}…\n\n{AI_SIGNATURE_MARKDOWN}"
 
 
 _MARKDOWN_ESCAPES = str.maketrans({char: "\\" + char for char in r"\`*_[]<>!~&#|"})
@@ -110,7 +110,7 @@ def render_result_markdown(*, summary_label: str, elapsed_s: float, body: str, f
     icon = "✕" if failed else "✓"
     header = f"{icon} {summary_label.strip()} · {format_duration(elapsed_s)}"
     parts = [body.strip(), header] if body and body.strip() else [header]
-    parts.append(AI_SIGNATURE)
+    parts.append(AI_SIGNATURE_MARKDOWN)
     return "\n\n".join(parts)
 
 

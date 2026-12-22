@@ -45,7 +45,8 @@ def test_ai_card_stream_reporter_replaces_loading_with_compact_summary_and_resul
     assert events[1][1]["failed"] is False
     final_md = events[1][1]["content"]
     assert final_md.startswith("2026-12-08 主日历的日程（北京时间，共 1 项）：\n• 15:00 周会")
-    assert final_md.endswith("由 AI 代发")
+    assert final_md.endswith("由 AI 代发</font>")
+    assert "common_level3_base_color size=12" in final_md
 
 
 def test_ai_card_unknown_create_is_not_repeated_and_failed_update_still_finalizes():

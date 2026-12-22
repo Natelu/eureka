@@ -55,7 +55,9 @@ def test_build_pending_and_resolved_standard_cards():
     assert pending["config"]["enableForward"] is False
     assert pending["header"]["title"]["text"] == "请确认创建日程"
     assert "**评审会**" in pending["contents"][0]["text"]
-    assert "由 AI 代发" in pending["contents"][0]["text"]
+    assert "由 AI 代发" not in pending["contents"][0]["text"]
+    assert pending["contents"][-1]["id"] == "eureka_ai_attribution"
+    assert "由 AI 代发" in pending["contents"][-1]["text"]
     action_block = pending["contents"][2]
     assert action_block["type"] == "action"
     buttons = action_block["actions"]
@@ -64,7 +66,8 @@ def test_build_pending_and_resolved_standard_cards():
 
     resolved = build_resolved_card(spec, status_label=STATUS_CONFIRMED)
     assert resolved["config"]["enableForward"] is False
-    assert len(resolved["contents"]) == 1
+    assert len(resolved["contents"]) == 2
+    assert resolved["contents"][-1]["id"] == "eureka_ai_attribution"
     assert STATUS_CONFIRMED in resolved["contents"][0]["text"]
     assert all(item["type"] != "action" for item in resolved["contents"])
 

@@ -10,10 +10,10 @@ from time import time
 from uuid import UUID
 
 from eureka.identity.admission import actor_admitted, valid_employee
+from eureka.integrations.dingtalk.presentation import attribution_component
 from eureka.tasks import memory_clear
 from eureka.tasks.inbox import InboundEvent, receive
 
-AI_SIGNATURE = "由 AI 代发"
 ONBOARDING_ACTION_PREFIX = "eureka_onboarding_"
 ONBOARDING_TOKEN_PREFIX = "ob1"
 ONBOARDING_EXP_LEN = 8   # 32-bit unix timestamp as 8 lowercase hex chars
@@ -70,33 +70,34 @@ def _card_capabilities(sender, actor: str) -> tuple[str, ...]:
     if can_cal_read or can_cal_write:
         items = []
         if can_cal_read:
-            items.append("查日程/视频会议")
+            items.append("今天有什么安排（含视频会议）？")
         if can_cal_write:
-            items.append("约会/改删日程" if can_contact else "建/改/删日程")
-        sections.append(f"📅 **日程**：{'、'.join(items)}")
+            items.append("约同事开会、改期、取消或增删参会人" if can_contact else "新建、改期或取消日程")
+        sections.append(f"📅 **日程**：{' '.join(items)}")
 
-    can_todo_read = actor_admitted(actor, getattr(sender, "todo_read_actors", ()))
     can_todo_write = actor_admitted(actor, getattr(sender, "todo_write_actor", None))
+    can_todo_read = can_todo_write or actor_admitted(actor, getattr(sender, "todo_read_actors", ()))
     if can_todo_read or can_todo_write:
-        items = ["查待办"]
+        items = ["还有哪些待办没完成？"] if can_todo_read else []
         if can_todo_write:
-            items.append("建/派/管待办" if can_contact else "建/管待办")
-        sections.append(f"✅ **待办**：{'、'.join(items)}")
+            items.append("创建、指派或更新待办" if can_contact else "创建待办")
+        sections.append(f"✅ **待办**：{' '.join(items)}")
+
+    if can_contact:
+        sections.append("👤 **同事**：帮我找某位同事，查邮箱或部门")
 
     can_group_search = actor_admitted(actor, getattr(sender, "group_search_actors", ()))
     can_group_msgs = actor_admitted(actor, getattr(sender, "group_messages_actors", ()))
-    if can_contact or can_group_search or can_group_msgs:
+    if can_group_search or can_group_msgs:
         items = []
-        if can_contact:
-            items.append("找同事")
         if can_group_search:
-            items.append("找群")
+            items.append("找项目群")
         if can_group_msgs:
-            items.append("搜消息/总结群/查@我")
-        sections.append(f"💬 **群聊与人**：{'、'.join(items)}")
+            items.append("搜消息、总结讨论、查看未读和@我")
+        sections.append(f"💬 **群聊**：{'、'.join(items)}")
 
     if actor_admitted(actor, getattr(sender, "doc_search_actors", ())):
-        sections.append("📄 **文档**：搜/读钉钉文档与文件夹")
+        sections.append("📄 **文档**：帮我找周报、读文档或找文件夹")
     return tuple(sections)
 
 
@@ -121,12 +122,10 @@ def _action_button(action: str, label: str, *, primary: bool = False, welcome: b
 def build_welcome_card(sender, actor: str) -> dict:
     """Build a compact 3-second DingTalk StandardCard for first-time / unauthenticated users."""
     body_lines = [
-        "直接说人话就能帮你查日程与视频会议、管待办、搜群消息、读文档。",
-        "🔒 仅按个人权限读取，新增/修改均先弹确认卡再执行。",
+        "日程、待办、消息和文档，直接说出你想做的事就行。",
         "",
-        "点击下方完成个人授权（5 分钟内有效）即可开始使用。",
-        "",
-        AI_SIGNATURE,
+        "完成个人授权后，我只访问你可见的信息；涉及写入，会先请你确认。",
+        "授权链接 5 分钟内有效。",
     ]
     return {
         "config": {
@@ -158,6 +157,7 @@ def build_welcome_card(sender, actor: str) -> dict:
                 "actionOrientation": "HORIZONTAL",
                 "id": "actions_welcome",
             },
+            attribution_component(),
         ],
     }
 
@@ -177,22 +177,26 @@ def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
     )
 
     lines: list[str] = []
-    if caps:
-        lines.append("**直接说话就能办**")
+    if not authorized and getattr(sender, "authorization_enabled", False):
+        lines.append("先完成个人授权，就可以按你的权限帮你办事。")
+    elif caps:
+        lines.append("**直接告诉我你想做的事，例如：**")
         lines.extend(f"- {line}" for line in caps)
-    lines.append("")
-    lines.append(AI_SIGNATURE)
+    else:
+        lines.append("直接告诉我你的问题；如需其他办公能力，可联系管理员开通。")
+    if caps and not authorized:
+        lines.extend(f"- {line}" for line in caps)
 
     buttons: list[dict] = []
     if not authorized and getattr(sender, "authorization_enabled", False):
         buttons.append(_action_button(ACTION_START_AUTHORIZE, "🔐 开启个人授权", primary=True))
     else:
         if can_cal:
-            buttons.append(_action_button(ACTION_TRY_CALENDAR, "📅 查今天日程", primary=True))
+            buttons.append(_action_button(ACTION_TRY_CALENDAR, "📅 今天的安排", primary=True))
         if can_todo:
-            buttons.append(_action_button(ACTION_TRY_TODOS, "✅ 查未完成待办", primary=not buttons))
+            buttons.append(_action_button(ACTION_TRY_TODOS, "✅ 未完成待办", primary=not buttons))
         if nl_ready and len(buttons) < 3:
-            buttons.append(_action_button(ACTION_CLEAR_MEMORY, "🧹 重置对话"))
+            buttons.append(_action_button(ACTION_CLEAR_MEMORY, "重置对话"))
 
     contents: list[dict] = [
         {
@@ -214,6 +218,7 @@ def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
                 "id": "actions_help",
             },
         ])
+    contents.append(attribution_component())
     return {
         "config": {
             "autoLayout": True,
@@ -222,7 +227,7 @@ def build_help_card(sender, actor: str, *, authorized: bool) -> dict:
         "header": {
             "title": {
                 "type": "text",
-                "text": "Eureka 个人办公助手",
+                "text": "我能帮你做什么？" if authorized else "Eureka 个人办公助手",
             },
         },
         "contents": contents,
@@ -245,12 +250,10 @@ def build_welcome_auth_sent_card() -> dict:
         "contents": [
             {
                 "type": "markdown",
-                "text": "\n\n".join([
-                    "✅ **已发送个人授权链接**，请在下方私聊消息中点击完成授权（5 分钟内有效）。",
-                    AI_SIGNATURE,
-                ]),
+                "text": "授权链接已发到这条私聊，点击即可完成授权（5 分钟内有效）。",
                 "id": "markdown_welcome",
             },
+            attribution_component(),
         ],
     }
 

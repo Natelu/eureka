@@ -2745,7 +2745,7 @@ def test_todo_worker_requeues_only_readback_and_reports_terminal_outcome(conn, m
         contents = update["card_data"]["contents"]
         expected_text = TODO_VERIFIED_REPLY if expected == "SUCCEEDED" else TODO_OUTCOME_REPLIES[template]
         assert expected_text in contents[0]["text"]
-        assert len(contents) == 1
+        assert len(contents) == 2 and contents[-1]["id"] == "eureka_ai_attribution"
 
     if card_update in ("ACCEPTED", "UNKNOWN"):
         sender.send_todo_outcome.assert_not_called()

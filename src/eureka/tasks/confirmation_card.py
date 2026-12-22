@@ -8,13 +8,13 @@ from uuid import UUID
 from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.presentation import attribution_component
 from eureka.tasks.inbox import InboundEvent, _receive
 from eureka.tasks.private_confirmation import NONCE, store_confirmation_message
 from eureka.tasks.write_operations import (
     WriteConfirmation, _grant_current, cancel_write, confirm_write_digest,
 )
 
-AI_SIGNATURE = "由 AI 代发"
 ACTION_CONFIRM = "eureka_confirm"
 ACTION_CANCEL = "eureka_cancel"
 ACTION_RESCHEDULE = "eureka_reschedule"
@@ -176,7 +176,6 @@ def _body_markdown(spec: ConfirmationCardSpec, *, footer: str) -> str:
     if spec.details:
         parts.append("\n".join(f"- {line}" for line in spec.details))
     parts.append(footer)
-    parts.append(AI_SIGNATURE)
     return "\n\n".join(parts)
 
 
@@ -250,6 +249,7 @@ def build_pending_card(spec: ConfirmationCardSpec) -> dict:
                 **({"actionOrientation": "HORIZONTAL"} if can_reschedule else {}),
                 "id": "action_confirm_cancel",
             },
+            attribution_component(),
         ],
     }
 
@@ -271,9 +271,10 @@ def build_resolved_card(spec: ConfirmationCardSpec, *, status_label: str, includ
             {
                 "type": "markdown",
                 "text": (_body_markdown(spec, footer=status_label) if include_details
-                         else f"{status_label}\n\n{AI_SIGNATURE}"),
+                         else status_label),
                 "id": "markdown_body",
             },
+            attribution_component(),
         ],
     }
 

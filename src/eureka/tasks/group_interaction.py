@@ -8,6 +8,7 @@ from uuid import UUID
 from eureka.identity.admission import actor_admitted
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
+from eureka.integrations.dingtalk.presentation import attribution_component
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.agent_execution import (
     execute_group_agent_loop,
@@ -688,6 +689,7 @@ def group_continue_card(message, *, pending=True):
                  "params": {"action": CONTINUE_ACTION}},
             ],
         })
+    contents.append(attribution_component())
     return {
         "config": {"autoLayout": True, "enableForward": False},
         "header": {"title": {"type": "text", "text": "继续处理群聊请求"}},

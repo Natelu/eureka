@@ -659,7 +659,8 @@ def test_group_card_callback_refreshes_original_card(conn, database, expire, sta
     assert client.post(url, json=params).json() == {"status": state}
     assert updater.update_confirmation_card.call_args.kwargs["card_biz_id"] == str(task)
     updated = updater.update_confirmation_card.call_args.kwargs["card_data"]
-    assert len(updated["contents"]) == 1 and text in updated["contents"][0]["text"]
+    assert len(updated["contents"]) == 2 and text in updated["contents"][0]["text"]
+    assert updated["contents"][-1]["id"] == "eureka_ai_attribution"
     assert client.post(url, json=params).json() == {"status": "unavailable" if expire else "already_queued"}
     assert conn.execute("SELECT count(*) FROM eureka_secrets.model_questions").fetchone() == (0 if expire else 1,)
 

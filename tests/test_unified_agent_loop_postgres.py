@@ -1746,6 +1746,9 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
     def fake_post(url, **kwargs):
         assert url == "https://model.invalid/v1/chat/completions"
+        system = kwargs["json"]["messages"][0]["content"]
+        assert "Do not introduce yourself or list capabilities again" in system
+        assert "transport owns attribution" in system
         return _json_resp({"choices": [{"finish_reason": "stop", "message": {
             "content": json.dumps({"reply": text}, ensure_ascii=False)}}]})
     http = Mock(side_effect=fake_post)

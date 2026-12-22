@@ -59,7 +59,7 @@ def test_help_lists_enabled_private_commands_and_uses_footer():
     content = json.loads(post.call_args.kwargs["json"]["msgParam"])["content"]
     assert all(command in content for command in ("/help", "/authorize", "/whoami", "/revoke"))
     assert "/ask" not in content
-    assert content.endswith("\n\n由 AI 代发")
+    assert content.endswith("\n由 AI 代发") and not content.endswith("\n\n由 AI 代发")
     assert content.count("由 AI 代发") == 1
 
 
@@ -96,3 +96,10 @@ def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_pri
     assert ("/authorize" not in msg_g and "查日程" not in msg_g and "找同事" not in msg_g
             and "搜消息" not in msg_g and "查 @ 我的消息" not in msg_g and "未读会话" not in msg_g
             and "找/读文档" not in msg_g and "/help" in msg_g)
+
+
+@pytest.mark.parametrize("previous", ["你好", "你好\n由 AI 代发", "你好\n\n由 AI 代发\n由 AI 代发"])
+def test_plain_attribution_is_compact_and_not_duplicated(previous):
+    from eureka.integrations.dingtalk.presentation import plain_attribution
+
+    assert plain_attribution(previous) == "你好\n由 AI 代发"

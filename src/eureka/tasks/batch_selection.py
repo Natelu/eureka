@@ -21,6 +21,7 @@ from eureka.integrations.dingtalk.dws_todo_write import (
     todo_delete_plan, todo_done_plan, todo_update_plan, verify_dws_todo_mutation_once,
 )
 from eureka.integrations.dingtalk.reply import ORIGIN
+from eureka.integrations.dingtalk.presentation import AI_SIGNATURE
 from eureka.integrations.dingtalk.todo import (
     CREATE_PATH as TODO_CREATE_PATH, _identifier as _todo_identifier,
     parse_todo_request, personal_todo_plan,
@@ -39,7 +40,6 @@ FORM_FIELD_NAME = "selected_items"
 CUSTOM_TIME_FIELD_NAME = "custom_time"
 RESET_TIME_FIELD = "reset_time"
 MAX_BATCH_ITEMS = 10
-AI_SIGNATURE = "由 AI 代发"
 CALENDAR_BATCH_KINDS = frozenset({"calendar_create", "calendar_update", "calendar_delete", "meeting_attendees", "calendar_target"})
 TODO_BATCH_KINDS = frozenset({"todo_create", "todo_complete", "todo_update", "todo_delete"})
 DOC_BATCH_KINDS = frozenset({"doc_read"})
