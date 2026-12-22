@@ -2,6 +2,8 @@
 
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
 
+- Alpha 用户姓名展示（IN_PROGRESS，待钉钉页面确认）。ops/collector、oa、admin、web/admin、deploy/alpha-ops-oa.yaml 和 tests/test_ops_oa.py 已更新。仅 OA 白名单成员参与姓名匹配，目录失败回退短编号。pytest tests/test_ops_oa.py tests/test_ops_admin.py 共 8 项通过，npm run build 通过。kubernetes-admin@kubernetes / alpha-eureka-dev 仅更新 alpha-ops-oa，镜像摘要 7a1e841b692e，rollout 成功。Pod 内只读验证匹配 1/1，公网匿名请求用户接口返回 401。无迁移，回滚用 kubectl rollout undo deployment/alpha-ops-oa 在同一命名空间恢复上一版本。提交见 git log --grep="show roster names"。
+
 - Alpha OA 独立入口已发布，真人免登待确认。见 [运维说明](ops-admin.md)。独立镜像摘要 166641ba06ed，部署文件 deploy/alpha-ops-oa.yaml。未更新业务镜像、库和原回调。白名单使用安装 Secret 中原有三人名单，允许同等审阅并记录身份假名。
 - pytest -q tests/test_ops_oa.py tests/test_ops_admin.py 7 通过，npm run build 通过。Nginx 独立配置 nginx -t、服务端预检、挂载比对与热加载通过。变更前后两条 Alpha 精确回调无参数 GET 均为 400 / 404，不等同于真实卡片或授权执行。公网 8443 首页和脚本 200，五个匿名数据接口 401，无 Basic 挑战，错误来源 403。初版钉钉侧边栏取码失败，已增加兼容调用和独立网页登录，Chrome 实测跳转到钉钉登录页，未代用户确认。回滚先运行 scripts/ops_edge.py rollback 撤回独立入口，不重启业务 Pod。
 

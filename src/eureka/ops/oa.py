@@ -17,6 +17,8 @@ from eureka.integrations.dingtalk.oauth import (
     AuthorizationRejected, AuthorizationUnavailable, AUTHORIZATION_URL,
 )
 from eureka.ops.admin import SECURITY_HEADERS, Settings, mount_ops_admin
+from eureka.ops.collector import usage_key
+from eureka.integrations.dingtalk.calendar_freebusy import USER_GET_URL
 
 COOKIE = "__Secure-alpha_ops"
 STATE = "__Secure-alpha_oa_state"
@@ -58,14 +60,52 @@ class Login:
         self.pending = {}
         self.lock = Lock()
         self.slots = BoundedSemaphore(3)
+        self.names = {}
+        self.name_lock = Lock()
 
-    def allowed(self, actor):
+    def roster(self):
         try:
             roster = json.loads(self.members.read_text(encoding="utf-8"))
         except (ValueError, OSError):
-            return False
-        return (isinstance(actor, str) and isinstance(roster, list) and actor in roster
-                and all(isinstance(i, str) and i.strip() and i == i.strip() and i != "*" for i in roster))
+            return []
+        if isinstance(roster, list) and all(
+            isinstance(i, str) and i.strip() and i == i.strip() and i != "*" for i in roster
+        ):
+            return roster
+        return []
+
+    def allowed(self, actor):
+        return isinstance(actor, str) and actor in self.roster()
+
+    def label_users(self, items, installation):
+        secret = os.getenv("EUREKA_OPS_IDENTITY_KEY", "").encode()
+        if len(secret) < 32 or not items:
+            return
+        actors = {usage_key(secret, self.tenant, installation, a): a for a in self.roster()}
+        token = None
+        # Never hold a database connection or the login lock during directory calls.
+        with self.name_lock:
+            for item in items:
+                key = item["user_key"]
+                if key not in actors:
+                    continue
+                expiry, name = self.names.get(key, (0, None))
+                if expiry <= monotonic():
+                    name = None
+                    try:
+                        token = token or _directory_token(self.client, os.environ["DINGTALK_CLIENT_SECRET"])
+                        data = _object_request(requests.post, USER_GET_URL,
+                                               params={"access_token": token}, json={"userid": actors[key]})
+                        profile = data.get("result")
+                        if (data.get("errcode") == 0 and isinstance(profile, dict)
+                                and profile.get("userid") == actors[key]):
+                            name = _required_string(profile, "name").strip() or None
+                    except (AuthorizationRejected, AuthorizationUnavailable):
+                        # Fail closed for names while keeping anonymous usage available.
+                        pass
+                    self.names[key] = (monotonic() + (900 if name else 60), name)
+                if name:
+                    item["display_name"] = name
 
     def current(self, request):
         sid = request.cookies.get(COOKIE)

@@ -52,7 +52,7 @@ const screens = {
   overview: { label: '总览', description: '区分请求、模型用量和采集缺口。' },
   requests: { label: '请求记录', description: '从已受理的单聊和群聊请求追踪工具、回复和投递结果。' },
   tools: { label: '工具', description: '工具执行次数与写入结果分开。已核实写入只计入提交后确认的结果，不计尝试或确认卡。' },
-  users: { label: '用户', description: '使用内部用户标识归属用量，不展示聊天正文。' },
+  users: { label: '用户', description: '按用户统计用量。未匹配到钉钉姓名时显示用户编号。' },
   evaluation: { label: '回归', description: '按套件查看基线与候选版本的结果。测试由独立 Runner 执行。' },
 } as const;
 type Screen = keyof typeof screens;
@@ -205,7 +205,8 @@ const toolsCols: TableColumnsType<ToolRow> = [
   { title: '已核实写入', dataIndex: 'verified_writes', align: 'right', render: fmt },
 ];
 const usersCols: TableColumnsType<UserRow> = [
-  { title: '内部用户标识', dataIndex: 'user_key', render: (s: string) => <Text code>{s}</Text> },
+  { title: '用户姓名', dataIndex: 'user_key', render: (key: string, row: UserRow) =>
+    <span title={key}>{row.display_name || '用户'} <Text type="secondary">#{key.slice(0, 6)}</Text></span> },
   { title: '请求数', dataIndex: 'requests', align: 'right', render: fmt },
   { title: '失败请求', dataIndex: 'failed_requests', align: 'right', render: fmt },
   { title: '已知输入 token', dataIndex: 'input_tokens', align: 'right', render: fmt },

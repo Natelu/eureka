@@ -6,6 +6,35 @@ from eureka.ops import oa
 from eureka.ops.admin import Settings, mount_ops_admin
 
 
+def test_roster_usage_names(tmp_path, monkeypatch):
+    members = tmp_path / "members"
+    members.write_text('["A","B","C"]')
+    login = oa.Login(members, "T", "app", b"audit")
+    monkeypatch.setenv("EUREKA_OPS_IDENTITY_KEY", "k"*32)
+    monkeypatch.setenv("DINGTALK_CLIENT_SECRET", "test")
+    monkeypatch.setattr(oa, "_directory_token", lambda *_: "test")
+    calls = []
+
+    def lookup(*args, json, **kwargs):
+        calls.append(json["userid"])
+        if json["userid"] == "C":
+            raise oa.AuthorizationUnavailable("offline")
+        return {"errcode": 0, "result": {"userid": "A", "name": "测试甲"}}
+
+    monkeypatch.setattr(oa, "_object_request", lookup)
+    keys = [oa.usage_key(b"k"*32, "T", "I", a) for a in "ABCD"]
+    for _ in range(2):
+        rows = [{"user_key": key} for key in keys]
+        login.label_users(rows, "I")
+        assert [r.get("display_name") for r in rows] == ["测试甲", None, None, None]
+    rows = [{"user_key": keys[0]}]
+    login.label_users(rows, "other")
+    members.write_text('["B"]')
+    login.label_users(rows, "I")
+    assert "display_name" not in rows[0]
+    assert calls == list("ABC")
+
+
 def test_oa_only_session_and_revocation(tmp_path, monkeypatch):
     members = tmp_path / "members"
     members.write_text('["A","B","C"]')
@@ -20,6 +49,7 @@ def test_oa_only_session_and_revocation(tmp_path, monkeypatch):
     with TestClient(app, base_url=oa.ORIGIN) as c:
         assert c.get(prefix+"/").text == "login"
         assert c.get("/admin/").status_code == 404
+        assert c.get(prefix+"/api/users").status_code == 401
         r = c.get(prefix+"/api/requests",auth=("",""))
         assert r.status_code == 401 and "www-authenticate" not in r.headers
         assert c.post(prefix+"/login",json={"code":"valid"}).status_code == 403

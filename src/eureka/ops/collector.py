@@ -15,6 +15,11 @@ from psycopg.types.json import Jsonb
 from eureka.ops import detail
 
 
+def usage_key(secret, tenant, installation, actor):
+    identity = "\0".join((tenant, installation, actor)).encode()
+    return hmac.digest(secret, identity, "sha256").hex()[:32]
+
+
 EVENTS = {
     "agent_model": ("model", "phase"),
     "agent_decision_checkpoint": ("decision", "tool_id"),
@@ -70,8 +75,7 @@ class Collector:
             kind = "decision"
         user = None
         if actor:
-            identity = ("\0".join((self.tenant, self.installation, actor))).encode()
-            user = hmac.digest(self.secret, identity, "sha256").hex()[:32]
+            user = usage_key(self.secret, self.tenant, self.installation, actor)
         event_id = uuid5(NAMESPACE_OID, f"eureka-ops:request:{task}") if kind == "request" else uuid4()
         details = {"event_type": event_type, "schema_version": 1}
         raw_run = payload.get("run_id")

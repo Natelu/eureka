@@ -16,7 +16,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: console
-          image: crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:166641ba06ede5bb487c9f89e9e51e10683a6f2a3a068a5c1aae2052ef922d22
+          image: crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:7a1e841b692e9aa66a9610f6c48e2f777c629a8177cfc61139df9e63c903574c
           command: ["/app/.venv/bin/uvicorn","eureka.ops.oa:create","--factory","--host","0.0.0.0","--port","8080","--no-access-log","--no-proxy-headers"]
           securityContext:
             allowPrivilegeEscalation: false
@@ -43,6 +43,9 @@ spec:
             - name: DINGTALK_CLIENT_SECRET
               valueFrom:
                 secretKeyRef: {name: alpha-eureka-installation, key: DINGTALK_CLIENT_SECRET}
+            - name: EUREKA_OPS_IDENTITY_KEY
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-ops-collector, key: EUREKA_OPS_IDENTITY_KEY}
             - name: EUREKA_OPS_READ_DSN
               valueFrom:
                 secretKeyRef: {name: alpha-eureka-ops-reader, key: EUREKA_OPS_READ_DSN}

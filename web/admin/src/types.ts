@@ -43,6 +43,7 @@ export interface ToolRow {
 
 export interface UserRow {
   user_key: string;
+  display_name?: string;
   requests: number;
   failed_requests: number;
   input_tokens: number | null;

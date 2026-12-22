@@ -213,6 +213,8 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None, *, oa=None):
                 FROM eureka_ops.events WHERE {recent} AND user_key IS NOT NULL
                 GROUP BY user_key ORDER BY requests DESC,user_key LIMIT %s OFFSET %s
             """, (*scope, hours, limit, offset)).fetchall()
+        if oa:
+            oa.label_users(items, settings.installation)
         return {"items": items, "limit": limit, "offset": offset}
 
     @router.get("/api/requests")
