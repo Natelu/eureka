@@ -42,7 +42,11 @@ spec:
             - name: EUREKA_OPS_ADMIN_ENABLED
               value: "1"
             {{- if .Values.opsAdmin.reviewSecretName }}
-            {{- range $key := list "EUREKA_OPS_REVIEW_DSN" "EUREKA_OPS_REVIEWERS" "EUREKA_OPS_PAYLOAD_KEY" }}
+            {{- $reviewKeys := list "EUREKA_OPS_REVIEW_DSN" "EUREKA_OPS_REVIEWERS" }}
+            {{- if not (and .Values.opsAdmin.captureEnabled .Values.opsAdmin.detailEnabled) }}
+            {{- $reviewKeys = append $reviewKeys "EUREKA_OPS_PAYLOAD_KEY" }}
+            {{- end }}
+            {{- range $key := $reviewKeys }}
             - name: {{ $key }}
               valueFrom:
                 secretKeyRef:

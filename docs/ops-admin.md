@@ -2,6 +2,8 @@
 
 ## 现行 Alpha 增补（优先于下列最初统计方案）
 
+在仓库根目录运行 `./scripts/ops_access.ps1 open`，访问 http://127.0.0.1:18081/admin/ 。账号 `eureka-ops`。另开 PowerShell 运行 `./scripts/ops_access.ps1 password` 复制登录密码，进入请求详情后用 `./scripts/ops_access.ps1 review` 复制个人审阅凭据。仅授权操作者在可信终端使用，粘贴后清理剪贴板，不在聊天里发送。当前只配置了一位审阅人，新增人员需要独立凭据和授权。转发中断后可重新运行 open。
+
 - 安装范围为 alpha-eureka-dev / eureka_alpha_dev。沿用现有 PostgreSQL，未绑定 PVC，Pod 重建有丢失风险。不要在此执行数据库重建。eureka-dev 使用不同的 0054 迁移线，禁止直接套用。
 - 新环境按 0062 → 0063 → 0064 升级。scripts/ops_alpha.py provision 只供 Alpha 首次部署前运行一次，生成独立随机凭据并写入 Kubernetes Secret。迁移后运行 grant 只授予 ops 对象权限。禁止重跑 provision 覆盖密钥。已启用时复用已有 Secret。停用可关 opsAdmin.detailEnabled、captureEnabled、enabled 并清空 reviewSecretName。回滚应用保留新增表。
 - 业务统计使用 traces、backlog、deliveries、writes 限列视图。只含 model_query、group_interaction 的请求列表按 task_id 关联，运行事件保留原 trace_id。没有明细的旧请求不补写正文。卡片和普通投递分开。过滤、超限、掉队、进程退出可能导致缺项，不据此判定质量或成功。

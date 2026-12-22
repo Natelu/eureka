@@ -2,6 +2,8 @@
 
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
 
+- 2026-12-22 Alpha 阶段一已部署，阶段二采集已启用，真实对话验收待完成。应用 9fc6df1，Helm revision 84。脱敏证据、部署变化和回滚说明见 [Alpha 验证](evidence/E-OPS-001/alpha-84.md)。不代表生产准入或正式 Benchmark 已完成。
+
 - 阶段一、二在当前合并分支实现。0063/0064 仅新增运维对象。业务视图复用任务和投递状态，独立采集会话输入、工具、观察与回复，审阅单独授权。详见 docs/ops-admin.md。Alpha 限本次批准的安装。未迁移 eureka-dev。
 - 定向 pytest 20 通过（含 PostgreSQL、权限、有效期、单群聊、多工具开关和满队列）。前端生产构建通过。额外旧用例 test_e005_three_way_calendar_todo_comparison 在本分支和独立 3811b4c 上均因 conditional_todo.read_calendar_range 已移除而失败。没有把合成测试视作钉钉客户端验收。
 
