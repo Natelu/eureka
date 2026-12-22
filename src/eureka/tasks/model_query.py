@@ -713,7 +713,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 mark_done_on_exit = True
                 return lease.task_id
         with goal_controller.finish_turn(conn, lease, command):
-            mark_done_on_exit = True
             actor = profile_subject(conn, lease)
             principal = Principal(tenant, installation, actor)
             if isinstance(result, VerifiedGoal):
@@ -721,6 +720,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 ok = cipher.credential_is_current(conn, principal, result.credential_ref)
                 _finish_task_without_outbox(conn, lease, None, status="SUCCEEDED" if ok else "FAILED",
                                             command=command)
+                mark_done_on_exit = True
                 return lease.task_id
             if command == "model_query" and not (isinstance(result, BatchHandoff) and result.replaces):
                 # A draft replacement is scoped by its delivered, encrypted batch, not session memory.
@@ -738,6 +738,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 )
             if isinstance(result, WriteHandoff):
                 if _handoff_write_proposal(conn, lease, principal, result, cipher):
+                    mark_done_on_exit = True
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, BatchHandoff):
@@ -746,6 +747,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     if stage_batch_selection(conn, lease, principal, result.credential_ref,
                                              result.spec, result.active_cipher, replaces=result.replaces,
                                              refresh_from=result.refresh_from):
+                        mark_done_on_exit = True
                         return lease.task_id
                 except MeetingSelectionAlreadyOpen:
                     blocked_by_open_card = True
@@ -860,6 +862,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     finish_with_reply(conn, lease, template="help_v1", status="SUCCEEDED")
                     return lease.task_id
                 if _stage_auto_authorize(conn, lease):
+                    mark_done_on_exit = True
                     return lease.task_id
             conn.execute("""
                 INSERT INTO self_profile_checks (tenant_id, installation_id, task_id, result_code)

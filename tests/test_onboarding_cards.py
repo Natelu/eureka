@@ -163,12 +163,38 @@ def test_handle_onboarding_click_enqueues_whitelisted_tasks(monkeypatch):
     with pytest.raises(PermissionError):
         oc.handle_onboarding_click(Mock(), binding, token, spoofed, cipher, model_cipher=model_cipher)
 
-    # Conversation ref is resolved from the original card task when available
-    fake_conn = Mock()
-    fake_conn.execute.return_value.fetchone.return_value = ("cid-private-123",)
+    # Conversation ref is resolved from openConversationId or inside its own transaction
+    from contextlib import contextmanager
+    tx_state = {"open": False, "count": 0}
+
+    class _TxConn:
+        @contextmanager
+        def transaction(self):
+            tx_state["open"] = True
+            tx_state["count"] += 1
+            try:
+                yield
+            finally:
+                tx_state["open"] = False
+
+        def execute(self, *_a, **_k):
+            assert tx_state["open"] is True
+            return Mock(fetchone=Mock(return_value=("cid-private-123",)))
+
     clear_click = oc.ParsedOnboardingClick("T", card_id, "A", oc.ACTION_CLEAR_MEMORY, "help")
-    assert oc.handle_onboarding_click(fake_conn, binding, token, clear_click, cipher, model_cipher=model_cipher) == "memory_cleared"
+    assert oc.handle_onboarding_click(_TxConn(), binding, token, clear_click, cipher, model_cipher=model_cipher) == "memory_cleared"
+    assert tx_state["open"] is False and tx_state["count"] == 1
     assert received[-1][0].conversation_ref == "cid-private-123"
     assert oc.onboarding_quick_action(received[-1][0].event_key) == oc.ACTION_CLEAR_MEMORY
     assert oc.onboarding_quick_action(f"onboarding:{card_id}:try_calendar") == oc.ACTION_TRY_CALENDAR
     assert oc.onboarding_quick_action("msg123") is None
+
+    # Direct openConversationId from callback payload avoids DB lookup altogether
+    direct_click = oc.parse_onboarding_click({
+        "corpId": "T", "userId": "A", "outTrackId": str(card_id),
+        "openConversationId": "cid-direct-999",
+        "content": json.dumps({"cardPrivateData": {"params": {"onboarding_action": oc.ACTION_TRY_CALENDAR}}}),
+    })
+    assert direct_click is not None and direct_click.open_conversation_id == "cid-direct-999"
+    assert oc.handle_onboarding_click(Mock(transaction=None), binding, token, direct_click, cipher, model_cipher=model_cipher) == "query_queued"
+    assert received[-1][0].conversation_ref == "cid-direct-999"

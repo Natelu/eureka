@@ -308,6 +308,7 @@ class ParsedOnboardingClick:
     user_id: str
     action: str
     card_kind: str
+    open_conversation_id: str | None = None
 
 
 def parse_onboarding_click(payload: dict) -> ParsedOnboardingClick | None:
@@ -364,7 +365,9 @@ def parse_onboarding_click(payload: dict) -> ParsedOnboardingClick | None:
     corp_id = payload.get("corpId")
     if corp_id is not None and not isinstance(corp_id, str):
         raise ValueError("invalid corpId")
-    return ParsedOnboardingClick(corp_id, card_biz_id, user_id, action, card_kind)
+    open_conv = payload.get("openConversationId")
+    open_conversation_id = open_conv.strip() if isinstance(open_conv, str) and open_conv.strip() else None
+    return ParsedOnboardingClick(corp_id, card_biz_id, user_id, action, card_kind, open_conversation_id)
 
 
 def onboarding_quick_action(event_key: str | None) -> str | None:
@@ -387,16 +390,23 @@ def onboarding_quick_action(event_key: str | None) -> str | None:
 
 
 def _resolve_card_conversation(conn, tenant_id: str, installation_id: str,
-                               actor: str, card_id: UUID) -> str:
-    """Resolve the original private openConversationId for a help/welcome card."""
+                               actor: str, card_id: UUID,
+                               open_conversation_id: str | None = None) -> str:
+    """Resolve the original private openConversationId for a help/welcome card without leaving conn in-transaction."""
+    if isinstance(open_conversation_id, str) and open_conversation_id.strip():
+        return open_conversation_id.strip()
+    tx = getattr(conn, "transaction", None)
+    if not callable(tx):
+        return actor
     try:
-        row = conn.execute("""
-            SELECT e.conversation_ref
-            FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
-            WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
-              AND e.actor_ref=%s AND e.conversation_kind='private'
-            LIMIT 1
-        """, (tenant_id, installation_id, card_id, actor)).fetchone()
+        with tx():
+            row = conn.execute("""
+                SELECT e.conversation_ref
+                FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+                WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
+                  AND e.actor_ref=%s AND e.conversation_kind='private'
+                LIMIT 1
+            """, (tenant_id, installation_id, card_id, actor)).fetchone()
     except Exception:
         return actor
     if isinstance(row, (tuple, list)) and row and isinstance(row[0], str) and row[0].strip():
@@ -419,6 +429,7 @@ def handle_onboarding_click(conn, binding, token: str, parsed: ParsedOnboardingC
 
     conversation = _resolve_card_conversation(
         conn, binding.tenant_id, binding.installation_id, verified.actor, parsed.card_biz_id,
+        parsed.open_conversation_id,
     )
     if parsed.action == ACTION_START_AUTHORIZE:
         event_key = f"onboarding:{parsed.card_biz_id}:{parsed.action}"

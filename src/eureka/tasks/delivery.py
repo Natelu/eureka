@@ -49,7 +49,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         """, scope).fetchall()
         row = conn.execute(f"""
             SELECT o.task_id, o.template, t.trace_id, e.actor_ref, e.conversation_ref,
-                   e.conversation_kind, e.command FROM reply_outbox o
+                   e.conversation_kind, e.command, e.event_key FROM reply_outbox o
             JOIN tasks t USING (tenant_id, installation_id, task_id)
             JOIN installations i USING (tenant_id, installation_id)
             JOIN event_inbox e USING (tenant_id, installation_id, event_key)
@@ -176,6 +176,13 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         "reply_send_finished", task_id=row[0], trace_id=row[2], template=row[1], outcome=status,
         elapsed_ms=int((monotonic() - started) * 1000),
     ))
+    if (row[6] == "model_query" and status in ("ACCEPTED", "DELIVERED")
+            and row[4] and row[7] and ":" not in row[7]
+            and callable(getattr(sender, "mark_completed", None))):
+        try:
+            sender.mark_completed(row[4], row[7])
+        except Exception:
+            pass
     return True
 
 
