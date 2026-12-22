@@ -3,6 +3,7 @@ from threading import Event
 from uuid import uuid4
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -44,6 +45,17 @@ def mount(dsn, static):
     app.get("/health/live")(lambda: {"status": "live"})
     mount_ops_admin(app, Settings("T", "I", dsn, AUTH[0], AUTH[1], static))
     return TestClient(app)
+
+
+def _writer_dsn(database):
+    return make_conninfo(database, options="-c role=ops_test_writer")
+
+
+@pytest.mark.parametrize("dsn", ["postgresql://localhost/test", "postgresql:///test?host=/tmp/fixture"])
+def test_writer_role_keeps_existing_connection_parameters(dsn):
+    assert conninfo_to_dict(_writer_dsn(dsn)) == {
+        **conninfo_to_dict(dsn), "options": "-c role=ops_test_writer",
+    }
 
 
 def make_sink(dsn="", *, size=20):
@@ -105,7 +117,7 @@ def test_admin_roundtrip_auth_scope_and_unknown_tokens(database, tmp_path, monke
         conn.execute("GRANT USAGE ON SCHEMA eureka_ops TO ops_test_writer")
         conn.execute("GRANT INSERT ON eureka_ops.events TO ops_test_writer")
         conn.execute("GRANT INSERT,UPDATE,SELECT ON eureka_ops.collector_health TO ops_test_writer")
-    sink.dsn = database + "?options=-c%20role%3Dops_test_writer"
+    sink.dsn = _writer_dsn(database)
     sink._write([sink.queue.get_nowait() for _ in range(sink.queue.qsize())])
     foreign = uuid4()
     run_id = uuid4()

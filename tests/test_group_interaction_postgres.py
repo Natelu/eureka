@@ -172,7 +172,7 @@ def test_bound_group_quote_drafts_one_private_confirmation(conn, monkeypatch, re
     ref = uuid4()
     complete_authorization(conn, principal, state, redirect, ref, datetime.now(timezone.utc) + timedelta(hours=1),
                            sealed_token=CIPHER.seal(principal, ref, "fixture-token"))
-    oauth = SimpleNamespace(cipher=CIPHER, client_id="fixture-app", client_secret="fixture-secret")
+    oauth = SimpleNamespace(binding=BINDING, cipher=CIPHER, client_id="fixture-app", client_secret="fixture-secret")
     pilot = WritePilot(actor="A", cipher=CIPHER)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture-key")
     operations = []
@@ -430,7 +430,7 @@ def test_assigned_todo_confirms_one_shared_task_with_verified_executors(conn, mo
 
     principal = Principal("T", "I", "A")
     ref = uuid4()
-    oauth = SimpleNamespace(cipher=CIPHER, client_id="fixture-app", client_secret="fixture-secret")
+    oauth = SimpleNamespace(binding=BINDING, cipher=CIPHER, client_id="fixture-app", client_secret="fixture-secret")
     dws = DwsMcpSettings(BINDING, frozenset({"A"}), group_messages_enabled=True)
     pilot = WritePilot("A", CIPHER)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "fixture-key")

@@ -1030,7 +1030,7 @@ def test_model_tool_path_keeps_identity_outside_the_model(conn, monkeypatch, out
         from eureka.tasks.delivery import deliver_one
 
         if outcome == "calendar_meeting_disabled":
-            oauth = SimpleNamespace(cipher=vault)
+            oauth = SimpleNamespace(cipher=vault, binding=binding)
             assert process_model_query(conn, "T", "I", vault, planner, prompt_vault,
                                        oauth=oauth, calendar_actor="A") == task
             model_http.assert_not_called()
