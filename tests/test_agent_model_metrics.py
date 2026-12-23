@@ -253,3 +253,40 @@ def test_model_parser_accepts_only_registered_aliases():
     for bogus in (TODO_LIST, TODO_LIST.tool_id, "unregistered.tool"):
         with pytest.raises(PlanningFailed):
             parse_tool_proposal(body, {CALENDAR_FUNCTION: bogus})
+
+
+def test_context_usage_peak_includes_rejected_request_and_not_cumulative_tokens(monkeypatch):
+    from eureka.agent.context_usage import capture_context_usage
+    from eureka.agent.budget import MAX_MODEL_REQUEST_BYTES
+
+    response = Mock(status_code=200, json=lambda: {
+        "choices": [{"finish_reason": "stop", "message": {}}],
+        "usage": {"prompt_tokens": 1000, "completion_tokens": 50},
+    })
+    monkeypatch.setattr("requests.post", Mock(side_effect=[streamed(response), streamed(response)]))
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key",
+                          context_window_tokens=10000)
+    with capture_context_usage() as usage:
+        planner._request_selection("hello", "prompt", [])
+        planner._request_selection("x" * 1000, "prompt", [])
+        tool = Mock()
+        tool.function_schema.return_value = {"name": "x" * MAX_MODEL_REQUEST_BYTES}
+        with pytest.raises(PlanningFailed):
+            planner._request_selection("hello", "prompt", [tool])
+        snapshot = usage.snapshot()
+        assert snapshot["peak_input_tokens"] == 1000
+        assert snapshot["peak_window_tokens"] == 1050
+        assert snapshot["window_limit_tokens"] == 10000
+        assert snapshot["peak_request_bytes"] > MAX_MODEL_REQUEST_BYTES
+    with capture_context_usage() as independent:
+        assert independent.snapshot() is None
+
+
+def test_context_window_ratio_is_omitted_when_model_configuration_changes():
+    from eureka.agent.context_usage import capture_context_usage, record_response, context_usage_label
+    with capture_context_usage() as usage:
+        record_response({"usage": {"prompt_tokens": 1200, "completion_tokens": 50}}, 16000)
+        record_response({"usage": {"prompt_tokens": 1300, "completion_tokens": 100}}, None)
+        snapshot = usage.snapshot()
+        assert snapshot["window_limit_tokens"] == 0
+        assert context_usage_label(snapshot) == "输入峰值 1,300 tokens"

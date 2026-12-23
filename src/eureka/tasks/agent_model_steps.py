@@ -10,6 +10,7 @@ from eureka.agent.budget import (
 from eureka.agent.planner import MODEL_DISPATCH_RESERVE_SECONDS, PlanningFailed
 from eureka.agent.telemetry import agent_step_log_context, log_fields
 from eureka.tasks.leases import profile_subject, remaining_agent_seconds
+from eureka.tasks.context_usage import persist_context_usage
 from eureka.tasks.request_cancellation import CheckpointPaused, park_at_checkpoint
 
 logger = logging.getLogger(__name__)
@@ -236,6 +237,7 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         """, (encrypted, *lease.key, step_no)).fetchone()
         if updated is None:
             raise PlanningFailed("model step no longer available")
+        persist_context_usage(conn, lease)
         paused = park_at_checkpoint(conn, lease)
     logger.info("agent_decision_checkpoint", extra=log_fields(
         "agent_decision_checkpoint", step_id=step_no, outcome="saved",

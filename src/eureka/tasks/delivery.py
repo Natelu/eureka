@@ -5,6 +5,7 @@ from time import monotonic
 from psycopg.pq import TransactionStatus
 
 from eureka.agent.telemetry import log_fields
+from eureka.agent.context_usage import reply_context_usage
 from eureka.identity.admission import INSTALLATION, actor_list
 from eureka.tasks.leases import EARLIER_PRIVATE_REPLY
 from eureka.tasks.ai_card_stream import DEFAULT_AI_CARD_CONTENT_KEY, close_cancelled_progress_card
@@ -84,7 +85,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
     pending_card = None
     with conn.transaction():
         target = conn.execute("""
-            SELECT o.conversation_kind, o.destination_ref, i.active, o.template FROM reply_outbox o
+            SELECT o.conversation_kind, o.destination_ref, i.active, o.template, t.model_context_usage FROM reply_outbox o
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
               AND delivery_status='SENDING'
@@ -92,7 +94,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         """, key).fetchone()
         if target is None:
             return False
-        kind, destination, active, template = target
+        kind, destination, active, template, usage = target
         status, receipt = "FAILED", None
         if active and kind == "private" and template in REQUEST_CONTROL_REPLIES:
             bound = conn.execute("""
@@ -122,19 +124,20 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
             if bound is not None:
                 status, receipt = sender.send_memory_cleared(destination, memory_clear.MESSAGE)
         elif active:
-            result = dispatch_delivery(DeliveryContext(
-                conn=conn, sender=sender, tenant=tenant, installation=installation,
-                task_id=row[0], template=template, kind=kind, destination=destination,
-                invite=invite, todo_mcp_invite=todo_mcp_invite, profile_enabled=profile_enabled,
-                calendar_confirmation_cipher=calendar_confirmation_cipher, calendar_pilot_actor=calendar_pilot_actor,
-                todo_confirmation_cipher=todo_confirmation_cipher, todo_pilot_actor=todo_pilot_actor,
-                todo_mcp_actor=todo_mcp_actor, dws_mcp_actors=dws_mcp_actors,
-                oauth=oauth, calendar_read_actor=calendar_read_actor,
-                card_callback=card_callback, form_card_enabled=form_card_enabled, group_search_actors=group_search_actors,
-                group_messages_actors=group_messages_actors, doc_search_actors=doc_search_actors,
-                doc_batch_cipher=doc_batch_cipher,
-                group_cipher=group_cipher, public_groups=public_groups, question_card_cipher=question_card_cipher,
-            ))
+            with reply_context_usage(usage if kind == "private" else None):
+                result = dispatch_delivery(DeliveryContext(
+                    conn=conn, sender=sender, tenant=tenant, installation=installation,
+                    task_id=row[0], template=template, kind=kind, destination=destination,
+                    invite=invite, todo_mcp_invite=todo_mcp_invite, profile_enabled=profile_enabled,
+                    calendar_confirmation_cipher=calendar_confirmation_cipher, calendar_pilot_actor=calendar_pilot_actor,
+                    todo_confirmation_cipher=todo_confirmation_cipher, todo_pilot_actor=todo_pilot_actor,
+                    todo_mcp_actor=todo_mcp_actor, dws_mcp_actors=dws_mcp_actors,
+                    oauth=oauth, calendar_read_actor=calendar_read_actor,
+                    card_callback=card_callback, form_card_enabled=form_card_enabled, group_search_actors=group_search_actors,
+                    group_messages_actors=group_messages_actors, doc_search_actors=doc_search_actors,
+                    doc_batch_cipher=doc_batch_cipher,
+                    group_cipher=group_cipher, public_groups=public_groups, question_card_cipher=question_card_cipher,
+                ))
             if isinstance(result, PendingCard):
                 pending_card = result
             else:
@@ -154,7 +157,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         if status == "FAILED":
             with conn.transaction():
                 delete_confirmation_card(conn, pending_card.operation_id)
-            status, receipt = pending_card.fallback_send(pending_card.destination, pending_card.message.to_fallback_text())
+            with reply_context_usage(usage if kind == "private" else None):
+                status, receipt = pending_card.fallback_send(pending_card.destination, pending_card.message.to_fallback_text())
         with conn.transaction():
             conn.execute("""
                 UPDATE reply_outbox SET delivery_status=%s, process_query_key=%s,

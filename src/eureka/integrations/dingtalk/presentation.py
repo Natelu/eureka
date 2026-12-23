@@ -1,7 +1,10 @@
 """DingTalk presentation-only attribution, separate from business content."""
 import re
 
+from eureka.agent.context_usage import context_usage_label
+
 AI_SIGNATURE = "由 AI 代发"
+STANDARD_AI_SIGNATURE = "由 AI 发送"
 # DingTalk card Markdown supports themed color tokens and auxiliary font size.
 # Native sampleText and the shared form template cannot carry this Markdown safely.
 AI_SIGNATURE_MARKDOWN = f"<font color=common_level3_base_color size=12>{AI_SIGNATURE}</font>"
@@ -70,12 +73,18 @@ def rich_reply(text, *, title="Eureka", structured=False, status=None):
     Formatting falls back to common Markdown syntax, without unverified HTML colors.
     Status is selected by the already-authorized delivery method, never parsed from text.
     """
-    body = plain_attribution(text).removesuffix(AI_SIGNATURE).rstrip()
+    body = text.rstrip()
+    # Accept old/new attribution from legacy stored replies but never trust it as metadata.
+    while body.splitlines() and body.splitlines()[-1].strip() in {
+        AI_SIGNATURE, STANDARD_AI_SIGNATURE, f"*{AI_SIGNATURE}*", f"*{STANDARD_AI_SIGNATURE}*"
+    }:
+        body = "\n".join(body.splitlines()[:-1]).rstrip()
     lines = [_render_line(line, emphasis=getattr(text, "emphasis", False), links=getattr(text, "links", ()))
              for line in body.splitlines() if line.strip()]
     if structured and lines:
         lines[0] = "**" + lines[0] + "**"
     if status:
         lines.insert(0, "**" + status + "**")
-    lines.append("*" + AI_SIGNATURE + "*")
+    usage = context_usage_label()
+    lines.append(STANDARD_AI_SIGNATURE + (f" · {usage}" if usage else ""))
     return {"title": title, "text": "\n\n".join(lines)}

@@ -33,6 +33,8 @@ migration:
 model:
   askEnabled: false
   disableThinking: false
+  # Verified provider window in tokens; zero means unknown (never assume).
+  contextWindowTokens: 0
   questionSecretName: ""
   providerSecretName: ""
 calendarPilot:

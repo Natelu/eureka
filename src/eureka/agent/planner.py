@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES, model_usage_count
+from eureka.agent.context_usage import record_request, record_response
 from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
 from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, context_tools
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLANNING_TOOLS
@@ -420,7 +421,7 @@ def _decode_tool_call(calls, allowed_names) -> tuple[str, object]:
 
 
 class ChatPlanner:
-    def __init__(self, url, model, key, *, deferred_tools: bool = False, runtime_turns: bool = False, disable_thinking: bool = False):
+    def __init__(self, url, model, key, *, deferred_tools: bool = False, runtime_turns: bool = False, disable_thinking: bool = False, context_window_tokens: int | None = None):
         address = urlsplit(url)
         if (address.scheme != "https" or not address.hostname or address.username is not None
                 or address.password is not None or address.query or address.fragment
@@ -434,6 +435,7 @@ class ChatPlanner:
         self.runtime_turns = runtime_turns
         self.deferred_tools = bool(deferred_tools) and not runtime_turns
         self.disable_thinking = bool(disable_thinking)
+        self.context_window_tokens = context_window_tokens if type(context_window_tokens) is int and context_window_tokens > 0 else None
         self._session = requests.Session()
         self._session.headers["Authorization"] = f"Bearer {key}"
 
@@ -446,6 +448,7 @@ class ChatPlanner:
             runtime_turns="EUREKA_DEFERRED_TOOLS_ENABLED" not in os.environ,
             deferred_tools=os.getenv("EUREKA_DEFERRED_TOOLS_ENABLED") == "1",
             disable_thinking=os.getenv("EUREKA_MODEL_DISABLE_THINKING", "0") == "1",
+            context_window_tokens=int(os.getenv("EUREKA_MODEL_CONTEXT_WINDOW_TOKENS", "0")),
         )
 
     def _post_chat_completions(self, messages, tools, *, tool_choice, profile, operation):
@@ -468,7 +471,9 @@ class ChatPlanner:
                                operation, response.status_code, elapsed_ms)
                 raise PlanningFailed(f"{operation} unavailable")
             LOGGER.debug("planner_http operation=%s status=200 elapsed_ms=%.0f", operation, elapsed_ms)
-            return response.json()
+            result = response.json()
+            record_response(result, self.context_window_tokens)
+            return result
         except (requests.RequestException, ValueError) as exc:
             LOGGER.warning("planner_transport operation=%s reason=%s elapsed_ms=%.0f",
                            operation, type(exc).__name__, (monotonic() - started) * 1000)
@@ -1525,7 +1530,9 @@ class ChatPlanner:
             # whole old turns before sacrificing any part of the current question.
             available = MAX_MODEL_REQUEST_BYTES - len(json.dumps(payload, ensure_ascii=True))
             payload["messages"][0]["content"] += session.prompt(available)
-        if len(json.dumps(payload, ensure_ascii=True)) > MAX_MODEL_REQUEST_BYTES:
+        request_bytes = len(json.dumps(payload, ensure_ascii=True))
+        record_request(request_bytes)
+        if request_bytes > MAX_MODEL_REQUEST_BYTES:
             logger.info("agent_model phase=%s outcome=request_too_large", phase,
                         extra=_model_log_fields(phase, "request_too_large"))
             raise ModelCallFailed("request_too_large", phase)
@@ -1540,6 +1547,7 @@ class ChatPlanner:
             try:
                 if response.status_code == 200:
                     body = self._read_response(response, deadline)
+                    record_response(body, self.context_window_tokens)
                     if self._record_model_response(body, phase, started):
                         return body
                     raise PlanningFailed("reported model output exceeded the completion budget")

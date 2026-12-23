@@ -99,7 +99,7 @@ def test_upgrade_legacy_memory_with_history_and_restore(legacy_database, tmp_pat
 
     with psycopg.connect(uri, autocommit=True) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
-            ("0064_legacy_clear_history",),
+            ("0065_model_context_usage",),
         ]
         assert conn.execute("SELECT * FROM reply_outbox").fetchone() == original_reply
         assert conn.execute("SELECT to_regclass('eureka_secrets.conversation_turns')").fetchone() == (None,)

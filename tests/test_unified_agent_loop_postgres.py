@@ -1784,7 +1784,7 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
     cipher, questions = _cipher(b"5"), _cipher(b"6")
     oauth = _oauth(database, cipher)
     _grant(conn, ACTOR_A, cipher)
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True, context_window_tokens=16000)
     def fake_post(url, **kwargs):
         assert url == "https://model.invalid/v1/chat/completions"
         system = kwargs["json"]["messages"][0]["content"]
@@ -1794,7 +1794,8 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
         if utterance.startswith("谢谢"):
             payload.update(kind="conversation", relation="social")
         return _json_resp({"choices": [{"finish_reason": "stop", "message": {
-            "content": json.dumps(payload, ensure_ascii=False)}}]})
+            "content": json.dumps(payload, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 30}})
     http = Mock(side_effect=fake_post)
     monkeypatch.setattr("requests.post", http)
     task = receive(conn, InboundEvent("T", "I", "chat-reply", "A", "dm-A", "private", "model_query"),
@@ -1812,8 +1813,16 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
         conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
     assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth) == task
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == ("SUCCEEDED",)
+    usage = conn.execute("SELECT model_context_usage FROM tasks WHERE task_id=%s", (task,)).fetchone()[0]
+    assert usage["peak_input_tokens"] == 1200 and usage["peak_window_tokens"] == 1230
+    assert usage["window_limit_tokens"] == 16000 and usage["peak_request_bytes"] > 0
     sender = Mock()
-    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    def captured_send(destination, message):
+        from eureka.integrations.dingtalk.presentation import rich_reply
+        rendered = rich_reply(message)["text"]
+        assert "由 AI 发送 · 窗口峰值 1,230/16,000 tokens（8%） · 请求预算" in rendered
+        return ("ACCEPTED", None)
+    sender.send_calendar_read_result.side_effect = captured_send
     assert deliver_one(conn, "T", "I", sender, oauth=oauth)
     assert sender.send_calendar_read_result.call_args.args[1] == text
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)

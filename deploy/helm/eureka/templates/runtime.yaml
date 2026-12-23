@@ -152,6 +152,8 @@ spec:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
             {{- end }}
+            - name: EUREKA_MODEL_CONTEXT_WINDOW_TOKENS
+              value: {{ $.Values.model.contextWindowTokens | default 0 | quote }}
             {{- if $.Values.model.disableThinking }}
             - name: EUREKA_MODEL_DISABLE_THINKING
               value: "1"

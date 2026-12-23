@@ -26,6 +26,8 @@ from eureka.tools.participant_selection import (
 )
 from eureka.tools.domain_tools import LOCAL_TOOLS
 from eureka.agent.telemetry import log_fields, task_log_context
+from eureka.agent.context_usage import capture_context_usage
+from eureka.tasks.context_usage import persist_context_usage
 from eureka.ops.collector import task_event
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
@@ -685,12 +687,18 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     try:
         if previous_progress and not checkpoint_paused:
             close_pending()
-        with task_log_context(lease):
+        with task_log_context(lease), capture_context_usage() as usage:
             result, stream = _read(
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                 form_card_enabled=form_card_enabled, stream=progress, card_sender=cleanup_sender,
             )
+        if command == "model_query" and usage.snapshot() is not None:
+            # Numeric metadata belongs to this exact leased task, not the user session.
+            # Persist before staging an Outbox result so another worker can render it.
+            with conn.transaction():
+                _require_owner(conn, lease)
+                persist_context_usage(conn, lease, usage.snapshot())
         if progress.attempted and not progress.started:
             close_pending()
         if (progress.started and (stream is None or isinstance(result, (WriteHandoff, BatchHandoff)))

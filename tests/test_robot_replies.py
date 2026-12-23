@@ -60,8 +60,8 @@ def test_help_lists_enabled_private_commands_and_uses_footer():
     content = json.loads(post.call_args.kwargs["json"]["msgParam"])["text"]
     assert all(command in content for command in ("/help", "/authorize", "/whoami", "/revoke"))
     assert "/ask" not in content
-    assert content.endswith("\n\n*由 AI 代发*")
-    assert content.count("由 AI 代发") == 1
+    assert content.endswith("\n\n由 AI 发送")
+    assert content.count("由 AI 发送") == 1
 
 
 def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_private_actor():
@@ -112,8 +112,8 @@ def test_rich_reply_marks_verified_status_and_preserves_visible_urls():
     data = rich_reply("结果\n" + url + "\n由 AI 代发", structured=True, status="✅ 已回查确认")
     assert data["text"].startswith("**✅ 已回查确认**\n\n**结果**")
     assert url in data["text"]
-    assert data["text"].endswith("*由 AI 代发*")
-    assert data["text"].count("由 AI 代发") == 1
+    assert data["text"].endswith("由 AI 发送")
+    assert data["text"].count("由 AI 发送") == 1
 
 
 def test_rich_reply_treats_external_markup_as_literal():
@@ -156,3 +156,27 @@ def test_document_result_only_activates_links_from_actual_candidates():
     assert "[周报0](" + url + "0)" in body
     assert "仅展示" in body and body.count("仅展示") == 1
     assert "周报11" not in body
+
+
+def test_standard_footer_uses_plain_label_and_task_peak_only():
+    from eureka.agent.context_usage import reply_context_usage
+    from eureka.integrations.dingtalk.presentation import rich_reply
+
+    usage = {"peak_request_bytes": 24576, "peak_input_tokens": 3500,
+             "peak_window_tokens": 4000, "window_limit_tokens": 16000}
+    with reply_context_usage(usage):
+        text = rich_reply("查询结果\n由 AI 代发")["text"]
+        assert text.endswith("由 AI 发送 · 窗口峰值 4,000/16,000 tokens（25%） · 请求预算 75%")
+        assert text.count("由 AI 发送") == 1
+        assert "由 AI 代发" not in text
+    assert rich_reply("你好")["text"].endswith("由 AI 发送")
+    assert "请求预算" not in rich_reply("你好")["text"]
+
+
+def test_unknown_model_window_does_not_invent_ratio():
+    from eureka.agent.context_usage import context_usage_label
+    assert context_usage_label({"peak_input_tokens": 1200, "peak_request_bytes": 40960}) == (
+        "输入峰值 1,200 tokens · 请求预算 125%"
+    )
+    assert context_usage_label({"peak_request_bytes": 16384}) == "请求预算 50%"
+    assert context_usage_label({"peak_input_tokens": "untrusted", "peak_request_bytes": True}) == ""
