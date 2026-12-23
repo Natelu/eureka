@@ -2,7 +2,7 @@
 from dataclasses import asdict
 import json
 
-from eureka.agent.session import MAX_LOOKBACK, ReadTurn, SessionView
+from eureka.agent.session import DocumentQuery, MAX_LOOKBACK, ReadTurn, SessionView
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.leases import _require_owner
 from eureka.tasks import memory_clear
@@ -124,6 +124,9 @@ def load_session(conn, lease, execution, cipher, caps):
                 tuple(data.get("groups") or ()),
                 data.get("summary") or "",
                 tuple(tuple(row) for row in data.get("references", ()) if live_message or row[0] != "M"),
+                DocumentQuery(**{**data["document_query"],
+                                 "extensions": tuple(data["document_query"].get("extensions") or ())})
+                if data.get("document_query") else None,
             )
         except (PermissionError, ValueError, KeyError, TypeError):
             # An unauthenticated or tampered snapshot stops lookback immediately.

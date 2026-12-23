@@ -22,6 +22,24 @@ MAX_COMPACT_CHARS = 72
 
 
 @dataclass(frozen=True)
+class DocumentQuery:
+    keyword: str | None = field(default=None, repr=False)
+    folder: str | None = field(default=None, repr=False)
+    extensions: tuple[str, ...] = ()
+    recent_mode: str | None = None
+    coverage: str = "ok"
+
+    def view(self):
+        # A pasted folder URL may carry opaque provider identifiers. It stays encrypted.
+        scope = self.folder
+        if scope and "://" in scope:
+            scope = "previous_folder_link"
+        return {"keyword": self.keyword, "folder": scope,
+                "extensions": self.extensions, "recent_mode": self.recent_mode,
+                "coverage": self.coverage}
+
+
+@dataclass(frozen=True)
 class ReadTurn:
     topic: str
     dates: tuple[str, ...] = ()
@@ -30,6 +48,7 @@ class ReadTurn:
     groups: tuple[str, ...] = field(default=(), repr=False)
     summary: str = field(default="", repr=False)
     references: tuple = field(default=(), repr=False)
+    document_query: DocumentQuery | None = field(default=None, repr=False)
 
     def view(self):
         data = {"topic": self.topic}
@@ -39,6 +58,8 @@ class ReadTurn:
             data["done"] = self.done
         if self.nodes:
             data["document_count"] = len(self.nodes)
+        if self.document_query:
+            data["document_query"] = self.document_query.view()
         if self.groups and self.topic != "documents":
             data["groups"] = self.groups[:5]
         if self.summary and self.topic != "documents":
@@ -79,6 +100,12 @@ class SessionView:
     # Newest first internally. Drop oldest compacted items, then whole oldest recent turns on tight budgets.
     turns: tuple[tuple[UUID, ReadTurn], ...]
     latest_is_contiguous: bool = True
+
+    @property
+    def latest_document_query(self):
+        if not self.latest_is_contiguous or not self.turns:
+            return None
+        return self.turns[0][1].document_query
 
     @property
     def document_count(self):

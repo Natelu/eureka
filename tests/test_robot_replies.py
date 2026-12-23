@@ -123,3 +123,36 @@ def test_rich_reply_treats_external_markup_as_literal():
     assert r"\!\[图\]\(" in body
     assert r"\<font" in body
     assert "✅ 已回查确认" not in body
+
+
+def test_rich_response_contract_survives_encrypted_outbox_encoding():
+    from eureka.integrations.dingtalk.presentation import rich_reply
+    from eureka.tasks.reply_content import ReplyContent, encode_reply_content, decode_reply_content
+
+    url = "https://alidocs.dingtalk.com/document/edit?dentryKey=fixture&x=1"
+    payload = ReplyContent(
+        "**日程**\n[周报](" + url + ")\n[冒充](" + url + ")\n![图片](https://evil.invalid/a)",
+        emphasis=True, links=(("周报", url), ("图片", "https://evil.invalid/a")),
+    )
+    body = rich_reply(decode_reply_content(encode_reply_content(payload)))["text"]
+    assert "**日程**" in body
+    assert "[周报](" + url + ")" in body
+    assert r"\[冒充\]" in body and r"\!\[图片\]" in body
+    literal = rich_reply(str(payload))["text"]
+    assert r"\*\*日程\*\*" in literal and r"\[周报\]" in literal
+    assert decode_reply_content(encode_reply_content("\x1ereureka-response-v1:fake")) == "\x1ereureka-response-v1:fake"
+
+
+def test_document_result_only_activates_links_from_actual_candidates():
+    from eureka.integrations.dingtalk.dws_docs import DwsDocItem
+    from eureka.integrations.dingtalk.presentation import rich_reply
+    from eureka.tasks.doc_read_reply import format_doc_search_reply
+    from eureka.tools.gateway_documents import DocSearchOutcome
+
+    url = "https://alidocs.dingtalk.com/document/edit?dentryKey=fixture&x=1"
+    docs = tuple(DwsDocItem(str(n), "周报" + str(n), doc_url=url + str(n)) for n in range(12))
+    text = format_doc_search_reply(DocSearchOutcome("partial", "周报", docs), authorized=True)
+    body = rich_reply(text, structured=True)["text"]
+    assert "[周报0](" + url + "0)" in body
+    assert "仅展示" in body and body.count("仅展示") == 1
+    assert "周报11" not in body

@@ -95,6 +95,7 @@ def interruption_notice(reason, *, saved_results="", verified_writes=0):
         "rate_limited": "服务繁忙，请稍后再试。",
         "access_denied": "当前服务无法访问，请联系管理员。",
         "invalid_proposal": "暂时无法确认下一步需要的信息。",
+        "invalid_reply": "本次未能生成有效回复，请换一种说法或重新尝试。",
     }.get(reason, "服务暂时不可用，请稍后再试。")
     parts = []
     if verified_writes:

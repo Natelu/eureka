@@ -1884,3 +1884,68 @@ def test_question_envelope_does_not_accept_user_supplied_metadata():
     assert decode_request_question(encode_question(raw, None)) == (raw, None, None)
     old = '\x1equote-write:{"question":"你好","quote":null}'
     assert decode_request_question(old) == ("你好", None, None)
+
+
+def test_verified_preference_options_render_signed_card_and_resume(conn, database, monkeypatch):
+    from eureka.tasks.batch_selection import parse_stream_form_callback
+    from eureka.tasks.question_card import handle_question_form_callback
+
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    args = {"questions": [{"question": "你希望查哪一天？", "parameter": "date",
+                           "options": ["2026-12-24", "2026-12-25"]}]}
+    def first(_url, **kwargs):
+        return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "ask_user_question", "arguments": json.dumps(args)}
+        }]}}]})
+    monkeypatch.setattr("requests.post", first)
+    task = receive(conn, InboundEvent("T", "I", "date-pref", "A", "dm-A", "private", "model_query"),
+                   question="查一下圣诞节前后的某天日程", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                               calendar_actor="A", form_card_enabled=True) == task
+    sender = Mock()
+    sender.send_form_card.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A",
+                       form_card_enabled=True, question_card_cipher=questions)
+    sent = sender.send_form_card.call_args.kwargs
+    option, second = json.loads(sent["card_param_map"]["form"])["fields"][0]["options"]
+    assert option["text"] == "2026-12-24" and second["text"] == "2026-12-25"
+    callback = parse_stream_form_callback({
+        "corpId": "T", "userId": "A", "outTrackId": sent["out_track_id"],
+        "content": {"params": {"user_cancel": False, "form": {"selected_items": [option["value"]]}}},
+    })
+    assert handle_question_form_callback(conn, StreamBinding("T", "I", "bot"), callback, questions).status == "submitted"
+    assert handle_question_form_callback(conn, StreamBinding("T", "I", "bot"), callback, questions).status == "already_submitted"
+    resumed, = conn.execute("SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s", (task,)).fetchone()
+    assert resumed is not None
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("valid_after_repair", [True, False])
+def test_bad_private_reply_never_delivers_onboarding_help(conn, database, monkeypatch, valid_after_repair):
+    from eureka.tasks.calendar_read_reply import PRIVATE_NOTICE
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    bodies = ["不客气", json.dumps({"reply": "不用客气。", "kind": "conversation"}) if valid_after_repair else "",
+              "invalid"]
+    model = Mock(side_effect=lambda *a, **kw: _json_resp({"choices": [{
+        "finish_reason": "stop", "message": {"content": bodies.pop(0)}
+    }]}))
+    monkeypatch.setattr("requests.post", model)
+    task = receive(conn, InboundEvent("T", "I", "invalid-reply", "A", "dm-A", "private", "model_query"),
+                   question="谢谢，辛苦了", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth) == task
+    assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (PRIVATE_NOTICE,)
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+    message = sender.send_calendar_read_result.call_args.args[1]
+    assert ("不用客气" if valid_after_repair else "未能生成有效回复") in message
+    assert model.call_count == (2 if valid_after_repair else 3)
+    sender.send_help.assert_not_called()
+    sender.send_confirmation_card.assert_not_called()
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)

@@ -1194,6 +1194,9 @@ def execute_unified_agent_loop(
         if business_obs:
             final_outcome = business_obs[0].payload[1]
         elif outcome.state.observations and outcome.state.stop_reason in ("finish", "repeated_action"):
+            if getattr(planner, "runtime_turns", False):
+                return OfficeNoticeOutcome("本次未找到可以完成请求的工具或可靠结果。请补充具体需求后重试。",
+                                           ref, ok=False, template=PRIVATE_NOTICE), None
             return ReadResult(ProfileCheck("Unsupported")), stream
         elif outcome.state.observations and outcome.state.stop_reason == "denied":
             return ReadResult(ProfileCheck("PermissionDenied")), stream

@@ -422,7 +422,7 @@ def _exec_doc_search(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
         recent_mode=proposal.doc_recent_mode,
         dws_mcp=ctx.dws_mcp, credential_ref=ctx.credential_ref,
     )
-    return doc_search_outcome(outcome, ctx.credential_ref), ctx.stream
+    return doc_search_outcome(outcome, ctx.credential_ref, proposal), ctx.stream
 
 
 def _exec_doc_read(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:

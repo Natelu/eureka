@@ -7,6 +7,7 @@ from uuid import UUID
 from eureka.agent.session import MAX_HISTORY_BYTES, WINDOW, SessionView
 from eureka.tools.ask_user_question import ASK, ask_user_question
 from eureka.tools.proposals import ToolProposal
+from eureka.tools.doc_tools import DOC_SEARCH, with_document_scope_refinement
 
 # Only decorate already admitted contracts. Never unlock a capability from history.
 _KINDS = {
@@ -37,6 +38,10 @@ class ConversationContext:
     @property
     def document_count(self):
         return self.session.document_count
+
+    @property
+    def latest_document_query(self):
+        return self.session.latest_document_query
 
     @property
     def evidence_key(self):
@@ -106,6 +111,9 @@ class ConversationContext:
         refs = self.references()
         result = []
         for tool in tools:
+            if tool.tool_id == DOC_SEARCH.tool_id and self.latest_document_query:
+                result.append(with_document_scope_refinement(tool, self.latest_document_query))
+                continue
             if tool.tool_id == ASK and switching and len(self.suspended) > 1:
                 labels = memory.labels() if memory else {}
                 result.append(ask_user_question(candidates={**labels, **self.task_labels()},

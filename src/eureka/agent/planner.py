@@ -350,18 +350,28 @@ def parse_private_reply(body):
     choice, message = _model_choice(body)
     if choice.get("finish_reason") != "stop" or message.get("tool_calls"):
         return None
+    content = message.get("content")
+    # Some chat models wrap the exact JSON in a single Markdown code fence.
+    # Do not salvage arbitrary prose, mixed content or business completion JSON.
+    if isinstance(content, str):
+        content = content.strip()
+        if content.startswith("```json\n") and content.endswith("\n```"):
+            content = content[8:-4].strip()
     try:
-        data = _parse_model_json(message.get("content"))
+        data = _parse_model_json(content)
     except (ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(data, dict) or set(data) != {"reply"}:
+    if not isinstance(data, dict) or set(data) not in ({"reply"}, {"reply", "kind"}):
+        return None
+    kind = data.get("kind", "conversation")
+    if kind not in ("conversation", "capability", "unsupported"):
         return None
     reply = data["reply"]
     if not isinstance(reply, str) or not reply.strip() or len(reply) > 1000:
         return None
     if any(not char.isprintable() and char != "\n" for char in reply):
         return None
-    return ModelDecision("REPLY", reply=reply.strip())
+    return ModelDecision("REPLY", reply=reply.strip(), reason=kind)
 
 
 def _format_time_note(today: date | None, now: datetime | None) -> str:
@@ -563,7 +573,17 @@ class ChatPlanner:
                 proposal = parse_tool_proposal(body, allowed)
                 _guard_goal(proposal, {}, today, body)
                 if proposal is None:
-                    return parse_private_reply(body)
+                    reply = parse_private_reply(body)
+                    if reply is None:
+                        error = InvalidToolProposal("invalid private reply contract", detail="invalid_reply")
+                        error.feedback = {
+                            "tool": "response", "category": "invalid_reply",
+                            "errors": [{"reason": "invalid_reply",
+                                        "hint": 'For natural conversation, return {"reply":"your concise response","kind":"conversation"}. '
+                                                "For an office goal, select an admitted tool. Do not return FINISH on the first turn."}],
+                        }
+                        raise error
+                    return reply
                 return proposal
 
             prompt = (
@@ -863,8 +883,11 @@ class ChatPlanner:
                 if attempt == 2:
                     if feedback.get("category") == "incomplete_goal":
                         raise ModelCallFailed("incomplete_goal", "goal_review") from None
+                    category = feedback.get("category")
                     failure = (ModelCallFailed("goal_conflict", "repair_goal")
-                               if feedback.get("category") == "goal_conflict"
+                               if category == "goal_conflict"
+                               else ModelCallFailed("invalid_reply", "initial")
+                               if category == "invalid_reply"
                                else ModelCallFailed("invalid_proposal", "repair_tool"))
                     failure.feedback = feedback
                     raise failure from None

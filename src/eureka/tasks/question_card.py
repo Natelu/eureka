@@ -15,7 +15,7 @@ from eureka.tasks.inbox import (
     InboundEvent, QUESTION_CHOICE_EVENT_PREFIX, QUESTION_RESET_EVENT_PREFIX, _receive,
 )
 from eureka.tasks.leases import _lock_active_installation
-from eureka.tools.ask_user_question import UserQuestions
+from eureka.tools.ask_user_question import UserQuestions, _typed_preferences
 
 
 def _question(cipher, principal, task_id, sealed):
@@ -38,6 +38,10 @@ def _question(cipher, principal, task_id, sealed):
             return None
         if not all(r[0:1] == "T" and r[1:].isascii() and r[1:].isdigit() for r in refs):
             return None
+        return item
+    if not refs and 2 <= len(item["options"]) <= 8 and _typed_preferences(
+        item.get("parameter"), item["options"],
+    ):
         return item
     if not 2 <= len(refs) <= 8 or len(refs) != len(item["options"]):
         return None

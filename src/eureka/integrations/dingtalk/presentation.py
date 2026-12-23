@@ -43,14 +43,36 @@ def _literal_markdown(value):
     return "".join(parts)
 
 
+_RICH_SPAN = re.compile(r"\[([^\]\n]{1,254})\]\((https://[^\s()<>]+)\)|\*\*([^*\n]{1,100})\*\*")
+
+
+def _render_line(value, *, emphasis=False, links=()):
+    if not (emphasis or links):
+        return _literal_markdown(value)
+    parts, end = [], 0
+    for match in _RICH_SPAN.finditer(value):
+        label, url, bold = match.groups()
+        if label is not None and (label, url) in links:
+            rendered = "[" + _MARKUP.sub(r"\\\1", label) + "](" + url + ")"
+        elif bold is not None and emphasis:
+            rendered = "**" + _MARKUP.sub(r"\\\1", bold) + "**"
+        else:
+            continue
+        parts.extend((_literal_markdown(value[end:match.start()]), rendered))
+        end = match.end()
+    parts.append(_literal_markdown(value[end:]))
+    return "".join(parts)
+
+
 def rich_reply(text, *, title="Eureka", structured=False, status=None):
-    """Return the sampleMarkdown contract. All content is treated as literal data.
+    """Return the sampleMarkdown contract. Literal data is the default; typed spans opt in.
 
     Formatting falls back to common Markdown syntax, without unverified HTML colors.
     Status is selected by the already-authorized delivery method, never parsed from text.
     """
     body = plain_attribution(text).removesuffix(AI_SIGNATURE).rstrip()
-    lines = [_literal_markdown(line) for line in body.splitlines() if line.strip()]
+    lines = [_render_line(line, emphasis=getattr(text, "emphasis", False), links=getattr(text, "links", ()))
+             for line in body.splitlines() if line.strip()]
     if structured and lines:
         lines[0] = "**" + lines[0] + "**"
     if status:

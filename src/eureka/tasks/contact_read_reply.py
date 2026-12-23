@@ -1,6 +1,7 @@
 """Stage and consume a short-lived organization contact search reply for the original private task."""
 from eureka.tasks.ai_card_stream import escape_card_markdown, numbered, result_count
 from eureka.tasks.leases import finish_with_reply
+from eureka.tasks.reply_content import encode_reply_content, decode_reply_content
 from eureka.workplace.entities import Candidate
 
 TEMPLATE = "contact_read_v1"
@@ -71,7 +72,7 @@ def stage_contact_reply(conn, lease, principal, result, credential_ref, cipher, 
 
 
 def stage_lookup_reply(conn, lease, principal, message, credential_ref, cipher, *, template, group_kind=None):
-    sealed = cipher.seal_contact_reply(principal, lease.task_id, message, group_kind=group_kind)
+    sealed = cipher.seal_contact_reply(principal, lease.task_id, encode_reply_content(message), group_kind=group_kind)
     conn.execute("""
         INSERT INTO eureka_secrets.contact_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext, group_kind)
@@ -97,7 +98,7 @@ def _open_lookup_payload(conn, principal, task_id, cipher, row):
     ref, ciphertext, group_kind = row
     if ref is not None and not cipher.credential_is_current(conn, principal, ref):
         return None
-    return cipher.open_contact_reply(principal, task_id, ciphertext, group_kind=group_kind)
+    return decode_reply_content(cipher.open_contact_reply(principal, task_id, ciphertext, group_kind=group_kind))
 
 
 def take_contact_reply(conn, principal, task_id, cipher):

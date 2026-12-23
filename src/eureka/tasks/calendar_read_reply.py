@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from eureka.tasks.ai_card_stream import escape_card_markdown, numbered, result_count
 from eureka.tasks.leases import finish_with_reply
+from eureka.tasks.reply_content import encode_reply_content, decode_reply_content
 
 TEMPLATE = "calendar_read_v1"
 # Shared private-only Outbox transport. Keep the persisted template name for compatibility.
@@ -138,7 +139,7 @@ def stage_calendar_reply(conn, lease, principal, result, credential_ref, cipher,
     )
     message = format_calendar_reply(result, authorized=authorized, date_range=date_range, today=today,
                                     presentation=presentation)
-    sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
+    sealed = cipher.seal_calendar_reply(principal, lease.task_id, encode_reply_content(message))
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
@@ -154,7 +155,7 @@ def stage_calendar_notice(conn, lease, principal, message: str, credential_ref, 
     authorized = ok and current
     if credential_ref is not None and not current:
         message = "个人授权已失效，请重新授权后再试。"
-    sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
+    sealed = cipher.seal_calendar_reply(principal, lease.task_id, encode_reply_content(message))
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)
@@ -176,11 +177,11 @@ def take_calendar_reply(conn, principal, task_id, cipher):
     """, (*principal.scope, task_id)).fetchone()
     if row is None or (row[0] is not None and not cipher.credential_is_current(conn, principal, row[0])):
         return None
-    return cipher.open_calendar_reply(principal, task_id, row[1])
+    return decode_reply_content(cipher.open_calendar_reply(principal, task_id, row[1]))
 
 
 def stage_calendar_message(conn, lease, principal, message, credential_ref, cipher):
-    sealed = cipher.seal_calendar_reply(principal, lease.task_id, message)
+    sealed = cipher.seal_calendar_reply(principal, lease.task_id, encode_reply_content(message))
     conn.execute("""
         INSERT INTO eureka_secrets.calendar_read_replies
             (tenant_id, installation_id, task_id, credential_ref, ciphertext)

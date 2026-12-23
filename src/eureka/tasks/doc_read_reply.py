@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from eureka.tasks.ai_card_stream import escape_card_markdown, numbered, result_count
+from eureka.tasks.reply_content import ReplyContent
 
 
 MAX_DISPLAYED_DOCS = 10
@@ -42,6 +43,15 @@ def _format_doc_line(item) -> str:
 
 
 def format_doc_search_reply(outcome, *, authorized: bool) -> str:
+    text = _format_doc_search_reply(outcome, authorized=authorized)
+    if not authorized:
+        return text
+    links = [(_escape_md_label(item.name), item.doc_url)
+             for item in outcome.items[:MAX_DISPLAYED_DOCS] if item.doc_url]
+    return ReplyContent(text, links=links)
+
+
+def _format_doc_search_reply(outcome, *, authorized: bool) -> str:
     if not authorized:
         if outcome.status == "unavailable":
             return "暂时无法搜索钉钉文档，请稍后重试。"
@@ -95,9 +105,11 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
     for number, item in enumerate(shown, 1):
         lines.append(numbered(number, _format_doc_line(item)))
 
-    if outcome.status == "partial":
-        lines.append("当前仅显示部分搜索结果，可补充更精确的关键词缩小范围。")
-    if total > MAX_DISPLAYED_DOCS:
+    if outcome.status == "partial" and total > MAX_DISPLAYED_DOCS:
+        lines.append(f"当前仅有部分搜索结果，仅展示已找到的前 {MAX_DISPLAYED_DOCS} 篇；可补充关键词或文件夹缩小范围。")
+    elif outcome.status == "partial":
+        lines.append("当前仅有部分搜索结果，可补充更精确的关键词或文件夹缩小范围。")
+    elif total > MAX_DISPLAYED_DOCS:
         lines.append(f"仅展示前 {MAX_DISPLAYED_DOCS} 篇，如需查找其余文档请补充更具体的关键词。")
 
     if any(item.is_readable_markdown for item in shown):
@@ -108,6 +120,18 @@ def format_doc_search_reply(outcome, *, authorized: bool) -> str:
 
 
 def format_doc_read_reply(outcome, *, authorized: bool) -> str:
+    text = _format_doc_read_reply(outcome, authorized=authorized)
+    if not authorized:
+        return text
+    links = [(_escape_md_label(item.name), item.doc_url)
+             for item in getattr(outcome, "candidates", ())[:MAX_DISPLAYED_DOCS] if item.doc_url]
+    if outcome.doc is not None and outcome.doc.doc_url:
+        links.extend([(_escape_md_label(outcome.doc.name), outcome.doc.doc_url),
+                      ("打开原文档", outcome.doc.doc_url)])
+    return ReplyContent(text, links=links)
+
+
+def _format_doc_read_reply(outcome, *, authorized: bool) -> str:
     if not authorized:
         if outcome.status == "unavailable":
             return {

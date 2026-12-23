@@ -56,6 +56,7 @@ from eureka.tasks.selection_routing import (
 )
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tasks.agent_outcomes import BatchHandoff, ConversationReplyOutcome, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
+from eureka.tasks.reply_content import ReplyContent
 from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop, saved_reply
 from eureka.tasks.agent_message_search import observe_scoped_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged, take_followup
@@ -124,7 +125,10 @@ def _short_text(text: str, limit: int = 300) -> str:
 
 
 def _remember_read(conn, lease, principal, cipher, result, *, card=False):
-    if isinstance(result, ReadOutcome) and result.turn and result.status == "ok":
+    if (isinstance(result, ReadOutcome) and result.turn
+            and (result.status == "ok" or (
+                result.turn.document_query is not None and result.status in {"partial", "no_match"}
+            ))):
         template, turn = result.template, result.turn
     elif isinstance(result, CalendarReadOutcome) and result.result.status in {"ok", "no_match"}:
         template = CALENDAR_REPLY
@@ -234,7 +238,7 @@ def _finish_read(conn, lease, principal, cipher, result: ReadOutcome, *, authori
     if result.template in PROFILE_REPLIES:
         code = "CredentialRevoked" if result.status == "OK" and not authorized else result.status
         record_profile_check(conn, lease, code)
-        finish_profile_reply(conn, lease, code, unsupported_as_help=True)
+        finish_profile_reply(conn, lease, code)
     else:
         _, body = result.render(authorized)
         credential = result.credential_ref if authorized else None
@@ -1522,13 +1526,23 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 else:
                     proposal = planner.plan_tool(question, now=execution.received_at, **caps.to_planner_kwargs())
             if decision is not None:
+                logging.getLogger(__name__).info("private_dialogue_decision", extra=log_fields(
+                    "private_dialogue_decision", outcome=decision.kind, tool_id=decision.tool_id,
+                    reply_kind=decision.reason if decision.kind == "REPLY" else None,
+                ))
                 if (decision.kind == "REPLY" and decision.reply and previous is None
                         and not (quote or card_source or resumed)):
                     return ConversationReplyOutcome(
-                        decision.reply, credential_ref, template=PRIVATE_NOTICE,
+                        ReplyContent(decision.reply, emphasis=True), credential_ref, template=PRIVATE_NOTICE,
                     ), None
                 proposal = decision.proposal
             if proposal is None:
+                if getattr(planner, "runtime_turns", False):
+                    logging.getLogger(__name__).info("private_decision_unresolved", extra=log_fields(
+                        "private_decision_unresolved", outcome="no_action",
+                    ))
+                    return OfficeNoticeOutcome("暂时没能理解本次请求。可以换一种说法，我再帮你处理。",
+                                               credential_ref, ok=False, template=PRIVATE_NOTICE), None
                 return ReadResult(ProfileCheck("Unsupported")), None
             if proposal.tool_id == ASK:
                 return ask(proposal)
