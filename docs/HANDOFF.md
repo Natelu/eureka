@@ -4,7 +4,7 @@
 
 ### 下次先做
 
-- **E-009（文档总结第一步：档位 1 + 档位 3）**：已提交 `0f0c89a` 并部署至 `kubernetes-admin@kubernetes` / `alpha-eureka-dev` 的 `alpha-eureka-v2-worker`（镜像 `sha256:0b703427...`，`EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`）。入口 `src/eureka/agent/doc_summary.py`、`src/eureka/tools/doc_tools.py`、`src/eureka/tools/gateway_documents.py`。下一步由用户在钉钉单聊真机实测短/长文档、带 `focus` 的定向总结、PDF/Word/Excel/在线文档总结与多候选选卡总结；验收通过后再视需求补第二步档位 2（大纲定向精读）。
+- **E-009（文档总结第一步：档位 1 + 档位 3）**：已提交 `905f769` 并部署至 `kubernetes-admin@kubernetes` / `alpha-eureka-dev` 的 `alpha-eureka-v2-worker`（镜像 `sha256:906b019b...`，`EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`）。已修复长文档总结期间未续租导致 `remaining_agent_seconds < 30s` 触发 `profile_unavailable_v1`、单次直读上限调至 40,000 字适配 128K 模型、放宽单次/Map/Reduce 超时并改用 `log_fields` 结构化遥测。下一步由用户在钉钉单聊重测长 PDF 总结与普通文档总结。
 - E-OPS-005 用白名单身份在 Alpha 问题中心复核多轮定位与关闭后筛选保留。E-OPS-006 在 codex/agent-loop-ops 延续开发。先按 [运维手册](ops-admin.md) 真人复核 Alpha 评测中心，入口 web/admin/src/quality.tsx。验收脱敏案例、不同版本评分与红线阻断，待有合规本机模型再验证真实裁判。E-OPS-001 真实环境仍待仓库推送权限，其他业务验收沿用 12 月 22 日清单。
 
 ### 当前状态
@@ -13,6 +13,8 @@
 - Alpha 独立运维台已更新为 5c9c8f81，前端 0d4c8d5，后端 876a334，导入工具 2a99638。业务和回调 Pod 没有替换。上次全量 1155 passed / 72 skipped，合成回归两侧各 200 passed。运维镜像已推送，本地 Git 提交未推送。真实环境没有变更。见 [WBS](WBS.md)。
 
 ### 本日记录
+
+- 17:56 · E-009 排查真机总结 86.5s 后触发 `summary_fallback` 并回 `profile_unavailable_v1` 根因：长 PDF 触发 Map-Reduce 且总结期间未续租，导致剩余租约 `< 30s` 拒绝后续模型步骤；同时 `doc_summary` 日志未走 `log_fields`。提交 `905f769` 修复续租、将单次直读上限提至 40,000 字（适配 `DeepSeek-V4.1-Flash-1017`）、放宽超时并补齐结构化遥测；定向单测 38 passed，构建推送 `sha256:906b019bf46f74bbc012de1ba36ba51ec8741cb1bd963211648a2255cc1322ed` 并完成 `alpha-eureka-v2-worker` 滚动发布。
 
 - 17:45 · E-009 提交 `0f0c89a`，完成 Helm lint 与 `docSummaryEnabled` 模板渲染验证，构建并推送 `linux/amd64` 镜像 `sha256:0b7034273b38f5e2f3eaa1d19170a31be6456d56ebc452a976a286692ca1d347`，滚动更新 `alpha-eureka-dev/alpha-eureka-v2-worker`（开启 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`）。API/Bot/Ops 与数据库未改动；三个业务 Pod 全部 1/1 Running 0 重启，live/ready 探针与 Worker 进程内配置核验通过。真机钉钉单聊待测。
 

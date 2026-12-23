@@ -66,22 +66,31 @@ class RobotReplies:
 
     def send_group_interaction(self, kind, destination, message):
         return self._send_rich(kind, destination, message)
-    def mark_received(self, conversation, message):
+    EMOTION_PROCESSING = "处理中"
+    EMOTION_COMPLETED = "已完成"
+
+    def _post_emotion(self, path, conversation, message, label):
         token = self._token()
         if token is None:
             return False
-        label = "收到"
         try:
             response = requests.post(
-                ORIGIN + "/v1.0/robot/emotion/reply",
+                ORIGIN + path,
                 headers={"x-acs-dingtalk-access-token": token},
                 json={"robotCode": self.robot_code, "openMsgId": message, "openConversationId": conversation,
                       "emotionType": 2, "emotionName": label, "textEmotion": {
                           "emotionId": "2659900", "emotionName": label, "text": label, "backgroundId": "im_bg_1"}},
-                allow_redirects=False, timeout=(3, 5))
+                allow_redirects=False, timeout=(2, 4))
             return response.status_code == 200
         except requests.RequestException:
             return False
+
+    def mark_received(self, conversation, message):
+        return self._post_emotion("/v1.0/robot/emotion/reply", conversation, message, self.EMOTION_PROCESSING)
+
+    def mark_completed(self, conversation, message):
+        self._post_emotion("/v1.0/robot/emotion/recall", conversation, message, self.EMOTION_PROCESSING)
+        return self._post_emotion("/v1.0/robot/emotion/reply", conversation, message, self.EMOTION_COMPLETED)
 
     def send_help(self, kind, destination):
         if kind != "private":
