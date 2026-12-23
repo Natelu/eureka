@@ -20,12 +20,13 @@ from urllib.parse import urlsplit
 import requests
 
 from eureka.agent.budget import model_usage_count
+from eureka.agent.telemetry import log_fields
 from eureka.integrations.dingtalk.dws_docs import DwsPdfPageSpan
 from eureka.integrations.dingtalk.ooxml import OfficeSectionSpan
 
 MAX_DOC_SUMMARY_INPUT_CHARS = 100_000
-SINGLE_PASS_MAX_CHARS = 22_000
-TARGET_CHUNK_CHARS = 12_000
+SINGLE_PASS_MAX_CHARS = 40_000
+TARGET_CHUNK_CHARS = 16_000
 MAX_SUMMARY_CHUNKS = 6
 CHUNK_OVERLAP_CHARS = 200
 MAX_MAP_WORKERS = 4
@@ -34,9 +35,9 @@ MAX_SUMMARY_FOCUS_CHARS = 120
 MAX_SUMMARY_OUTPUT_CHARS = 3_500
 MAX_SUMMARY_RESPONSE_BYTES = 64 * 1024
 
-SUMMARY_SINGLE_TIMEOUT = (3, 35)
-SUMMARY_MAP_TIMEOUT = (3, 30)
-SUMMARY_REDUCE_TIMEOUT = (3, 35)
+SUMMARY_SINGLE_TIMEOUT = (3, 55)
+SUMMARY_MAP_TIMEOUT = (3, 45)
+SUMMARY_REDUCE_TIMEOUT = (3, 55)
 SINGLE_MAX_COMPLETION_TOKENS = 1800
 MAP_MAX_COMPLETION_TOKENS = 1000
 REDUCE_MAX_COMPLETION_TOKENS = 1800
@@ -690,35 +691,67 @@ class DocumentSummarizer:
             _check_grant()
             if response.status_code != 200:
                 logger.warning(
-                    "doc_summary_http operation=%s status=%s elapsed_ms=%s",
-                    operation, response.status_code, elapsed_ms,
+                    "doc_summary_http",
+                    extra=log_fields(
+                        "doc_summary_error",
+                        operation=operation,
+                        outcome=f"http_{response.status_code}",
+                        elapsed_ms=elapsed_ms,
+                    ),
                 )
                 raise DocumentSummaryFailed(f"{operation} unavailable")
             raw_text = getattr(response, "text", None)
             if isinstance(raw_text, str) and len(raw_text.encode("utf-8", errors="ignore")) > MAX_SUMMARY_RESPONSE_BYTES:
+                logger.warning(
+                    "doc_summary_response_too_large",
+                    extra=log_fields("doc_summary_error", operation=operation, outcome="response_too_large", elapsed_ms=elapsed_ms),
+                )
                 raise DocumentSummaryFailed(f"{operation} response too large")
             payload = response.json()
             choices = payload.get("choices") if isinstance(payload, dict) else None
             if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+                logger.warning(
+                    "doc_summary_invalid_choices",
+                    extra=log_fields("doc_summary_error", operation=operation, outcome="invalid_choices", elapsed_ms=elapsed_ms),
+                )
                 raise DocumentSummaryFailed(f"{operation} invalid choices")
             message = choices[0].get("message")
             content = message.get("content") if isinstance(message, dict) else None
             if not isinstance(content, str) or not content.strip():
+                logger.warning(
+                    "doc_summary_empty_content",
+                    extra=log_fields("doc_summary_error", operation=operation, outcome="empty_content", elapsed_ms=elapsed_ms),
+                )
                 raise DocumentSummaryFailed(f"{operation} empty content")
             prompt_tokens = model_usage_count(payload, "prompt_tokens")
             completion_tokens = model_usage_count(payload, "completion_tokens")
-            logger.debug(
-                "doc_summary_http operation=%s status=200 elapsed_ms=%s prompt_tokens=%s completion_tokens=%s",
-                operation, elapsed_ms, prompt_tokens, completion_tokens,
+            logger.info(
+                "doc_summary_step",
+                extra=log_fields(
+                    "doc_summary_step",
+                    operation=operation,
+                    outcome="ok",
+                    elapsed_ms=elapsed_ms,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                ),
             )
             return content, prompt_tokens, completion_tokens
         except DocumentSummaryDenied:
             raise
         except DocumentSummaryFailed:
             raise
-        except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
+        except (requests.RequestException, KeyError, IndexError, TypeError, ValueError) as exc:
             elapsed_ms = int((monotonic() - started) * 1000)
-            logger.warning("doc_summary_transport operation=%s elapsed_ms=%s", operation, elapsed_ms)
+            logger.warning(
+                "doc_summary_transport",
+                extra=log_fields(
+                    "doc_summary_error",
+                    operation=operation,
+                    outcome=type(exc).__name__,
+                    elapsed_ms=elapsed_ms,
+                ),
+            )
             raise DocumentSummaryFailed(f"{operation} unavailable") from None
 
     def summarize(
@@ -733,10 +766,13 @@ class DocumentSummarizer:
         office_sections: tuple[OfficeSectionSpan, ...] | None = None,
         grant_is_current: Callable[[], bool] | None = None,
         on_progress: Callable[[str], None] | None = None,
+        on_heartbeat: Callable[[], None] | None = None,
     ) -> DocumentSummaryResult:
         """Summarize a verified document using Tier-1 Stuff or Tier-3 structure-aware Map-Reduce."""
         if grant_is_current is not None and grant_is_current() is not True:
             raise DocumentSummaryDenied("delegated grant revoked")
+        if on_heartbeat is not None:
+            on_heartbeat()
 
         clean_content = (content or "").strip()
         if not clean_content:
@@ -747,6 +783,16 @@ class DocumentSummarizer:
 
         # Tier 1: single-pass full context (Data First, Instructions Last).
         if len(clean_content) <= self.single_pass_max_chars:
+            logger.info(
+                "doc_summary_plan",
+                extra=log_fields(
+                    "doc_summary_plan",
+                    tier="single_pass",
+                    total_chars=len(clean_content),
+                    chunks_total=1,
+                    truncated_by_source=truncated_by_source,
+                ),
+            )
             total_units_label = ""
             if pdf_pages:
                 total_units_label = f"共 {len(pdf_pages)} 页"
@@ -783,6 +829,8 @@ class DocumentSummarizer:
                 safe_md = sanitize_summary_markdown(raw_md)
             except ValueError as exc:
                 raise DocumentSummaryFailed("invalid single-pass summary") from exc
+            if on_heartbeat is not None:
+                on_heartbeat()
             return DocumentSummaryResult(
                 markdown=safe_md,
                 tier="single_pass",
@@ -812,6 +860,19 @@ class DocumentSummarizer:
         if not plan.chunks:
             raise DocumentSummaryFailed("unable to chunk document")
 
+        logger.info(
+            "doc_summary_plan",
+            extra=log_fields(
+                "doc_summary_plan",
+                tier="map_reduce",
+                total_chars=plan.total_chars,
+                covered_chars=plan.covered_chars,
+                chunks_total=plan.total_chunks,
+                chunks_selected=len(plan.chunks),
+                truncated_by_source=plan.truncated_by_source,
+                truncated_by_budget=plan.truncated_by_budget,
+            ),
+        )
         if on_progress is not None:
             on_progress(f"文档较长，正在分 {len(plan.chunks)} 段提炼核心要点")
 
@@ -889,6 +950,8 @@ class DocumentSummarizer:
         if not notes_by_index:
             raise DocumentSummaryFailed("all map chunks failed")
 
+        if on_heartbeat is not None:
+            on_heartbeat()
         if on_progress is not None:
             on_progress("正在综合各章节要点生成最终摘要")
 
@@ -931,6 +994,8 @@ class DocumentSummarizer:
             safe_final = sanitize_summary_markdown(final_md)
         except ValueError as exc:
             raise DocumentSummaryFailed("invalid reduced summary") from exc
+        if on_heartbeat is not None:
+            on_heartbeat()
 
         covered_chars = (
             plan.covered_chars

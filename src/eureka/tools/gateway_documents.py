@@ -40,7 +40,7 @@ from eureka.integrations.dingtalk.dws_docs import (
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpClient
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS, BatchOption, BatchSelectionSpec
-from eureka.tasks.leases import _require_owner, profile_subject
+from eureka.tasks.leases import _require_owner, profile_subject, renew
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 
 DOC_SEARCH_TOOL = "workplace.docs.search"
@@ -753,6 +753,16 @@ def read_my_doc_by_query(
 
             doc_title = resolved_doc.name if resolved_doc is not None else cleaned
             doc_type = resolved_doc.type_label if resolved_doc is not None else "文档"
+
+            def renew_lease():
+                if not hasattr(lease, "token"):
+                    return
+                try:
+                    with conn.transaction():
+                        renew(conn, lease, seconds=120)
+                except PermissionError:
+                    raise DocumentSummaryDenied("job lease expired") from None
+
             try:
                 summary_result = summarizer.summarize(
                     title=doc_title,
@@ -764,12 +774,18 @@ def read_my_doc_by_query(
                     office_sections=body.office_sections,
                     grant_is_current=current,
                     on_progress=on_progress,
+                    on_heartbeat=renew_lease,
                 )
             except DocumentSummaryDenied:
                 return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw,
                                       summarize=want_summary, summary_focus=cleaned_focus)
             except DocumentSummaryFailed:
                 summary_failed = True
+                try:
+                    renew_lease()
+                except DocumentSummaryDenied:
+                    return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw,
+                                          summarize=want_summary, summary_focus=cleaned_focus)
             if not current():
                 return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw,
                                       summarize=want_summary, summary_focus=cleaned_focus)
