@@ -35,7 +35,7 @@
 {{- $secret := required "todoMcp.secretName is required when todoMcp.enabled is true" .Values.todoMcp.secretName -}}
 - name: EUREKA_TODO_MCP_ENABLED
   value: "1"
-{{- range $key := list "EUREKA_TODO_MCP_ACTOR" "EUREKA_TODO_MCP_CLIENT_ID" "EUREKA_TODO_MCP_CLIENT_SECRET" "EUREKA_TODO_MCP_REDIRECT_URI" "EUREKA_TODO_MCP_CREDENTIAL_KEY" }}
+{{- range $key := list "EUREKA_TODO_MCP_CLIENT_ID" "EUREKA_TODO_MCP_CLIENT_SECRET" "EUREKA_TODO_MCP_REDIRECT_URI" "EUREKA_TODO_MCP_CREDENTIAL_KEY" }}
 - name: {{ $key }}
   valueFrom:
     secretKeyRef:
@@ -63,13 +63,56 @@
 {{- if .Values.dwsMcp.groupMessagesEnabled }}
 - name: EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED
   value: "1"
+{{- if .Values.dwsMcp.composedReadEnabled }}
+- name: EUREKA_COMPOSED_READ_ENABLED
+  value: "1"
 {{- end }}
-{{- range $key := list "EUREKA_DWS_MCP_ACTOR" "EUREKA_DWS_MCP_ACTORS" "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" }}
+{{- if .Values.dwsMcp.evidenceComparisonEnabled }}
+- name: EUREKA_EVIDENCE_COMPARISON_ENABLED
+  value: "1"
+{{- end }}
+{{- if .Values.dwsMcp.groupSummaryModelEnabled }}
+- name: EUREKA_GROUP_SUMMARY_MODEL_ENABLED
+  value: "1"
+{{- end }}
+{{- end }}
+{{- if .Values.dwsMcp.docSearchEnabled }}
+- name: EUREKA_DWS_MCP_DOC_SEARCH_ENABLED
+  value: "1"
+{{- end }}
+{{- range $key := list "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" "EUREKA_DWS_MCP_DOC_URL" "EUREKA_COMPOSED_GROUP_REF" }}
 - name: {{ $key }}
   valueFrom:
     secretKeyRef:
       name: {{ $secret | quote }}
       key: {{ $key }}
       optional: true
+{{- end }}
+{{- end -}}
+
+{{- define "eureka.opsCaptureEnv" -}}
+{{- if .Values.opsAdmin.detailEnabled }}
+- name: EUREKA_OPS_DETAIL_ENABLED
+  value: "1"
+{{- range $key := list "EUREKA_OPS_DETAIL_SCOPE" "EUREKA_OPS_PAYLOAD_KEY" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ required "missing collector secret" $.Values.opsAdmin.collectorSecretName | quote }}
+      key: {{ $key }}
+{{- end }}
+{{- end }}
+- name: EUREKA_OPS_CAPTURE_ENABLED
+  value: "1"
+{{- range $key := list "EUREKA_OPS_WRITE_DSN" "EUREKA_OPS_IDENTITY_KEY" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ required "opsAdmin.collectorSecretName is required for capture" $.Values.opsAdmin.collectorSecretName | quote }}
+      key: {{ $key }}
+{{- end }}
+{{- with .Values.image.digest }}
+- name: EUREKA_BUILD_SHA
+  value: {{ . | quote }}
 {{- end }}
 {{- end -}}

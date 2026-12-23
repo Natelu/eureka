@@ -206,8 +206,9 @@ def mcp_grant_is_current(conn, principal: Principal, *, provider: str, credentia
         row = conn.execute("""
             SELECT 1 FROM public.mcp_grants g
             JOIN installations i USING (tenant_id, installation_id)
+            JOIN eureka_secrets.mcp_tokens t USING (credential_ref)
             WHERE g.tenant_id=%s AND g.installation_id=%s AND g.actor_ref=%s
-              AND g.provider=%s AND g.credential_ref=%s AND i.active
+              AND g.provider=%s AND g.credential_ref=%s AND i.active AND g.expires_at>clock_timestamp()
         """, (*principal.scope, provider, credential_ref)).fetchone()
     return row is not None
 

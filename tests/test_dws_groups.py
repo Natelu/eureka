@@ -1,4 +1,6 @@
 """C06 contract, tool gating, scope and pagination tests."""
+from model_http import streamed
+
 import json
 from unittest.mock import Mock
 
@@ -12,7 +14,7 @@ from eureka.integrations.dingtalk.dws_groups import (
 )
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings, SERVER_IM
 from eureka.integrations.dingtalk.inbound import StreamBinding
-from eureka.tools.group_tools import GROUP_SEARCH, is_group_lookup_request
+from eureka.tools.group_tools import GROUP_SEARCH
 from eureka.tools.profile_tools import CONTACT_SEARCH
 from eureka.workplace.entities import resolve_entities
 from eureka.workplace.query import parse_query
@@ -93,67 +95,66 @@ def test_group_search_denies_wrong_installation_user_disabled_or_midflight_revoc
     assert resolve_entities(source, ACTOR, QUERY).status == "denied"
 
 
+@pytest.mark.parametrize(("groups", "has_more", "expected", "refs"), [
+    ([group("target", title="Eureka 测试团队"), group("foreign", title="Eureka 测试团队", corp="other"),
+      group("similar", title="Eureka 测试团队备份")], False, "resolved", ["target"]),
+    ([group("a", title="Eureka 测试团队"), group("b", title="Eureka　测试团队")], False, "clarify", ["a", "b"]),
+    ([group("target", title="Eureka 测试团队")], True, "partial", ["target"]),
+])
+def test_group_search_retries_with_shorter_keyword_and_checks_full_title(monkeypatch, groups, has_more, expected, refs):
+    source, client = source_for(monkeypatch, page([]), page(groups, has_more=has_more))
+    query = parse_query({"kind": "group", "name": "Eureka测试团队"})
+    result = source.resolve(query)
+    assert (result.status, [item.ref for item in result.candidates]) == (expected, refs)
+    assert [call.args[2]["keyword"] for call in client.call_tool.call_args_list] == ["Eureka测试团队", "Eureka"]
+    assert all(call.args[3] == "token-A" for call in client.call_tool.call_args_list)
+    client.verify_self_identity.assert_called_once_with(ACTOR, "token-A")
+
+
 def test_planner_exposes_group_lookup_only_when_enabled_and_validates_args(monkeypatch):
     def respond(*_, json=None, **kwargs):
         names = {tool["function"]["name"] for tool in json["tools"]}
         assert (GROUP_SEARCH.name in names) == enabled
-        if enabled:
-            assert names == {GROUP_SEARCH.name}
-        return Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+        return streamed(Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
             "type": "function", "function": {"name": GROUP_SEARCH.name, "arguments": args},
-        }]}}]})
+        }]}}]}))
 
     monkeypatch.setattr(requests, "post", respond)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
     args = json.dumps({"name": QUERY.name})
     enabled = False
-    assert planner.plan_tool("帮我找 示例测试团队", contact_search_enabled=True) is None
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("找群：示例测试团队", contact_search_enabled=True)
     with pytest.raises(PlanningFailed):
         planner.plan_tool("帮我找李群", contact_search_enabled=True)
     enabled = True
-    proposal = planner.plan_tool("帮我找 示例测试团队", group_search_enabled=True,
+    proposal = planner.plan_tool("找群：示例测试团队", group_search_enabled=True,
                                  contact_search_enabled=True, calendar_enabled=True)
     assert (proposal.tool_id, proposal.group_query) == (GROUP_SEARCH.tool_id, QUERY.name)
     args = json.dumps({"name": QUERY.name, "corpId": "foreign"})
     with pytest.raises(PlanningFailed):
-        planner.plan_tool("帮我找测试评审群", group_search_enabled=True)
+        planner.plan_tool("找群：测试评审群", group_search_enabled=True)
 
 
-@pytest.mark.parametrize(("text", "expected"), [
-    ("帮我找 示例测试团队", True),
-    ("帮我找「示例测试团队」？", True),
-    ("帮我找项目评审群", True),
-    ("找群 研发群", True),
-    ("请搜索群聊：部门工作组", True),
-    ("帮我找李群", False),
-    ("帮我找欧阳群", False),
-    ("帮我找同事：李群", False),
-    ("找联系人 李群", False),
-    ("找群：李群", True),
-    ("帮我找测试团队的同事", False),
-    ("帮我找示例测试团队的消息", False),
-    ("查一下我的日程", False),
-])
-def test_direct_group_intent_preserves_other_lookup_types(text, expected):
-    assert is_group_lookup_request(text) is expected
-
-
-def test_explicit_person_lookup_only_allows_contact_tool_even_if_name_ends_in_group(monkeypatch):
+def test_person_lookup_is_capability_gated_without_regex_narrowing(monkeypatch):
     def respond(*_, json=None, **kwargs):
-        assert [tool["function"]["name"] for tool in json["tools"]] == [CONTACT_SEARCH.name]
-        return Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {
+        names = {tool["function"]["name"] for tool in json["tools"]}
+        assert (CONTACT_SEARCH.name in names) == contact_enabled
+        return streamed(Mock(status_code=200, json=lambda: {"choices": [{"finish_reason": "tool_calls", "message": {
             "tool_calls": [{"type": "function", "function": {
                 "name": CONTACT_SEARCH.name, "arguments": '{"name":"李群"}',
             }}],
-        }}]})
+        }}]}))
 
     post = Mock(side_effect=respond)
     monkeypatch.setattr(requests, "post", post)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
     question = "帮我找同事：李群"
-    assert planner.plan_tool(question, group_search_enabled=True) is None
-    post.assert_not_called()
+    contact_enabled = False
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool(question, group_search_enabled=True)
 
+    contact_enabled = True
     proposal = planner.plan_tool(question, group_search_enabled=True, contact_search_enabled=True,
                                  calendar_enabled=True)
     assert (proposal.tool_id, proposal.contact_query) == (CONTACT_SEARCH.tool_id, "李群")

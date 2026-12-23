@@ -1,6 +1,6 @@
 """C12 DingTalk calendar freebusy query (DWS Calendar MCP) and staffId-to-unionId mapping."""
 from dataclasses import dataclass, replace
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
@@ -88,6 +88,8 @@ class FreebusyResult:
                 unknown_names.append(item.name)
 
         if free_count == len(self.attendees):
+            if len(self.attendees) == 1 and self.attendees[0].name == "本人":
+                return "已查忙闲：本人在该时段空闲"
             return "已查忙闲：所有参会人在该时段均空闲"
         segments: list[str] = []
         if busy_parts:
@@ -207,10 +209,14 @@ def _parse_schedule_rows(
     time_zone: str = "Asia/Shanghai",
 ) -> FreebusyResult:
     zone = ZoneInfo(time_zone)
-    by_uid: dict[str, dict] = {}
+    by_uid: dict[str, dict | None] = {}
     for entry in raw_info:
         if isinstance(entry, dict) and isinstance(entry.get("userId"), str) and entry["userId"].strip():
-            by_uid[entry["userId"]] = entry
+            uid = entry["userId"]
+            if uid not in by_uid:
+                by_uid[uid] = entry
+            elif by_uid[uid] != entry:
+                by_uid[uid] = None
 
     results: list[AttendeeFreebusy] = []
     for uid, name in targets:
@@ -219,8 +225,6 @@ def _parse_schedule_rows(
             results.append(AttendeeFreebusy(uid, name, "unknown"))
             continue
         items = entry.get("scheduleItems")
-        if items is None:
-            items = []
         if not isinstance(items, list):
             results.append(AttendeeFreebusy(uid, name, "unknown"))
             continue
@@ -329,3 +333,83 @@ def query_freebusy_dws_mcp(
     if not isinstance(raw_rows, list):
         return FreebusyResult("unavailable")
     return _parse_schedule_rows(raw_rows, targets, start, end, time_zone=time_zone)
+
+
+@dataclass(frozen=True)
+class FreeSlot:
+    start: datetime
+    end: datetime
+
+    def label(self, *, time_zone: str = "Asia/Shanghai", solo: bool = False) -> str:
+        zone = ZoneInfo(time_zone)
+        s = self.start.astimezone(zone)
+        e = self.end.astimezone(zone)
+        suffix = "本人空闲" if solo else "全员空闲"
+        if s.date() == e.date():
+            return f"{s:%m-%d %H:%M}–{e:%H:%M}（{suffix}）"
+        return f"{s:%m-%d %H:%M}–{e:%m-%d %H:%M}（{suffix}）"
+
+
+def find_free_slots(
+    busy_intervals: list[BusyInterval] | tuple[BusyInterval, ...],
+    *,
+    target_date: date,
+    duration_minutes: int,
+    now_local: datetime,
+    time_zone: str = "Asia/Shanghai",
+    work_start_hour: int = 9,
+    work_end_hour: int = 19,
+    max_slots: int = 5,
+    step_minutes: int = 30,
+) -> list[FreeSlot]:
+    """Compute non-overlapping future slots on target_date that avoid every busy interval."""
+    if duration_minutes <= 0 or max_slots <= 0:
+        return []
+    zone = ZoneInfo(time_zone)
+    duration = timedelta(minutes=duration_minutes)
+    step = timedelta(minutes=max(15, step_minutes))
+    advance_after_pick = max(step, min(duration, timedelta(minutes=60)))
+    day_start = datetime.combine(target_date, time(work_start_hour, 0), zone)
+    day_end = datetime.combine(target_date, time(work_end_hour, 0), zone)
+    lunch_start = datetime.combine(target_date, time(12, 0), zone)
+    lunch_end = datetime.combine(target_date, time(13, 30), zone)
+    min_start = now_local.astimezone(zone)
+
+    normalized_busy = [
+        (slot.start.astimezone(zone), slot.end.astimezone(zone))
+        for slot in busy_intervals
+        if slot.start < slot.end
+    ]
+
+    def _is_free(start_dt: datetime, end_dt: datetime) -> bool:
+        if start_dt <= min_start or end_dt > day_end:
+            return False
+        return all(end_dt <= b_start or start_dt >= b_end for b_start, b_end in normalized_busy)
+
+    preferred: list[FreeSlot] = []
+    lunch_fallback: list[FreeSlot] = []
+    cursor = day_start
+    while cursor + duration <= day_end and len(preferred) < max_slots:
+        candidate_end = cursor + duration
+        if _is_free(cursor, candidate_end):
+            overlaps_lunch = cursor < lunch_end and candidate_end > lunch_start
+            if overlaps_lunch:
+                if len(lunch_fallback) < max_slots and (
+                    not lunch_fallback or cursor >= lunch_fallback[-1].start + advance_after_pick
+                ):
+                    lunch_fallback.append(FreeSlot(cursor, candidate_end))
+                cursor += step
+            else:
+                preferred.append(FreeSlot(cursor, candidate_end))
+                cursor += advance_after_pick
+        else:
+            cursor += step
+
+    if len(preferred) < max_slots:
+        for slot in lunch_fallback:
+            if len(preferred) >= max_slots:
+                break
+            if all(slot.end <= p.start or slot.start >= p.end for p in preferred):
+                preferred.append(slot)
+        preferred.sort(key=lambda s: s.start)
+    return preferred[:max_slots]

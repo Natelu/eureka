@@ -2,6 +2,8 @@
 
 Eureka 是钉钉办公助手，基于 Python、Docker 和 Kubernetes 构建。
 
+当前研发重点是混合型 Agent Runtime：用现有工具验证基于证据的决策、跨工具组合和可靠执行。下一阶段从效果基线开始。见 [当前任务与验收](docs/WBS.md) 和 [Runtime 设计](docs/architecture.md#6-agent-runtime-详细设计)。
+
 Kubernetes 使用同一镜像运行三个进程：
 
 | 进程 | 职责 |
@@ -12,7 +14,7 @@ Kubernetes 使用同一镜像运行三个进程：
 
 ## 1. 机器人与模型配置
 
-复制 [配置模板](deploy/eureka-dev.settings.example.yaml)，填写机器人、员工名单和模型信息，沿用现有租户及安装 ID。
+复制 [配置模板](deploy/eureka-dev.settings.example.yaml)，填写机器人和模型信息，沿用现有租户及安装 ID。
 
 ```bash
 cp -n deploy/eureka-dev.settings.example.yaml deploy/eureka-dev.settings.local.yaml
@@ -30,13 +32,13 @@ OAuth、数据库连接、问句密钥和日历试点可在同一配置文件中
 | `BOT_CONFIG.clientId` | `DINGTALK_CLIENT_ID` |
 | 无对应字段 | `DINGTALK_INSTALLATION_ID`：沿用已登记的安装 ID |
 | 无对应字段 | `DINGTALK_ROBOT_CODE`：填写钉钉应用的机器人编码 |
-| `BOT_CONFIG.members` | `EUREKA_PRIVATE_MEMBERS` |
 | `personalScopes` | 通过 Helm OAuth 功能开关选择已获批权限 |
 
-`EUREKA_PRIVATE_MEMBERS` 使用员工 staffId 的 JSON 数组：
+当前企业安装内能使用机器人的员工均可发起请求，无需预先收集员工 ID。应用可见范围由钉钉侧管理。旧的私聊及各业务员工名单不再生效，升级前请核对钉钉应用范围和写入开关。群内公开回复仍由 groupInteraction 单独控制。
 
-- 省略：沿用现有部署行为。
-- `[]`：禁止全部私聊请求。
+- 日程读取由 oauth.calendarRead 控制，直接启动 Worker 时对应 EUREKA_CALENDAR_READ_ENABLED=1。日程和待办写入由 calendarPilot.enabled 和 todoPilot.enabled 控制，保留各自加密密钥。
+- DWS 按 dwsMcp 及子功能开关启用，保留 dwsMcp.secretName。每位员工自行完成个人 OAuth，旧授权缺少新增权限时发送 /authorize。单独启用的 Todo MCP 通道仍需 /authorize-todo。
+- API、Bot、Worker 和 Helm 模板按同一版本更新。回滚时需恢复上一版本的部署配置及原名单 Secret。只读探测脚本必须显式指定获准测试主体，不能从员工列表自动选人。
 
 ## 2. 本地开发与部署
 
@@ -59,6 +61,8 @@ colima start
 KUBE_CONTEXT := kubernetes-admin@kubernetes
 NAMESPACE := eureka-dev
 RELEASE_NAME := eureka-v2
+MIGRATION_SECRET_NAME := <本环境数据库所有者的 Secret 名>
+RUNTIME_DATABASE_ROLE := <本环境已有的数据库运行角色>
 ```
 
 核对部署目标与当前 Helm 配置一致，完成镜像仓库认证并检查开发环境：
@@ -113,7 +117,7 @@ make release APPLY=1     # 一键发布
 make status              # 查看远端状态
 ```
 
-完整发布流程：测试 → 构建 → 推送 → 部署 → Smoke Test。
+启用 Bot、Worker 或 OAuth 的环境在测试、构建和推送后，先用待发布镜像执行数据库前向迁移和运行角色赋权。两步成功后 Helm 才升级应用，随后执行 Smoke Test。每个环境配置自己的数据库所有者 Secret 和运行角色。
 
 也支持分步执行：
 

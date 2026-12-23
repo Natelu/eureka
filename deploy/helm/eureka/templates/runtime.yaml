@@ -1,7 +1,7 @@
 {{- if and .Values.model.askEnabled (not (and .Values.oauth.enabled .Values.oauth.selfProfile)) }}
 {{- fail "model.askEnabled requires oauth.enabled and oauth.selfProfile" }}
 {{- end }}
-{{- range $kind := list "calendar" "todo" "document" }}
+{{- range $kind := list "calendar" "todo" }}
 {{- $pilot := index $.Values (printf "%sPilot" $kind) }}
 {{- if and $pilot.enabled (not (and $.Values.oauth.enabled $.Values.runtime.bot $.Values.runtime.worker)) }}
 {{- fail (printf "%sPilot.enabled requires oauth.enabled, runtime.bot and runtime.worker" $kind) }}
@@ -13,11 +13,17 @@
 {{- if and .Values.dwsMcp.enabled (not (and .Values.oauth.enabled .Values.runtime.bot .Values.runtime.worker)) }}
 {{- fail "dwsMcp.enabled requires oauth.enabled, runtime.bot and runtime.worker" }}
 {{- end }}
+{{- if and .Values.dwsMcp.docSearchEnabled (not (and .Values.dwsMcp.enabled .Values.model.askEnabled)) }}
+{{- fail "dwsMcp.docSearchEnabled requires dwsMcp.enabled and model.askEnabled" }}
+{{- end }}
 {{- if and .Values.confirmationCard.enabled (not .Values.oauth.enabled) }}
 {{- fail "confirmationCard.enabled requires oauth.enabled" }}
 {{- end }}
 {{- if and .Values.formCard.enabled (not (and .Values.oauth.enabled .Values.calendarPilot.enabled)) }}
 {{- fail "formCard.enabled requires oauth.enabled and calendarPilot.enabled" }}
+{{- end }}
+{{- if and .Values.groupInteraction.enabled (not (and .Values.model.askEnabled .Values.runtime.bot .Values.runtime.worker)) }}
+{{- fail "groupInteraction.enabled requires model.askEnabled, runtime.bot and runtime.worker" }}
 {{- end }}
 {{- range $component := list "bot" "worker" }}
 {{- if index $.Values.runtime $component }}
@@ -27,7 +33,11 @@ kind: Deployment
 metadata:
   name: {{ $.Release.Name }}-{{ $component }}
 spec:
+  {{- if eq $component "worker" }}
+  replicas: {{ $.Values.runtime.workerReplicas }}
+  {{- else }}
   replicas: 1
+  {{- end }}
   strategy:
     type: Recreate
   selector:
@@ -60,21 +70,13 @@ spec:
           command: ["/app/.venv/bin/python", "-m", "eureka.apps.{{ $component }}"]
           env:
             {{- include "eureka.installationEnv" $ | nindent 12 }}
+            {{- if $.Values.opsAdmin.captureEnabled }}
+            {{- include "eureka.opsCaptureEnv" $ | nindent 12 }}
+            {{- end }}
             {{- if eq $component "bot" }}
-            - name: EUREKA_PRIVATE_MEMBERS
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $.Values.installationSecretName | quote }}
-                  key: EUREKA_PRIVATE_MEMBERS
-                  optional: true
             {{- if $.Values.todoMcp.enabled }}
             - name: EUREKA_TODO_MCP_ENABLED
               value: "1"
-            - name: EUREKA_TODO_MCP_ACTOR
-              valueFrom:
-                secretKeyRef:
-                  name: {{ required "todoMcp.secretName is required when todoMcp.enabled is true" $.Values.todoMcp.secretName | quote }}
-                  key: EUREKA_TODO_MCP_ACTOR
             {{- end }}
             {{- end }}
             {{- if $.Values.oauth.enabled }}
@@ -87,14 +89,15 @@ spec:
             {{- if $.Values.formCard.enabled }}
             - name: EUREKA_FORM_CARD_ENABLED
               value: "1"
+            {{- if and (eq $component "worker") $.Values.formCard.rescheduleTemplateId }}
+            - name: EUREKA_RESCHEDULE_TEMPLATE_ID
+              value: {{ $.Values.formCard.rescheduleTemplateId | quote }}
+            {{- end }}
             {{- end }}
             {{- if eq $component "worker" }}
             {{- if $.Values.oauth.calendarRead }}
-            - name: EUREKA_CALENDAR_READ_ACTOR
-              valueFrom:
-                secretKeyRef:
-                  name: {{ required "oauth.calendarReadSecretName is required" $.Values.oauth.calendarReadSecretName | quote }}
-                  key: EUREKA_CALENDAR_READ_ACTOR
+            - name: EUREKA_CALENDAR_READ_ENABLED
+              value: "1"
             {{- end }}
             {{- include "eureka.oauthSecrets" $ | nindent 12 }}
             {{- if $.Values.todoMcp.enabled }}
@@ -121,6 +124,17 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- if $.Values.groupInteraction.enabled }}
+            - name: EUREKA_GROUP_INTERACTION_ENABLED
+              value: "1"
+            {{- if and (eq $component "worker") $.Values.groupInteraction.publicConversationsSecretName }}
+            - name: EUREKA_GROUP_PUBLIC_CONVERSATIONS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.groupInteraction.publicConversationsSecretName | quote }}
+                  key: EUREKA_GROUP_PUBLIC_CONVERSATIONS
+            {{- end }}
+            {{- end }}
             {{- if $.Values.model.askEnabled }}
             - name: EUREKA_MODEL_ASK_ENABLED
               value: "1"
@@ -138,27 +152,25 @@ spec:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
             {{- end }}
+            {{- if $.Values.model.disableThinking }}
+            - name: EUREKA_MODEL_DISABLE_THINKING
+              value: "1"
             {{- end }}
             {{- end }}
-            {{- range $kind := list "calendar" "todo" "document" }}
+            {{- end }}
+            {{- range $kind := list "calendar" "todo" }}
             {{- $pilot := index $.Values (printf "%sPilot" $kind) }}
             {{- if $pilot.enabled }}
             {{- $prefix := printf "EUREKA_%s_PILOT" (upper $kind) }}
             - name: {{ $prefix }}_ENABLED
               value: "1"
             {{- $secret := required (printf "%sPilot.secretName is required" $kind) $pilot.secretName }}
-            {{- $suffixes := list "ACTOR" "KEY" }}
-            {{- if eq $kind "document" }}
-            {{- $suffixes = append $suffixes "WORKSPACE" }}
-            {{- end }}
-            {{- range $suffix := $suffixes }}
-            {{- $key := printf "%s_%s" $prefix $suffix }}
+            {{- $key := printf "%s_KEY" $prefix }}
             - name: {{ $key }}
               valueFrom:
                 secretKeyRef:
                   name: {{ $secret | quote }}
                   key: {{ $key }}
-            {{- end }}
             {{- end }}
             {{- end }}
           resources:

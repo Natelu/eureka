@@ -10,13 +10,14 @@ from uuid import UUID
 
 import requests
 
+from eureka.identity.admission import INSTALLATION, FeatureScope, actor_admitted, valid_employee
 from eureka.identity.authorization import Principal
 from eureka.identity.mcp_authorization import PROVIDER_TODO_MCP, read_pending_mcp_invitation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.oauth import AuthorizationRejected, AuthorizationUnavailable
 from eureka.integrations.dingtalk.todo import (
     ALLOWED_PRIORITIES, MAX_DUE_TIME_MS, MAX_LIST_PAGES, MIN_DUE_TIME_MS,
-    TodoItem, TodoListResult, _identifier,
+    TodoItem, TodoListResult, TodoPageResults, _identifier,
 )
 
 DEFAULT_RESOURCE = "https://mcp-gw.dingtalk.com/oauth/server/todo"
@@ -39,7 +40,7 @@ def _validate_https_url(value: str, label: str) -> None:
 @dataclass(frozen=True)
 class TodoMcpSettings:
     binding: object
-    actor: str
+    actor: FeatureScope | str
     client_id: str
     client_secret: str = field(repr=False)
     redirect_uri: str = field(repr=False)
@@ -62,7 +63,7 @@ class TodoMcpSettings:
                 os.environ["DINGTALK_INSTALLATION_ID"],
                 os.environ["DINGTALK_ROBOT_CODE"],
             ),
-            actor=os.environ["EUREKA_TODO_MCP_ACTOR"],
+            actor=INSTALLATION,
             client_id=os.environ["EUREKA_TODO_MCP_CLIENT_ID"],
             client_secret=os.environ["EUREKA_TODO_MCP_CLIENT_SECRET"],
             redirect_uri=os.environ["EUREKA_TODO_MCP_REDIRECT_URI"],
@@ -74,8 +75,12 @@ class TodoMcpSettings:
             callback_path=os.getenv("EUREKA_TODO_MCP_CALLBACK_PATH") or CALLBACK_PATH,
         )
 
+    def allows(self, principal):
+        return (principal.scope[:2] == (self.binding.tenant_id, self.binding.installation_id)
+                and actor_admitted(principal.actor, self.actor))
+
     def __post_init__(self):
-        if not isinstance(self.actor, str) or not self.actor.strip() or any(c.isspace() for c in self.actor):
+        if self.actor is not INSTALLATION and not valid_employee(self.actor):
             raise ValueError("invalid Todo MCP actor")
         if not isinstance(self.client_id, str) or not self.client_id.strip():
             raise ValueError("invalid Todo MCP client_id")
@@ -219,7 +224,7 @@ def refresh_todo_mcp_token(settings: TodoMcpSettings, refresh_token: str) -> Ver
 
 def send_todo_mcp_invitation(conn, principal: Principal, task_id: UUID, *,
                              settings: TodoMcpSettings, sender):
-    if principal.actor != settings.actor:
+    if not settings.allows(principal):
         raise PermissionError("Todo MCP authorization is restricted to the admitted actor")
     state, challenge = read_pending_mcp_invitation(
         conn, principal, task_id,
@@ -289,8 +294,7 @@ class TodoMcpSource:
         if session_id:
             headers["Mcp-Session-Id"] = session_id
 
-        seen_ids: set[str] = set()
-        items: list[TodoItem] = []
+        items = TodoPageResults()
         for page in range(1, MAX_LIST_PAGES + 1):
             if self.grant_is_current() is not True:
                 return TodoListResult("denied", coverage="personal_org")
@@ -342,11 +346,8 @@ class TodoMcpSource:
                 item = _parse_mcp_todo_card(card)
                 if item is None:
                     return TodoListResult("unavailable", coverage="personal_org")
-                if item.ref not in seen_ids:
-                    seen_ids.add(item.ref)
-                    items.append(item)
+                items.add(item)
             has_more = inner.get("hasMore")
             if has_more is not True:
-                status = "ok" if items else "no_match"
-                return TodoListResult(status, tuple(items), coverage="personal_org")
-        return TodoListResult("partial", tuple(items), coverage="personal_org")
+                return items.result(complete=True, coverage="personal_org")
+        return items.result(complete=False, coverage="personal_org")

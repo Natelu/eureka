@@ -1,33 +1,234 @@
 # 研发 WBS 与验收清单
 
-相对工作日计划。单人主导、AI 辅助、非并行全职团队；时间窗口允许独立工作交错，不等于每项均有独立人员。全部任务初始 TODO，无代码或外部测试已完成的声明。负责人默认为项目开发者，AI 辅助实施；企业管理员负责实际授权。M0 后重新评估计划，外部审批等待不计入工作日估算。
+## 2026-12-23 · E-OPS-001 · 运维平台选择性合并（本地 DONE）
 
-| ID | 时间 | 依赖 | 任务 / 输出 | 完成标准 | 状态 |
-|---|---|---|---|---|---|
-| E-001 | D1–2 | 无 | 钉钉关键能力 PoC，官方接口与权限台账；A/B 用户及未入群验证 | 消息、群、文档检索范围有实测证据；授权/撤销测试；记录缺口并作 go/no-go | BLOCKED |
-| E-002 | D1–3 | 无 | 检查仓库、依赖、Git、镜像仓库、K8s、DB、TLS、模型配置；本地脚手架、Helm、CI 或脚本，参考主目录下的environment文件里的基础环境信息| 本地测试通过；经批准部署健康；回滚路径明确 | IN_PROGRESS |
-| E-003 | D2–3 | E-001 部分、E-002 | Stream、身份、Inbox、回复 Outbox | 单聊和群 @，重复事件不重复建任务；真实消息反馈 | IN_PROGRESS |
-| E-004 | D2–4 | E-001、E-002 | OAuth、授权状态与凭证隔离 | A/B 不串用，主体不匹配拒绝，撤销生效 | IN_PROGRESS |
-| E-005 | D3–5 | E-002、已准入工具 | Runtime 对照 PoC、Task/Job 最小实现、ADR | 同场景比较原生 Loop/LangGraph，确认、重启、写入未知测试；有证据决定选型 | IN_PROGRESS |
-| E-006 | D3–5 | E-003–005 | 静态 Tool Gateway、一个真实只读工具、K8s E2E | 从机器人到模型与真实工具再回复，权限、来源正确 | IN_PROGRESS |
-| E-007 | D6–7 | M1、E-001 | 人员/群检索、实体消歧、QuerySpec | 重名、时间和可见范围明确；未授权拒绝 | IN_PROGRESS |
-| E-008 | D6–9 | M1、E-001 | 消息与文档检索 Adapter，分页和覆盖 | 真实个人可见范围准确；无匹配与无权限区别；真实来源 | IN_PROGRESS |
-| E-009 | D8–10 | E-007、008 | 排序、群聊/文档总结、上下文引用、多轮追问 | 标注样本测试、引用校验、群隐私；M2 通过 | IN_PROGRESS |
-| E-010 | D11–12 | M2 | 日程查询及人员/时区解析，忙闲按准入 | 真实日程查询、无忙闲权限不作假 | IN_PROGRESS |
-| E-011 | D11–14 | E-005、010 | 任务持久状态、确认、幂等账本、回查、故障恢复；日程创建 | 确认绑定、重复点击、响应丢失、Pod 重启测试；UNKNOWN 不盲重试 | IN_PROGRESS |
-| E-012 | D13–15 | E-011、待办准入 | 待办查询/创建，未读重点按需（不阻塞） | 结果真实回查，无重复副作用；M3 范围核对 | IN_PROGRESS |
-| E-013 | D3–20 | 贯穿 | 安全、权限、数据最小化、日志脱敏、模型治理 | 每阶段负向测试；无未解决高危问题；撤销与跨用户测试通过 | IN_PROGRESS |
-| E-014 | D16–18 | M3 | 故障注入、真实脱敏评测、并发和性能 | 指标有实测分母与结果，失败样本可复现；无越权/重复写入观测 | IN_PROGRESS |
-| E-015 | D18–20 | E-013、014 | 小范围企业试点、修复、监控、备份恢复、运维交接 | 负责人批准范围；部署回滚证据齐全；M4 通过 | TODO |
-| E-016 | D21–25 | 按需 | 风险缓冲 | 已登记缺陷关闭或明确遗留，不扩张范围 | TODO |
+在 `codex/agent-loop-ops` 上基于 `origin/agent-loop@5cfb23a` 集成运维采集、权限、复核、回归、版本与诊断。改动位于 src/eureka/ops、任务与投递采集点、web/admin、migrations、deploy、scripts 和 tests。保留目标分支业务，排除 f7155d4、92f1ede、c14ba22。见 [决策记录](adr/DECISIONS.md)。提交可用 `git log -1 --grep=E-OPS-001` 定位。
 
-## 里程碑硬门槛
+- 本地 `python -m pytest -q` 定向首轮 40 passed，覆盖 test_legacy_memory_migration、test_merge_scope 单头、test_ops_admin、test_ops_oa、test_onboarding_cards、test_robot_replies 和 test_unified_agent_loop_postgres 的未读消息组合流程。新增 Markdown 正文校验通过。扩测 0068 路径曾有一次失败列表响应缺少 items，补充 HTTP 状态断言后未复现，原因未确认。两条升级路径的 test_business_trace_and_audited_evidence 及 test_inbox_postgres 的并发投递、帮助回放复跑共 4 passed。
+- `alembic heads` 仅 0069_merge_ops_heads。临时 PostgreSQL 从 0064_legacy_clear_history、0068_ops_outcomes 升级并回退至 0062，通过。仅在临时库做降级验证。前端 `npm run build --prefix web/admin` 通过，有大包提示。`helm lint deploy/helm/eureka` 通过，未提供真实镜像参数。
+- 未推送、部署或修改集群数据库，无本次真机验收。放弃集成可切回原分支。发布前需复核真实企业 OA 配置、失败查询稳定性和回调隔离，保留原镜像与数据库备份。
 
-- M0（D2 目标）：关键检索能力与用户授权范围得到真实证据；缺失则先做范围决策，不假装全量可用。允许延期。
-- M1（D5）：K8s 真实钉钉交互及至少一个准入办公工具闭环；运行时 ADR 有对照证据。
-- M2（D10）：P0 检索与理解能力达到确认范围，多轮、来源、覆盖及权限通过；无法实现的 P0 必须有负责人批准降级。
-- M3（D15）：日程与待办已确认范围，写入确认、账本、回查和恢复通过。
-- M4（D20）：安全、可靠性、模型质量、运维及有限企业试点验收。未通过不得扩大使用范围。
+## 2026-12-22 · MERGE-01 · 兼容迁移本地验证完成，发布挂起
+
+将 `codex/merge-agent-loop@3811b4c` 合入本地 `agent-loop@3586b04`。采用 [合并决策](adr/DECISIONS.md#merge-01)，保留统一运行时、个人委托、日程与待办确认、视频会议及短期记忆。原分支进度见 [历史归档](WBS-archive.md)，当时的单员工真机证据不计入合并版验收。用 `git log --first-parent --merges -1 --format="%h %p %s"` 定位合并提交。
+
+| 优先级 | 任务 | 状态和验收条件 |
+|---|---|---|
+| P0 | IM-04 非交互富文本与自然对话 | IN_PROGRESS（本地全量 1165 passed / 51 skipped；定向 16 passed；Helm lint 通过）；原生 Markdown 默认发送普通聊天/只读结果/通知，互动卡仅用于明确操作，AI 署名采用独立斜体行；核验昵称与实际准入能力注入且不混淆授权身份；真机验证待发布。无 DB 迁移。 |
+| P0 | IM-03 问候、帮助卡和 AI 署名辅助层 | IN_PROGRESS（本地全量 1159 passed / 51 skipped；后续呈现补充定向 84 passed）；已授权问候保持普通文本，帮助文案场景化，富文本卡片使用小号灰色独立署名，普通文本无原生副标题故保留紧凑署名；不改变权限、消息投递、写账本和表单回调。待真机验收。 |
+| P0 | CAL-ATTENDEE-02 参会人消歧多轮续接 | IN_PROGRESS（真机 20:17 暴露，本地全量 1156 passed / 51 skipped）；Gateway 返回结构化选人，私聊待补充任务绑定准确会议、操作及当前委托，完整姓名/部门/编号/原卡选择需恢复原任务并再确认；不可将选人视为写入确认。 |
+| P0 | CAL-ATTENDEE / CONTACT-DETAIL 参会人增删、联系人详情 | IN_PROGRESS（本地全量 1150 passed / 51 skipped；另新增同任务查人后读取详情定向 1 passed）；复用现有确认账本、个人委托、单个会议及全量参会人回查；联系人唯一身份与字段级可见性，部门负责人/总监无明确权威字段时不返回推断结果。真机待验，见 [验收记录](evidence/E-005/calendar-participants-contact-details.md)。 |
+| P0 | MEM-04 已回查写入和联系人短期续接 | IN_PROGRESS（本地 387 passed / 6 skipped，最新定向 7 passed）。修复文本选人模板、已建会议写入结果引用和能力缺口反馈；仍需真机验证。已创建会议追加参会人、电话号码查询已作为单独能力本地接入，待真机验收。 |
+| P0 | IM-02 确认卡首次点击回执 | IN_PROGRESS（本地相关回归 244 passed / 3 skipped）。真机首次 confirmed、重复 already_confirmed、随后 VERIFIED；确认提交后立即 ACK、后台安全刷新卡片，终态 Outbox 不变。待真机单次确认验收。 |
+| P0 | CHAT-02 帮助卡片回调与问候回归 | IN_PROGRESS（本地修复通过）。实测 API 回调缺少问题加密组件；model.askEnabled 且确认卡启用时 API 独立注入问题密钥引用，不开启群交互；保留未授权引导与显式 /welcome。revision 48 已发布，两种查询按钮真机返回 query_queued，客户端最终展示和问候待单独核实。 |
+| P0 | CHAT-01 对话决策与自然回复 | IN_PROGRESS（本地实现和模拟验收通过）。新增 REPLY、统一提示词、有效短期对话续接、日程概览首样板；真实模型路由及钉钉验收待进行。其他领域证据综述待评估，见 [验收记录](evidence/E-005/chat-01-conversation.md)。 |
+| P0 | MERGE-01 兼容迁移与回归 | DONE（本地范围）。`0054_conversation_memory` 至 `0064_legacy_clear_history` 的数据、权限、失败回滚、备份恢复及并发重试均通过隔离验收。按用户要求暂缓发布。 |
+| P0 | MSG-01 单聊历史 | 已拒绝未指定群的“的”加发送人占位搜索，并补充工具说明。仍需验证单聊解析、完整分页和澄清，不得声称已支持完整历史。 |
+| P0 | E-004 / MEM-03A | 两名员工隔离、撤权、确认卡换版并发、投递失败恢复和重启续接待验。沿用现有选人卡和确认卡用例。 |
+| P1 | R3 / C18–C21 | 复验群消息到文档的取证范围、视频会议引用、跨话题编号、选人和草稿修改。 |
+
+### 本地验证
+
+- `python -m pytest --collect-only -q` 收集 1128 项。非 PostgreSQL 选集通过 654 项，另有 3 项不依赖数据库的文档、消息引用和写入状态测试通过。新增 `tests/test_merge_scope.py` 14 项覆盖回放、日期、范围、错误命中和迁移图。两项日程测试按已有的组织者改期和独立批量工具契约修正，保留开关与参会人保护断言。
+- 当前虚拟环境缺少 pypdf。该选集临时使用本机已有的 6.9.2，未修改依赖锁。受本地共享内存和端口权限限制，未验证 PostgreSQL、真实进程监听和完整回归。FastAPI TestClient 检查 live、ready 返回 200，内部任务路径 404。
+- 代码统计和质量报告脚本可运行。未执行部署、生产数据库变更或钉钉读写。历史开发记录和待验证项如下。
+- MERGE-02 本地对照（`check-eureka.sh`，112 项）修复完成：**62 passed / 50 skipped / 0 failed**。50 项旧流程测试按用户确认标为 obsolete skip（统一 Loop 重构 d1483be 已删除对应旧流程），原因在各测试 `pytest.skip` 与 [HANDOFF](HANDOFF.md)。
+
+### 发布核查
+
+- 发布候选 `a7f2e50`，镜像 `20261222-a7f2`，digest `sha256:1d19e0ba75d0e1c6f28690a510b53a046f679d47b385c20ab6a1a6c9bdbb34ae`。发布记录为全量 1081 passed / 51 skipped、Helm lint 通过、镜像已推送。以本机推送记录和失败 Job 的镜像引用交叉核对 digest。
+- `kubernetes-admin@kubernetes` / `eureka-dev` / `eureka-v2`。Helm revision 40 的 pre-upgrade Job 报 `Can't locate revision identified by '0054_conversation_memory'`，发布流程未进入 smoke。经 `helm history` 确认 revision 41 已回滚至 revision 39。经 `kubectl get deployments` 核对旧镜像的 API 1/1、Bot 1/1、Worker 2/2 Ready。
+- 旧链文件在合并前的 `3586b04` 中存在，失败候选的 `alembic heads` 输出 `0063_ops_admin`。用 `3586b04` 的真实迁移在本地独立 PostgreSQL 建库，并加入合成清除事件及回复。候选复现同一错误。临时补回旧文件后 `upgrade head` 因双头失败，`upgrade heads` 因旧 `clear_memory` 事件触发约束失败。隔离库确认事务回滚，版本和旧事件保留。
+
+### 兼容迁移验收
+
+- 变更包括 [发布迁移入口](../migrations/upgrade.py)、[原发布脚本](../migrations/legacy_versions/0054_conversation_memory.py)、[0064](../migrations/versions/0064_legacy_clear_history.py)、Helm 迁移 Job、清除边界和 PostgreSQL 集成用例。迁移与授权同一事务提交。原发布脚本与 `3586b04` 的 Git blob 一致。统一链单一 head 为 0064。
+- 在隔离 PostgreSQL 用原始 Git 历史建库后补入合成历史，再执行升级。清除标记改名，任务状态、原回执及回查调度字段保留。清除前及同一时刻的上下文被拦截，清除后的同单聊和其他单聊仍可继续。两个并发迁移请求均成功收敛。运行角色可读新投影并复用回复，禁止修改清除历史或执行 DDL。
+- 用缺失运行角色模拟授权阶段失败，事务保留旧 revision、清除事件、回执和旧短期密文。使用 `pg_dump` 与 `pg_restore` 将升级前备份恢复到独立数据库，核对 0054 revision、清除历史、原回执和旧授权。升级成功时旧短期会话密文不迁入统一投影。正式环境回滚边界见 [ADR](adr/DECISIONS.md#0054-兼容迁移)。
+- `make test` 使用锁定依赖，全量 **1082 passed / 51 skipped**。旧库迁移、部署钩子、统一链与记忆定向复跑 **47 passed**。使用合成镜像引用执行 Helm lint 通过。改动保留在工作树，按用户要求未重发、未连接目标数据库、未执行钉钉真机验证。
+
+### eureka-dev revision 41 真机验收
+
+- 旧版单聊验证通过本人委托、日程、视频会议日期过滤的空结果、精确找群、联系人及日程跨轮追问。待办取数成功，返回 5 条，未满足最多 3 条的要求。
+- 群消息工具已执行，但丢失了用户明确指定的关键词。文档自然语言与 `/ask` 均返回帮助，运行进程缺少文档端点变量。候选版本及写入验收仍待授权环境和资源。见 [真机证据](evidence/E-005/live-2026-12-22-r41.md)。
+
+### E-005 / C08、C09、C14 · 真机问题本地修复
+
+- **C08 单聊查群消息**。当前分支已有结果范围复核，但比较基准是模型提议的关键词。统一循环在执行首轮和续搜前，绑定「包含」「关键词」等标记后的引号原词，分开处理群名及检索词。有多个显式原词时，仅接受其中一个作为本次关键词。模型误用群名片段时，PostgreSQL 集成测试仍以用户原词和原群查询。
+- **C14 待办**。当前分支已能按覆盖情况显示数量，展示仍固定为 15 条以内。新增模型展示参数，显式条数由服务端约束。完整分页按筛选后的去重条目计总数，部分查询只报已查到的数量。展示上限不影响分页，AI 卡片及加密 Outbox 使用同一格式，短期引用仅保留已展示的条目。集成测试五条待办，要求最多三条标题时两种交付均展示总数 5 和三条标题。
+- **C09 文档**。旧环境仅引用旧键名，实际进程未加载文档端点，且当前仓库已退役原 `/find-doc` 实现。恢复该命令作为统一只读 Loop 的确定性搜索入口，复用自然语言和 `/ask` 的 DWS Doc MCP 准入。测试模拟覆盖 Secret 可配置端点、授权执行、开关关闭零上游调用及可见提示。Helm 本地渲染验证 `EUREKA_DWS_MCP_DOC_SEARCH_ENABLED`、可选 Secret 键 `EUREKA_DWS_MCP_DOC_URL` 和遗漏依赖时失败。见 [文档入口及配置](message-processing-architecture.md#5-其他入站路由)。
+- `make test` 按锁定依赖全量通过 **1088 passed / 51 skipped**，Helm lint 和文档开关正反渲染通过。改动保留在 `agent-loop@a7f2e50` 工作树，没有新增迁移或外部依赖。按用户要求暂不重发，端点的现网授权和三项真机复验仍待验证。
+
+### eureka-dev revision 42 发布故障
+
+- `1e48c66` 对应已推送镜像 `20261222-1e48`，digest `sha256:35ed003b9a45e2bbf183ce3cd00b3a305e5e7ac8bffd55f760bbeacb4d233f4f`。集群事件确认 16:01:06 迁移 Job 完成。应用阶段超时，Helm revision 43 回滚至 revision 41 的镜像。首轮应用 rollout 超时的直接原因未确认。
+- 当前 API、Bot 均 1/1 Ready，API live 与 ready 返回 200。两个 Worker 使用旧镜像，均因启动时清理缺失的 `eureka_secrets.conversation_turns` 而 CrashLoopBackOff。运行账号只读核对库目录，`session_turns`、`agent_goals` 和统一清除约束存在，`conversation_turns` 已移除。运行账号不能读取 `alembic_version`。核查时没有排队、运行或等待确认的任务。
+- 只读核查使用 `helm history`、`helm get values`、`kubectl get`、Worker 上轮日志和 API 的数据库只读会话。待授权后恢复与统一库相容的工作负载。revision 42 的 Doc MCP 搜索开关关闭，恢复服务和核验文档准入需要各自取证。
+- 对 `20261222-1e48` 执行服务器端预演，使用 `--reset-then-reuse-values` 合并现有值与新 Chart 默认值。预演三类 Deployment 均指向同一候选 digest。实际部署和联调未执行。
+
+### eureka-dev revision 44 恢复与人工复验
+
+- 服务恢复已完成。获授权对 `kubernetes-admin@kubernetes` 的 `eureka-dev/eureka-v2` 执行 `helm upgrade`，复用已推送的 `20261222-1e48`，启用 rollout 前迁移。迁移与授权 Job 成功，数据库保留统一迁移链。
+- `kubectl rollout status` 验证 API 1/1、Bot 1/1、Worker 2/2 Ready，四个 Pod 重启数均为 0。`make smoke KUBE_CONTEXT=kubernetes-admin@kubernetes NAMESPACE=eureka-dev RELEASE_NAME=eureka-v2` 的 live 和 ready 检查通过。
+- 钉钉单聊收到 `/whoami` 的个人授权提示和日程请求的授权入口。用户确认个人授权、日程、待办条数及总数、群消息关键词和文档关闭提示人工核验通过。revision 44 的 `dwsMcp.docSearchEnabled=false`。后续 eureka-dev 部署默认加载集成配置并启用文档搜索，真实检索待重新部署后核验。
+
+### C09 文档搜索 revision 45 真机复验
+
+- 用户截图显示自然语言查询中断。Helm revision 45 已启用 Doc MCP、DWS 与 Ask。脱敏 Worker 日志显示文档工具返回 `partial` 与 30 条候选，后续审查报 `missing_evidence`。文档真实可见结果交付未通过，待核验分页结束条件及部分结果交付。
+
+- **本地修复，待人工复验**。单一文档搜索目标有可见候选时，复用现有部分结果回复直接交付，保留已查到的文档与覆盖范围提示。该信号不作为完整证据。使用隔离 PostgreSQL 复现三页 30 条仍有下一页，验证 AI 卡片和 Outbox 备用交付，定向 114 passed / 3 skipped，全量 1090 passed / 51 skipped。
+
+## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
+
+- Alpha 分类统计与分步诊断已发布。35 项定向测试通过。线上复核 9 条历史问候均已排除，截图案例归类为正常问候。实际能力咨询、不同异常分支的真人验收待补。部署、回滚和未验证范围见 [统计分类验收](evidence/E-OPS-001/alpha-outcomes.md)。提交可通过 git log --grep="classify onboarding" 定位。
+
+- Alpha 失败诊断已发布，线上 OA 真人页面待验。通过 migrations/versions/0067_ops_failure_facts.py 和 deploy/ops-review-grants.sql 预建只读视图，不变更业务迁移版本。ops/admin.py、reviews.py 和 web/admin/src 下的 diagnosis、main、types、conversations 展示失败码、投递结果和原问题入口。pytest tests/test_ops_oa.py tests/test_ops_admin.py 共 10 项通过。前端构建和 Chrome 模拟失败链路跳转通过。只读复核用户样例为 Unsupported，帮助卡已送达，无法确认历史具体分支。
+- kubernetes-admin@kubernetes / alpha-eureka-dev 仅滚动更新 alpha-ops-oa，镜像摘要 afca4af60c98，rollout 成功。首页首次检查超时，复测和新版脚本 200，匿名总览和链路 401。业务 Pod 未变。回退可核对部署后使用 rollout undo deployment/alpha-ops-oa 恢复 031f16a8d28c，保留视图。提交见 git log --grep="explain failures"。
+
+- Alpha 采集归属与执行版本修复已发布。复算 609 条任务，589 条早于首条采集请求，9 条为采集期回调或续办，11 条为采集期用户消息，其中 4 条有提问与回复，另 7 条有写入子任务投递记录。发布后首次抽样 2 条真实消息问答均有记录，含 1 条确认卡。见 [采集与版本验收](evidence/E-OPS-001/alpha-turns.md)。更多写入终态、回调组合待验。
+
+- 阶段三、四已部署 Alpha，真实钉钉侧栏人工验收待完成。见 [对话中心与问题中心验证记录](evidence/E-OPS-001/alpha-reviews.md)。本次只发布独立运维服务，保留现有回调与业务部署。采集存在缺口，缺少正文时不推断结果。提交可用 git log --grep="Alpha conversation review" 定位。
+
+- Alpha 用户姓名展示（IN_PROGRESS，待钉钉页面确认）。ops/collector、oa、admin、web/admin、deploy/alpha-ops-oa.yaml 和 tests/test_ops_oa.py 已更新。仅 OA 白名单成员参与姓名匹配，目录失败回退短编号。pytest tests/test_ops_oa.py tests/test_ops_admin.py 共 8 项通过，npm run build 通过。kubernetes-admin@kubernetes / alpha-eureka-dev 仅更新 alpha-ops-oa，镜像摘要 7a1e841b692e，rollout 成功。Pod 内只读验证匹配 1/1，公网匿名请求用户接口返回 401。无迁移，回滚用 kubectl rollout undo deployment/alpha-ops-oa 在同一命名空间恢复上一版本。提交见 git log --grep="show roster names"。
+
+- Alpha OA 独立入口已发布，真人免登待确认。见 [运维说明](ops-admin.md)。独立镜像摘要 166641ba06ed，部署文件 deploy/alpha-ops-oa.yaml。未更新业务镜像、库和原回调。白名单使用安装 Secret 中原有三人名单，允许同等审阅并记录身份假名。
+- pytest -q tests/test_ops_oa.py tests/test_ops_admin.py 7 通过，npm run build 通过。Nginx 独立配置 nginx -t、服务端预检、挂载比对与热加载通过。变更前后两条 Alpha 精确回调无参数 GET 均为 400 / 404，不等同于真实卡片或授权执行。公网 8443 首页和脚本 200，五个匿名数据接口 401，无 Basic 挑战，错误来源 403。初版钉钉侧边栏取码失败，已增加兼容调用和独立网页登录，Chrome 实测跳转到钉钉登录页，未代用户确认。回滚先运行 scripts/ops_edge.py rollback 撤回独立入口，不重启业务 Pod。
+
+- 2026-12-22 Alpha 阶段一已部署，阶段二采集已启用，真实对话验收待完成。应用 9fc6df1，Helm revision 84。脱敏证据、部署变化和回滚说明见 [Alpha 验证](evidence/E-OPS-001/alpha-84.md)。不代表生产准入或正式 Benchmark 已完成。
+
+- 阶段一、二在当前合并分支实现。0063/0064 仅新增运维对象。业务视图复用任务和投递状态，独立采集会话输入、工具、观察与回复，审阅单独授权。详见 docs/ops-admin.md。Alpha 限本次批准的安装。未迁移 eureka-dev。
+- 定向 pytest 20 通过（含 PostgreSQL、权限、有效期、单群聊、多工具开关和满队列）。前端生产构建通过。额外旧用例 test_e005_three_way_calendar_todo_comparison 在本分支和独立 3811b4c 上均因 conditional_todo.read_calendar_range 已移除而失败。没有把合成测试视作钉钉客户端验收。
+
+- 隔离分支：`codex/eureka-ops-admin`，基于 `714af9e`；React/Vite 界面、同源只读接口、独立统计 schema 和二元评测 CLI。默认关闭；部署/回滚和统计口径见 [运维说明](ops-admin.md)。
+- 本地：npm 生产构建、Chromium + FastAPI + 合成 PostgreSQL 数据冒烟、Helm lint 和开关渲染通过。回归选集 275 通过，另有 47 项失败与原基线失败项完全相同；没有把选集报告为全绿。
+- 未部署，无真实钉钉证据。待在获批 alpha 环境配权限、接入真实客户端 Runner，并执行采集关／开／堵塞对照。完整客户端套件与本地契约范围分开。
+
+## 2026-12-18 · E-005 / E-011 · C08 / C15 消息引用转待办与日期 · IN_PROGRESS
+
+- 12 月 17 日脱敏定位。全局检索成功后重复搜索触发 already_satisfied，后续引用又沿用旧目标拦截创建提案，未执行写入。无法通过此记录断定其他历史待办的实际截止字段。
+- 提交 89176d7、1c792dd。agent 的 planner、goal_policy 和 tasks 的 agent_execution、agent_model_steps 对同参数重复检索核对证据，message_context、model_query 保存唯一群命中的回查引用。domain_tools 和目标校验比对逐项截止时间。对已展示的消息直接规划待办并保留回查。无新依赖或迁移。
+- 本地 python -m pytest tests/test_dws_messages_postgres.py tests/test_unified_agent_loop_postgres.py tests/test_deferred_tools.py -k "previous_message_to_todo or live_shape or semantic or repair or deferred_tools or resume_calendar_and_undone or global_reference_requires" 通过 48 项。补充规划说明后对第一和第三个文件用 -k "global_date or test_deferred_tools or group_all" 复测 19 项通过。PostgreSQL 配合模拟模型和钉钉，覆盖漏日期修复、群与消息绑定、撤权拒绝、确认后续查、恢复去重。未跑全量。
+- docker buildx build 基于版本 69 镜像覆盖 Git 归档 src，离线导入后推送。确认无有效在途目标，在 kubernetes-admin@kubernetes 的 alpha-eureka-dev 使用 helm upgrade --reuse-values --atomic 发布 alpha-eureka-v2 70、71。最终镜像 sha256:00ec0bdf191f6cc2c3839d9644929f610fdb5cda7dfc5f177cac2384837e171b，API、Bot、Worker 均 Ready，live 和 ready 正常。回滚先排空 in-flight，再恢复 70（仅撤回规划提示）或 69（撤回本轮发布）。
+- 版本 70 的合成请求出现冗余搜索规划。版本 71 使用 kubectl exec 在 Worker 中用 ChatPlanner.from_env 及合成 ConversationContext 调用真实模型，模拟 12 月 17 日引用 16 日消息的次日晚六点事项。仅声明 todo_write，选择 propose_todo_from_previous_message，绑定原 M 引用，时间值与 2026-12-17T18:00:00+08:00 一致。未调用真实办公工具。仍待钉钉端到端确认卡、写入及回查验收，历史数据未修改。
+
+## 2026-12-16 · E-005 / E-008 · C03 / C09 / C10 文件夹检索与卡片失败提示 · IN_PROGRESS
+
+- 测试环境曾出现搜索命中一项、读取返回 `unavailable`、卡片记录 `ACCEPTED` 但客户端空白。历史日志无法确认上游失败阶段或客户端实际渲染原因。
+- 本地修改模型工具、领域提示、Agent Loop、文档网关、DWS 错误分类及回复格式。指定目录先核实再列出直接子项，文件名匹配或受限正文命中才返回。处理同名、部分结果和撤权。卡片正常展示业务错误，最终更新明确失败时沿用文本 Outbox，未知投递不重复发送。
+- 本地 `.venv/Scripts/python.exe -m pytest tests/test_ai_card_stream.py tests/test_dws_docs_postgres.py -k "robot_replies_ai_card_streaming or reporter_handles_failures or final_update or folder_scoped or folder_refuses or doc_failure_stage" -q` 7 项通过。PostgreSQL、模拟模型与模拟钉钉覆盖目录外排除、正文匹配、未读完提示、拒绝歧义与越权、卡片状态及文本投递。未全量回归。
+- 未部署或真机验收。待验证团队文件夹能否被上游按名称召回、模型选择和钉钉失败提示显示。无迁移和新依赖，获准后更新 Worker，回滚恢复旧镜像。提交见 `fix: 限定文件夹检索并修复文档读取失败时的卡片回复`。
+
+## 2026-12-16 · E-005 / E-008 / E-010 私聊统一短期上下文 · IN_PROGRESS
+
+- 本地实现。新增 `agent/conversation.py` 和迁移 `0058_pending_resume`。更新私聊规划、工具披露、Agent Loop、会话与追问存储、群消息凭据与详情读取、待办筛选。三处规划使用同一份有界历史，模型可暂离任务、显式切换、追问选择或取消。新请求保留旧任务，服务端只允许一个后续收件任务消费同一追问。设计、期限和限制见 ADR 同日条目。
+- 本机使用 `.venv/Scripts/python.exe -m pytest -q --tb=short`，以合成数据运行 PostgreSQL、Alembic 升降级和模拟模型、网关。没有全量回归。证据为以下可复跑用例。
+  - `tests/test_unified_agent_loop_postgres.py tests/test_session_memory.py -k "suspended_tasks or explicit_document_handle or expiry_during_model or deferred_tools_end_to_end"` 在组合验证中通过。覆盖插入新查询后继续会议、两任务切换和选择、定向取消、隔轮文档、异会话和过期、领域解锁。
+  - 旧消息测试先因模拟模型反复调用已绑定群的搜索、摘要夹具未标识分类而失败。按 Loop 补齐结束读取和下一轮提议动作，并按实际摘要展示顺序验证。最终 `tests/test_dws_messages_postgres.py tests/test_unified_agent_loop_postgres.py -k "unread_to_group_summary or (previous_message_to_todo and (different_message or numbered_summary or different_chat))"` 4 项通过。只向已有详情网关请求选中 ID，过滤无关结果，跨私聊或回查不符不生成待办。
+  - `tests/test_session_memory.py -k reference_scope_is_narrowed` 1 项通过。引用按已准入工具限定类型，禁止传入其他群覆盖历史消息范围。另已定向执行姓名纠正、会议恢复与取消、双区压缩用例。未覆盖所有日程及待办修改组合。
+- 未部署，未进行真实模型、钉钉客户端或业务写入验收。短期历史 60 分钟，任务 30 分钟，消息精确回查沿用 5 分钟凭据。待验证实际模型的任务选择与指代消歧。发布需授权，先升级至 0058 再切换 Worker，避免混跑。回滚前排空在途任务并等待挂起问题过期，再恢复旧镜像，必要时经批准降至 0057。提交见当前分支 `feat: 统一私聊短期上下文和可信引用，支持多任务挂起续办`。
+
+## 2026-12-14 · E-008 / C08 / C16 消息搜索排除机器人单聊
+
+本地修复 DONE，真机复验待部署。Gateway 传递当前私聊标识，DWS 消息适配器在去重后、发送人过滤和计数前排除整个 Eureka 单聊，Agent 恢复旧检查点时复核。群聊沿用逐条排除触发问句和机器人回复的规则。34 项单元测试和 116 项 PostgreSQL 集成测试通过，详见[检索证据](evidence/E-008/c08-message-search.md)。未部署、未修改数据库结构。通过 `git log -1 --grep="E-008 排除 Eureka 单聊搜索结果"` 查找修复提交，需要回退时可还原该提交。
+
+## 2026-12-14 · E-005 / E-008 / E-009 / E-012 合并验收
+
+本地合并 DONE。完整回归 873 项通过，分两批按测试节点核对。并发队列准备超时后独立复测通过，64 个独立事件无重复发送或错发。基线为 `codex/pre-agent-loop` 的 `c52f629`，合入 `origin/agent-loop` 的 `94653a7`。分支 `codex/merge-agent-loop`。范围、功能对应、测试记录、迁移与回滚见 [本地合并验收](evidence/E-005/merge-agent-loop.md)。未部署，未进行真实钉钉操作。历史远端验收和下表状态均属于原分支，不能据此判定合并版本已通过线上验收。
+
+## 原 agent-loop 执行计划（2026-12-12，agent-loop @ 9066a57）
+
+目标是让同一员工的目标可以驱动跨工具取证、决策与可靠执行。以下 R1–R5 为当前执行顺序和里程碑；旧 E 编号继续定位证据，历史 M0–M4 与工作日估算退出排期。状态按本行退出条件判定。
+
+| 任务与优先级 | 状态与依赖 | 退出条件 |
+|---|---|---|
+| R1 效果评测基线 · P0 | DONE（本地基线）；真实对照归 R3 | 冻结同题不同观察的样本、留出集及预期；按现版单步、固定、限界模式复现可比较基线，记录逐题终态、来源和调用；真实模型或工具缺口单列。审批前可用合成数据完成本地基线。 |
+| R2 统一决策与执行契约 · P0 | IN_PROGRESS；本地候选完整回归 698 项通过，跨版本混跑与在途回滚待验 | 走正常 Worker 入口，让群只读的直接、固定和模型决策复用 State、Decision、Observation 与静态 Handler。固定决定无需构造模型响应。相同输入与授权下保留旧回复及别名，旧检查点、撤权、接手、预算耗尽与开关回退都有集成证据。 |
+| R3 群消息→文档只读组合 · P0 | TODO（真机组合验收暂缓）；恢复时需文档节点权限、正文入口及群测试线索。单员工群查询已通过 | 同一个自然语言目标在群内证据充足时直接答，只有文档线索时才查找和读取获准文档，冲突时分别引用；歧义则澄清，拒绝或缺页则如实收尾。记录同一 trace 的两类工具、来源、恢复和客户端回复。真实留出题相对固定流程有新增正确办成且净办成率提升，准确率无下降、成本和延迟在事先冻结的上限内，才扩大动态模式。无净收益则记录结论并保留固定路径。 |
+| R4 其他场景迁移与可靠性 · P1 | TODO；日历和待办沿用固定路径，动态迁移待 R3 真实收益结论 | 日历、待办先读后写；两名员工并发各取本人结果；经允许的测试会议上重复点击及 Worker 重启仅改期一次，撤权后旧卡拒绝，另一员工仍可用。结果由账本、回查和原卡核对。 |
+| R5 有限试点 · P2 | TODO；依赖 R3 通过范围及 R4 相应能力通过 | 对批准的用户和能力执行发布前回归、部署 smoke、回滚与恢复核验，记录效果、监控和交接；未通过的能力保持原准入范围。 |
+
+### 2026-12-12 R1 本地复现与 R2 检查点切片
+
+- R1 本地 DONE。基线运行在 9066a57 的业务代码上，两项 PostgreSQL 对照测试通过。登记 4 道开发题、4 道留出题和固定评分口径。真实计价和单聊配对验收归 R3。[逐题结果](evidence/E-005/comparison-cases.md)
+- R2 IN_PROGRESS。固定群消息、文档和条件待办路径复用同一检查点入口，保存工具 ID 与校验过的参数，恢复兼容旧 tool_calls 记录。当前切片定向验证 94 项通过，单独运行含新恢复测试的检查点模块 14 项通过。无数据库迁移。本地工作树，部署前须验证混跑与回滚对在途新格式检查点的处理。统一状态、观察、Handler 和通用 Loop 待续。
+
+- R2 有界读执行 IN_PROGRESS。普通 Worker 的带检查点群搜索已共用 AgentState、AgentDecision、Observation 与按工具 ID 分派的执行循环，覆盖单步、固定续搜和模型续搜。沿用群、日期、原委托及观察检查点，记录止步原因。完整群搜索与检查点定向测试首轮 60 项通过；增加停机原因、重复动作、未注册动作及第二个模拟 Handler 后，25 项定向测试通过（264 项未选）。当前真实 Worker 仅注册群搜索，统一模型决策和文档 Handler 接入待续。无数据库迁移，本地工作树。
+
+- R2 统一续步决策 IN_PROGRESS。群续搜和条件待办通过同一个 DecisionContext 与模型读工具选择入口，候选由服务端提供，群、发送者和日期的校验仍由群 Handler 执行。现有路径沿用两步预算。检查点新增显式三步预算入口，要求前一步已有持久化决策；文档搜索与正文观察可按实际步骤编号落盘。相关 PostgreSQL 与本地定向套件 101 项通过，补充模型多候选准入和第三步边界用例后两个单测模块 21 项通过。当前没有正常入口启用三步或跨域组合，R3 尚待接入与验收。无数据库迁移，未部署。
+
+- R3 群消息到文档候选 IN_PROGRESS。正常 Worker 入口接入注册 Handler，在明确启用组合只读、群搜索循环，且同员工同时获得群消息、文档试点和正文通道准入时可选择文档检索与读取。节点来自本次完整的唯一文档候选，正文前与投递时复核权限，组合投递还复核群能力名单。执行记录关联原 trace_id。定向 PostgreSQL 与单测 102 项通过，最后收紧群范围后 6 项组合入口用例通过，Helm lint 通过。现有开关默认关闭，无数据库迁移，未部署。候选尚缺完整留出集、非预设组合、故障接手及真实同题成本对照。
+
+- R2/R3 恢复与泛化 IN_PROGRESS。正常入口在文档搜索或正文观察后暂停，独立连接接手复用已提交的结果，模型和 Gateway 各步均只调用一次。已派发但无观察的文档检索不重发；撤权后不读正文；更换工作区或关闭开关时只交付原群结果。另用同一组合执行器与真实 Planner 参数校验，验证文档观察可选择通讯录 Handler，外部动作使用夹具。定向 19 项通过（46 项未选）。H04 的姓名加工号消歧仍待真实能力验证。无迁移、无发布。
+
+- R3 合成配对初测 IN_PROGRESS。四题在真实 Worker 和 PostgreSQL 上对照三路，固定群内、固定跨工具、动态办成数分别为 1、3、3。动态 H01 取得冲突双方出处，缺少矛盾判定，按冻结口径计失败。固定跨工具使用评测夹具规则并沿用权限与 Handler，生产代码未添加这条流程。试点放量依据仍缺真机、成本预算及完整留出题。[逐题结果](evidence/E-005/comparison-cases.md)
+
+- R3 证据冲突比对 IN_PROGRESS。默认关闭的第四步专用于比较两份完整观察，只允许报告双方原文，经逐段核对后呈现固定冲突提示。决策绑定原凭证、工作区和证据摘要；无合格引用继续呈现来源。四题扩展实验 4/4，三次调用基线 3/4，扩展多用 3 次模型调用，领域读取数相同。真实误报、延迟、成本与放量标准仍待验证。无迁移，未部署。
+
+- R2/R3 Trace 取证 IN_PROGRESS。模型输出事件记录真实步骤编号，决策和观察检查点记录保存、重放和派发结果未知，替换 Worker 保留原 trace_id 并切换 run_id。新增 e005-trace-summary.py 从结构化日志汇总实际模型回执和工具派发、Token、平台受理延迟。四步 H01 夹具按原 trace 验证 4 次模型、3 次读取、7 个已保存决策或观察，重复日志不重复计费。含恢复与模型用量的定向验证 51 项通过。未部署，真人验收使用第 R3 项资源准入。
+
+- R3 原群续查 IN_PROGRESS。组合模式的模型可在同群补查和知识库检索间选择，并可停止。群续查只接收关键词，服务端绑定原群、发送者和时间窗，合并证据去重，拒绝冲突的消息版本。R3、现有执行模式和群续查定向测试 22 项通过。改动前发布候选全量回归 675 项通过，两个 R3 开关四种组合的离线 Helm 渲染通过。未部署或开展真实访问。
+
+- R2/R3 累计输入预算 IN_PROGRESS。模型回执中的输入 Token 随加密决策保存，固定决定记零；组合的下一次模型派发从原检查点累加，达到 12,000 或既有用量缺失时停止。单次返回跨限时丢弃其动作，供应商已产生的费用仍记录。组合、模型指标及检查点 57 项定向通过，包含 Worker 接手后的预算耗尽。通讯录候选契约目前只验证姓名，H04 工号唯一性待获准样本与接口能力证据。未部署。
+
+- R3 正确收尾 IN_PROGRESS。群观察缺页且文档拒绝时，双权限投递路径保留原群资料并明确文档权限限制，省略文档节点、标题和正文；撤销整份委托仍拦截内容。D15、D16 加入配对，固定群内正确收尾 0/2，固定跨工具和动态均 2/2，动态各题多一次模型调用。组合与文档定向验证 65 项通过，扩展配对 6 项通过。尚未部署，H04 工号消歧与真实客户验收仍待证据。
+
+- R3 H04 工号消歧候选 IN_PROGRESS。复用现有 DWS Contact MCP 按姓名枚举并核验详情，Gateway 可在候选详情上按预期工号逐字匹配。详情缺工号、组织或覆盖不完整时不判唯一，同工号多候选则澄清。工号仅用于服务端比对，不随查询发给通讯录服务，也不进入候选、回复或日志。通讯录、会议与个人委托集成 32 项通过。官方 CLI 文档支持工号检索后补部门详情，当前测试委托是否在现有批量详情接口返回可验证的工号仍待实测。本轮尚未从正常 Worker 启用文档→通讯录组合。
+
+- R3 文档优先泛化 IN_PROGRESS。普通 Worker 可从文档搜索开始，复用群组合中的文档 Handler，再由同一决策器按正文观察选择通讯录。只在组合与证据比对开关均启用、正文通道及两类准入有效时运行；程序比对姓名与同一行中的原文工号后才查询，并在双准入下投递来源节点和部门，隐藏原工号。真实 Worker、PostgreSQL 与通讯录 HTTP 夹具测试 4 项通过，相关定向 106 项通过。实际 DWS 详情工号与真机业务收益仍待验收。无迁移或部署。
+
+- R3 验收准备 IN_PROGRESS。用户确认测试集群恢复并提供批准的测试群、Eureka 单聊和知识库目录。候选 `3badcfa` 完整回归 695 项通过，Helm lint 及服务端预演通过，镜像 `20261212-3bad` 已发布至 eureka-dev revision 29；API、Bot 与两 Worker 均就绪，`make smoke` 成功。组合开关保持关闭，回滚目标 revision 28。真实模型合成探测 HTTP 200，返回群搜索工具，精确关键词评分未命中，实测 980 Token、997.4 ms。上线后只读预检显示有效委托 0、文档试点及正文通道未配置。测试文档节点已在批准目录回查，正文持续返回未就绪。客户端自动化未获工具批准，真实 Eureka 单聊待员工完成授权并实测。
+
+- R3 资源范围 IN_PROGRESS。DWS 全量目录核对到批准测试位置并导入合成样本，回读确认两项预期事实。原创建的样本节点存在，正文仍未就绪，未纳入验收。测试群精确匹配单个内部群。组合候选新增固定群 ID 和文档节点白名单，群正文读取前核验 ID，知识库搜索只把获准命中交给节点权限核验及模型，正文和投递再复核。111 项定向测试、Helm lint 与 Secret 引用离线渲染通过。revision 29 有效委托仍为零，缺少适用于 Eureka 员工委托的正文服务入口；DWS 样本回读独立于 Eureka。新范围限制在本地，尚未部署。
+
+- R3 真实模型观察探测 IN_PROGRESS。用 revision 29 的模型配置验证停止、文档检索、冲突判定及通讯录提参四类合成观察，4/4 严格命中，2367 Token，单次 HTTP 773–1978 ms。新增 OAuth 进度只读查询，过去两小时私聊授权请求、邀请受理、成功回调均为 0。模型探测不包含实际办公数据和 Eureka 客户端，未扩大试点。
+
+- R3 同范围配对准备 IN_PROGRESS。试点开启时，现有固定群搜索也使用同一个获准群标识，回放及歧义结果均复核，避免固定与动态访问范围不同。资源限制候选全量回归 697 项通过，随后同范围路径定向 31 项通过。远端仍为 revision 29，最新预检授权请求与有效委托均为零，正文入口未配置。
+
+- R3 真机样本准入 IN_PROGRESS。对指定群读取完整成员列表，按已认证 DWS 会话的同域人员标识核实：主测员工在群内，第二位员工未匹配，可作为非成员负向用例。未在群里添加成员或发送测试消息。已请求一条合成材料线索以连接原群和可回读文档；开发候选 `e589620` 已推送镜像并通过服务端预演，集群仍运行 revision 29。预检最近两小时无私聊授权请求或有效委托。
+
+- R3 真机阻塞复核。revision 29 最近两小时私聊授权请求、成功回调与有效委托均为 0。按关键词限定批准群，完整 DWS 查询未命中已验证文档的合成线索。正文入口未配置。范围候选 `e589620` 已推送并预演，通过本地和合成观察的真实模型证据保留，等待真机条件变化。
+
+- 12-13 R2 定向集成复核。当前候选通过 Runtime、群搜索、检查点与模型指标单测 45 项，以及普通 Worker 的群消息 PostgreSQL 集成 77 项。覆盖固定路径与模型路径、组合准入、续跑和停止行为。证据来自本地隔离数据库；未部署。本次未关闭 R2 的契约收敛验收。
+
+- 12-13 R2 直接执行契约。无检查点的群消息单步入口也经过 AgentState、AgentDecision、授权后的搜索 Handler 和 Observation，预算为 1。原授权、范围校验和回复路径继续使用。Runtime、消息入口及 PostgreSQL 定向测试 87 项通过。无迁移，未部署。
+
+- 12-13 R2 组合上下文契约。群→文档和文档→通讯录经同一 Context Builder，由各 Handler 投影观察字段；生成的上下文同时用于模型决策及续跑证据摘要。新增续步工具通过注册契约提供参数解析、观察与模型可见字段。普通 Worker 组合、配对及通讯录定向集成 31 项通过。无迁移，未部署。
+
+- 12-13 R2 续步准入回归。文档观察后，模拟供应商返回了本轮未准入的文档正文工具。真实 Planner 解析拒绝该选择，Loop 保留首步观察并停止，没有执行第二个 Handler。与通讯录续步正例共用同一注册表。Runtime 模块 8 项通过，未部署。
+
+- 12-13 R2 工具身份绑定。解析结果的工具 ID 必须与获准契约相同，拒绝解析器误绑定到其他 Handler。Runtime、执行策略和群消息 Worker PostgreSQL 定向共 93 项通过。未部署。
+
+- 12-13 R2 兼容性复核。全量回归发现日历批量单项转单条提议依赖解析后工具 ID 的显式转换。严格绑定现仅用于只读续步，日历转换回归与只读准入共 18 项通过，修复后完整回归 698 项通过。ADR 已补充契约边界；未部署，版本混跑与回滚仍待核验。
+
+- R2 版本边界预检。对比 Helm revision 29 的发布基线 `3badcfa`，候选的检查点读写与投递模块无差异。对现网测试 Worker 执行只读 `e005-preflight.py --r3`，可续跑检查点任务 0、待发文档负载 0，组合开关关闭。预检也报告当前有效委托 0；此前已完成的卢照旭真机证据保留，再测前复核有效委托。未执行混跑、发布或回滚。
+
+- R2 双向接手本地验证。复用群查询暂停恢复夹具，用 git show 载入 revision 29 基线的群查询 Handler，与当前候选 Handler 在同一隔离数据库双向交接。模型决策落盘后和群观察落盘后各测两种方向，4 项通过。各次保留一次模型调用、一次群查询及原回复。仅替换群查询 Handler，使用当前 Worker 其余代码与合成响应；集群整镜像滚动和回退待验。
+
+- R2 发布候选前置核对。当前工作树通过 Helm lint 和 diff 检查；发布 Makefile 要求镜像构建源为干净且与构建 SHA 一致的提交。当前改动仍在工作树，尚无可归因于本轮代码的镜像。待候选提交及镜像摘要确定后，在组合关闭条件下预演整镜像切换，再按批准的发布窗口核验混跑、单条在途群读恢复、回退与 smoke。
+
+- R2 镜像预演。提交 `ced7f85` 生成并推送 linux/amd64 镜像 `20261213-ced7`，仓库摘要 `sha256:cc9b1a02c26386ddac6a1ed4fd966055aaa1287161a2ee31a03fc6a236a1d27a`。`eureka-dev` 的 Helm 服务端 dry-run 通过，API、Bot、Worker 均指向该摘要。预演后仍为 revision 29，未执行 rollout 或回滚。
+
+- 12-13 R3 单员工实测进展。卢照旭的委托已入库并通过真实 DWS 身份核验，指定群样本关键词查询完成，返回 0 条。样本文档节点 API 在操作人解析成功后返回 403 AccessTokenPermissionDenied。下一步可独立验证卢的 Eureka 单聊群查询；跨工具正例需先修复准入并配置正文入口，郭翔宇侧另待授权。未部署新镜像或启用组合。 随后卢照旭报告真机收到 7.1 秒零命中卡片，同一 Trace 核实真实模型两次选择群搜索并记录空观察，卡片投递获受理。单账号自然语言群查询已通过，组合和同题对照待验。
+
+### 旧任务归属与验收复核
+
+“部署”只说明相应版本或探针所在环境。历史记录中的本地、alpha、eureka-dev 和客户端结果分别归属原用例。
+
+| 旧任务 → 当前归属 | 代码与本地验证 | 部署或服务端证据 | 真实业务验收及状态 |
+|---|---|---|---|
+| E-001、E-007、E-008、E-009 → R1/R3 | 人群检索、群消息、文档候选、带来源总结及权限负例已有；跨工具最小开发集与留出集已登记 | alpha 群接口只读探测；文档曾做隔离 Job 合成验证 | 单账号 DWS 探测有记录；员工单聊群→文档与跨员工 ACL 待验。E-001 对应准入 BLOCKED，其余部分实现 |
+| E-005、E-006、E-014 → R1/R2/R4 | 三模式、委托检查点、Gateway、部分故障接手和遥测已实现；11 题合成对照单步/固定/限界为 6/11、11/11、11/11 | 模型探测、Worker 发布有记录 | 单员工日历回复有截图，通用决策契约及动态策略真实收益待验 |
+| E-002、E-003、E-004、E-013 → 各阶段复用，R4/R5 收尾 | 同镜像三进程、租约、授权隔离、Inbox/Outbox、Trace 有实现和合成测试 | 12-11 eureka-dev revision 28 三进程就绪、smoke 通过，发布前全量 650 项通过 | C01 单聊与 C03 卡片已核验；有本人撤权拒绝记录，真实双员工并发与恢复仍待验 |
+| E-010、E-011、E-012 → R4 | 日历与待办读写、确认、账本及恢复已有；待办真实创建待验 | revision 28 修复日程详情参数，只读探针构造改期草稿 | alpha 单人日程写入、多人创建、待办查询有真机记录；多人改期受邀侧和重复点击待验。两次 VERIFIED 确认来自同一员工 |
+| E-015 → R5；E-016 取消独立排期 | 备份恢复有隔离预演；缓冲按具体缺陷登记 | 试点部署与回滚按批准版本记录 | 扩大试点 TODO |
+
+证据入口：[三路评测](evidence/E-005/comparison-cases.md)、[真机验收](evidence/E-005/live-acceptance.md)、[检索与 ACL](evidence/E-008/retrieval.md)、[逐项能力矩阵](capability-matrix.csv)、[当前阻塞](../.dev/BLOCKERS.md)。下文是按日期保留的执行记录，旧状态只代表记录当时。
+
+### 下一阶段 /goal
+
+```text
+/goal 在 Eureka agent-loop 分支完成 WBS R1 本地效果评测基线。先核对 HEAD、工作区及 E-005 三路对照，用已有 Worker、PostgreSQL 夹具与定向测试复现 11 题基线。围绕“查试点群评审结论并按需用文档核实”冻结同题不同观察的样本、未参与调优的留出集、权限与预算、评分和停止条件。用当前入口记录实际能办成、正确收尾及未支持的用例，按模式给出逐题差异、来源准确率、延迟、模型及工具调用、Token 和成本缺口。复用现有评测记录、WBS 和阻塞清单；明确哪些来自合成数据，列出真实对照所需资源与预算。验收为本地结果可重现、分母与失败可核对、R2 有明确基线。本阶段不迁移 Runtime、不发布、不发起真实办公写入。
+```
 
 ## 任务记录模板（每个 ID 复制一份）
 
@@ -349,6 +550,8 @@ Mock 与真实验证区分：
 
 - 批准后复用当前测试机器人，安装注册 Job `eureka-v2-register-9pxmm` 完成。Helm revision 12 启用 V2 Bot 和 Worker，API 与两者 rollout 以及 API 探针通过。构建提交仍为 `c21c441`，可回滚 Helm 至 API-only revision 11。
 - 本机钉钉 App 在 Eureka 单聊发送 `/help` 并实际看到 V2 回复。服务端单次 accepted，专用库中 1 条收件、1 个成功任务、1 个钉钉受理回执。C01 真实私聊收发已验证，E-003 保持 IN_PROGRESS（C02 群 @ 待验）。[客户端与服务端脱敏记录](evidence/E-003/client-2026-11-28.md)
+
+2026-12-09 E-003/C02 群 @ 处理（IN_PROGRESS）。Stream 识别群帮助、引用文字摘要、本群限时段检索和摘要。群内公开结果仅限显式准入群且材料须有同群来源。个人请求走同员工单次私聊接续，复用原模型工具路由和写前确认。短期加密载荷由迁移 `0035a_group_interaction` 提供，部署先迁移和运行角色授权，回滚应用时保留前向兼容迁移。隔离源码回归 36 项通过。alpha 前向迁移、运行角色新表授权、rollout、健康探针与真实模型合成摘要均通过。Revision 36（代码提交 fbd8da1）将公开结果限制于负责人确认的内部测试群。真机由负责人验证，本轮未发送客户端测试消息。群内用「群里所有人」约会时在私聊提示补姓名并保留原时间和主题。隔离回归 40 项通过，alpha Revision 39 已部署并通过健康探针，修复提交 37d303e。
 - OAuth 和写入试点未启用。现有 Secret 中没有 V2 OAuth 配置，仓库环境说明未列出 V2 回调路径，命名空间也未发现 Ingress。下一步验证专用 HTTPS 回调路由和钉钉登记，再在 Eureka 单聊测试授权与本人资料。
 
 ### E-004 公网 OAuth 回调路径核查
@@ -400,6 +603,13 @@ Mock 与真实验证区分：
 - 执行 `.venv/bin/python -m pytest -q`，272 项通过。临时 PostgreSQL 运行账号验证了 A/B 隔离、旧链接失效、授权密文删除、事务失败后可安全重试、群聊拒绝和收件人篡改拒绝。集群冒烟脚本已覆盖合成 Stream 撤权与撤权后模型调用拒绝。真实钉钉授权与撤权仍待公网回调接通，C04 保持 UNVERIFIED。
 - 应用回滚可沿用扩展后的数据库约束。产生撤权记录后保留 0026 和审计记录。未启用 OAuth，也未提交钉钉侧业务写入。
 - 提交 `73d353e` 以 Git 归档构建 linux/amd64 镜像，预载至测试节点。首次隔离 Job 误用 CRI 镜像配置 ID 返回 `ErrImageNeverPull`。改用 OCI manifest digest 后，服务端预检与 Job `eureka-v2-db-smoke-ca4e30964583` 均通过。临时 PostgreSQL 验证了迁移升降级、运行账号的撤权任务、合成私聊回执和撤权后拒绝调用模型及钉钉。现有 API 的 live 和 ready 探针通过，正式测试库、运行中的 V2 发布及公网路由未变更。
+
+### 2026-12-10 E-004/C04 个人授权两小时闲置失效
+
+- IN_PROGRESS。复用现有用户授权、Inbox 和 Tool Gateway。迁移 `0037_delegated_idle_expiry` 为个人授权单独保存闲置截止时间。有效窗口内的新本人办公请求或有效确认续期，帮助、消息重放、模型调用、后台重试和令牌换票均无法延长该窗口。过期请求走 `/authorize` 提示，Worker 周期清除授权及访问和刷新凭证密文。
+- `.venv/Scripts/python.exe -B -m pytest -q -p no:cacheprovider --basetemp <独立临时目录> tests/test_dws_mcp_postgres.py` 在临时 PostgreSQL 中 6 项通过。覆盖次日请求不能恢复旧委托、零钉钉换票与零模型请求、窗口内活动及重放、既有凭证失效、本人重新授权、清理与员工隔离。
+- 最终复跑授权、数据库就绪、私聊撤权及文档入口共 26 项通过。首轮 Windows 全量 481 项通过、17 项跳过，三项 HTTP 探针受 `pass_fds` 限制，一项备份恢复测试无法按无扩展名查找 `pg_dump.exe`。随后使用本地离线 Linux 容器核验三条 HTTP 路由，并在 Windows 按 `.exe` 名称运行原备份恢复测试，均通过。
+- 远端发布和真实钉钉跨超时窗口回归待验，C04 保持 UNVERIFIED。经批准发布时先应用 `0037`，再更新 API、Bot、Worker，旧授权需要本人重新授权。应用回滚保留前向数据库结构和已发生的清理，旧镜像会恢复旧版授权行为。变更文件及 Git 版本见本提交。
 
 ### E-014 私聊队列并发基线
 
@@ -640,6 +850,7 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
 - IN_PROGRESS。允许本人主日历下由本人组织的非重复多人会议进入单条确认卡或批量勾选卡。多人会议支持已有定时日程提前、顺延、改到指定时间，以及取消。批量选择仍最多 10 条，确认卡展示其他参会人数与变更影响。
 - 确认绑定旧时间、组织者与参会人集合的摘要，执行前重新读取并核验快照。改期 PUT 仅携带时间字段及所需的日程标识，省略 `attendees`，并回查新时间与原参会人集合。取消继续使用 DELETE，回查取消或资源不存在。两条路径均复用现有授权、单次派发和终态反馈。没有数据库迁移。
 - 本地定向回归 58 项通过，覆盖个人日程兼容、多人与单人混合选择、非组织者、循环日程、确认后名单发生变更、读回丢参会人和重复提交，以及临时 PostgreSQL 的单条与批量确认。改动见 `gateway_calendar.py`、`calendar_write.py`、`calendar_request.py`、`calendar_confirmation.py`、`calendar_jobs.py`、`batch_selection.py` 和 `calendar_tools.py`。
+- 详情参数回归修复（IN_PROGRESS）。获准在 alpha 测试环境只读核对，匹配的两条日程在 `maxAttendees=5000` 时均返回 HTTP 400 `invalidParameter`，改用官方示例中的 `100` 后均返回 200 并生成改期草稿。日程详情请求采用已验证值，返回条数达到该值时视为参会人可能被截断。批量查询详情全部失败时明确提示详情读取失败。本地 `.venv/Scripts/python.exe -m pytest -q tests/test_calendar_modify.py tests/test_batch_selection.py tests/test_dingtalk_calendar.py` 通过 38 项，未部署修复或进行真实写入。提交可通过 `git log -1 -- src/eureka/integrations/dingtalk/calendar_write.py` 定位。
 - alpha 部署与真机受邀人端验证待安排。新版兼容已有单人日程草稿。回退上一镜像前应核对待处理的多人会议确认，旧代码不支持新的确认快照。提交可通过 `git log -1 -- src/eureka/integrations/dingtalk/calendar_write.py` 定位。[钉钉修改日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093542) · [钉钉删除日程](https://s.apifox.cn/apidoc/docs-site/467052/api-9093541)
 
 ### 2026-12-07 E-007/C06 钉钉单聊找群
@@ -680,6 +891,720 @@ E-014 / E-015 冒烟 Job 清理配置已提交至 `ed26dc3`。用 `scripts/smoke
   - [gateway_messages.py](../src/eureka/tools/gateway_messages.py) 新增 `workplace.messages.search`（默认近 14 天、最长 30 天；指定群名时先经 C06 消歧，未命中或重名零消息调用；省略群名时在员工全部可见会话检索并标明来源群名/单聊名）；
   - [group_tools.py](../src/eureka/tools/group_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[group_messages_reply.py](../src/eureka/tasks/group_messages_reply.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)：模型侧暴露高内聚 `search_group_messages` 并**收起裸的 `read_group_messages`**（保留 C07 内部通道供后续 E-009 总结与 Agent Loop 使用），复用单卡官方 AI 流式卡片原位展示「✓ 已定位相关消息」与 Outbox 降级，零新迁移。
 - 本地验证：单元测试 `252 passed, 15 skipped`；临时 PostgreSQL 16 集成测试 [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `2 passed`（含 C08 全局/指定群+发件人检索、A/B 非成员隔离、重名群消歧与 `/revoke` 撤权阻断）；真实 `deepseek-flash` 6/6 路由实测准确。真机单聊及真实 A/B 隔离待部署验收，C08 保持 `UNVERIFIED`。
+- 远端测试集群部署（`alpha-eureka-dev` Revision 27，提交 `b6d8df9`，不可变镜像 digest `sha256:6a5ce4631b77151597029f74a596e0ee621592144a7d11b9d5cb3b70a3ad74ea`，`2026-12-08`）：修复钉钉 `search_messages_by_keyword` 传入未来 `endTime` 静默返回空结果的边界问题（截断 `end_utc = min(raw_end_utc, now_utc)`），真机单聊验证精确关键词定位命中正常；真实双员工 A/B 非成员隔离待补测。
+
+### 2026-12-08 E-008/C09+C10 文档搜索与 Markdown 正文读取（DWS Doc MCP）
+
+- IN_PROGRESS。基于 `alpha-eureka-dev` 运行中 Worker 只读探测钉钉官方 DWS Doc MCP（`https://mcp-gw.dingtalk.com/server/doc`），复用 E-004 个人委托凭证（零新增 OpenAPI 权限），实测通过 `search_documents`（C09，2 页无重叠、支持可选关键词/扩展名筛选与最近文档列表）、`get_document_info` 与 `get_document_content`（C10，`adoc` 返回真实 Markdown，非 `adoc` 如 `able` 返回参数错误）。[C09/C10 脱敏证据](evidence/E-008/c09-c10-dws-docs.md)
+- 实现变更：
+  - [dws_mcp.py](../src/eureka/integrations/dingtalk/dws_mcp.py) 静态登记 `SERVER_DOC`（`DEFAULT_DOC_MCP_URL`）与独立开关 `doc_search_enabled`（`EUREKA_DWS_MCP_DOC_SEARCH_ENABLED`，默认关闭）；同步更新 [values.yaml](../deploy/helm/eureka/values.yaml) 与 [_runtime.tpl](../deploy/helm/eureka/templates/_runtime.tpl) 仅向 Worker 注入；
+  - 新增 [dws_docs.py](../src/eureka/integrations/dingtalk/dws_docs.py)（C09 `search_docs_dws_mcp` 与 C10 `read_doc_content_dws_mcp`：前置 CLI 准入与本人身份核验、每步复核撤权、严格校验 `https://*.dingtalk.com` 链接、先查 `get_document_info` 对非 `adoc` 与文件夹诚实返回 `unsupported_type`、核验正文 `nodeId` 一致并按字符上限截断）；
+  - 扩展 [gateway_documents.py](../src/eureka/tools/gateway_documents.py) 与 [gateway.py](../src/eureka/tools/gateway.py)（`workplace.docs.search` / `workplace.docs.read`，`read_my_doc_by_query` 先定位、多篇澄清零正文调用、单篇读取 Markdown）；
+  - 新增 [doc_tools.py](../src/eureka/tools/doc_tools.py)（`search_my_docs`、`read_my_doc_content`）与 [doc_read_reply.py](../src/eureka/tasks/doc_read_reply.py)（复用 `group_read_v1` 与 `contact_read_replies`，零新数据库迁移），接入 [proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)（单卡官方 AI 流式卡片原位覆写 + Outbox 降级）、[delivery.py](../src/eureka/tasks/delivery.py)（`doc_search_actors` 门控）、[worker.py](../src/eureka/apps/worker.py) 与 [reply.py](../src/eureka/integrations/dingtalk/reply.py)（动态 `/help` 补充「找/读文档」）。
+- 本地验证：
+  - 单元测试：`257 passed, 15 skipped`（含新增 [tests/test_dws_docs.py](../tests/test_dws_docs.py)）；
+  - 临时 PostgreSQL 16 集成测试：[tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) + [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) → `3 passed`；
+  - Helm 校验：`helm lint` `0 failed`，`helm template` 确认 `EUREKA_DWS_MCP_DOC_SEARCH_ENABLED` 仅注入 Worker；
+  - 真实 `deepseek-flash` 模型路由实测：`8/8` 准确路由（覆盖找文档/最近文档/多维表筛选/读文档正文/搜群消息/找群/查日程）。
+- 待部署到 `alpha-eureka-dev` 进行真机单聊验收及后续双员工 A/B 隔离验证，C09/C10 保持 `UNVERIFIED`。
+
+### 2026-12-08 E-012/C16 私聊查询 @ 我的消息
+
+- IN_PROGRESS。私聊增加 `list_my_mentions`，复用 C06 群名消歧、C08 消息查询及私聊 AI 卡片与加密 Outbox。 [工具定义](../src/eureka/tools/group_tools.py) · [消息 Gateway](../src/eureka/tools/gateway_messages.py) · [Worker 路由](../src/eureka/tasks/profile_check.py)
+- DWS IM Messages MCP 使用 `search_at_me_message`，查询本人可见会话或唯一解析的内部群。默认最近 7 个北京时间自然日（含今天），可指定最多 30 天，结束时间截到当前时刻。每页 20 条、最多 3 页，跨页去重，游标停滞、超页或后续失败会标注结果不完整。CLI 准入、个人身份与撤权沿用 C08。按会话校验范围，授权到期、错账号或返回越界会话时不交付消息内容。 [官方实现](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/at_me.go) · [Eureka 适配器](../src/eureka/integrations/dingtalk/dws_messages.py)
+- 用户批准的 `alpha-eureka-dev` 只读探测以现有试点员工委托调用一次，按默认 7 天返回 `status=ok, count=0, has_more=false`。只保存状态、条数和分页标记。真实命中、真机展示及真实双员工隔离仍待验证，未读查询尚未接入。
+- 本地 `.venv/Scripts/python.exe -m pytest -q --basetemp <独立临时目录> --ignore-glob='*_postgres.py' --ignore=tests/test_health.py` 结果为 `264 passed, 15 skipped`。同一入口定向执行 `tests/test_dws_messages_postgres.py`，使用临时 PostgreSQL 和合成模型、钉钉响应，`3 passed`。覆盖双员工委托、非成员、卡片展示、撤权及 C07/C08 回归。
+- 无数据库迁移、无新增依赖、未发布。复用已有 `dwsMcp.groupMessagesEnabled`。部署须经批准，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tools/group_tools.py` 定位。
+
+### 2026-12-08 E-012/C16 私聊查询未读会话（`+unread-chats`）
+
+- IN_PROGRESS。补齐 C16 未读会话查询 `list_unread_chats`（`workplace.messages.list_unread_chats`），复用 `SERVER_IM_MESSAGES`、既有 `dwsMcp.groupMessagesEnabled`、单卡 AI 原位回复与 `group_read_v1` 加密 Outbox（零新权限、零新迁移）。[工具定义](../src/eureka/tools/group_tools.py) · [消息 Gateway](../src/eureka/tools/gateway_messages.py) · [Worker 路由](../src/eureka/tasks/profile_check.py)
+- 服务端只读探测（`alpha-eureka-dev` 试点员工 E-004 委托）：在 `SERVER_IM_MESSAGES` 核实 `unread_message_conversation_list` 契约（可选 `count` 与 `excludeMuted`），真实返回 `success=true, result.conversations=[...]`，单条含 `openConversationId`、`title`、`singleChat`、`unreadPoint`（红点指示 `0/1`，非精确条数）、`notificationOff`（免打扰标识 `0/1`）与 `lastMsgCreateAt`（13 位毫秒时间戳）；纯只读，绝不标记已读或未读。[官方实现](https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/blob/main/internal/shortcut/smart/unread_chats.go) · [Eureka 适配器](../src/eureka/integrations/dingtalk/dws_messages.py)
+- 实现要点：仅当上游明确返回 `unreadCount`/`unread`/`unReadCount`/`unreadNum` 正整数时才展示逐会话未读条数，绝不将 `unreadPoint` 伪造为具体未读条数；不向用户泄露 `openConversationId`；`direct_lookup_kind` 避让含「未读」的群查询避免误路由到纯找群；动态 `/help` 同步展示未读会话示例。
+- 本地验证：
+  - 全量单元测试：`266 passed, 15 skipped`（含 [tests/test_dws_messages.py](../tests/test_dws_messages.py) 未读契约/免打扰过滤/红点不伪造计数/空响应/畸形行失败关闭/撤权/格式化测试）；
+  - 临时 PostgreSQL 16 集成测试：[tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `4 passed`（覆盖单卡 AI 原位覆写 0 Outbox、`excludeMuted`、A/B 跨员工隔离与 `/revoke` 撤权清理）；
+  - 真实 `deepseek-flash` 模型路由实测：`8/8` 准确路由（覆盖未读消息、排除免打扰未读、找未读群聊、@我、关键词搜消息、找群、搜/读文档）。
+- 即将连同 `f26ef8b`（`@我的消息`）一并部署到 `alpha-eureka-dev` 进行真机单聊验收；真实双员工 A/B 隔离与真机正例完成前 C16 保持 `UNVERIFIED`。
+- 远端测试集群部署（`alpha-eureka-dev` Revision 29，提交 `784dc97`，不可变镜像 digest `sha256:9ba85934ce3335440f1de0a3dae33bfe49fef5b06b99e106a4c47954071ef333`，`2026-12-08`）：`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），`live=200 ready=200`，`bot_has_dws=False`，Worker 已加载 `['list_my_mentions', 'list_unread_chats']` 及 C09/C10。
+
+### 2026-12-08 E-008/E-009 消息批读与话题回复内部通道（`+messages-mget` + `+thread-replies`）
+
+- IN_PROGRESS（内部地基通道，暂不直接暴露为单步模型工具，供后续受控 Agent Loop / E-009 展开命中消息完整正文、引用消息与话题回复线使用）。
+- 服务端只读探测（`alpha-eureka-dev` 试点员工 E-004 委托，零新增权限、零新迁移）：
+  - 在 `SERVER_IM` 核实 `list_messages_by_ids`（入参 `openMsgIds: string[]`），实测单条样本返回 `status=ok, result.messages=[...]`（含 `openMessageId`、`openConversationId`、`createTime`、`sender`、`sendType`、`senderOpenDingTalkId`、`content`、`readStatus`），非法 ID 失败关闭；
+  - 在 `SERVER_IM_MESSAGES` 核实 `list_topic_replies`（入参 `openconversationId`、`topicId`、可选 `startTime`/`pageSize`/`forward`），非法 `topicId` 失败关闭。
+- 实现变更：
+  - [dws_messages.py](../src/eureka/integrations/dingtalk/dws_messages.py)：新增 `fetch_messages_by_ids_mcp`（1–50 条去重按原序返回、正文预算 2,000 字且隐藏 `repr`、丢弃非请求 ID、可选校验 `expected_conversation_id` 越界整批失败关闭、记录 `missing_ids`、提取 `thread_id` 与引用消息）与 `list_thread_replies_mcp`（支持 `(conversation_id, thread_id)` 直查或由 `root_message_id` 先经 `list_messages_by_ids` 解析 `thread_id`，非话题诚实返回 `not_thread`，最多 5 页倒序翻页后按时间升序返回，跨会话行失败关闭，游标停滞/缺 `hasMore` 如实 `partial`，每步复核撤权）；同步在 `MessageSearchHit` 上保留可选 `thread_id` 字段；
+  - [gateway_messages.py](../src/eureka/tools/gateway_messages.py) 与 [gateway.py](../src/eureka/tools/gateway.py)：暴露内部 Gateway 函数 `fetch_messages_by_ids`（`workplace.messages.mget`）与 `read_thread_replies`（`workplace.messages.thread_replies`），复用 `dwsMcp.groupMessagesEnabled`、租约主体与凭证一致校验；`planner.py` 不暴露这两个原始工具。
+- 本地验证：全量单元测试 `268 passed, 15 skipped`（含 [tests/test_dws_messages.py](../tests/test_dws_messages.py) 批读/越界/超限/话题根解析/非话题/游标停滞/撤权及 Planner 隐藏校验）；临时 PostgreSQL 16 集成测试 [tests/test_dws_messages_postgres.py](../tests/test_dws_messages_postgres.py) `5 passed`（覆盖真实租约下的 A/B 隔离、跨凭证拒绝与 `/revoke` 即刻拒绝）。无数据库迁移，待与后续受控 Agent Loop 一并发布联调。
+
+### 2026-12-08 E-008/C09+C10 文档高阶只读增强与内部通道（对外工具数 +0）
+
+- IN_PROGRESS。基于 `alpha-eureka-dev` 对现有 `SERVER_DOC`（40 个工具）的只读实测，在不增加任何单步模型工具数量的前提下，补齐对标 DWS `doc +fetch` / `drive +recent` / `doc +list` / `doc +inspect` 的高阶只读能力与内部通道（零新增权限、零新迁移）。
+- 服务端只读实测结论（[C09/C10 脱敏证据](evidence/E-008/c09-c10-dws-docs.md)）：
+  - `get_document_info` 与 `get_document_content` 原生支持传入 `https://alidocs.dingtalk.com/i/nodes/...` 链接自动解析为规范 `nodeId`；
+  - `get_document_content` 的 `scope`（`outline`/`section`/`range`）**仅在 `format="jsonml"` 下生效**，返回 `["fragment", ...]` 字符串 JSONML（`format="markdown"` 传 `scope` 返回不可用）；
+  - `get_recent_list` 实测通过（`operateTypes=[0]` 最近访问 / `[1]` 最近编辑，`recentItems` 返回 ISO 字符串时间 + `hasMore`/`nextCursor`）；
+  - `list_nodes`（`nodes` + `hasChildren`）、`list_doc_versions`（`versions`）与 `list_permission`（`permissions` + `totalCount`/`truncated`）均实测返回 `HTTP 200 ok`。
+- 实现变更：
+  - **对外工具数 +0（升级现有 2 个工具）**：`search_my_docs` 在无 `keyword`/`extensions` 时改走真实 `get_recent_list` 并支持 `recent_mode="visited"|"edited"`；`read_my_doc_content` 支持直接粘贴 `https://*.dingtalk.com` 文档链接跳过标题搜索，并支持可选 `keyword` 在文档正文内做确定性上下文片段提取（支持 `词A|词B`）；同步更新 [doc_tools.py](../src/eureka/tools/doc_tools.py)、[proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)、[doc_read_reply.py](../src/eureka/tasks/doc_read_reply.py) 与 [profile_check.py](../src/eureka/tasks/profile_check.py)；
+  - **对内基础通道（不裸露为首轮模型工具）**：[dws_docs.py](../src/eureka/integrations/dingtalk/dws_docs.py) 与 [gateway_documents.py](../src/eureka/tools/gateway_documents.py) 新增 `read_my_doc(scope="outline"|"section"|"range", max_depth, start_block_id, end_block_id, history_version)`（内置 JSONML 大纲/Markdown 投影）以及 `list_my_doc_nodes`、`list_my_doc_versions`、`list_my_doc_permissions` 供后续受控 Agent Loop 分层读长文档与核查版本/权限使用。
+- 本地验证：全量单元测试 `270 passed, 15 skipped`（含 [tests/test_dws_docs.py](../tests/test_dws_docs.py) URL 直读、JSONML 大纲/章节、关键词提取、最近访问/编辑、目录/版本/权限及 Planner 仅暴露 2 个文档工具断言）；临时 PostgreSQL 16 集成测试 [tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) `2 passed`；真实 `deepseek-flash` 模型路由实测 `6/6` 准确。待部署到 `alpha-eureka-dev` 验证单聊 URL 直读与最近编辑文档，C09/C10 保持 `UNVERIFIED`。
+- 远端部署与普通文件扩展（`2026-12-08`）：
+  - Revision 30（提交 `abe1004`，digest `sha256:ecdb760709472296a7d75a1592822ccd983459732e4471ff3f1cbb2fa394214e`）真机单聊验证「在某 PDF 里找某关键词」准确命中 `read_my_doc_content` 并定位目标 PDF；
+  - 实测 `SERVER_DOC / download_file` 返回 `status=ok`（含 `resourceUrl`、`headers`、`fileSize`），新增纯 Python 轻量依赖 `pypdf>=5,<7`（`pyproject.toml` + `uv.lock`，零系统 C 依赖、兼容 K8s `readOnlyRootFilesystem: true`）并复用标准库 `zipfile` + XML，扩展 C10 支持 **PDF / Word（`.docx`）/ TXT / Markdown** 纯内存流式解析（硬上限 `8 MB`、`80` 页 PDF、`.docx` XML `8 MB` 防 Zip Bomb、文档内关键词扫描上限 `150,000` 字、PDF 片段附 `[第 N 页]`、超大/扫描版分别诚实返回 `file_too_large` / `empty_text`）；同步修复无 `docUrl` 时误提示「点击链接」与非正文结果 AI 卡片标题文案。
+  - 本地验证：全量单元测试 `271 passed, 15 skipped`，[tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py) `3 passed`（含 PDF 关键词端到端检索）。
+  - C10 文档内检索展示修正（IN_PROGRESS）。关键词、展示条数及每条编号和原文分块展示，PDF 页码从解析结果随片段传递，并在同一页内截取上下文。普通文本回退复用相同布局。定向 PostgreSQL 测试 `3 passed`，覆盖合成 PDF、AI 卡片和加密 Outbox 回退。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 的本地回归为 `271 passed, 15 skipped`。未部署，真机展示待验，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tasks/doc_read_reply.py` 定位。
+  - C10 检索预览精简（IN_PROGRESS）。单次最多展示前 3 条命中，关键词两侧各保留至多 40 字符，片段内保留段落并按句断行。有未展示的片段时单独提示。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 为 `272 passed, 15 skipped`，`tests/test_dws_docs_postgres.py` 为 `3 passed`，覆盖 AI 卡片和普通文本回退。未部署，真机展示待验，回滚可恢复上一镜像。提交通过 `git log -1 -- src/eureka/tasks/doc_read_reply.py` 定位。
+  - C10 单条命中独立成段（IN_PROGRESS）。「第 N 处」和可用页码独占一行，原文为该条的一段引用。命中条目间附可见分隔线，继续使用 3 条简短预览。`.venv/Scripts/python.exe -m pytest -q --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` 为 `272 passed, 15 skipped`，`tests/test_dws_docs_postgres.py` 为 `3 passed`，覆盖双页 PDF 在卡片和普通文本的分隔。HTTP 合成测试核对 AI 卡终帧和结束更新均保留排版。本次无迁移，alpha 回滚基线为 Revision 31。
+  - 获准部署到 `kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 32。镜像基于提交 `85a5dd3`，摘要 `sha256:855e3ba7a3eca15cc9dafa3be7c21ec5de9efdd50afe1eede5b18c52fcec7b9c`。Helm 预演确认只更新既有应用镜像，无迁移 Job。API、Bot、Worker 各 `1/1` 就绪，`/health/live` 和 `/health/ready` 通过。新 Worker 内的合成结果验证了 `visible_matches=3 separators=2` 及换行。真机显示待确认。回滚使用 `helm rollback alpha-eureka-v2 31 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
+
+### 2026-12-09 E-012/C15 待办写操作闭环与同域工具聚合
+
+- IN_PROGRESS。基于 `alpha-eureka-dev` 运行中 Worker 对 `SERVER_TODO`（29 个工具）的只读契约实测，完成待办「创建（单/批）、标记完成、重新打开、修改（标题/截止时间/优先级）、删除（单/批）」完整写操作闭环，并严格控制顶层模型工具数量。
+- 服务端只读契约探测（`alpha-eureka-dev`，零真实写入、零新增权限）：
+  - `SERVER_TODO` `tools/list` 确认存在 `update_todo_done_status`（`isDone` 为字符串 `"true"/"false"`）、`update_todo_task`（包裹在 `TodoUpdateRequest` 内）、`delete_todo` 与 `get_todo_detail`；
+  - 实测 `get_todo_detail` 返回完整 `result.todoDetailModel`（含 `taskId`、`subject`、`description`、`dueTime`、`priority`、`isDone`、`bizTag`、`source`、`tenantType`、`executorIds`、`participantIds`），非法 `taskId` 返回 `success=false, errorCode="500", errorMsg="bad taskId=..."`；`query_todo_detail` 返回空 `{}`（与官方 DWS CLI 已知问题一致，不采用）；
+  - 核实外部业务系统待办样本（`bizTag="hrm"`, `source="HRM"`, `tenantType="org"`）与个人创建待办样本（`bizTag="teambition"`, `tenantType="user"`）的特征差异，作为前置安全守卫依据。
+- 同域高内聚设计（待办域仅维持 3 个顶层工具，系统顶层工具净增仅 +1）：
+  - `list_my_todos`（读，不变）；
+  - `propose_my_todo`（原地升级，工具数 `+0`）：兼容原有单条 `subject` 创建，开启 `formCard` 时新增互斥 `items` 数组支持 2–10 条待办批量创建；
+  - `manage_my_todos`（新增唯一 1 个聚合工具，`workplace.todo.manage_tasks`）：通过 `action` 枚举统一承接 `complete`/`reopen`/`update`/`delete`，支持按关键词/状态/优先级/截止日期筛选；命中 1 条直出 `StandardCard` 确认卡，命中 2–10 条直出原生多选表单卡（关闭 `formCard` 时降级文本候选列表）。
+- 安全与可靠性实现：
+  - 新增适配器 [dws_todo_write.py](../src/eureka/integrations/dingtalk/dws_todo_write.py)，复用 `DwsMcpClient` 组织 CLI 准入、`verify_self_identity` 与每步 `grant_is_current()` 撤权检查；前置拦截外部业务系统集成待办（如 `HRM`）与多人协作待办的修改/删除；每次写入后独立调用 `get_todo_detail` 回查（删除操作要求严格回查到 `not_found`），并在原 `StandardCard` / 表单卡上原位刷新对应终态文案；
+  - 新增迁移 [0036_todo_batch_selections.py](../migrations/versions/0036_todo_batch_selections.py) 扩展 `batch_selections.kind` 支持 `todo_create`/`todo_complete`/`todo_update`/`todo_delete`；改造 [batch_selection.py](../src/eureka/tasks/batch_selection.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[bot.py](../src/eureka/apps/bot.py)、[worker.py](../src/eureka/apps/worker.py) 实现日程/待办批次按 `kind` 严格隔离各自 `cipher` 与 `pilot_actor`，支持仅启用待办试点独立运行；更新 [todo.py](../src/eureka/integrations/dingtalk/todo.py)、[todo_tools.py](../src/eureka/tools/todo_tools.py)、[planner.py](../src/eureka/agent/planner.py)、[todo_confirmation.py](../src/eureka/tasks/todo_confirmation.py)、[todo_jobs.py](../src/eureka/tasks/todo_jobs.py)、[gateway_todo.py](../src/eureka/tools/gateway_todo.py)、[profile_check.py](../src/eureka/tasks/profile_check.py)、[reply.py](../src/eureka/integrations/dingtalk/reply.py)。
+- 本地验证：
+  - 全量单元测试：`.venv\Scripts\pytest.exe --basetemp=<scratch> --ignore-glob="*_postgres.py" --ignore=tests/test_health.py -q` → `280 passed, 15 skipped`（含新增 [test_todo_write_lifecycle.py](../tests/test_todo_write_lifecycle.py) 8 项）；
+  - 临时 PostgreSQL 16 集成测试：`tests/test_todo_write_postgres.py` + `tests/test_meeting_invite_postgres.py` + `tests/test_dws_mcp_postgres.py` → `8 passed`（含迁移 `0036` 升降级、`StandardCard` 单条确认与原位刷卡、跨员工点击拦截、重复点击幂等、仅开待办试点运行多选表单卡、`RUNNING` 崩溃恢复不重发、`/revoke` 撤权零外部调用）；
+  - 核心回归：`tests/test_inbox_postgres.py -k "todo or batch or confirmation_card"` → `24 passed, 2 skipped`；
+  - Helm 校验：`helm lint deploy/helm/eureka` → `0 failed`。
+- 未验证项与部署说明：尚未构建镜像或部署到远端 `alpha-eureka-dev`；部署前须先使用同一不可变镜像执行前向迁移 `0036_todo_batch_selections`（无新增表，无需新增运行时 DB 角色权限），回滚应用时保留兼容的前向迁移；远端真机单聊单条与批量验收完成前 C15 保持 `UNVERIFIED`。
+
+### 2026-12-09 E-006/E-011/E-012 顶层工具面 P0+P1 合并与写操作 Prompt 范式统一
+
+- IN_PROGRESS。将全功能开启时的顶层暴露工具由 **16 个收敛至 12 个**，并统一对称写操作 Prompt 范式（零数据库迁移、零新增依赖）：
+  - **日程写 4→2（[calendar_tools.py](../src/eureka/tools/calendar_tools.py)）**：`propose_my_calendar_batch_create` 并入 `propose_my_calendar_event`（开启 `formCard` 时开放互斥 `events` 数组）；`propose_my_calendar_update` + `propose_my_calendar_cancel` 合并为 `manage_my_calendar_events`（`action: "update"|"cancel"`，与待办 `list_* / propose_* / manage_*` 三件套完全对称）；
+  - **隐藏冗余自检工具（[planner.py](../src/eureka/agent/planner.py)）**：`check_my_directory_permission` 仅在无其他办公工具启用时兜底暴露，常规模式由 `/whoami` 直接处理；
+  - **消息动态 2→1（[group_tools.py](../src/eureka/tools/group_tools.py)）**：`list_my_mentions` 与 `list_unread_chats` 合并为 `check_my_chat_inbox`（`kind: "mentions"|"unread"`，严格互斥参数校验，下游复用既有 `MY_MENTIONS_TOOL` / `UNREAD_CHATS_TOOL` 链路）；
+  - **精简系统提示词（[planner.py](../src/eureka/agent/planner.py)）**：统一写操作规则为对称的 `propose_* / manage_*` 范式，全开 `system_prompt` 长度压至 `< 1,100` 字符。
+- 本地验证：
+  - 单元测试（排除并发改动中的 `test_group_interaction.py` 与 POSIX `test_health.py`）：`281 passed, 15 skipped`（含 [test_todo_write_lifecycle.py](../tests/test_todo_write_lifecycle.py) 12 工具全表面断言、[test_batch_selection.py](../tests/test_batch_selection.py)、[test_calendar_modify.py](../tests/test_calendar_modify.py)、[test_dws_messages.py](../tests/test_dws_messages.py)）；
+  - 临时 PostgreSQL 16 集成回归：`tests/test_todo_write_postgres.py` + `tests/test_dws_messages_postgres.py` + `tests/test_meeting_invite_postgres.py` → **`10 passed`**。
+- 未验证项：尚未部署到 `alpha-eureka-dev` 用真实 LLM 与真机复测合并后 12 工具的路由准确率。
+
+
+### 2026-12-09 E-007/E-008/C02+C13 群详情、群成员读取与全群拉会闭环
+
+- IN_PROGRESS（`alpha-eureka-dev` 只读接口探测、本地代码、全量单测、临时 PostgreSQL 16 端到端集成测试及 Helm 校验均通过；零新增权限、零新增数据库迁移；远端镜像构建部署与真机群聊/单聊联调待批准后执行）。
+- 服务端只读探测（`alpha-eureka-dev`，[脱敏证据](evidence/E-008/c06-group-details.md)）：
+  - 实测 `SERVER_IM_MESSAGES / get_conversation_info`（`openConversationId`）返回 `result.conversationInfo`（含 `openConversationId`、`corpId`、`title`、`memberCount`、`ownerNick`、`singleChat`、`createAt`），校验租户与会话一致且拒绝单聊与非法 ID；
+  - 实测 `SERVER_IM_MESSAGES / get_group_members`（`openconversation_id`、`cursor`）返回 `list[]`（含 `openDingtalkId`、`memberEmpName`、`memberNick`、`memberRoleType`、`memberRoleDesc`），核实 `get_current_user_profile` 的 `openDingTalkId` 可与群成员精确匹配以排除发起人本人；
+  - 实测 `SERVER_CONTACT / get_user_id_by_open_dingtalk_id` 将全部 3 名群成员精确映射为本组织 `user_id`（`staffId`），非法 ID 返回失败关闭。
+- 实现变更：
+  - 新增 [dws_group_details.py](../src/eureka/integrations/dingtalk/dws_group_details.py)（`fetch_group_detail_mcp` 分页拉取群详情与成员、`resolve_group_member_staff_mcp` 排除本人并映射同组织 `staffId` 及部门提示，超 `MAX_ATTENDEES`/不完整/无法映射/跨组织均失败关闭，绝不静默遗漏成员）；
+  - 扩展 [gateway_groups.py](../src/eureka/tools/gateway_groups.py)（`read_group_detail` / `workplace.groups.read_detail`）、[gateway_meeting.py](../src/eureka/tools/gateway_meeting.py)（`resolve_group_meeting_proposal` 接续既有 C12 忙闲查询与 C03 确认卡生成）、[gateway.py](../src/eureka/tools/gateway.py) 与 [group_read_reply.py](../src/eureka/tasks/group_read_reply.py)（复用 `group_read_v1`，零新迁移）；
+  - 单步工具面零膨胀（仍保持 12 个顶层工具）：[group_tools.py](../src/eureka/tools/group_tools.py) 为 `search_visible_groups` 增加可选 `include_details=true` 并新增 Agent Loop 深查工具 `read_group_detail`；[calendar_tools.py](../src/eureka/tools/calendar_tools.py) 为 `propose_my_calendar_event` 增加可选 `attendee_group_name`；同步更新 [proposals.py](../src/eureka/tools/proposals.py)、[planner.py](../src/eureka/agent/planner.py)（新增 `extract_meeting_request`）、[profile_check.py](../src/eureka/tasks/profile_check.py)、[loop_tools.py](../src/eureka/agent/loop_tools.py) 与 [harness.py](../src/eureka/agent/harness.py)；
+  - 群聊 `@Eureka` 全群拉会闭环：[group_intent.py](../src/eureka/tasks/group_intent.py) 补齐「拉会 / 开个会」匹配；[group_interaction.py](../src/eureka/tasks/group_interaction.py) 与 [worker.py](../src/eureka/apps/worker.py) 在群内仍只转私聊不泄露数据，转入私聊后绑定原群可信 `openConversationId` 自动解析全群成员、查询 C12 忙闲并原子交接至 `calendar_write` 生成私聊 `StandardCard` 确认卡（未开通 `dws_mcp`/`calendar_pilot` 时自动回落原手填姓名提示）。
+- 本地验证：
+  - 单元测试：`.venv\Scripts\python.exe -m pytest --basetemp=<scratch> --ignore-glob="*_postgres.py" --ignore=tests/test_health.py -q` → **`316 passed, 16 skipped`**（含新增 [test_dws_group_details.py](../tests/test_dws_group_details.py) 及 12 工具面回归）；
+  - 临时 PostgreSQL 16 集成测试（`$env:PYTHONUTF8='0'`）：[test_group_details_postgres.py](../tests/test_group_details_postgres.py) **`2 passed`**（覆盖群 `@Eureka` 全群拉会→私聊成员解析→C12 忙闲→确认卡投递，以及单聊查群详情/全群拉会与 `/revoke` 阻断）；叠加 `test_meeting_invite_postgres.py` + `test_group_interaction_postgres.py` + `test_dws_messages_postgres.py` + `test_agent_loop_postgres.py` **`18 passed`**（合计 `20 passed`）；
+  - Helm 校验：`helm lint deploy/helm/eureka` → `0 failed`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 42，`2026-12-09`）：
+  - 基于提交 `5b57b18ff997a56e971c80ab66b2c1835d30cd16` 构建并推送 `linux/amd64` 不可变镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:4c5c7203464c0966191539c1af37ea8cf5167de56e86672e95da51e38cde857e`（零新增数据库迁移）；
+  - 通过 Helm `--reuse-values --atomic --wait` 升级至 Revision 42；`api`/`bot`/`worker` 均 `1/1 Running`，API `/health/live` 与 `/health/ready` 均返回 `200`，Bot 隔离校验通过（`bot_has_dws=False, bot_has_group=True`），Worker 已加载 `group_interaction=True, group_messages=True, group_search=True, cal_pilot=True, cal_actor_in_dws=True`；
+  - 容器内只读冒烟通过：真实模型验证 `extract_meeting_request=True`、「查群成员」命中 `workplace.groups.read_detail`、「给某群所有人拉会」命中 `workplace.calendar.propose_event` + `attendee_group_name`；`resolve_group_member_staff_mcp` 实测返回 `status=ok, total_other_members=2, resolved_count=2, all_have_staff_id=True`（零写入、脱敏输出）；
+  - 待验证项与回滚：待负责人用钉钉群聊 `@Eureka` 全群拉会与单聊查群成员完成真机验收（C02/C06/C13 暂保持 `UNVERIFIED`）；回滚命令：`helm rollback alpha-eureka-v2 41 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
+
+### 2026-12-09 E-003/E-008/C02+C08 群聊 3 层结构化路由、全群开放与转私聊范围锁死
+
+- IN_PROGRESS（本地代码、全量单测、临时 PostgreSQL 16 端到端集成测试及 Helm 校验均通过；零新增依赖、零新增数据库迁移；即将构建并升级至 `alpha-eureka-dev`）。
+- 根因与改进：针对真机测试群发送「`@Eureka 搜本群关于柠檬的内容`」时因缺时间词落入 `private`、且转私聊丢弃 `request.group` 导致退化为全局搜索查出 `[单聊·...]` 消息的缺陷，并消除多条业务正则相互打架与误判冲突，按业界 3 层架构完成重构：
+  1. **第一层（确定性硬护栏，[group_intent.py](../src/eureka/tasks/group_intent.py)）**：彻底清除 12+ 条业务意图正则（`QUOTE_*`/`HISTORY`/`WHOLE_GROUP`/`MEETING*`/`GROUP_DETAIL_QUERY`/`TIME_EXPR` 等），仅保留空消息/超长（`>2048B`）、`/continue`（`RESUME`）、PII/合规红线（`SENSITIVE`）、`_DATE_RE` 及钉钉协议 `repliedMsg` 元数据提取；`SENSITIVE` 命中且指代本群时标记为 `bound_private` 立即转私聊并锁死原群 `openConversationId`；
+  2. **第二层（统一结构化路由器，[planner.py](../src/eureka/agent/planner.py) `route_group_request`）**：在 Worker 侧通过单次多工具 Function Calling（`tool_choice="required"`、`parallel_tool_calls=False`）统一路由 6 个扁平 Schema 工具：`summarize_quote`（仅在存在 `repliedMsg` 元数据时暴露）、`summarize_group_history`、`search_group_messages`（`GroupSearchSlots`：`keywords` 最多 3 词、`fallback_keyword` 自动去重、`sender_name`、`msg_type: all|file|image|link`、`start_date`/`end_date`、`sort_by: relevance|latest`）、`read_group_detail`、`schedule_group_meeting`（同 1 次调用顺带抽齐 `calendar_request`）、`handoff_to_private`（区分 `current_group` 与 `personal`）；
+  3. **第三层（受控分发与极简保守兜底，[group_interaction.py](../src/eureka/tasks/group_interaction.py) / [gateway_group_interaction.py](../src/eureka/tools/gateway_group_interaction.py) / [dws_messages.py](../src/eureka/integrations/dingtalk/dws_messages.py)）**：按 `GroupRouteDecision.intent` 干净分发；省略时间词默认北京时间**本周一 00:00 至当前**；放开所有群默认直出（`ALL_PUBLIC_GROUPS = "*"`，保留个人请求/全群拉会确认卡/敏感词转私聊）；多词检索支持 0 命中 `fallback_keyword` 扩大搜索、载体识别（`file`/`image`/`link`）与 `list_group_history_hits_mcp` 扫描，严格过滤 `trigger_message_id` 与全部 `single_chat`；LLM 异常/超时仅走 10 行保守兜底（有 `repliedMsg` 且含「总结」走 `quote`，否则诚实提示重试、绝不猜写操作）；
+  4. **精简单聊快捷路由（[group_tools.py](../src/eureka/tools/group_tools.py) `direct_lookup_kind`）**：移除脆弱的 `...群` 后缀猜测与排除词表，仅保留显式前缀标签（`找群：` / `找同事：`），自然语言统一交由单步 `ChatPlanner` 判断。
+- 本地验证：
+  - 全量单元测试：`312 passed, 16 skipped`（含 [test_group_interaction.py](../tests/test_group_interaction.py) 覆盖 3 层护栏、6 工具契约、无引用隐藏 `summarize_quote`、1 次调用抽取全群会议、`GroupSearchSlots` 校验、本周默认、全群放开、多词+备选词回退及 10 行保守兜底；[test_dws_groups.py](../tests/test_dws_groups.py) 与 [test_dws_messages.py](../tests/test_dws_messages.py) 覆盖精简 `direct_lookup_kind`）；
+  - 临时 PostgreSQL 16 集成测试（`$env:PYTHONUTF8='0'`，`test_group_interaction_postgres.py` + `test_group_details_postgres.py` + `test_dws_messages_postgres.py` + `test_dws_contacts_postgres.py` + `test_meeting_invite_postgres.py`）：**`23 passed`**；
+  - Helm 校验：`helm lint deploy/helm/eureka` → `0 failed`。
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 43，`2026-12-09`）：
+  - 基于提交 `3a4167dc19b87faa64e360c00076b044769d50fb` 构建并推送 `linux/amd64` 不可变镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:9ed381a29d7672526cb38aa5ee24deec353bd0494b1a7488239f22f8a84a59da`（零新增数据库迁移）；
+  - 通过 Helm `--reuse-values --set-string "groupInteraction.publicConversationsSecretName=" --atomic --wait` 升级至 Revision 43（清空旧的 1 群白名单 Secret 以默认放开所有群）；`api`/`bot`/`worker` 均 `1/1 Running`（`api` 首次冷启动因节点 CPU 限流触发两次 liveness 后稳定就绪），`/health/live` 与 `/health/ready` 均返回 `200`，Bot 隔离校验通过（`bot_has_dws=False, bot_has_model=False, bot_has_group=1`），Worker 核实 `public_groups=['*']`；
+  - Worker 容器内真实模型 3 层路由冒烟（8/8 全部精准命中，脱敏）：
+    - 省略时间搜本群 → `search`（`has_dates=(False, False)`，默认本周）；
+    - 「搜一下大家昨天开会的纪要」→ `search`（未误判全群拉会）；
+    - 「搜一下本群管理员昨天发的公告」→ `search`（未误判群详情）；
+    - 「帮我总结一下今天本群的讨论」→ `history`（未误判引用总结）；
+    - 「明天下午3点给群里所有人拉个交流会」→ `group_meeting`（`has_calendar_req=True`，单次调用抽齐会议字段）；
+    - 「本群有哪些人」→ `group_detail`；
+    - 「帮我总结一下」（`has_quote=True` → `quote`；`has_quote=False` → `handoff_private(scope='personal')`）；
+  - 待验证项与回滚：待负责人在真实钉钉群聊复测本群检索/总结/群详情/全群拉会与敏感词转私聊闭环（完成前 C02/C06/C08/C13 维持 `UNVERIFIED`）；回滚命令：`helm rollback alpha-eureka-v2 42 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`。
+
+### 2026-12-10 E-003/E-004/E-007/E-008 群搜回复、群名空格与双员工权限回归
+
+- **IN_PROGRESS**。本轮在群路由、消息/会议 Gateway 和 DWS 群解析中补齐 C02/C04/C06–C08/C13 的本地回归。真机双账号验收待执行，使用获准的测试群与合成消息。钉钉返回的员工历史可见性仍需真机核实。
+- 普通本群搜索使用原会话 ID 与请求员工的委托，在允许直出的群内回复。对「搜一下本群关于某主题的消息」这类明确的查询，模型误转私聊或无决策时可按原群执行。在关键词、备选词、按发件人或类型扫描和历史总结路径中排除原请求，优先比较 Stream/DWS ID，必要时比较规范化文本。授权失效时给出私聊 `/authorize` 指引。
+- 个人数据及会议确认在私聊处理。敏感的本群请求或命中敏感消息时，仅将请求交给原员工在私聊接续，并保留原群会话 ID。群配置禁止直出、引用归属未确认以及请求明确指向其他会话时也走私聊接续。
+- 群名原词完整空查后，可用更短的片段再查一轮，每轮最多 3 页。候选保留钉钉显示名，匹配时忽略空格，只有完整且唯一的同组织可见匹配才能直接使用。群详情、历史、关键词搜索和按群拉会共用该解析。
+
+#### 历史可见性
+
+B 使用自己的授权搜索本群。合成 DWS 按 B 的可见性隐藏入群前消息，补发后只显示入群后匹配项。验证群内原会话回显、触发消息排除，并用额外合成结果验证私聊及其他群隔离。真机复测需先确认 B 在钉钉原生界面能看到哪些历史消息，再比较 Eureka 的结果。
+
+#### 撤权拦截
+
+B 仍是群成员并通过 Eureka 单聊 `/revoke` 撤权。之后的群搜和私聊接续的全群拉会均给出重授权提示。记录到零 DWS 调用、零日历任务及零写入账本。钉钉侧撤销 OAuth 的真机复测单独记录。
+
+#### 退群后历史可见性
+
+B 保持有效的个人授权。退群后，单聊按群名搜索在当前可见群解析处停止。使用退群前已排队的原会话 ID 接续全群拉会时，完整成员列表必须能确认 B 仍是成员。按群名发起的新全群会议同样无法继续。未产生确认账本。
+
+- 本地定向套件 126 项通过，使用临时 PostgreSQL 与合成模型和钉钉 HTTP。调整投递前敏感内容检查以后，群聊与群详情定向复跑 31 项通过。两次均有 FastAPI 测试客户端弃用提示。零新增依赖、迁移或权限。本轮未构建或部署。部署后如需回滚，恢复本次改动前的应用版本即可。
+
+```powershell
+$runRoot = Join-Path ([IO.Path]::GetTempPath()) ('eureka-group-regression-' + [guid]::NewGuid().ToString('N'))
+$testFiles = @(
+  'tests/test_dws_groups.py', 'tests/test_group_interaction.py', 'tests/test_group_interaction_postgres.py',
+  'tests/test_dws_group_details.py', 'tests/test_group_details_postgres.py', 'tests/test_dws_messages.py',
+  'tests/test_dws_messages_postgres.py', 'tests/test_workplace_entities.py', 'tests/test_robot_replies.py',
+  'tests/test_meeting_invite_postgres.py'
+)
+.\.venv\Scripts\python.exe -m pytest -q --tb=short --basetemp $runRoot @testFiles
+```
+
+- 远端测试集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`，`alpha-eureka-v2` Revision 44，`2026-12-10`）：
+  - 基于 `codex/pre-agent-loop` 提交 `c33a02fa9acbbb38603c52aa5734cc0bfa6b4ed9`（含 `4cd9902` 委托授权闲置 2 小时过期与迁移 `0037_delegated_idle_expiry`，以及 `c33a02f` 本群检索范围与成员校验修复；不含已关闭的 Agent Loop 代码）构建并推送 `linux/amd64` 不可变镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:c096ed0e850aff73443a6cbae7c2213cba0e8a87272049167b29c007a230b35e`；
+  - 部署前本地复测：定向单元测试 `102 passed, 11 skipped`，受影响 PostgreSQL 16 集成测试（`test_dws_mcp_postgres.py`、`test_group_details_postgres.py`、`test_group_interaction_postgres.py`、`test_dws_messages_postgres.py`）`27 passed`，`helm lint deploy/helm/eureka` `0 failed`；
+  - 依次执行迁移 Job `alpha-eureka-v2-migrate-c096ed0e850a`（`alembic_version = 0037_delegated_idle_expiry`，`public.personal_grants.idle_expires_at` 已生效）与运行时授权 Job `alpha-eureka-v2-grant-k4q2d`（`eureka_alpha_runtime`），均 `Completed`；
+  - Helm 服务端预演通过后以 `--reuse-values --atomic --wait` 升级至 Revision 44：`api`/`bot`/`worker` 均 `1/1 Running`（`0` 重启），`/health/live` 与 `/health/ready` 均返回 `200`，Bot 隔离校验通过（`bot_has_dws=False, bot_has_model=False, bot_has_agent_loop=False`），Worker 与 Bot 启动日志无异常；
+  - 待验证项与回滚：因 `0037` 将历史个人授权 `idle_expires_at` 置为 `-infinity`，测试用户需在钉钉单聊重新 `/authorize`，再开展真实双账号群搜、成员校验与 2 小时闲置过期验收；如需回滚应用，可执行 `helm rollback alpha-eureka-v2 43 --kube-context kubernetes-admin@kubernetes -n alpha-eureka-dev`（不自动降级数据库，新增可空/带默认值列向后兼容旧版）。
+
+### 2026-12-08 E-005 同一机器人多员工 Agent Loop 方案复评
+
+- IN_PROGRESS。更新[架构方案 §6.3](architecture.md#e005-multi-user-loop)，明确双员工只读、动态任务对照、卡片续办三个阶段的责任与验收条件。原生 Loop 和 LangGraph 的合成对照已有记录，V2-007 待真实场景复评。
+- 本轮交付为方案修订。多员工准入改造、运行时实现、真实并发及客户端证据待按阶段补齐。
 
 
 
+### 2026-12-10 E-003/E-008 群聊检索排除 Eureka 交互消息
+
+- **IN_PROGRESS**。C02、C07 与 C08 保持 UNVERIFIED，待部署后在钉钉双账号场景复验。修改 Stream 入口、Inbox、租约、Worker 路由和 DWS 读取适配器。
+- DWS 群历史、关键词搜索、无关键词扫描和话题回复复用同一过滤规则。结构化 @ 目标、发送者 ID 或机器人编码能确定是本机器人时剔除。结构字段不足时，使用正文中的 Eureka @ 标记，以及机器人发送类型和 Eureka 显示名组合。自动取证剔除调用及回复，显式引用继续按消息 ID 与原会话核验取证。其他机器人通知仍作为业务消息；过滤后的空页仍沿 DWS 游标继续读取。
+- 入站去掉受信群 @ 事件正文开头的机器人称呼，避免命中不了本群查询兜底。群可直出时，普通读请求收到权限拒绝会在原群提示。缺少委托仍提示到单聊授权。敏感请求、群直出限制以及个人任务继续按原策略处理。
+- 本地定向检索与群聊回归 107 项通过，Inbox 权限、回执及租约 19 项通过。采用临时 PostgreSQL 和合成钉钉 HTTP，含迁移升级及降级回环。实际执行命令为 `python -m pytest -q --tb=short` 加下列范围。
+  - 检索与群聊范围为 `tests/test_dws_messages.py tests/test_group_interaction.py tests/test_group_interaction_postgres.py tests/test_group_details_postgres.py tests/test_dws_messages_postgres.py tests/test_dws_groups.py tests/test_workplace_entities.py`。
+  - Inbox 范围为 `tests/test_inbox_postgres.py -k "stream_callback_contract or runtime_role_can_send or unsupported_stream_messages or sdk_ack_after_commit or model_tool_path_keeps_identity or job_lease_fences"`。
+- 实际查询 alpha Pod 镜像仍对应 Revision 44，群聊与群消息能力已启用且允许所有测试群直出。本轮未构建、推送或部署。部署时先应用 `0038_inbox_bot_identity`，回滚应用时可保留可空字段。钉钉旧记录如果同时缺少身份、@ 标记和可核验的显示名，无法可靠识别归属。
+
+### 2026-12-10 E-003/E-008 群聊路由、日期窗口与实体搜索修复
+
+- **IN_PROGRESS**。修改群聊协议解析、Planner、Worker、DWS 检索与回归。Bot 只识别命令和回调元数据，Planner 使用结构化工具决定群内澄清、读取或私聊接续。全群拉会缺起止时间或主题时在群内询问。群读结果在生成后识别高敏号码并绑定原群和检索条件转给请求者，普通话题词与工作邮箱可随本群结果显示。
+- 输入单侧起始日期时查至北京时间当天，按总结与搜索的各自时限校验。群内 `@我` 复用 C16 的本人提及工具，继续传入原群。实体检索提取真实邮箱、电话、链接或形态匹配的编码，保留实体附近的摘录。关键词无命中且明确发件人及至多三天时，可在原群窄扫最多 30 条并标记未完整覆盖。延续 C08 的 Eureka 请求与回复过滤。
+- Planner 复用连接，群路由配置为 2 秒连接与 8 秒读取超时、温度 0、256 输出 token。日志记录状态、时长、工具名和校验状态。保留旧版待处理请求的日期和会议字段及提取通道。
+- 本地执行 `python -m pytest -q --tb=short` 定向覆盖群路由、C06/C07/C08、单聊 Planner 与临时 PostgreSQL，共 114 项通过。最后的模型日期提示更新后，单元复查 89 项通过。合成 HTTP 验证中明确区分本群、个人和其他群的消息。无新增依赖或迁移。未构建、推送或部署，C02/C08/C16 的真机验收仍待完成。代码回滚到本次提交之前的应用版本。
+- Windows 全量回归 506 项通过、17 项跳过、2 项取消选择，另有 1 条 FastAPI 测试客户端弃用提示。执行 `python -m pytest -q --tb=short --ignore=tests/test_health.py`，并取消选择 `test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work` 与 `test_concurrent_queue_load_with_runtime_role`。这些排除项已有 Windows 兼容性记录。
+
+### 2026-12-10 E-003/E-009 群总结与群搜索展示分离
+
+- **IN_PROGRESS**。群总结在标题显示查询范围，正文按结论、待办和未决问题提供要点。出处编号由摘要解析器校验。跨天的材料带日期供模型理解，正文仅在日期影响理解时自然带出。近 24 小时实际按滚动 24 小时读取。
+- 群搜索按既有顺序逐条呈现命中消息，每条显示一次时间、发件人和消息片段。AI 署名继续由投递层统一追加。
+- 本地 `python -m pytest -q --tb=short` 定向运行群聊路由、群详情、消息读取和投递回归，86 项通过。最后复跑群聊与投递单元测试 35 项通过。使用临时 PostgreSQL 和合成响应。本轮未部署，零新增依赖和数据库迁移。回滚恢复本次改动前的应用版本。
+
+### 2026-12-10 E-006 单聊模型查询与出站模板重构
+
+- **IN_PROGRESS**。本地重构完成，待联调。Worker 从 `tasks/model_query.py` 处理单聊模型查询，`tasks/profile_check.py` 负责 `/whoami`。日程、待办、通讯录、群、消息和文档查询统一返回 `ReadOutcome`。AI 卡片与 Outbox 复用结果渲染、授权复查和加密问题清理。卡片失败后重新核验，撤权后的匹配提示不再携带查询结果。
+- `tasks/delivery_handlers.py` 注册出站模板，`tasks/delivery.py` 负责投递状态、回执、两阶段确认卡和崩溃恢复。确认卡先提交回调绑定，随后发送。发送结果未知时沿用 `UNKNOWN`，避免重复发送。
+- 本地执行 `python -m pytest -q --tb=short --ignore=tests/test_health.py`，沿用 Windows 已记录的两项 PostgreSQL 环境排除。509 项通过，17 项跳过，2 项取消选择。定向回归包含流式卡片降级期间撤权、批量交接、模型身份约束、确认卡及并发投递。使用临时 PostgreSQL 和合成响应。
+- 零新增依赖与迁移。本轮未部署或执行真机联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/model_query.py`。
+
+### 2026-12-11 E-006 单聊模型工具执行器注册表
+
+- **IN_PROGRESS**。本地重构完成，待真机联调。`tasks/model_query.py` 负责领取任务、解析可信身份和委托授权、调用 Planner 及结算任务。`tasks/model_tool_executors.py` 按工具 ID 分发，个人授权核验显式注册，未知 ID 返回不支持。日程、待办等写入解析复用提案、批量确认和提示转换。
+- `tests/test_model_tool_executors.py` 覆盖 Planner 工具 ID、日程管理和会话收件箱的派生工具，以及未知工具拒绝。最终代码通过 `python -m pytest -q --tb=short tests/test_model_tool_executors.py tests/test_inbox_postgres.py -k "model_tool_executors or model_tool_path_keeps_identity"`，20 项通过。PostgreSQL 集成使用合成响应。
+- Windows 回归执行 `python -m pytest -q --tb=short --ignore=tests/test_health.py`，取消选择 `test_postgres_backup_restore_preserves_ledger_and_quarantines_pending_work` 和 `test_concurrent_queue_load_with_runtime_role`。515 项通过，17 项跳过，2 项取消选择。
+- 零新增依赖与数据库迁移。本轮未执行集群发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tasks/model_tool_executors.py`。
+
+### 2026-12-11 E-011 日程确认任务共用 Inbox 入队
+
+- **IN_PROGRESS**。单聊模型日程提案和全群拉会私聊接续在原有校验后调用 `tasks/inbox.py` 的事务内入队。继续使用 `model-calendar:<父任务 ID>` 和 `group-cal:<父任务 ID>`，同一来源任务重放时复用确认子任务及加密请求。父任务结算和子任务入队同事务提交，钉钉日程写入仍在单聊确认之后。
+- 本地执行 `python -m pytest -q --tb=short`。`test_group_details_postgres.py`、`test_group_interaction_postgres.py`、`test_meeting_invite_postgres.py`、`test_todo_write_postgres.py` 共 28 项通过，覆盖两个来源的入队重放、群成员资格、撤权和单卡确认。`test_inbox_postgres.py -k "calendar or replay or runtime_role_can_send"` 共 36 项通过。测试使用临时 PostgreSQL 和合成响应。
+- 零新增依赖和迁移。本轮未发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tasks/group_interaction.py src/eureka/tasks/model_query.py`。
+
+### 2026-12-11 E-003/E-011/E-012 从群聊引用创建待办和会议
+
+- **IN_PROGRESS**。群聊显式引用用于创建个人待办或会议时，沿用原请求人专属的私聊接续，群内只发接续提示。私聊使用原群引用作为提案材料。只有消息 ID 时按原群和消息 ID 读取，引用明确来自其他群时拒绝。用户指令中的相对时间以原群请求的接收时间为基准。
+- 修改 `tasks/group_intent.py`、`tasks/group_interaction.py`、`tasks/inbox.py`、`tasks/model_query.py` 和 `agent/planner.py`，新增 `tasks/quoted_write.py` 封装加密提问载荷。引用只作为不可信业务材料，Planner 只收到匹配操作的单项创建工具，日程和待办执行继续要求私聊确认。
+- 本地 `python -m pytest -q --tb=short` 运行群聊、群详情、会议和待办回归，54 项通过。Inbox 与执行器定向回归 68 项通过。最终群聊选路及注册表单元复测 29 项通过。合成用例覆盖引用正文、按 ID 锁原群取证、跨群拒绝、原时间截止日期和确认前无写入。
+- 零新增依赖和迁移。本轮未发布或真人联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/quoted_write.py`。
+
+### 2026-12-11 E-010/E-011 引用会议补全日期与参会人
+
+- **IN_PROGRESS**。引用会议可提取主题、日期、起止时间、具名参会人、地点、备注、提醒和线上会议配置。用户指令优先。引用中的相对日期以可核实的原消息发送时间为准，指令本身的相对日期以发起时间为准。按 ID 补查时继续锁定原群，并保留发起时的引用文本。
+- 会议提案复用 `CALENDAR_MEETING_PROPOSE` 和现有具名参会人解析、忙闲查询及私聊确认。此前已入队的引用载荷可继续读取。改动涉及 `agent/planner.py`、`tasks/group_interaction.py` 和 `tasks/quoted_write.py`。
+- 本地执行 `python -m pytest -q --tb=short`。群聊、群详情、会议和待办回归 55 项通过，执行器及日程单元回归 34 项通过，最终引用专项复测 3 项通过。合成场景验证日期、地点、提醒、通讯录匹配及同一确认链路。
+- 零新增依赖和迁移。本轮未发布或真人联调，可回滚至上一个应用版本。提交记录见 `git log -1 -- src/eureka/tasks/quoted_write.py`。
+
+### 2026-12-11 E-011/C13 引用会议保留全群参会范围
+
+- **IN_PROGRESS**。引用会议要求模型通过 `attendee_scope` 明确选择仅本人、指定人员或原群全员，发起人的明确要求优先。删除自然语言正则兜底。字段缺失或与名单冲突时请求澄清。原群全员沿用可信会话绑定，以及原有的成员资格、人数、名单完整性校验和私聊确认。
+- 本轮改动涉及 `agent/planner.py`、`tools/calendar_tools.py`、`tasks/quoted_write.py`、`tasks/model_query.py` 和两处群聊回归测试。旧待处理载荷兼容缺失原群字段。
+- 本地 `python -m pytest -q --tb=short` 执行群聊、群详情、会议、待办、执行器、日程修改、批量操作和通讯录回归，共 110 项通过，其中 PostgreSQL 回归 34 项。合成模型响应覆盖原群名单、发起人指定参会范围、范围缺失或冲突时停止生成确认卡、非成员拒绝和缺少原群拒绝。
+- 零新增依赖或迁移。本轮未执行发布或真人联调，可回滚至本次改动前的应用版本。提交记录见 `git log -1 -- src/eureka/tools/calendar_tools.py`。
+
+- 清理未使用的 Planner 和确认消息包装、文档常量及导入。全群会议通过 `resolve_named_staff` 解析追加参会人，仍按群成员和发起人去重，并沿用现有候选卡和人数校验。本地单元回归 356 项通过、15 项跳过，群聊、会议及待办 PostgreSQL 回归 34 项通过。无新增依赖或迁移。未部署，可回滚至前一应用版本。提交记录见 `git log -1 -- src/eureka/tools/gateway_meeting.py`。
+
+### 2026-12-11 E-012/C15 单聊与群聊指派多人待办
+
+- **IN_PROGRESS**。私聊可点名多位同事。群内可直接指派或引用消息，支持点名和原群全员。全员包含发起人，单条最多 10 位执行人。原群绑定和私聊接续复用会议流程，通讯录同名或成员名单不完整时请发起人先明确人员。
+- `agent/planner.py` 和 `tools/todo_tools.py` 扩展现有提案工具。群聊接续和待办提案沿用加密 Inbox。确认卡列出全部执行人，回查按确认时的执行人集合严格核对。继续使用原有写入账本、确认绑定和撤权检查。
+- 本地 `python -m pytest -q --tb=short --ignore-glob='*_postgres.py' --ignore=tests/test_health.py` 结果为 353 项通过、15 项跳过。群聊、待办和会议 PostgreSQL 回归 34 项通过。旧 Inbox 待办回归 22 项通过、2 项跳过。使用合成模型与钉钉响应验证了原群绑定、非成员与同名拒绝、单张私聊确认卡、一次创建和完整名单回查。
+- 零新增依赖或迁移。多人在钉钉待办列表的可见性与真实详情回查待获准联调。未执行发布，可回滚至修改前应用版本。提交记录见 `git log -1 -- src/eureka/tools/todo_tools.py`。
+
+### 2026-12-11 E-008/C10 零依赖 OOXML（PPTX / XLSX）本地文件解析补齐
+
+- **IN_PROGRESS**。基于 Python 标准库 `zipfile` + `xml.etree.ElementTree`（零新增依赖、纯内存解析、兼容 K8s `readOnlyRootFilesystem: true`）补齐 `.pptx` 与 `.xlsx` 本地/下载文件正文提取，并统一 `.docx` / `.pptx` / `.xlsx` 的共享流式防炸护栏。
+- 实现变更：
+  - 新增 [ooxml.py](../src/eureka/integrations/dingtalk/ooxml.py)：统一 `_ZipBudget` + `_BudgetedStream` 共享 `8 MB` 解压上限与 `256` XML 条目上限、`.rels` 路径穿越拦截及 OLE2 魔数加密检测（`EncryptedOOXMLError`）；PPTX 按 `presentation.xml` + `.rels` 还原播放顺序（缺省自然排序）、支持组合图形 `p:grpSp` / 表格 `a:tbl` / `mc:AlternateContent` / 演讲者备注（过滤页码占位符）；XLSX 按 `workbook.xml` 还原多 Sheet 名称与顺序、以 `ET.iterparse` 流式解析 `sharedStrings.xml` 与 `sheet*.xml` 并及时释放节点、过滤 CJK `<rPh>` 拼音注音、解析 `styles.xml` 还原内置与自定义日期序列号（兼容 1900 闰年 Bug 与 1904 日期制）及单行 `256` 列稀疏列上限；同步将 `.docx` 迁入按 `<w:body>` 顺序流式解析，普通段落照旧、`<w:tbl>` 按 `<w:tr>`/`<w:tc>` 拼成 Markdown 表格行（`| 列1 | 列2 |`，转义单元格 `|`、跳过空行、兼容 `<w:sdt>` 内容控件与嵌套表格，并在表中途达字符预算时刷新已收集行）。
+  - 更新 [dws_docs.py](../src/eureka/integrations/dingtalk/dws_docs.py)（`DOWNLOADABLE_TEXT_EXTENSIONS` 纳入 `pptx`/`xlsx`，加密 OOXML 映射 `unsupported_type`、解压超限映射 `file_too_large`、空工作簿映射 `empty_text`）、[doc_read_reply.py](../src/eureka/tasks/doc_read_reply.py)（更新不支持类型提示文案）与 [doc_tools.py](../src/eureka/tools/doc_tools.py)（补充工具描述中的 `pptx`/`xlsx`，对外工具数 `+0`）。
+- 本地验证：
+  - 新增 [tests/test_ooxml.py](../tests/test_ooxml.py) 并扩展 [tests/test_dws_docs.py](../tests/test_dws_docs.py)、[tests/test_dws_docs_postgres.py](../tests/test_dws_docs_postgres.py)；
+  - 全量单元测试：`.venv\Scripts\python.exe -m pytest --basetemp=<scratch> -q --tb=short --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` → `339 passed, 15 skipped`（含 DOCX 表格 Markdown 行保序、多段单元格折叠、嵌套表、修订删除过滤及表中途截断单测）；
+  - 临时 PostgreSQL 16 集成测试：`$env:PYTHONUTF8='0'; .venv\Scripts\python.exe -m pytest --basetemp=<scratch> tests/test_dws_docs_postgres.py -q --tb=short` → `4 passed`（含 PPTX 单卡原位回复与 XLSX 关键词检索 Outbox 回退）。
+- 零新增依赖、零新增数据库迁移。本轮未构建镜像、未部署远端测试集群、未执行真机钉盘真实 PPTX/XLSX 联调，C10 保持 `UNVERIFIED`；代码回滚恢复本次提交前的应用版本。提交记录见 `git log -1 -- src/eureka/integrations/dingtalk/ooxml.py`。
+
+### 2026-12-11 E-008/C10 按标题读取的匹配与按需翻页
+
+- **IN_PROGRESS**。Gateway 按显式扩展名与规范化标题、标题包含、模糊候选、搜索兜底顺序定位文档。仅自动读取唯一精确标题。同名仅列出同层候选，弱匹配提示发原文链接或补充完整标题。选中的结果继续使用原委托和读取前元数据核验。
+- `gateway_documents.py` 实现匹配，`dws_docs.py` 复用现有游标和撤权检查。第一页无精确标题且游标有效时，最多再读一页，每页 10 条。`doc_read_reply.py` 与 `model_read_outcomes.py` 显示消歧原因和未查完状态。
+- 设置 `PYTHONUTF8=0` 并使用独立临时目录。`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=<scratch> --ignore-glob='*_postgres.py' --ignore=tests/test_health.py --tb=short` 为 364 项通过、15 项跳过。`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=<scratch> tests/test_dws_docs_postgres.py --tb=short` 为 4 项通过。另运行 `python -m pytest -q -p no:cacheprovider tests/test_dws_docs.py` 为 18 项通过。[脱敏证据](evidence/E-008/c09-c10-dws-docs.md#7-2026-12-11-按标题读取的匹配与分页回归)
+- 零新增依赖、权限或迁移。首屏已有精确标题时按当前已见候选处理，预算以外仍可能存在同名项。远端发布和真机单聊待验，C10 保持 `UNVERIFIED`。回滚可恢复上一应用版本。提交为 `aacad50`。
+
+### 2026-12-11 E-008/C10 文档摘录、表格和下载边界
+
+- **IN_PROGRESS**。`gateway_documents.py` 与 `doc_read_reply.py` 分别记录预览裁剪和关键词扫描范围。`ooxml.py` 在提取时记录幻灯片和工作表正文位置，`dws_docs.py` 按实际读取内容修正位置并保留 JsonML 表格行列。下载先核对标准响应头，再以流式字节上限兜底。
+- 设置 `PYTHONUTF8=0` 并使用独立临时目录。`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=<scratch> --ignore-glob='*_postgres.py' --ignore=tests/test_health.py --tb=short` 为 368 项通过、15 项跳过。`.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=<scratch> tests/test_dws_docs_postgres.py --tb=short` 为 4 项通过。[脱敏证据](evidence/E-008/c09-c10-dws-docs.md#8-2026-12-11-文档摘录表格和下载边界回归)
+- 零新增依赖、权限或迁移。位置按已提取的可读文本提供。Markdown 表格保留行列文本。钉钉真机展示与真实钉盘文件待验，C10 保持 `UNVERIFIED`。本轮未部署，回滚可恢复上一应用版本。提交可用 `git log -1 --grep='fix: preserve document read coverage and source locations'` 查询。
+
+### 2026-12-11 E-008/C10 文档检索召回提速与交互卡片点选消歧
+
+- **IN_PROGRESS**。针对 C10 按标题读取的 4 项效率与体验缺口完成优化，并将 `clarify` 候选接入钉钉原生互动选择卡片点选（零新增第三方依赖、零新增应用权限、零 Helm Chart 变更）：
+  - **效率与去重 RPC**（[dws_docs.py](../src/eureka/integrations/dingtalk/dws_docs.py)、[gateway_documents.py](../src/eureka/tools/gateway_documents.py)）：按标题读取单页拉取量由 `10` 提升至 `30`（`DOC_TITLE_PAGE_SIZE = 30`，2 页覆盖 60 条），`stop_when` 改为检出 `>= 2` 篇精确同名时才早停（消除跨页同名漏检）；`read_my_doc_by_query` 内单次鉴权并复用已验证 `DwsMcpClient` 贯穿搜索、兜底与读取，命中搜索结果已有完整元信息时跳过重复 `get_document_info`；支持 `node_id` 旁路直读（跳过搜索并强制经 `get_document_info` 重新核验可见性）。
+  - **召回与消歧优化**（[gateway_documents.py](../src/eureka/tools/gateway_documents.py)）：完整搜索（`not search_incomplete`）下唯一 `title_contains`（兼容 `-`/`_` 等分隔符，仍保留版本号 `.`）直接读取减少无谓 `clarify`；主搜索 0 命中时依次执行 1 次去噪降级词重搜（如剥离年份/「终版」等口语修饰）与 1 次最近访问文档列表（`get_recent_list`）标题匹配兜底，且兜底命中只产出 `clarify` 绝不静默误读。
+  - **交互卡片点选闭环**（[0039_doc_read_batch_selection.py](../migrations/versions/0039_doc_read_batch_selection.py)、[batch_selection.py](../src/eureka/tasks/batch_selection.py)、[model_tool_executors.py](../src/eureka/tasks/model_tool_executors.py)、[model_query.py](../src/eureka/tasks/model_query.py)、[delivery.py](../src/eureka/tasks/delivery.py)、[delivery_handlers.py](../src/eureka/tasks/delivery_handlers.py)、[gateway_calendar.py](../src/eureka/tools/gateway_calendar.py)、[worker.py](../src/eureka/apps/worker.py)、[bot.py](../src/eureka/apps/bot.py)）：新增迁移 `0039_doc_read_batch_selection` 扩展 `batch_selections.kind` 支持 `'doc_read'`，复用既有 `EUREKA_MODEL_QUESTION_KEY` 加密载荷（保持 Bot 无 DWS/OAuth 密钥隔离）与原生表单模板 `c2a6355b-9724-4f7e-9653-d33fcb3311bb.schema`（`formCard.enabled=1` 时将 `clarify` 转为可勾选候选卡，关闭或发卡失败自动降级纯文本）；勾选提交后通过 `node_id` 旁路直读所选文档（单次最多 3 篇），完成后原地更新卡片为「已完成」并下发正文或关键词命中片段，全程校验租户、本人身份、重复点击幂等与 `/revoke` 即刻阻断。
+- 本地验证：
+  - 全量单元测试：`.venv\Scripts\python.exe -m pytest --basetemp=<scratch> -q --tb=short --ignore-glob="*_postgres.py" --ignore=tests/test_health.py` → **`371 passed, 15 skipped`**（含 [tests/test_dws_docs.py](../tests/test_dws_docs.py) 去重 RPC、跨页同名检出、唯一 `title_contains` 直读、去噪词与最近文档 0 命中兜底、`node_id` 旁路直读与 `build_doc_selection_spec`）；
+  - 临时 PostgreSQL 16 集成测试：`$env:PYTHONUTF8='0'; .venv\Scripts\python.exe -m pytest --basetemp=<scratch> tests/test_dws_docs_postgres.py -q --tb=short` → **`5 passed`**（覆盖迁移 `0039` 升降级、`doc_read` 卡片下发、跨员工点击拒绝、重复点击幂等、`node_id` 直读与卡片刷新/正文下发、取消及 `/revoke` 阻断）；联动 `tests/test_todo_write_postgres.py` + `tests/test_meeting_invite_postgres.py` 回归全通过。
+- 部署与回滚：零新增依赖；部署前需应用前向迁移 `0039_doc_read_batch_selection`（仅放宽 `batch_selections.kind` 约束，无需新表与新 DB 权限，回滚应用时可保留兼容的前向迁移）；真机单聊交互卡片点选与真实钉盘联调完成前 C10 保持 `UNVERIFIED`。提交记录见 `git log -1 -- migrations/versions/0039_doc_read_batch_selection.py`。
+### 2026-12-08 E-005 双员工只读准入
+
+- IN_PROGRESS。日历只读名单贯穿 OAuth scope、帮助、模型工具展示、Gateway 和 Outbox。Worker 从现有日历只读 Secret 读取 `EUREKA_CALENDAR_READ_ACTORS` JSON 列表，兼容原单员工键。显式空列表关闭该能力。仍按任务主体使用本人委托；待办复用现有支持多员工的 DWS 准入。无新增迁移。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 439 项通过。新增临时 PostgreSQL 用例用两个连接并发处理同一安装的两条自然语言消息，校验各自委托、同名资源的回复隔离，以及 A 在投递前撤权时 B 仍收到结果。模型及日历数据为合成夹具。现有待办 A/B 隔离和撤权用例通过。`helm lint deploy/helm/eureka` 与 `git diff --check` 通过。
+- eureka-dev 只读核对时 Bot 和 Worker 就绪，Worker 配置引用单员工日历键，未配置员工列表或待办读取通道。双员工真机验收 BLOCKED，待配置两位获准且各自授权的测试员工及待办通道。未发布候选版本。回滚可恢复单员工名单或关闭日历读取开关。
+- 单步、固定流程与循环对照及卡片续办仍待实施。V2-007 保持 Pending。
+
+### 2026-12-08 E-005 模型选择检查点与对照样本
+
+- IN_PROGRESS。Alembic `0036_agent_model_steps` 新增短期加密模型步骤，由现有问题记录级联清理。Worker 在租约下原子登记首步，在事务外请求模型，校验工具参数后再持久化。接手时按当前工具清单重验已完成选择。请求已登记但无已验证回执时保留一次派发语义。写入继续由现有确认及账本执行。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 440 项通过。新增回归在模型步骤落盘后模拟 Worker 中断，替换租约后复用加密结果、完成 Gateway 与 Outbox，模型请求仅一次，完成时清理步骤。候选镜像未构建或发布。发布前执行迁移及运行角色赋权，应用回滚前向保留新增表。
+- [对照样本](evidence/E-005/comparison-cases.md)已登记 11 条合成用例及评分口径。模型续步、工具观察落盘、固定流程对照及实际耗时与成本仍待实施和采样。双员工真实配置阻塞同上一项。
+
+### 2026-12-08 E-005 群消息受控续步
+
+- IN_PROGRESS。Worker 试点开关 `dwsMcp.messageSearchFollowup` 默认关闭。启用既有 C08 群消息检索后，明确限定群的首次搜索完整且没有命中时，模型可提议一个不同的关键词或结束。二次 Gateway 调用沿用员工委托、已解析会话 ID、日期和发件人范围。重名、部分结果和权限失败沿用 C08 回复。二次模型输入只有请求、首个搜索词与完整空结果提示。
+- 加密持久化两步模型选择和搜索观察。结果已落盘时重用，派发未知时按上限收尾。工具观察额外绑定委托引用，继续使用时复核授权。已有问题记录过期或办结时级联清理。新增状态仍由尚待发布的 `0036_agent_model_steps` 引入。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 441 项通过。合成 C08 双步用例校验两次调用的群、员工、日期和发件人范围。新增接手用例在第二次模型选择后、第二次工具调用前模拟中断，由新数据库连接接手，复用首次工具结果和两次模型选择，无重复调用。`helm lint deploy/helm/eureka` 和 `git diff --check` 通过。
+- 本轮验证完整空结果后的换词补查。评审异议的证据综合、固定流程与单步对照测量、互动卡片选择及真实账号验收仍待完成。关闭开关可回到现有 C08 单步路径。未部署候选镜像。
+
+### 2026-12-08 E-005 单场会议选择与改期确认
+
+- IN_PROGRESS。已有日历修改工具增加单目标选择字段。命中多个候选时用原生表单卡选一场，选择只排队生成变更确认，继续使用既有写入账本和独立回查。部分日历结果要求缩小范围，多个选择或无有效选择要求重新选择。重复表单回调不覆盖已有卡片状态。Alembic `0037_calendar_target_selection` 增加候选卡类型。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 442 项通过。临时 PostgreSQL 从真实 Planner 和 Gateway 入口验证 A 的选会任务等待且无活动 Job，B 获得本人日历回复。关闭原连接后，用新连接对原卡验证错员工、多选、重复提交和一次变更确认，最终只发一次模拟 PUT，账本 VERIFIED 且回查时间与确认卡一致。钉钉、模型与外部日历响应为合成夹具。`helm lint deploy/helm/eureka`、`git diff --check` 通过。
+- 试点仍受当前日历写入准入及表单配置控制。候选版本未部署。真机需两位已授权员工、可用表单和明确获准写入的测试会议。跨轮“刚才那场”引用和三路对照尚未验收。回退镜像前先处理仍等待选择的新版卡，应用回退保留前向迁移。
+
+### 2026-12-08 E-005 跨轮引用本人日历结果
+
+- IN_PROGRESS。支持「把刚才那场会推迟半小时」等明确引用上一条日历结果的改期请求。Alembic `0038_calendar_context` 保存 5 分钟加密日期和对象引用，按企业、安装、员工、私聊和当前委托读取。Worker 将引用固定到本次任务，交给 Gateway 从本人日历重新核对。模型只收到日期范围，候选由服务端限制为原结果中的对象。多个候选继续使用选会卡与改期确认卡。过期、未投递、结果不完整或撤权时要求重新查询。撤权清理对应员工引用。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 442 项通过。扩展同一条临时 PostgreSQL 链路，先查询并投递 A 的日历，再验证换私聊、过期引用无法续办。随后从原私聊引用，排除后来出现的同名会议，在 B 并发查询后换连接接手原卡，重复选择及确认仍只有一次模拟 PUT 并独立回查。模型与钉钉接入使用合成回执。`git diff --check` 通过。
+- 候选镜像未部署，发布前须迁移和赋权。双员工真机仍缺获准的第二员工及测试会议。三种执行方式的对照测量待完成。
+
+### 2026-12-08 E-005 群消息三路对照
+
+- IN_PROGRESS。明确要求评审结果及异议时，受控循环可以根据完整首轮结果中的唯一 ADR/DEC 编号继续查证。模型只收到是否找到可用引用的状态，由服务端在原群、日期和发件人范围查证。回复仍基于 Gateway 返回的来源，试点开关默认关闭。
+- [群消息三路对照](evidence/E-005/comparison-cases.md#群消息首轮三路对照)覆盖 D01–D06。单步正确办成 1/3，固定流程和循环各 3/3，三种方式在其余 3 条均正确收尾。每套模型调用分别为 6、6、9。固定流程在该样本上办成率与循环相同，调用更少。真实 token 用量、费用和网络延迟未观测。日历、待办及固定条件任务的三路对照仍待执行。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 443 项通过，`git diff --check` 通过。未发布候选版本。真实授权与客户端验收依赖同前。V2-007 保持 Pending。
+
+### 2026-12-08 E-005 日历与待办固定条件流程及对照
+
+- IN_PROGRESS。固定流程仅在本人日历查明当天 12:00 至次日 00:00 完全空闲时查未完成待办，保留跨午间日程和部分结果语义。复用 Worker Gateway、短期加密检查点和原回复通道，待办继续按本人委托查询。部署开关 `oauth.conditionalTodo` 默认关闭。
+- [日历与待办三路对照](evidence/E-005/comparison-cases.md)覆盖 S01–S02、F01–F03。单步正确办成 2/4、正确收尾 0/1，固定流程和 Agent Loop 均为 4/4 与 1/1。每套模型调用分别为 5、5、6。固定流程使用更少模型调用。测试耗时来自本地 PostgreSQL、Worker 与模拟 Outbox，真实费用未测。
+- 全量 `uv run --locked --group integration --group runtime-poc pytest -q` 实测 444 项通过，Helm lint 与 `git diff --check` 通过。再次只读检查 eureka-dev 有就绪 Worker，仍只有单员工日历配置，待办通道、写入试点及表单开关均未启用。真实双员工验收 BLOCKED，未部署候选版本。
+- 真实模型探测使用 eureka-dev Worker 实际解释器及既有配置。单次合成日程选工具 HTTP 200，选中本人日程工具，耗时 1,011.70 ms，用量 712 token。未调用钉钉资源，证据见对照文档。费用与三路真实模型对照待测。
+
+### 2026-12-08 E-005 真实模型路由与用量采样
+
+- IN_PROGRESS。新增 `scripts/e005_model_probe.py`，使用 eureka-dev 已配置模型对候选 Planner 的合成输入采样。依据前两轮观测收窄明确群评审的工具清单及续步参数。最后一轮 8 个请求均 HTTP 200，条件组合和两类续步选中预期工具，群评审首轮调用参数仍与冻结夹具不一致。
+- [模型采样与用量估算](evidence/E-005/comparison-cases.md)记录模型耗时、输入及输出 token。按固定用例分支估算，循环比固定流程多 4 次模型请求及约 18.5% token。计价依据、真实数据和真机并发待验。
+- 全量 `uv run --locked --group integration --group runtime-poc pytest -q` 实测 444 项通过，`git diff --check` 通过。未访问真实办公数据，未部署候选版本。V2-007 保持 Pending。
+
+### 2026-12-08 E-005 并发配额与本地候选镜像
+
+- IN_PROGRESS。每个企业安装下每名员工同时持有至多一个有效 `model_query` 租约。领取前跳过已有活动查询的员工，事务内用员工作用域锁复核并发领取，等待卡片和已到期租约释放名额。Helm 新增 `runtime.workerReplicas`，默认 1，Bot 保持单实例。
+- `uv run --locked --group integration --group runtime-poc pytest -q` 实测 445 项通过。新增 PostgreSQL 用例覆盖 A 的多条排队请求、不同私聊共享配额、另一连接未提交的竞争领取、B 的任务先于 A 的积压任务办结，以及过期租约接手。Helm 渲染已核实 1 个 Bot、2 个 Worker；Helm lint 与 `git diff --check` 通过。现网负载及连接池容量待验。
+- 本地以工作树构建 Linux amd64 验证镜像，镜像内成功加载 API、Bot、Worker，Alembic head 为 `0038_calendar_context`，运行时无 LangGraph。该镜像用于本地校验，正式脚本要求从干净提交构建。未推送或部署。只读核对 eureka-dev 仍为 1 个就绪 Worker，双员工真机及原卡验收缺第二员工的独立授权和明确获准改期的测试会议。
+
+### 2026-12-08 E-005 真机预检和发布准备
+
+- IN_PROGRESS。复用 `main` 的 `4389475` 发布前升级与赋权实现及测试。候选镜像发布前由 Job 升到 `0038_calendar_context` 并向既有运行账号赋权。eureka-dev 服务端预演在当前释放配置上通过，显示数据库钩子及三个应用 Deployment 指向同一候选摘要。预演所用本地验证摘要尚未推送，未执行钩子或实际升级。
+- 全量 `uv run --locked --group integration --group runtime-poc pytest -q` 实测 447 项通过。补充运行角色针对新增会话、步骤表的权限断言后，发布定向套件 13 项通过，其中迁移 Job 在临时 PostgreSQL 从 `0028_todo_read_reply` 升级、测试赋权失败后重试，运行角色可清理会话和更新检查点且无改表权限。`git diff --check` 通过。
+- [双员工真机验收](evidence/E-005/live-acceptance.md)仍 BLOCKED。用只读预检在 eureka-dev 实测：安装有效，模型启用，有效个人委托 0，日历名单 1，待办及日历均已就绪的员工 0，表单卡与确认卡关闭，E-005 Schema 尚未安装。需要两位获准员工、配置的待办与卡片通道，以及允许 A 改期的测试会议。已记录按同一机器人验收和回滚步骤。
+
+### 2026-12-09 E-005 eureka-dev 候选发布
+
+- IN_PROGRESS。候选代码提交 `394d85e` 从干净工作树通过 `make build` 构建 Linux amd64，`make push` 发布 `20261209-394d`，摘要 `sha256:7c7858a4b60c65b09b6889327ffe6a606d14d82e875daf6b7f2c8f29b452c9d2`。仅在批准的 `kubernetes-admin@kubernetes / eureka-dev` 发布，通过服务端预演后执行迁移和赋权钩子，Job 完成。Helm `eureka-v2` revision 24 为 deployed，API 1/1、Bot 1/1、Worker 2/2，`make smoke` 的存活和就绪检查均通过。回滚目标为 revision 23，保留已应用的数据库迁移。
+- 发布后用新 Worker 运行 `scripts/e005-preflight.py`。候选 Schema 已存在，安装和模型已启用，有效员工委托 0，日历名单 1，同时具备日历与待办的员工 0，写入试点、表单卡和最终确认卡未启用。只部署运行时，未开展真实办公写入。双员工客户端验收与原卡重启续办仍 BLOCKED，依赖两位测试员工各自授权和一场获准改期的测试会议。详见 [验收步骤](evidence/E-005/live-acceptance.md)。
+
+### 2026-12-09 E-005 真机验收阻塞复核
+
+- BLOCKED（真实双员工与原卡续办）。revision 24 发布后的重复只读预检确认候选 Schema、模型与安装就绪，有效员工委托仍为 0，日历名单 1，日历与待办共同准入 0，两种卡片关闭。钉钉客户端可定位 Eureka 会话，本轮未发送消息或提交授权。仍需配置两名获准参与者并由本人授权，明确 A 可改期的会议。模型样本已记录 token 和耗时，金额仍缺部署计价依据。[验收步骤](evidence/E-005/live-acceptance.md)
+
+### 2026-12-09 E-005 单员工真机反馈
+
+- 真机截图确认一名员工在 Eureka 私聊发起自然语言查日程，收到主日历为空的回复。只读预检确认 1 份有效日历委托。截图中自然语言约会收到帮助。当前测试环境日历写入、DWS MCP 和两种卡片均关闭。
+- 本地修正已具备日历读取权限的员工在约会能力关闭时的回复，直说目前只能查日程。定向回归 16 项通过，其中新增用例确认未调用模型、办公接口或写入账本。修改未部署。第二员工、待办和原卡改期验收待完成。
+
+### 2026-12-09 eureka-dev 办公工具默认配置
+
+- `166a446` 发布到 `kubernetes-admin@kubernetes / eureka-dev`，`eureka-v2` revision 25，镜像摘要 `sha256:28ed11cf0fec2b8795ba963baed705f5273581bb4550e89f68a0d306162a5cb6`。迁移和赋权完成，API 1/1、Bot 1/1、Worker 2/2，存活和就绪检查通过。回滚 revision 24。
+- `deploy/eureka-dev.tools.yaml` 启用日历和待办读写、DWS 人员和群消息、两类交互卡、AI 卡及两个只读组合策略。Secret 名单沿用已有单员工日历试点。候选预检确认 1 份有效员工委托及两类交互卡开关。已配置与钉钉真实权限分开验收。知识库没有批准的 workspace 配置；独立 Todo MCP 没有客户端凭证，待办已配置 DWS 通道。
+- 全量回归 448 项通过。真实会议写入未执行。
+- 部署后真实模型选工具探测共 3 次。一条合成约会请求未选择工具，随后两条合成请求（明确结束时间、仅给开始时间各一条）均输出含参会人的日历创建提议。只测试模型，未查找同事或发送会议邀请。
+- 双员工真机复测：A 收到约会确认卡；B 查日程时看到授权核验卡，约会时收到帮助菜单。测试 Worker 只读预检确认有效委托 2、日历读取名单 1、日历和待办均已准入 1。双员工验收仍为 BLOCKED。[真机记录](evidence/E-005/live-acceptance.md)
+- E-005 多员工准入。日历及待办写入支持安装内独立员工名单，兼容原单员工配置。两个合成员工分别完成约会确认、单次写入与回查，449 项回归通过，Helm lint 通过。真人写入仍待批准的测试资源。
+- 发布代码 `154f6a6` 至 eureka-dev revision 26。两名测试员工的日历读取、日历写入、待办写入及 DWS 名单已配置；运行时预检确认有效委托及日历、待办写入准入均为 2。API、Bot、两个 Worker 就绪。真人操作待复测。回滚代码使用 revision 25，配置回滚需单独恢复对应 Secret 名单。
+- E-005 真机确认卡点击排障。钉钉 POST 到达测试边缘 Nginx 后，标准确认路径误落入默认上游并返回 502。在 eureka-dev 修订边缘 ConfigMap，补齐标准确认路径及子路径到 V2 API 的转发，并重启边缘实例。无凭证探测到达 API 并被拒绝；真实确认和外部写入待复测。回滚时仅移除本次新增的两条 location 并重启边缘实例。
+- 用户确认会议确认卡复测符合预期。测试 API 核对两次 `confirmed` 且卡片更新成功；只读账本核对两条 `VERIFIED` 来自同一员工。双员工同时使用、原卡跨重启续办及重复提交仍待独立验证。
+
+### Agent Runtime 上下文提取
+
+- IN_PROGRESS。将任务所有权校验、个人委托解析、加密问句和可恢复模型检查点统一封装在 `tasks/agent_runtime.py`，由现有 Worker 入口使用。保留 Gateway 和个人授权边界，无数据库变更。449 项回归通过。集群 API 请求超时，本次未部署。后续继续统一执行模式、预算及工具注册。
+
+- E-005 Runtime IN_PROGRESS。Worker 已通过统一策略为普通请求、条件待办与群消息续搜选择执行模式。增加 8 个策略用例，457 项回归通过。测试 K8s API 复查仍超时，本轮未部署。仍需统一工具注册、累计预算和实际效果评测。[模式契约](adr/DECISIONS.md#e-005-执行模式选择契约集成候选)
+- E-005 Runtime IN_PROGRESS。模型计划检查点绑定原个人委托，模型返回后重验委托，恢复不得沿用旧授权的计划。升级后缺少绑定的短期检查点按失效处理。460 项回归通过。K8s API 复查超时，未部署。已有单次输出上限，任务累计预算仍待补齐。
+- E-005 Runtime IN_PROGRESS。检查点首次派发前用数据库时钟核对租约余量，至少保留 30 秒（连接超时 3 秒、读取空闲超时 25 秒及 2 秒余量）。已保存结果仍可在有效租约内重放。461 项回归通过。测试集群 API 超时，本轮未部署。该门槛并非严格的 HTTP 总时限，累计 Token 和工具预算仍待统一。
+- E-005 Runtime IN_PROGRESS。模型响应由该步实际注册的工具变体校验。个人日程变体拒绝参会人字段，会议变体保留现有流程；续步复用同一模型工具定义。461 项回归通过，覆盖模型返回未准入参会人字段的场景。测试集群 API 仍超时，本次未部署。
+- E-005 Runtime IN_PROGRESS。模型选择和检查点工具观察都执行两步上限，越界在数据库和外部调用之前拒绝。每次模型请求仍申请最多 1,024 输出 Token。462 项回归通过。上限只覆盖检查点步骤，尚无累计输入 Token 或 Gateway 内部调用预算。本次未部署。
+- E-005 群消息 IN_PROGRESS。决议编号续搜在同群同日期内合并首轮原文与续搜原文，按消息 ID 去重并展示续搜引用。无匹配或续搜不可用时保留首轮证据并提示结果不完整，拒绝跨群结果。462 项回归通过，三路 Worker 对照用例另行复跑并验证保留首轮原文。均为合成办公数据，未部署及真机验收。
+- 待办状态管理 IN_PROGRESS。Worker 识别明确的完成、重新打开等请求，并返回钉钉待办操作提示，避免误交给创建工具。468 项回归通过，新增 6 个意图区分用例。实现真实状态写入仍需核实个人接口、权限、回查和批准的测试样本。测试集群 API 请求超时，本轮未部署。
+- E-012 待办读写回查 IN_PROGRESS。个人类型的回查记录必须包含请求者的个人空间 ID，防止用同企业 ID 或空 ID 将不匹配记录误判为已回查。拒绝用非布尔值冒充待办状态筛选参数。470 项回归通过，新增两个个人空间不匹配用例。测试集群 API 超时，未部署。真实接口回查仍待验收。
+- E-005 只读验收取证 IN_PROGRESS。迁移 0039 增加无业务正文的任务标记，在完整日历或待办结果被 AI 卡片接口接受后记录。预检新增两小时脱敏计数。470 项本地回归通过，新增日历卡片不重复创建 Outbox 的 PostgreSQL 用例单独通过。按负责人要求因安全组挂起 K8s 测试及真机验收；本地研发继续。应用可先回退，数据库降级会移除此记录字段。
+- E-005 评测及可观测性 IN_PROGRESS。实际模型请求记录脱敏调用阶段、耗时及有效输入输出 Token，缺失用量单独表示。检查点重放不发起请求。472 项本地回归通过。按负责人要求继续挂起 K8s 和依赖它的真机测试。
+- E-005 三路 Worker 评测 IN_PROGRESS。11 个合成办公用例验证单步、固定流程和限界循环的模型用量逐样本归集，正确数分别为 6、11、11。固定流程与循环在本批样本正确数相同，后者多 4 次续步。472 项本地回归通过。K8s 测试仍挂起，未采集真实成本。[对照记录](evidence/E-005/comparison-cases.md)
+- E-008/C09 文档搜索 IN_PROGRESS。现有 Worker 向获准员工提供文档搜索工具，模型仅提议关键词。Gateway 使用服务端配置的单一知识库和个人凭证，私聊投递复用加密 Outbox 及发送前节点 ACL 复核。保留 /find-doc。两条入口的 12 个 PostgreSQL 合成用例验证正常回复、撤权、ACL 改变及错误收件人等路径。真实委托权限仍待核验，K8s 测试继续挂起。
+- E-008/C09 文档范围 IN_PROGRESS。排队的 /find-doc 请求密文和自然语言选工具检查点均绑定原知识库。配置切换后旧任务停止并提示失败；升级前缺少绑定的短期文档请求和检查点需重新发起。479 项本地回归通过，随后新增的命令密文跨库用例随 7 项定向测试一并通过。K8s 验收继续挂起。
+- P1 Agent 可观测性 IN_PROGRESS。模型失败日志区分限流、超时、鉴权拒绝、连接失败、上游故障、非预期状态与无效 JSON。保持单次派发，失败响应正文和异常文本不进入日志。487 项本地测试通过，其中 7 项覆盖异常分类。告警阈值和真机限流行为仍待验证，K8s 挂起中。
+- E-005/C08 群消息引用 IN_PROGRESS。结果为每条原文片段提供当次编号、北京时间（精确到秒）、会话名与发送人。利用已校验的来源字段，不生成未经核验的跳转链接。群历史和消息搜索的 AI 卡片对显式 Markdown 标记转义，保留文本通道输出。真实客户端展示及引用准确率仍需恢复 K8s 测试后验证。
+- 全量本地回归 488 项通过，覆盖时间戳、无内部标识输出、Markdown 转义和原有员工隔离。
+- E-005 多轮日历 IN_PROGRESS。按收件顺序选最近结果，校验结果在追问前已由钉钉接受。迁移 0040 记录 Outbox 接受时间；晚到结果拒绝引用，旧格式文本回复需重新查询。增补合成双员工续办用例中的晚到竞争验证，488 项本地回归通过。K8s 测试继续挂起，迁移未发布。
+- E-005/C13 日程回查 IN_PROGRESS。仅本人日程回查拒绝带有冲突人员 ID 的 self 参会条目。提醒分钟数禁止将布尔值误判为整数。489 项本地回归通过，包含这两种异常响应。测试集群挂起，未部署。
+- Agent Runtime 资源限制 IN_PROGRESS。Requests 响应钩子在缓冲正文前拒绝声明超过 64 KiB 的模型响应，关闭连接并记录固定错误分类。分块响应、缺少 Content-Length 或压缩后解码大小仍需流式上限；本次属于声明长度校验。K8s 测试仍挂起。
+- 本地全量运行 489 项通过，会议模型夹具因未接收新增 hook 参数失败。修正夹具后，模型指标、会议及联系人 22 项定向回归全部通过。
+- Agent Runtime 资源限制 IN_PROGRESS。模型 HTTP 200 正文改为流式读取，应用累计解码字节超过 64 KiB 即停止并关闭响应，缺少 Content-Length 也受限。保留声明长度预检和单次派发语义。491 项本地回归通过，覆盖无长度超限以及不继续消费后续分块。严格任务总时限仍待统一。K8s 测试继续挂起。
+- Agent Runtime 派发预算 IN_PROGRESS。新模型请求和检查点工具观察统一取 Worker 租约与原始问题有效期两者中较早的时间，分别要求至少 30 秒和 10 秒余量。检查点重放不消耗派发余量。492 项本地回归通过，随后新增的 PostgreSQL 原始问题仅余 10 秒时拒绝模型派发用例单独通过。尚未实现运行中 HTTP 取消或覆盖全部 Gateway 内部调用，K8s 继续挂起。
+- E-005 Runtime 单步派发 IN_PROGRESS。模型选择后，单步 Gateway 调用及写入提议准备前重新校验任务所有者、原委托和至少 10 秒派发余量。限界循环继续在各观察检查点检查余量。493 项本地回归通过，模型响应期间原请求失效且无办公 API 调用的新增 PostgreSQL 用例单独通过。K8s 和真机验收继续挂起。
+- Agent Runtime 模型时间保护 IN_PROGRESS。加入从 HTTP 派发开始计算的 28 秒单调时钟预算，收齐响应头后及每次正文分块返回时检查，超时关闭响应并记录脱敏分类。阻塞中的网络读取仍受 Requests 空闲超时约束，本轮没有实现异步中断。K8s 继续挂起。
+- 全量本地 495 项通过，包含跨预算分块后停止读取并关闭响应的回归。
+- Agent Runtime 模型输入保护 IN_PROGRESS。模型请求派发前校验 JSON 序列化后的长度，超过 32 KiB 拒绝并记录固定分类。检查包含用户输入、系统提示及实际工具定义。该阈值衡量请求大小，供应商输入 Token 限额与实际累计用量仍需验证。K8s 测试继续挂起。
+- 497 项本地测试通过，覆盖全部准入工具的正常请求及工具定义超限时零派发。
+- Agent Runtime 输出预算 IN_PROGRESS。供应商报告有效的 completion_tokens 且超过单次申请的 1,024 时，拒绝使用该响应选择工具，仍记录脱敏用量。用量缺失或类型无效保留原兼容语义，无法核实供应商是否守限。模型正文 JSON 的递归解析错误也归类为无效响应。K8s 继续挂起。
+- 500 项本地回归通过，覆盖输出用量等于上限、超过上限及正文递归解析错误。
+- Agent Runtime 提议校验 IN_PROGRESS。模型正文与工具参数拒绝重复 JSON 字段和 NaN/Infinity 字面值；工具参数必须是 JSON 字符串，递归解析错误按提议失败处理。新增合成取证覆盖重复身份字段时零办公接口调用。K8s 测试继续挂起。
+- 504 项本地回归通过，其中包含新增 4 项模型参数拒绝场景。
+- E-005 Runtime 解耦 IN_PROGRESS。消息检索的模式选择、派发保护、卡片进度及单步/限界续搜路由集中到 agent_message_search。现有 Worker 入口保留能力准入及结果交付，继续复用 Gateway 和持久检查点。K8s 测试继续挂起。
+- 504 项本地回归通过，含两员工消息隔离与三路 Worker 对照。
+- E-005 Runtime 解耦 IN_PROGRESS。当天时间范围复核、日历空闲判断、待办续步和卡片进度统一由条件待办工作流执行，Worker 继续负责能力准入与交付。504 项本地回归通过，含固定流程与限界循环对照。K8s 和相关真机测试保持挂起。
+- E-005 相对日期 IN_PROGRESS。模型时间提示、旧版今日查询工具和条件待办采用可信事件收件时间（北京时间），跨日执行仍用原日期。跨日条件待办回复显示具体日期。首次全量 504 项通过，新增用例因预期回复仍写「今天」失败；更新为具体日期后相关 Worker 定向测试通过。K8s 验收继续挂起。
+- E-005/C08 相对日期 IN_PROGRESS。模型省略检索日期时，默认 14 日窗口按任务收件的北京时间确定；续搜复用已校验窗口，提议明确日期时保持显式范围。过滤窗口结束后一刻及之后的消息。505 项本地回归通过，包含跨日排队时不会检索执行当天消息。K8s 和真机验收继续挂起。
+- E-005/C13 改期确认 IN_PROGRESS。带参会人的会议快照新增会议地点、说明、提醒和线上会议信息，兼顾上游缺少 updateTime 的情况。执行前发现这些字段变化即停止派发。旧格式未执行的会议确认卡升级后需重发。该核对发生在派发前，读取与写入之间仍依赖平台接口的并发保证。K8s 测试继续挂起。
+- 507 项本地回归通过，其中新增地点与说明变化的两个批量改期用例均未派发写入。
+- 单条日程未提交时，确认卡与文本回退提示先核对钉钉日历的最新状态再重新发起，只有遇到授权失效才提示重授权。26 项定向测试通过，未访问挂起的测试环境。
+- E-005 批量日程撤权 IN_PROGRESS。每条创建、修改和取消在写入前复核委托，创建和修改在回查前后复核。回查期间撤权时保留 UNKNOWN，合成用例确认只派发一次。508 项本地回归通过，K8s 测试继续挂起。
+- E-005 批量日程结果隔离 IN_PROGRESS。投递前校验原委托仍有效且结果密文未过期。PostgreSQL 合成用例覆盖委托到期而结果仍待发送，508 项本地回归通过。K8s 和真机测试继续挂起。
+- E-005 单条日程和待办结果隔离 IN_PROGRESS。确认卡更新前复核原委托；委托失效则仅走不含日程或待办详情的纯文本状态回执。509 项本地回归通过，覆盖待办经回查后、卡片更新前委托到期。K8s 和真机继续挂起。
+- E-005 确认卡回调 IN_PROGRESS。刷新卡片前核验原个人委托；失效时只更新通用状态，不重发标题、参会人或其他业务详情。510 项本地回归通过。K8s 和真机测试继续挂起。
+- E-005 确认卡回调 IN_PROGRESS。重复确认只返回已处理状态，不再刷新卡片；重复取消或过期仍可恢复对应终态提示。512 项本地回归通过，K8s 和真机验收继续挂起。
+- E-005 条件待办跨日 IN_PROGRESS。日期标签只用于日历判断和进度，不替换待办标题原文。只有同一天的日历观察才能给出忙闲结论。513 项本地回归通过，K8s 和真机继续挂起。
+- E-005 固定流程预算 IN_PROGRESS。条件待办本地续步使用工具派发余量 10 秒，模型续步继续要求 30 秒。两者沿用原委托绑定、两步上限和持久检查点。514 项本地回归通过。K8s 与真机测试仍挂起。
+- E-005 续步恢复 IN_PROGRESS。续步密文记录决策来自模型还是固定流程。遇到配置切换或缺少来源标记的旧续步，拒绝重用且不重新派发，沿用原工作流降级。517 项本地回归通过，K8s 和真机测试继续挂起。
+- E-005 群消息证据 IN_PROGRESS。已发现决议编号但续步无法运行、模型停止或续步失败时，原文以部分结果返回，不声称已续查。520 项本地回归通过，K8s 和真机继续挂起。
+- E-005/C08 检索证据 IN_PROGRESS。拒绝来源会话与消息记录不一致的搜索页，限定群搜索不接纳单聊，非法 singleChat 类型也拒绝。523 项本地回归通过，K8s 和真机继续挂起。
+- E-012 待办筛选 IN_PROGRESS。Agent Gateway 对各读取通道统一复核完成状态，过滤与请求不匹配的条目并标明结果不完整。查询全部时保留两种状态。525 项本地回归通过，K8s 和真机继续挂起。
+- E-005/C11 日历范围 IN_PROGRESS。本人主日历读取过滤与查询窗口完全不重叠的条目，保留跨边界的真实重叠日程。上游出现范围异常时返回部分结果，不据此判断完全空闲或生成可改期的完整快照。526 项本地回归通过，K8s 和真机继续挂起。
+- E-005/C11 日历结果反馈 IN_PROGRESS。部分结果使用明确的卡片摘要；部分结果且无条目时直接说明无法确认空闲。527 项本地回归通过，K8s 和真机验收继续挂起。
+- E-005 发布兼容性 IN_PROGRESS。本地 Helm 发布钩子将 0028 测试库迁移到当前版本，保留历史已完成任务与已接受 Outbox，不为历史记录补造卡片证据或投递时间。核验运行角色可更新新增字段。13 项发布定向测试与 Helm lint 通过，未访问挂起的测试集群。
+- E-005 只读验收取证 IN_PROGRESS。新增真实 PostgreSQL、合成记录的定向测试，验证同一员工去重，排除其他安装、过期请求、失败任务和未记录卡片证据；第二名员工补齐两类结果后才达到双员工计数。定向用例通过。K8s 和端到端验收仍挂起。
+- E-005 双员工卡片隔离 IN_PROGRESS。两个并发 PostgreSQL Worker 用独立员工委托读取带相同资源 ID 的合成日程，核对各自卡片只含本人结果、记录两份接收证据且无文本重复投递。3 项定向用例通过，真钉钉端到端验收仍挂起。
+- E-005 双员工撤权 IN_PROGRESS。两个 Worker 并发查询时，在 A 的日历读取后、卡片更新前撤权；A 仅收到失败状态，B 正常收到本人日程且只记录一份完整结果证据。530 项本地回归通过，K8s 与真实钉钉测试仍挂起。
+- E-005 Agent 配额隔离 IN_PROGRESS。持有本安装的同员工配额时，相同员工号、消息号和会话号在同企业另一安装以及另一企业同名安装均可独立领取任务。PostgreSQL 定向用例通过，K8s 验收继续挂起。
+- E-005/C08 分页证据 IN_PROGRESS。相同会话内同一消息 ID 出现不一致时，移除该消息并保留无冲突结果，标记部分结果；一致的重复消息仍去重。16 项群消息定向测试通过，真实接口待验。
+- E-012 待办分页 IN_PROGRESS。三个读取通道复用同一去重规则。同一待办 ID 出现不同状态或详情时移除冲突条目并返回部分结果，一致重复项仍只保留一次。532 项本地回归通过，K8s 和真机测试继续挂起。
+- E-012 待办查询反馈 IN_PROGRESS。部分结果在 AI 卡摘要标识；无可展示条目时明确说明查询不完整。533 项本地回归通过，K8s 和真机继续挂起。
+- E-005 群消息执行模式 IN_PROGRESS。固定规则续搜改为 Worker 原生模式，与限界循环共享隔离、预算和持久续步检查点。三路群消息评测去掉替代 Planner，走相同 Worker 入口。533 项本地回归与 Helm lint 通过，K8s 和真机验收继续挂起。
+- E-005 续步撤权 IN_PROGRESS。续步预留前若委托失效，立即走授权失败路径，已打开的进度卡可更新为失败状态。失效时不创建第二步检查点，534 项本地回归通过。K8s 和真机验收继续挂起。
+- E-005 AI 卡交付 IN_PROGRESS。最终卡片更新结果未知时保留 UNKNOWN，不重复发送文本，也不计入完整日历/待办卡片证据；未知日历卡片仅存空引用快照。明确失败仍可文本回退。534 项本地回归通过，K8s 和真机继续挂起。
+- E-005 AI 卡片恢复 IN_PROGRESS。迁移 0041 增加最终卡片派发标记，发送前提交。接手 Worker 发现标记时保留 UNKNOWN，不重发卡片或文本。若进程在提交标记后、实际请求前退出，也保守视为未知。534 项本地回归通过，新增的 Worker 中断定向用例另行通过。K8s 和真机继续挂起。
+- E-005 日历卡片恢复 IN_PROGRESS。派发标记与空日历引用在同一事务提交，成功后以已接受的结果更新。中断或交付未知时保留空引用，阻挡对更早日程的隐式回退。更新最小运行角色权限。534 项本地回归通过，新增中断用例与日历卡片用例定向通过。K8s 和真机继续挂起。
+- E-005 卡片验收预检 IN_PROGRESS。迁移至 0041 后可按安装统计两小时内最终卡片交付未知的任务数，供真机核对，完整卡片仍按员工计数。535 项本地回归通过。K8s 和真机验收继续挂起。
+- E-005 卡片发送异常 IN_PROGRESS。最终卡片发送抛出异常时记录脱敏异常类型，任务标记 UNKNOWN，禁止自动补发文本；明确拒绝仍走文本回退。535 项本地回归通过。K8s 和真机验收继续挂起。
+- E-005/E-014 群消息三路评测 IN_PROGRESS。新增模型续步越权和上游 503 两类合成样本，共 18 次 Worker 执行。循环拒绝越权续查，两个补查模式遇到 503 均保留证据并提示部分结果。535 项本地回归通过。K8s 与真机继续挂起。[对照证据](evidence/E-005/comparison-cases.md#群消息越权与故障验证)
+- E-005/C08 群消息证据提示 IN_PROGRESS。识别到单一决议引用，若按单步结束、续查被拒或续查无可用证据，保留首轮线索并提示结论和异议仍待核实。535 项本地回归通过。真机仍挂起。[评测证据](evidence/E-005/comparison-cases.md#群消息越权与故障验证)
+- E-008/C09 文档委托绑定 IN_PROGRESS。自然语言搜索和 /find-doc 均绑定任务捕获的委托引用；引用不符时在身份解析前拒绝。536 项本地回归通过。正文读取、总结及真机验收仍待验证。[证据](evidence/E-008/retrieval.md)
+- E-008/C08 群与消息委托绑定 IN_PROGRESS。群组查找、群历史和关键词搜索在 OAuth 刷新前核对原委托引用。错引用不触发出站请求，同一引用仍可刷新。536 项本地回归通过。K8s 和真机继续挂起。[证据](evidence/E-008/c08-message-search.md)
+- E-005 通讯录、待办和会议准备委托绑定 IN_PROGRESS。Worker 将任务的个人授权引用传入 Gateway。合成用例确认错引用的通讯录和两条 E-004 待办通道不产生出站调用。536 项本地回归通过。K8s 和真机继续挂起。
+- E-005/E-010 日历委托绑定 IN_PROGRESS。单步日历和条件待办的日历读取均在外部身份解析前核对任务绑定的委托引用。合成双员工并发校验各自引用，错误引用不出站。537 项本地回归通过。K8s 和真机继续挂起。[证据](evidence/E-005/live-acceptance.md)
+- E-005/C08 群消息跨轮引用 IN_PROGRESS。首轮与续查返回同一消息 ID 时，一致条目去重，冲突条目从结果排除并提示待核实。D09 合成评测重复 9 次，537 项本地回归通过。真机仍挂起。[证据](evidence/E-005/comparison-cases.md#群消息越权与故障验证)
+- E-005/C08 群消息分页冲突 IN_PROGRESS。Gateway 和加密检查点保留冲突键，防止续查分页过滤的冲突原文在合并时被首轮证据带回。D10 合成评测重复 9 次，537 项本地回归通过。K8s 和真机继续挂起。[证据](evidence/E-005/comparison-cases.md#群消息越权与故障验证)
+- E-005/E-010 条件待办日历反馈 IN_PROGRESS。无法识别的空日历响应按不可用处理，固定流程与循环不会误触发待办查询。70 项日历相关测试及更新 F04 后的 10 项定向验证通过。K8s 和真机继续挂起。[证据](evidence/E-005/comparison-cases.md#日历与待办三路对照)
+- E-010/C12 忙闲解析 IN_PROGRESS。同一参会人记录冲突或缺少忙闲列表时，会议确认提示未查到忙闲；一致重复记录仍按单人统计。35 项本地会议和日历定向测试通过。K8s 和真机继续挂起。
+- E-011/C13 创建和改期回查 IN_PROGRESS。单条与批量共用日程详情回查，显式请求参会人列表上限，并在返回后核对授权与事件 ID。合成会议首轮缺少参会人时仍待验证，完整时才确认。78 项定向测试通过。K8s 和真机继续挂起。
+- E-005/E-014 员工积压隔离 IN_PROGRESS。模型任务领取遇到员工配额争抢时，同一轮跳过该员工并继续扫描。PostgreSQL 用例验证 A 的领取未提交时可领取 B，且跨企业、安装和租约恢复保持隔离。541 项本地回归通过。K8s 和真机继续挂起。[证据](evidence/E-014/queue-load.md)
+- E-005/E-009 群评审 Skill IN_PROGRESS。明确询问指定群的评审结论及异议、且群消息工具已准入时，才加载仓库随应用打包的 SKILL.md。Worker 三路对照核验仅提供群消息搜索工具，普通检索和禁用通道均不加载。38 项定向测试通过。总结生成与证据校验待实现，K8s 和真机继续挂起。
+- E-009/C08 群评审摘要 IN_PROGRESS。对指定群中原文明示的评审结论和异议分组摘录，保留发送人、时间及回复内编号，并单列其他线索。各组最多四条，缺少证据时说明本次检索未找到。19 项合成定向测试通过。自由文本理解、真实引用准确率和钉钉真机仍待验证。[证据](evidence/E-005/comparison-cases.md)
+- E-005/E-014 群消息执行日志 IN_PROGRESS。Worker 输出 JSON 日志，按 task_id 串联模型请求、检索步骤和最终证据数量。run_id 从本次租约派生，不记租约原值；可用 EUREKA_LOG_LEVEL 调整级别。26 项本地定向测试通过，覆盖三路日志关联和脱敏。Bot 入站、Outbox 及跨进程追踪待接入。K8s 与真机继续挂起。
+- E-005/E-014 收件和投递追踪 IN_PROGRESS。Bot 与 Worker 共用 JSON 日志；在 Bot 落库、Outbox 投递、回执查询、投递超时归档和 AI 卡片终态处记录同一 task_id。11 项本地定向测试通过，覆盖合成故障与脱敏。K8s 日志采集和真机待验。
+- E-009/E-012 群消息转个人待办 IN_PROGRESS。私聊可发送「把『试点群』里关于『压测』的消息加到我的待办」，实际语法使用中文直角引号。固定流程通过原委托在指定群查唯一完整命中，复用加密检查点、待办确认、账本和回查。17 项本地定向测试通过，覆盖多命中、部分结果、未准入、撤权、重复确认及独立回查。K8s 与真机继续挂起。
+- E-012 Agent 待办草稿委托绑定 IN_PROGRESS。新增交接草稿将原授权引用与请求一同加密。待办 Worker 在解析钉钉身份之前以及准备确认时复核相同引用，旧格式草稿保留兼容。34 项本地定向测试通过，覆盖交接后重新授权及解析竞态。K8s 与真机继续挂起。
+- E-009/E-012 群消息转待办入口 IN_PROGRESS。支持不带引号的明确群名与主题，以及「加入」等常见表达；缺少范围时私聊提示补充。迁移 0042 为此类提示增加专用私聊模板，使其无需日历试点。35 项本地定向测试通过，临时库已验证升级与回滚。K8s 和真机继续挂起。
+- E-009 群话题总结 IN_PROGRESS。明确指定群和话题的总结请求，复用已准入群搜索与群评审 Skill；按原文明确标注的讨论结论、异议和后续事项分组引用。D11 三种模式各 3 次，每次 1 次模型请求及 1 次搜索。46 项本地定向测试通过；自由文本归纳与真实准确率继续待验。K8s 和真机仍挂起。[评测](evidence/E-005/comparison-cases.md)
+- E-005 工具注册 IN_PROGRESS。集中管理初始轮准入、JSON Schema 变体和名称解析，固定流程、群消息循环与群消息转待办共用允许列表。拒绝未注册工具和别名，保留今日历兼容入口。122 项模块测试通过。K8s 与真机仍挂起。
+- E-005 单步群消息恢复 IN_PROGRESS。单步与组合流程复用加密观察检查点。已保存结果在换 Worker 后沿原授权复用；只有派发标记时保守结束，不重查。30 项本地定向测试通过，验证模型及检索各只调用一次。K8s 和钉钉真机继续挂起。
+- E-005 用户取消排队请求 IN_PROGRESS。原单聊发送 /cancel-request 或「撤回上一条请求」，Inbox 事务只撤回本人该会话上一条尚未领取的模型请求，同时清除密文和 Job。正在领取时不跳回更旧请求。迁移 0043 新增私聊命令与回执，临时库验证升级与空库回滚。19 项本地定向测试通过，K8s 与真机继续挂起。
+- E-009/E-012 跨轮群消息转待办 IN_PROGRESS。迁移 0044 只保存五分钟加密引用。前一条办公请求须是同企业、安装、员工与单聊范围内的唯一完整群消息命中，且钉钉在追问收件前已受理回复。转换时重查同一群、日期和消息，复用私聊确认。32 项本地定向测试通过，覆盖卡片、文本、迟到、跨会话、替换消息及重新授权。K8s 和真机继续挂起。
+- E-009/E-012 多条群消息转待办 IN_PROGRESS。同单聊可引用上一条完整搜索或摘要的显示编号，按原群、日期和消息 ID 复核；摘要分组和重查顺序变化不会误选。无明确编号的多结果及超出范围的编号均不发起重查。39 项本地定向测试通过，无新增迁移。K8s 与真机仍挂起。
+- E-009/E-012 续查证据转待办 IN_PROGRESS。完整评审摘要按编号保存首轮和续查的检索来源，为选中消息复用实际命中的关键词，并复核相同群、日期和消息 ID。40 项本地定向测试通过，无新增迁移。K8s 与真机继续挂起。
+- E-005/E-011 阶段回归 IN_PROGRESS。整批本地回归 565 项通过，涵盖跨轮群消息、撤回命令、加密引用迁移及既有日程写入。会议卡片终态只确认已回查的日程与参会人名单；邀请消息投递尚无独立证据。文案调整另有 2 项会议定向测试通过。K8s 与真机继续挂起。
+- E-005/E-014 回复投递隔离 IN_PROGRESS。Outbox 超时归档跳过仍被其他 Worker 锁定的回复，继续领取本轮其他员工的待发回复。锁释放后仍按 UNKNOWN 归档，避免补发。18 项本地定向测试通过。K8s 与真机继续挂起。
+- E-005/E-014 交接追踪 IN_PROGRESS。迁移 0045 让 Agent 生成的日程及待办子任务继承父任务的 trace_id。交接暂存和 Outbox 投递、回执、未知归档可按同一编号关联。42 项本地定向测试通过，数据库迁移尚未发布，K8s 和真机继续挂起。
+- E-011/E-014 写入状态日志 IN_PROGRESS。待确认、确认、取消、派发预留、等待回查、已核验及结果未知可沿原请求 trace_id 串联。日志标明事务内暂存，提交结果以数据库账本为准。93 项本地定向测试通过。K8s 与真机继续挂起。
+- E-005/E-014 群消息检索时间预算 IN_PROGRESS。每次关键词检索的 DWS 群解析、组织校验和消息分页共用 35 秒预算，耗尽后停止派发并保留可用的部分结果。流读取失败时不再尝试读取同一响应。OAuth 凭证处理沿用独立超时。74 项本地模块测试通过。K8s 与真机继续挂起。
+- E-005/E-014 群消息检索租约预算 IN_PROGRESS。DWS 请求预算取 35 秒、当前 Worker 租约剩余时间和请求保留期三者的最小值。预算耗尽不发起 DWS 请求，连接和读取超时按剩余预算收紧。63 项本地定向测试通过。K8s 与真机继续挂起。
+- E-008/C09 多员工文档检索 IN_PROGRESS。一个安装可为试点知识库配置多名员工，命令、Agent 工具、Worker 与 Outbox 共用名单。每名员工分别使用本人委托，投递前复核文档可见性。60 项本地定向测试通过，Helm 离线渲染验证 Bot 和 Worker 配置。真实隔离验收及 K8s 继续挂起。[证据](evidence/E-008/retrieval.md)
+- E-005 排队请求控制 IN_PROGRESS。同一员工可在原单聊暂停、恢复或撤回上一条尚未被 Worker 领取的请求。暂停保留原到期时间，过期清理待领 Job。迁移 0046 已在临时 PostgreSQL 完成升降级，尚未发布。
+- E-009/E-012 群消息转待办消歧 IN_PROGRESS。多条完整命中时返回编号，员工在同一私聊回复编号后，Worker 使用原委托复核群、日期及消息 ID，再进入既有确认流程。卡片与文本均支持。群消息、Inbox 和机器人回复模块合计 246 项本地测试通过，两项改动待提交，真机交由员工验收。
+- E-009/C08 群讨论原话提取 IN_PROGRESS。Worker 可对未加标签的明确决定、反对和后续承诺分组，回复与跨轮引用使用同一编号顺序。44 项群消息模块测试通过，无新增模型调用或迁移；真实覆盖率待测，尚未部署。[合成证据](evidence/E-005/comparison-cases.md)
+- E-009/C07 按日期总结群历史 IN_PROGRESS。「项目评审群今天聊了什么」按原委托读取指定群的历史，最多 14 天。原话附时间和发件人，分页不全时提示覆盖范围。48 项群消息模块测试通过，含非群成员拒绝、到期预算及换 Worker 后复用检查点。无新增迁移，尚未提交或部署。
+- E-009/E-012 历史摘要转待办 IN_PROGRESS。同一私聊可发送「把摘要第 1 条转成待办」。只引用已受理且完整的摘要，按原个人委托复核消息当天、原群 ID 和消息 ID，再返回确认卡。48 项群消息模块测试通过，包含卡片引用、文本回退、同名替换群拒绝和待确认账本。无新增迁移，尚未提交或部署。
+- E-008/C09 文档编号追问 IN_PROGRESS。「第一份」按最近一次已受理回复的顺序选中节点，返回标题和节点前再次复核同一员工委托及节点权限。迁移 0047 和发布时运行角色授权已接入。5 项追问定向用例及 588 项本地阶段全量回归通过。真实钉钉和正文读取仍待验证，尚未提交或部署。[合成证据](evidence/E-008/retrieval.md)
+- E-008/C10 文档正文候选 IN_PROGRESS。「读取第一份正文」和「总结第一份」通过指定节点的本人委托读取在线文档，在 Worker 本地生成有界预览与原文要点，发送前再次查 ACL。125 项相关本地测试通过，Helm 已离线验证可选配置；真实委托和获准服务入口待验，尚未部署。[合成证据](evidence/E-008/retrieval.md#c10-在线文档正文候选)
+- E-010/E-011 会议开始时间澄清 IN_PROGRESS。单场会议缺开始时间时提示补充，同员工原私聊可在五分钟内继续。用例覆盖原日期跨午夜、提示晚到、跨会话拒绝、时间歧义和模型给出不同时间。83 项日程与相关运行角色测试通过，迁移 0048 通过临时库升降级，尚未提交或部署。
+- E-005/E-010 会议澄清续办 IN_PROGRESS。以补充时间的入站时刻判定有效期，处理未完成前保留可用上下文。合成 PostgreSQL 用例验证原窗口结束后换 Worker，模型累计调用一次、会议草稿交接一次，无写入；超时后才收到的答复被拒绝。24 项定向测试通过，无新增迁移，尚未部署。
+- E-005 运行中请求撤回 IN_PROGRESS。原私聊可撤回尚未预留结果投递的模型请求，旧租约和短期模型状态随事务清理；原进度卡可按任务编号结束。合成用例覆盖领取竞态、最终投递边界、Worker 中断和会议草稿交接前撤回。605 项本地阶段全量回归通过，迁移 0049 已由临时库验证，尚未提交或部署。
+- E-008/C09/C10 文档组合任务 IN_PROGRESS。「总结《标题》」先检索再读取正文，只有完整搜索且唯一同名时自动续读；其他情况返回候选和编号。两步使用原员工的委托及同一知识库的加密检查点。72 项文档和续步相关定向测试通过，模拟 Worker 接手后检索和正文读取均未重复。真实入口待核验，尚未部署。
+- E-005 运行中请求暂停 IN_PROGRESS。模型决定和工具观察保存后可暂停，同一员工可在原私聊恢复。合成用例覆盖模型执行中暂停、工具执行中暂停、提前恢复和换 Worker 后复用，原到期时间保持。129 项相关本地测试通过，迁移 0050 通过临时库升降级，尚未提交或部署。
+- E-005/E-010/E-011 日程执行和授权交接 IN_PROGRESS。日历读写调度迁出个人资料检查模块，工具结果输出结构化日志。改期与取消在查日历前核对原委托，Agent 和选择卡草稿绑定原员工授权，换授权后不生成确认卡，卡片子任务继承原 trace_id。85 项日程与会议测试通过，无新增迁移，尚未部署。
+- E-005/E-010 日程查询检查点 IN_PROGRESS。今日和日期范围查询均保留短期加密结果，已保存结果在暂停恢复或租约接手后只读复用；只有派发标记时提示重试。合成测试覆盖全天与计时日程恢复、未知读取和暂停。113 项相关测试通过，无新增迁移，尚未部署。
+- E-005/E-007 联系人与群聊查找检查点 IN_PROGRESS。C05、C06 复用任务的加密观察。换 Worker 后沿原委托复用候选，派发结果未知时提示重试，授权变更后不发送候选。联系人、群查找及模型检查点合计 54 项本地测试通过，含临时 PostgreSQL 的 6 项接手用例。无新增迁移，尚未提交或部署，真机交由员工验收。
+- E-005/E-012 待办查询检查点 IN_PROGRESS。单步查询加密保存通道、筛选条件与结果，接手复用原结果。独立 Todo MCP 通道在卡片派发和私聊 Outbox 复核原授权，原授权撤销或过期后不发待办内容。相关模块 250 项通过，随后 5 项 MCP 定向用例验证过期校验。迁移 0051 通过临时 PostgreSQL 升降级，尚未提交或部署，真机交由员工验收。
+- E-005/E-008 文档检索续办 IN_PROGRESS。自然语言搜索与指定标题总结共用加密搜索检查点。接手复用候选，发送前再次复核节点权限；已派发但结果未知时提示重试。开通正文能力时按最终可见编号提示「总结第一份」。本地 78 项定向测试通过，无新增迁移，尚未提交或部署。[合成证据](evidence/E-008/retrieval.md)
+- E-005/E-009 群历史直读 IN_PROGRESS。「查看某群昨天的历史消息」走固定流程，返回原消息及发送时间。日期按入站时的北京时间计算，最多 14 天。直读与总结共用绑定群范围和日期的加密观察。换 Worker 后复用已完成的读取。91 项本地定向测试通过，无新增迁移，尚未提交或部署。
+- E-005/E-009 群回复投递准入 IN_PROGRESS。群目录和群消息回复按密文绑定的实际类别独立校验准入。只有一项能力开放时，禁止投递来自另一项或未标记类别的旧成功回复。94 项相关测试、631 项本地阶段全量回归通过，迁移 0052 由临时 PostgreSQL 验证。尚未提交或部署，真机交由员工验收。
+- E-005/E-009 群总结语义归类 IN_PROGRESS。指定群和日期的总结可对无标签原话追加一次受控归类，模型只返回原文编号和结论、异议或后续事项标签。输出继续引用原消息，错误编号或非法函数回退到原有摘录，Worker 接手复用结果。69 项本地定向测试通过，Helm 离线渲染通过。默认关闭，真实模型授权与质量待验，尚未提交或部署。
+- E-005/E-009 群话题总结语义归类 IN_PROGRESS。限定已解析的单个群，复用日期总结的归类和引文呈现。模型选工具后，第二步优先用于原有补查，已补查时使用本地摘录。72 项本地定向测试通过，含补查互斥、范围缺失与换 Worker 复用。无新增迁移，功能仍默认关闭，尚未提交或部署。
+- E-005/E-008/E-012 文档转个人待办 IN_PROGRESS。「把第一份文档加入我的待办」绑定同员工同私聊已受理的文档回复，按最终可见编号选取并复核节点权限。待办确认卡展示文档标题及来源，沿用既有确认和写入账本。72 项文档及待办测试通过，含节点权限移除、跨会话、待办未准入及卡片待确认。无新增迁移，尚未提交或部署。
+- E-005/E-010/E-012 写入状态查询 IN_PROGRESS。员工在原私聊问「刚才的待办执行状态」或「会议确认进度」时，按最近 24 小时内本私聊的写入账本回复，只读取状态不触发确认或派发。覆盖等待确认、已确认、已核验和未知结果，并校验本人委托和会话归属。5 项定向测试通过，迁移 0053 由临时 PostgreSQL 升降级验证，尚未提交或部署。
+- E-005/E-010 会议分轮补问 IN_PROGRESS。会议缺开始时间时，同一私聊可分次回复日期、几点和时长，补问提示仅缺的字段。各轮继承原请求的五分钟时限，换 Worker 可续办。时间齐全后生成绑定原时间的确认草稿。会议与检查点 38 项通过，完成状态格式收尾后 13 项相关用例通过。无新增迁移，尚未提交或部署。
+
+### 2026-12-11 E-011/C13 日程详情回查参数修复
+
+- 真机复测「把15点的改期验收测试会推迟半小时」时，日程列表读取成功，但单事件详情回查返回 `HTTP 400 / invalidParameter`，开发者提示为 `Max attendees must within range [0,500]`。根因是适配器错误复用了创建日程的业务上限 `MAX_EVENT_ATTENDEES=5000` 作为详情 GET 的 `maxAttendees`，而非授权、会议取消或模型路由问题。
+- 详情读取改用独立的 `CALENDAR_DETAIL_ATTENDEE_LIMIT=500`；返回恰好 500 位参会人时按可能截断处理，不生成多人会议变更摘要。新增契约回归，并把两组 PostgreSQL 测试中的错误参数断言改为 500。无数据库迁移。
+- 本地回归：日程定向 `14 passed`，两组 PostgreSQL 集成 `240 passed`，全量 `650 passed in 36.30s`；Helm lint 通过。提交 `1204bc1` 构建 `20261211-1204`，发布至 `kubernetes-admin@kubernetes / eureka-dev` Helm revision 28，仓库 digest `sha256:7568f76168f95a137e19fe6e69e0114082ba2d03050d60770025ece2cae7cb33`，API 1/1、Bot 1/1、Worker 2/2，两个 Service smoke 通过。
+- 发布后以同一员工现有委托运行不写入探针：日程列表 `ok`，目标唯一命中，详情可用，并成功构造成北京时间 `15:30–16:00` 的更新草稿。该测试会当前只有本人 1 位参会人，尚未覆盖多人会议受邀人侧；真机确认卡、单次派发、重复点击及结果回复仍待客户端复测。
+
+- IM-01 DONE：Eureka 单聊办公请求首次入库后异步贴「收到」，重投跳过，进度与业务结果复用同一张卡片。2026-12-13 13:05 桌面端 Eureka 单聊实测「我今天有什么日程？」原气泡出现「收到 | Eureka」，卡片首行显示今天主日历无日程，耗时 3.2s。首次发送未见入库，重发成功。Worker 记录 no_match、卡片 ACCEPTED。未单独截获瞬时进度。代码 2ebef5e，make release APPLY=1 全量 698 项、lint、smoke 通过，另补回执去重及准入定向测试 1 项通过。eureka-dev revision 30，前一版本 29。
+
+### 2026-12-15 · E-005 / E-008 / E-009 · 私聊短期记忆 IN_PROGRESS
+
+- 本地实现同会话顺序领取、同员工配额、并发投递防插队、加密读取快照和按需文档引用。首批覆盖日程、待办、群消息读取主题与个人文档。详见 [短期记忆验证记录](evidence/E-005/session-turns.md) 与 ADR。
+- 迁移 0056 依赖 0055，发布前须升级并刷新运行角色授权。回滚先恢复上一版应用，保留短期表至过期清理。未进行远端部署与钉钉真人验收。
+
+### 2026-12-15 · E-008 / E-005 · 移除 OpenAPI documentPilot 并接入 DWS Doc MCP 到 R3 组合 Loop IN_PROGRESS
+
+- 移除 OpenAPI `documentPilot` 模块、`/find-doc` 命令、`SERVER_DOCUMENT` 通道及 Helm `documentPilot` 配置，并将 R3 组合读取（`group_document_read.py` 群消息→文档/冲突对比、`document_directory_read.py` 文档→通讯录核验）统一切换至 DWS Doc MCP（`search_my_docs` + `read_my_doc`），新增迁移 `0055_composed_reply_kinds` 在投递时按组合类别校验权限。
+- 本地验证：R3 PostgreSQL 定向 `31 passed`、`helm lint deploy/helm/eureka` 0 失败、全量 pytest `803 passed` + 并发编辑后的取消用例复测 `4 passed`（全部通过）；暂未提交 Git（工作区含同分支并行会话的 `session_turns` 改动）与未做远端部署/真机验收（本机 Docker Desktop 未启动）。
+
+### 2026-12-15 · E-008 / E-005 · 单聊与群聊公共能力整合（P0 + P1） IN_PROGRESS
+
+- **P0（统一请求上下文与回复策略）**：新增 `src/eureka/tasks/request_context.py` 与 `src/eureka/tasks/reply_policy.py`，在 `model_query.py`（单聊）与 `group_interaction.py`（群聊）接入服务端可信 `RequestContext`；将群聊公开白名单与硬敏感 PII 外泄拦截统一收口至 `reply_policy.evaluate_reply_audience`，同时保留单/群各自独立的入口适配、授权边界与私聊交接确认绑定。
+- **P1（统一群消息服务）**：新增 `src/eureka/tools/group_message_service.py`（`GroupMessageService`），合并 `gateway_messages.py` 与 `gateway_group_interaction.py` 重复的 C06 群名解析、C07 历史读取、多关键词/实体/兜底检索、触发消息过滤及摘要渲染（`summarize_evidence`）；单聊、群聊相关模块净删约 193 行重复代码，且群聊复用可信 `group_id` 跳过 C06 查群。
+- **本地定向测试**：新增 `tests/test_shared_chat_capabilities.py`，运行定向 pytest（`test_shared_chat_capabilities.py`、`test_group_interaction.py`、`test_group_interaction_postgres.py`、`test_dws_messages.py`、`test_dws_messages_postgres.py`）实测 `189 passed`（临时 PostgreSQL 迁移与回归全部通过）。无数据库迁移，暂未提交或部署至 `alpha-eureka-v2`，下一步推进 P2（统一只读 Agent Loop 与渐进式工具披露）。
+
+### 2026-12-15 · E-005 / E-008 · 统一只读 Agent Loop、动态工具披露与去正则（P2 + P3） IN_PROGRESS
+
+- **P2（动态工具披露 + 统一只读 Loop）**：新增 `src/eureka/agent/tool_availability.py` 与 `src/eureka/tasks/agent_execution.py`（`execute_group_read_loop`），在 `group_tools.py` 新增服务端绑定 `group_id` 的渐进式续步工具 `BOUND_GROUP_MESSAGES`（支持 `summarize: bool`）、`BOUND_GROUP_DETAIL`、`BOUND_MESSAGE_SEARCH`。私聊发送「总结下测试群这周的内容」等任意自然语言表达时，Step 1 仅暴露 `search_visible_groups`，唯一命中群后 Step 2 动态披露绑定该群的读取/总结工具并跳过重复 C06 查群；用户仅找群时 Step 2 返回 `FINISH` 直接回复群结果。群聊因已绑定 `source_group_id` 直接披露本群工具并按引用动态开放 `summarize_quote`。
+- **P3（统一决策 + 移除重复意图正则）**：新增 `ModelDecision`（`CALL_TOOL` / `FINISH` / `CLARIFY` / `HANDOFF_PRIVATE` / `PROPOSE_WRITE`）与 `ChatPlanner.decide(...)` 统一私聊与群聊自然语言决策；移除 `model_query.py` 与 `planner.py` 中的 `group_history_request`、`direct_lookup_kind`、`is_group_lookup_request`、`is_todo_status_change_request`、`is_meeting_creation_request` 正则拦截及 `scoped_summary` 工具缩窄锁。
+- **本地定向测试**：新增 `tests/test_p2_p3_agent_loop.py`，并更新旧正则断言用例覆盖真实 PostgreSQL 两步渐进式披露、崩溃恢复、非成员隔离与三步语义归类检查点；7 个定向测试文件合计 `221 passed`（单元测试 `112 passed` + 群聊/消息 PostgreSQL 集成测试 `109 passed`）。无数据库迁移，暂未提交或部署至 `alpha-eureka-v2`。
+
+### 2026-12-15 · E-012 / C15 · 多人待办回查与成功回执展示修复 IN_PROGRESS
+
+- 真机验证发现两个问题：① 钉钉 `personalTasks` 创建多人待办时详情回查会返回镜像 `participantIds == executorIds`，原有回查仅允许 `[]` / `[self]` 导致误报 `todo_unknown_v1`；② 多人/指派待办确认卡标题仍写「请确认创建个人待办」，且回查通过后未在卡片中显式标出已成功为哪些人创建待办。
+- 修复 `src/eureka/integrations/dingtalk/todo.py`、`src/eureka/tasks/todo_confirmation.py`、`src/eureka/tasks/delivery_handlers.py`，补充多人回查与成功卡片定向回归测试；定向 pytest（`test_dingtalk_todo.py` + `test_group_interaction_postgres.py -k "todo or readback"`）实测 **`40 passed`**。无数据库迁移，待部署至 `alpha-eureka-v2` 真机复测。
+
+### 2026-12-15 · E-008 / E-009 · 群消息总结保留回复话题与主体对象 IN_PROGRESS
+
+- 探测真实 DWS `list_conversation_message_v2` 返回结构，确认回复消息携带 `quotedMessage`（同群 `openConversationId` + `sender` + `content`）及 `atOpenDingTalkIds`。
+- 修复 `src/eureka/integrations/dingtalk/dws_messages.py` 提取经同群校验的 `quotedMessage` 前缀（跨群或缺失会话 ID 一律丢弃，防止越权泄漏）与 `atOpenDingTalkIds` 机器人自滤，并强化 `src/eureka/agent/group_summary.py` 提示词要求摘要保留话题上下文及「由谁做什么、发给谁」明确主体；定向 pytest（`test_shared_chat_capabilities.py`、`test_group_interaction.py`、`test_dws_messages.py`）实测 **`82 passed`**。无数据库迁移，待与多人待办修复一并部署至 `alpha-eureka-v2` 复测。
+
+### 2026-12-15 E-010/E-011 · C13 群引用会议分轮补全
+
+- IN_PROGRESS。本地已实现，真实模型和钉钉验收待做。提交可按 git log -1 --grep="E-010 群引用会议分轮补全" 定位。
+- agent/planner.py、tasks/draft_update.py、meeting_draft.py、meeting_clarification.py、model_query.py 和对应测试。新增可复用的草案更新协议，仅接入群引用会议。原有私聊时间补充和待办入口保留。见同日 ADR 和能力矩阵。
+- 本地 .venv/Scripts/python.exe -m pytest tests/test_group_interaction_postgres.py tests/test_meeting_invite_postgres.py tests/test_meeting_draft.py tests/test_group_interaction.py tests/test_meeting_invite.py tests/test_p2_p3_agent_loop.py -q 使用独立临时目录，115 通过。合成模型及平台、真实本地 PostgreSQL。引用主题后修改标题、补日期时间和时长、指定原群所有人，最后仅一张私聊确认卡，账本 WAITING。无效参数可从空草案继续或取消。覆盖原群成员校验失败、委托变化、过期与回执门槛。
+- 扩展回归 pytest tests --ignore-glob="*postgres*" --ignore=tests/test_helm_image_placement.py --ignore=tests/test_merge_migrations.py 为 499 通过、4 跳过、1 失败。test_todo_write_lifecycle.py:435 提示词长度 1235 超出 1100 限制，git archive 7482138 独立复现。未更改此断言。
+- 风险为模型误判新任务或时间语义。五分钟从首轮私聊草案收件起算，仅接续相邻已受理提示。尚未构建、部署或执行真实写入。无迁移。回滚前先停止接收新草案，等待已有草案过期并清理待处理回复，再恢复前版 Worker。
+
+### 2026-12-15 E-005/E-010/E-011 · C13 通用 ask_user_question 恢复会议任务
+
+- IN_PROGRESS。本地候选替代 06fe3c4 的草案更新工具和私聊时间正则分支。Git 定位命令为 git log -1 --grep="E-010 通用 ask_user_question"。变更涉及 tools/ask_user_question.py、registry、proposals、calendar_tools，agent 的 planner、runtime、tool_availability，tasks 的 pending_question、model_query、agent_model_steps、agent_outcomes、group_interaction、quoted_write，对应测试和同日 ADR、C13。
+- 模型动态提供已知参数、问题和选项。普通私聊、引用消息及信息不全的全群会议可私聊接续。服务端绑定允许恢复的业务工具，校验结构和真实候选引用，原群与凭证不由模型指定。候选引用模式合成测试已覆盖，待办、选群和联系人消歧未启用。新请求独立重新规划。未增加依赖或表结构。
+- 本地 .venv/Scripts/python.exe -m pytest tests/test_meeting_invite_postgres.py tests/test_group_interaction_postgres.py tests/test_group_details_postgres.py tests/test_ask_user_question.py tests/test_group_interaction.py tests/test_meeting_invite.py tests/test_p2_p3_agent_loop.py tests/test_todo_write_lifecycle.py -q 使用独立临时目录，143 通过。真实本地 PostgreSQL，模拟模型与钉钉。覆盖动态多题、选项和自由回答、修改、取消、新请求、跨会话拒绝、受理时序、过期、换授权、重启重放、成员核验和单张私聊确认卡。未确认时账本保持 WAITING。
+- 扩展回归 pytest tests --ignore-glob="*postgres*" --ignore=tests/test_helm_image_placement.py --ignore=tests/test_merge_migrations.py -rs 为 504 通过、4 个可选 runtime-poc 用例跳过，与前组有重叠。精简公共工具说明后原提示词长度断言通过。git diff --check 通过。
+- 尚未构建、推送、部署或真实写入。真实模型的字段保留、相对时间解释、选项措辞及客户端投递待验证。发布与回滚均应待现有五分钟追问到期并处理完在途任务后统一切换 Worker 镜像，避免跨版本恢复旧状态。
+
+### 2026-12-15 · E-005 / E-008 · 升级为统一工具执行循环（Unified Agent Loop） IN_PROGRESS
+
+- **统一执行循环**：在 `src/eureka/agent/runtime.py` 新增 `run_agent_loop` + `LoopOutcome`（步数上限 `MAX_UNIFIED_LOOP_STEPS = 4`），支持任意只读工具自由多步组合并在命中 `PROPOSE_WRITE`、`CLARIFY`（`ask_user_question`）、`HANDOFF_PRIVATE`、`FINISH` 或重复/越权状态时干净退出；写入继续 100% 走确认卡与写入账本，绝不自动执行。
+- **全局工具注册与渐进式披露**：在 `src/eureka/agent/tool_availability.py` 新增 `disclose_loop_followup_tools`，在 `src/eureka/tasks/agent_execution.py` 实现 `execute_unified_agent_loop`，将 `list_unread_chats`、`list_my_mentions`、`search_visible_groups`、`read_group_messages`、`read_group_detail`、`search_group_messages`、`search_my_docs`、`read_my_doc_content`、`calendar_range`、`todo_list`、`contact_search` 统一注册并共享服务端已核验实体表（`verified_groups` / `verified_docs`，原始 ID 不暴露给模型），在 `model_query.py` 统一接入。
+- **本地定向测试**：新增 `tests/test_unified_agent_loop_postgres.py` 并扩展 `tests/test_p2_p3_agent_loop.py`；随后进一步将私聊与群聊（`execute_group_agent_loop`）全部默认迁入统一 `run_agent_loop`、放开 `LoopMemory.bind` 偏好选项并补齐文档 `D1..Dn` 收敛与群聊追问直推私聊、修复 `handle_group_detail`（`detail.info`）与 `handle_message_search` 回归、并清除全部残留专用意图路由与旧工作流模块（`document_directory_read.py` / `group_document_read.py` / `extract_group_search_slots` / `group_history_request` / `direct_lookup_kind` / `is_todo_status_change_request` 等）。定向验证：`test_agent_policy.py`、`test_agent_message_search.py`、`test_conditional_todo.py`、`test_ask_user_question.py`、`test_group_interaction.py`、`test_p2_p3_agent_loop.py`、`test_shared_chat_capabilities.py`、`test_dws_docs.py`、`test_dws_groups.py`、`test_dws_messages.py`、`test_unified_agent_loop_postgres.py` 共 **`158 passed`**；`test_group_details_postgres.py` + `test_group_interaction_postgres.py`（含新增群多步 Loop 与群追问直推私聊用例）共 **`38 passed`**。无数据库迁移，准备提交并部署至 `alpha-eureka-v2` 开展真机复测。
+
+### 2026-12-16 · E-005 / E-008 / E-010 · 追问与同名消歧 IN_PROGRESS
+
+- 更新 Agent Loop、追问校验、文档引用、消息回复和会议及待办网关。失败后仅由模型重试生成问题，保留原任务、已选候选和剩余读取次数。设计记录见 ADR 同日条目。
+- 本地 `pytest tests/test_unified_agent_loop_postgres.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_meeting_invite.py -k "candidate or contact or loop_memory or retries_dynamic or agent_resume or verified_option or never_expand or test_unified_loop_unread or correct_name or group_meeting_resolves_extras"` 通过 22 项。使用本地 PostgreSQL、模拟模型及钉钉接口。覆盖更正姓名、二次追问校验失败后恢复、消息时间范围、会议参会人、待办执行人、候选顺序变化及失效拒绝。无外部写入。
+- 尚未部署或真机验收。消息仍按姓名过滤。无需迁移，回滚可恢复前一镜像并等待旧追问到期。提交见当前分支 Git 记录。
+
+### 2026-12-16 · E-005 / C01 / C03 私聊模型中断恢复与进度 IN_PROGRESS
+
+- 本地修改 planner、agent_execution、model_query、pending_question、ai_card_stream、ask_user_question 和 domain_tools。中断不再生成空追问，阶段卡和中断提示区分工具加载、规划与写入。提交见本节所在 Git 提交。
+- 本地运行 `pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_ai_card_stream.py -k "interrupted or retries_dynamic_question or reporter or correct_name or deferred_tools_end" --maxfail=2`，9 通过，17 未选。PostgreSQL 实测，模型、钉钉及卡片使用模拟响应。覆盖超时不追加修正、断连续跑、保留答案、跨员工隔离、取消和卡片收尾。
+- 未部署，待验证测试 Worker 与钉钉客户端实际延迟、恢复和写入确认。单次模型调用仍可能超时。无迁移，回滚可恢复上一镜像，旧版本忽略新格式中断记录。
+
+### 2026-12-16 · E-005 / E-008 / E-011 由已展示消息给来源群创建共享待办 IN_PROGRESS
+
+- 修改 conversation、agent_execution、group_tools、context_tools、model_query、model_read_outcomes、group_messages_reply、ask_user_question。区分本轮群候选和历史引用，纠正群名字段里的有效历史引用，拒绝失效、冲突和跨范围引用。完整多条命中给出编号引用提示。追问拒绝重复片段和空列表指引。
+- 既有消息待办工具支持明确选择来源群全员。回查原群、原消息后通过现有 Tool Gateway 核验完整成员和身份，生成一张私聊确认卡。成员核验失败不创建个人草稿。Git 记录见本节所在提交。
+- 本地运行 `pytest tests/test_dws_messages_postgres.py tests/test_ask_user_question.py tests/test_session_memory.py tests/test_p2_p3_agent_loop.py -k "previous_message_to_todo and (group_all or group_denied or different_message or reauthorized or text) or reject_repeated or message_todo_tool or reference_scope_is_narrowed or retries_dynamic_question" --maxfail=2`，11 通过。PostgreSQL 实测，模型和钉钉使用合成响应，核实私聊确认卡入队。未调用真实写入。
+- 无数据库迁移，未部署。测试环境仍需核验模型选参和客户端确认卡。回滚可恢复旧版镜像，旧版无法解析新增的执行范围字段。
+
+### 2026-12-17 · E-005 / C01 私聊 Goal Controller IN_PROGRESS
+
+- 本地实现见同日 ADR 和本节所在 Git 提交。新增 tasks/goal_controller.py、0059_agent_goals 迁移，更新 vault、grant_runtime、e005-preflight、model_query、pending_question、agent_outcomes、batch_selection、request_cancellation。支持原始目标加密持久化、跨轮认领、暂停恢复、取消、交接子任务及过期清理。进度卡收尾前重新校验租约，避免撤回后显示普通结束。
+- 本地使用独立临时目录运行 pytest tests/test_unified_agent_loop_postgres.py，11 通过。运行 pytest tests/test_dws_messages_postgres.py tests/test_inbox_postgres.py -k "cancellation_closes_progress or running_request_pauses or batch_selection_form_card_end_to_end or cancel_latest_agent_request or paused_request_stays"，13 通过，253 未选。测试对齐统一循环的首轮与观察后两次决策，区分进度和终态卡。真实临时 PostgreSQL 升降级，模型及钉钉均模拟。覆盖多目标切换、跨员工密文隔离、重启恢复、原期限、查询待判定、提议关联及受限角色批量流程。
+- 未部署，未调用真实钉钉。上线前迁移、重跑 grant_runtime、检查测试 Worker 和私聊，回滚前按 ADR 排空新格式追问。目标期限内仍需接入完成判断、确认后回查和多事项续跑。尚不能阻止模型提前结束本轮。
+
+### 2026-12-17 · E-005 / C01 私聊目标完成判断 IN_PROGRESS
+
+- 本地实现及决策见同日 ADR、本节所在 Git 提交。修改 agent/planner、runtime、tasks/agent_execution、agent_model_steps、goal_controller、model_query、grant_runtime、e005-preflight，新增迁移 0060。工具中间成功、空停止、无效证据、重复调用和预算耗尽均不能直接标记完成。
+- 使用本地虚拟环境和独立临时目录运行 pytest tests/test_unified_agent_loop_postgres.py tests/test_dws_messages_postgres.py tests/test_p2_p3_agent_loop.py tests/test_inbox_postgres.py tests/test_dws_docs_postgres.py tests/test_session_memory.py -k "batch_selection_form_card_end_to_end or folder_scoped_search_through_agent_loop or cross_worker_doc_reference or calendar_then_document or (previous_message_to_todo and (todo_choice or text or group_all or group_denied or different_message or reauthorized)) or unified_agent_loop_postgres or running_request_pauses or test_p2_p3_agent_loop"，44 通过，278 未选。另运行 pytest tests/test_p2_p3_agent_loop.py -k goal_review，新增校验测试 1 通过。测试用临时 PostgreSQL 升降级，模型、钉钉均模拟。
+- 日程后漏查待办得到纠正，两项均有证据后完成。连续无效结束可中断恢复，读消息后继续提议待办，多条待选保持等待。未进行真实写入，未部署，仍需按 ADR 迁移并验证测试 Worker、真实模型的拆分和长请求输出、钉钉客户端。写入后回查与剩余目标自动续跑单独验收。
+
+### 2026-12-17 · E-005 / E-011 / C01 / C13 / C15 多事项执行和确认后续跑 IN_PROGRESS
+
+- 本地变更见同日 ADR 及本节所在 Git 提交。新增 0061_goal_continuation、tasks/goal_continuation，更新 goal_controller、model_query、agent_execution、agent_outcomes、agent/loop_memory、planner、vault、grant_runtime、e005-preflight、test_unified_agent_loop_postgres 和能力矩阵。现有 Worker 轮询复用原任务队列，单项写入经账本核实后按同一目标继续决策。
+- 在独立临时目录使用本地虚拟环境执行 pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_inbox_postgres.py -k "unified_agent_loop_postgres or test_p2_p3_agent_loop or batch_selection_form_card_end_to_end or todo_private_confirmation_is_scoped"。42 通过，182 未选。临时 PostgreSQL 真实升降级，模拟模型、钉钉和私聊确认。包含 12 个新场景，验证双确认双回查、按需加载工具、同类待办、写后读、追问、中断恢复、重复提议、回查重试、授权重建隔离、取消、过期和未知结果。续跑换用独立连接，重复调度无新增任务，内部入队不刷新个人空闲期限。
+- 未构建镜像、未部署、未真实写入。测试环境需验证 0061、运行账号授权、模型按原目标选择后续工具和钉钉回执次序。旧提议不补跑，批量表单独立流程不触发本次续跑。模型误判、参数变体及长请求上限仍需实测。部署与回滚见 ADR。
+
+
+### 2026-12-17 · E-005 查询中断恢复去重（IN_PROGRESS）
+
+- 修改 agent/loop_memory、planner、tools/domain_tools、proposals、tasks/agent_execution、agent_calendar、agent_todo、model_query、goal_continuation 及对应测试，提交见本节所在 Git 记录。目标编号校验取代原文拼接。中断提示带已取得的结果，恢复时只补缺项。设计、上限、升级与回滚见同日 ADR。关联 C01、C11、C14。
+- 本地虚拟环境执行 pytest，临时 PostgreSQL，模拟模型和钉钉。统一循环、P2/P3、按需加载及 DWS 和会话相关选例 67 通过。补充筛选变更并调整缓存后，在前三个文件以 -k "resume_calendar_and_undone or verified_write_continues or goal_review or correct_name_retry" 复测 28 通过。独立导出暂存版本运行 pytest tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py tests/test_deferred_tools.py -k "resume_calendar_and_undone or goal_review or deferred_tools" 共 20 通过。各轮有重叠。
+- test_resume_calendar_and_undone_todos_once 使用原句与合成数据，跨连接验证正常、日程后中断、两项后超时、完成核对失败、改变筛选、重复选日程及撤权重授。相同日程与未完成待办均只查一次，全部待办不能替代未完成筛选。未构建、部署或发起真实请求，待测试环境复验。
+
+
+### 2026-12-17 · E-005 / E-011 参数纠错与确认后自动查询（IN_PROGRESS）
+
+- 本节所在提交修改 agent/planner、tool_feedback、tool_availability、conversation、tools/registry、todo_tools、tasks/agent_execution、model_query、batch_selection 及对应测试和文档。三个待办入口分别校验，已准入工具的参数错误以受控报告返回模型。另修复批量子任务外键顺序，核对仅查通讯录时的候选选择恢复。原因、部署及回滚见同日 ADR，关联 C01、C11、C15。
+- 对照测试 Worker 开关启用按需加载、表单、日程和待办试点、DWS 通讯录、群搜索、群消息及文档能力。test_verified_write_continues_original_goal 使用用户原句、临时 PostgreSQL 和模拟网络，实际执行请求序列化、确认、回查和跨连接续跑。live_shape、repair、resume_repair 验证明天 17:00 截止、拒绝跨会话及重复确认、只创建一次、回查后自动查询次日日程一次并交付。真实模型、客户端卡片和钉钉接口未联调，未部署。
+- 本地虚拟环境 pytest -q 运行 test_deferred_tools、test_todo_write_lifecycle、test_p2_p3_agent_loop、test_ask_user_question、test_dingtalk_calendar、test_dingtalk_todo，126 通过。此前 test_unified_agent_loop_postgres 和 test_todo_write_postgres 合计 40 通过。最后在这两个文件与 test_group_interaction_postgres 使用 -k "live_shape or repair or correct_name_retry or assigned_todo_confirms or bound_group_quote_drafts or todo_batch_create or deferred_tools_end_to_end or unread_to_group_summary"，22 通过，49 未选，1 条 Starlette 依赖弃用警告。各轮有重叠。
+
+### 2026-12-17 · E-005 工具调用前校验与纠错（IN_PROGRESS，测试集群已部署）
+
+- 代码 a0b67c8，涉及 agent/goal_policy、planner、tool_availability、tool_feedback、tasks/goal_controller、agent_execution、model_query、tools/domain_tools、proposals 和对应测试。首次按需加载生成计划，逐项核查动作、对象、数量、范围，工具选错时原检查点最多两次纠错。已有参数修复 9f061b7 一并发布。部署补充及模板测试见本节所在提交。关联 C01、C11、C13、C15。
+- 本机虚拟环境 pytest 定向执行 test_unified_agent_loop_postgres、test_deferred_tools、test_ask_user_question、test_dws_messages_postgres 的按需加载、参数和语义纠错、恢复、确认后续跑、完成判断与历史消息选例，52 通过，118 未选。区分前置查询证据后再执行前两个文件 -k "test_deferred_tools or semantic or different_filter or deferred_tools_end_to_end or live_shape or resume_repair or repeated"，20 通过，33 未选。test_helm_image_placement.py -k api_cold_start，1 通过。未跑全量，各轮有重叠。临时 PostgreSQL，模型与钉钉返回值为模拟。
+- kubernetes-admin@kubernetes 的 alpha-eureka-dev 发布前确认未过期目标数为 0。Docker Hub 读取基础镜像返回 EOF，改用本机与版本 66 摘要一致的 alpha-258d3c8 运行层，依赖、迁移及启动配置无变化。git archive a0b67c8 提取源码，docker buildx build 后对照 Git 校验全部 126 个 Python 文件（统一换行）。docker push alpha-a0b67c8，摘要 sha256:561ab0173a9dcd1f75e41ed2d3fb6c4ee7adf3bf6477e195fd1fc6bc887b4c55。
+- helm upgrade alpha-eureka-v2 deploy/helm/eureka --reuse-values --atomic --wait --wait-for-jobs，版本 67 更新三组件镜像，版本 68 加 API 启动探针。两次均先做服务端预演。部署后 API、Bot、Worker 均 1/1，目标摘要一致，版本 68 新 API 启动期间有 5 次预期的启动探针连接失败，随后三个当前 Pod 均无重启。kubectl get --raw 校验 /health/live 和 /health/ready 均通过。Worker 独立进程以合成决策验证个人待办被拒、反馈 wrong_audience、改选指派草稿成功，没有执行真实写入。
+- 待真实钉钉和模型验收。原始意图抽取错误仍有风险，详见同日 ADR。必要时排空新协议任务后在同一测试命名空间 helm rollback alpha-eureka-v2 66 --wait 并复查 API 冷启动。
+
+### 2026-12-18 · E-005 私聊 Agent Runtime 按步骤装配 · IN_PROGRESS
+
+- 本地代码 cf23f82。agent/turn.py、planner.py、skills.py 统一首轮和后续步骤装配，tools/registry.py、domain_tools.py 定义契约元数据及可选规划，tasks/read_registry.py、agent_execution.py、model_query.py 处理分派和证据，group_messages_reply.py 复用上游卡片摘要。设计依据与回滚见同日 ADR。没有新增平台能力、数据库迁移或依赖，能力矩阵状态不变。
+- 本机执行 `.venv/Scripts/python.exe -m pytest -q tests/test_deferred_tools.py tests/test_agent_runtime.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_agent_message_search.py tests/test_e005_runtime.py tests/test_unified_agent_loop_postgres.py -rs --tb=short --basetemp=.dev/turn-postgres-6`，132 通过，4 项 LangGraph 对照因未安装可选 runtime-poc 依赖跳过。测试目录已清理。临时 PostgreSQL 使用真实迁移，模型和钉钉接口使用合成响应。
+- 新旧模式对照中，未读群到待办确认的模拟模型调用从 5 次降至 4 次，确认前写操作记录为零。写进度查询从 2 次降至 1 次。新增检查包括首轮无关写工具隐藏、受限群变体、目标间证据隔离、缺失截止时间、日程与待办中断恢复、错误筛选、撤权及写后续步。首轮定义体积增加，真实收益待测。
+- 未构建镜像、部署或发起真实请求。待授权测试环境验证真实模型规划、单聊显示、请求成本与跨版本恢复。切换前排空在途目标和旧检查点，回退可恢复原 Worker 或显式设置 EUREKA_DEFERRED_TOOLS_ENABLED=1。不得以新任务重放未知写入。
+
+### 2026-12-18 · E-005 / C11 / C14 多目标与自动修复 · IN_PROGRESS
+
+- alpha 72 脱敏日志。14:17 任务 2c2c0c99 直接选择日程，随后结束，缺少待办调用。14:18 c02d35b6 和 14:19 2789fffe 在重复日程调用后以 repeated_action 停止。未推断第二张截图对应的原始请求。
+- d3a2ad4 修改 agent/planner、turn、skills、tool_feedback、tasks/agent_execution 和两组测试。python -m pytest -q tests/test_deferred_tools.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_agent_runtime.py tests/test_unified_agent_loop_postgres.py 配合独立 basetemp，130 通过。包括重复调用再提前结束，第二次修复补查待办，两次业务读取各执行一次。保留版本 72 休眠中的无计划读取恢复能力。发布时无运行任务，未清除中断目标。
+- alpha 73 真实模型规划出现只读目标误填创建字段及单侧日期，三次均未通过校验。1fb9b93 修改 agent/skills、agent/tool_feedback、tools/domain_tools 和 test_deferred_tools，补充字段位置与修复提示。上述前四文件复测 83 通过，PostgreSQL 用 -k "repair_second or legacy_resume or cross_domain_and_write_progress or (resume_calendar_and_undone and normal)" 复测 6 通过。
+- docker buildx build 使用 72 基线加 Git 归档 src，离线导入检查、推送、helm upgrade --reuse-values --atomic --wait --wait-for-jobs。kubernetes-admin@kubernetes / alpha-eureka-dev / alpha-eureka-v2 版本 74，镜像 sha256:ca5af08bda93e1e4482708610ed476686b01c648c8393fd2ec03bf37c4bdd3e0。三组件 Ready，live、ready 均 200。Worker 内真实模型配合合成证据，plan_task 声明 calendar_today、todos_undone，依次选择 workplace.calendar.list_events 和 workplace.todo.list_tasks，完成核对通过。未调用真实办公接口，待用户单聊复测。未改能力矩阵验收状态。必要时排空任务再回退 72，注意旧版本存在本次遗漏风险。
+
+### 2026-12-18 · E-005 / C11 / C14 可选规划及按需发现 · IN_PROGRESS
+
+- d5d9865。agent/turn、skills、goal_policy、planner、tool_feedback，tools/proposals、registry、domain_tools，tasks/agent_execution、model_query、read_registry 及两处测试。移除多领域强制计划，增加按需提案发现、直接查询核对和缺失声明时的完成检查。无新增平台权限、依赖或迁移，能力矩阵状态不变。风险与机制见同日 ADR。
+- python -m pytest -q tests/test_deferred_tools.py tests/test_ask_user_question.py tests/test_p2_p3_agent_loop.py tests/test_agent_runtime.py tests/test_unified_agent_loop_postgres.py tests/test_agent_message_search.py --basetemp=.dev/optional-04，阶段回归 138 通过。补充无计划待办过滤和前置查询不完整时的写入限制后，test_deferred_tools.py 28 通过，上述六文件以 -k "cross_domain_and_write_progress or direct or simple or no_hint or legacy_resume or deferred or goal_review or runtime or discovery" 筛选，50 通过。结果有重叠，不累加。临时 PostgreSQL 与合成接口覆盖单读一次决策、无计划双读、恢复、目录发现与写入仅到确认。
+- 核实无运行任务及在途目标。Git 归档 src 覆盖 74 运行层，docker buildx build、离线导入检查、docker push 后以 helm upgrade --reuse-values --atomic --wait --wait-for-jobs 发布到 kubernetes-admin@kubernetes / alpha-eureka-dev，alpha-eureka-v2 版本 75，镜像 sha256:c95bfeec28414f3b1c9abb095c5cc524f846acfee161912c29b07ca4944a4fa7。API、Bot、Worker 均 Ready，live 和 ready 返回 200。必要时排空新任务及中断目标后 helm rollback alpha-eureka-v2 74 -n alpha-eureka-dev --wait。
+- Worker 内真实模型与合成证据复测先查今日再列未完成待办。首轮直接选择 workplace.calendar.list_events，remaining 为 todos_undone，续步选择 workplace.todo.list_tasks，最终核对一次修复后通过。共四次模型请求，无 plan_task。没有执行真实办公接口或钉钉收发。客户端显示、真实延时和真实写入仍未验证。
+
+### 2026-12-21 · E-005 / C11 / C14 单聊按需查询 · IN_PROGRESS
+
+- 6de2964 修改 agent/turn、skills、planner、tasks/agent_execution、tools/domain_tools 和以下两个测试文件。全能力合成配置下，对比 495342d 首轮工具定义的紧凑 UTF-8 JSON，12 个降至 6 个，17480 字节降至 8586 字节。未变更平台权限、依赖、数据库或能力矩阵状态。
+- .venv/Scripts/python.exe -m pytest -q tests/test_deferred_tools.py tests/test_unified_agent_loop_postgres.py -k "deferred or cross_domain_and_write_progress or direct or simple or no_hint" --tb=short --basetemp=.dev/compact-02，36 通过，45 未选。临时 PostgreSQL 和模拟接口覆盖多目标、权限收回、目录范围、进度查询及待办确认前无写入。模拟未读群消息转待办的无计划路径从 4 次模型调用增至 6 次。
+- 未部署，未验证真实模型、钉钉与端到端耗时。回退可撤销 6de2964，无迁移。
+
+### 2026-12-21 · E-004 / E-005 / C04 / C09–C15 安装内员工自主授权 · IN_PROGRESS
+
+- ebc4aba 修改 API、Bot、Worker、identity/admission、钉钉适配器、工具准入、任务和投递、Helm、示例配置、探测脚本、README 及回归测试。取消员工名单配置，保留企业安装范围、个人凭据和写入确认。工具发现不再掩盖首次业务查询的具体失败。无新增依赖和迁移。
+- 运行 .venv/Scripts/python.exe -m pytest -q --tb=short，按批使用 .dev/installation-01 至 07。首次回归 112 通过、7 失败，更新旧模拟模型的完成核对和撤权注入位置，按业务状态、提示及无泄漏校验卡片。03 合并检查中 Helm 和 OAuth 共 26 通过，强制 UTF-8 使 Windows initdb 输出解码失败，去除覆盖后 04 数据库检查 15 通过、2 失败。修正新员工群准入测试、文档模拟工具发现与业务错误提示，05 单独重跑 test_dws_docs_postgres 的 C09/C10 隔离撤权与 test_group_interaction_postgres 的私聊交接，2 通过。
+- 06 在 tests/test_inbox_postgres.py 使用 -k "stream_callback_contract or todo_private_confirmation or batch_selection_form_card or installation_employees or shared_robot or private_query_receipt or read_card_preflight or todo_mcp_oauth_pkce or write_confirmation_is_bound"，16 通过。07 运行 tests 下 test_deferred_tools、test_todo_read_filters、test_video_meetings、test_dws_mcp、test_dingtalk_oauth、test_todo_mcp、test_batch_selection 共 82 通过。各批有重叠。Helm 3.15.3 模板验证包含名单移除、日程开关、凭据隔离。使用临时数据库和合成接口，非真实钉钉验收。测试期间工作区另有授权和模型查询并行改动，未纳入本提交。
+- 本轮未推送、未部署。发布前核对应用范围和功能开关，同步升级镜像与 Chart，保留 DWS Secret 和写入密钥。真实双员工文档可见性、撤权、未授权引导和写入确认待测，能力矩阵状态未提升。若回滚，先排空在途请求，再恢复旧版镜像、Chart 和名单 Secret。
+
+### 2026-12-21 · E-005 / E-008 查询卡片展示 · IN_PROGRESS
+
+- 本地提交 616407d。tasks/ai_card_stream、model_query、model_read_outcomes 及日程、待办、联系人、群、消息、文档回复和对应测试采用〔序号〕，区分总数、部分结果、展示上限。日程跨天按显示顺序保存引用，引用不可靠时用圆点。中断提示保留已查结果、写入状态和继续或取消操作，内部原因留在检查点。未改变工具准入、重试次数或授权。
+- 在含其他授权工作的本地工作区运行 .venv/Scripts/python.exe -m pytest -q --tb=short，分批使用 --basetemp=.dev/card-unify-NN。07 执行 tests/test_ai_card_stream.py tests/test_calendar_read_scenes.py tests/test_video_meetings.py tests/test_dingtalk_todo.py tests/test_dws_messages.py tests/test_dws_docs.py tests/test_dws_contacts.py tests/test_dws_group_details.py tests/test_document_card_layout.py tests/test_message_neighbors.py，155 通过。
+- 临时 PostgreSQL 与模拟接口，02 和 05 均执行 tests/test_unified_agent_loop_postgres.py tests/test_inbox_postgres.py tests/test_dws_docs_postgres.py tests/test_dws_messages_postgres.py，共同筛选 -k "interrupted_model_retry or goal_review_never or displayed_calendar_detail or todo_mcp_oauth_pkce or shared_robot or c09_c10_docs_ai_card"，同一批 26 项通过。02 另选 message_search_ai_card，两例在首次选工具时因出现 read_group_messages 失败。05 另选 c16_unread_chats_ai_card 和 c16_mentions_private_stream，两例收到任务中断卡片。03、06 以 git archive 导出的 e73405e src 配合 pytest -o pythonpath=.dev/card-unify-base/src 分别复现这四项失败，保留原断言，待排查工具披露及模型模拟。没有将 C08/C16 记为通过。
+- 未推送、未部署，真实客户端换行、编号追问、恢复消息待用户验证。无需数据迁移，部署后可回滚上一版镜像。
+
+### 2026-12-21 · E-005 / E-008 · C08、C16 四项本地回归修复 · DONE
+
+- 93f011e 仅改 tests/test_dws_messages_postgres.py。更正前次定位，首轮隐藏群历史工具正常，旧模拟把核对轮当作首次选工具。按服务端目标类型、步骤与证据模拟完成，按结构化空结果换词，重名群用独立会话核对实际澄清投递，验证收件人、候选和内部 ID 隔离。重启检查点透传步骤限制，校验两次选工具和一次核对。仅跨午夜用例延长模拟任务有效期，防止回填昨日收件时间导致测试目标已过期。生产授权、过期和重试逻辑未变。
+- .venv/Scripts/python.exe -m pytest -q -s --tb=short tests/test_dws_messages_postgres.py -k "c08_message_search_ai_card or c16_mentions_private_stream or c16_unread_chats_ai_card" --basetemp=.dev/msgfix6，4 通过、81 未选。另跑 .venv/Scripts/python.exe -m pytest -q --tb=short tests/test_dws_messages.py tests/test_ai_card_stream.py tests/test_message_neighbors.py --basetemp=.dev/msgfix7，52 通过。git diff --check 通过。
+- 仅临时 PostgreSQL 和模拟接口，真实模型、钉钉和生产过期场景未验收。无部署或迁移，回退测试提交即可。
+
+### 2026-12-21 · E-005 进度卡异常收尾与日程纠错 · IN_PROGRESS
+
+- 并行提交 20a0c58 已包含 model_query.py 部分调用与日程反馈测试，配套实现 fe99c76 及本条记录所在提交需一起使用。涉及 tasks/ai_card_stream.py、leases.py、model_query.py、agent/planner.py、tool_feedback.py 与对应测试。详见 ADR 同日记录。
+- 临时 PostgreSQL 与合成接口执行 .venv/Scripts/python.exe -m pytest -q --disable-warnings --tb=short --basetemp=<独立临时目录> tests/test_ai_card_stream.py tests/test_calendar_reschedule.py tests/test_todo_write_lifecycle.py tests/test_deferred_tools.py tests/test_ask_user_question.py tests/test_inbox_postgres.py tests/test_dws_messages_postgres.py tests/test_unified_agent_loop_postgres.py tests/test_p2_p3_agent_loop.py -k "ai_card or repair or validation_feedback or cancellation_closes_progress or interrupted_model_retry or progress_recovery or calendar_feedback or checkpoint_pause or paused_request or cancel_latest_agent_request"，49 通过，1 失败，415 未选。覆盖中途退出、接管时原卡只收尾一次、租约失效、撤回、未知最终投递、恢复后 Outbox 收件人及参数脱敏和工具限制。
+- tests/test_dws_messages_postgres.py 的 test_group_messages_ai_card_single_replace_outbox_fallback_disambiguation_and_isolation 在第 426 行期待已读取群历史消息，实际任务中断。独立导出 a52c727 在临时库复现同一失败，旧模拟规划器只提供 plan_tool，缺少完成核对，未绕过断言。另两个旧日程卡用例已补齐安装绑定并使用当前日期范围工具，通过。
+- 本次未部署、未发起实际模型请求或钉钉交互。需在批准的测试环境验收原卡终态、恢复后的单次回复和真实模型修复率。无迁移，回滚使用本次变更前已验证的完整 Worker 镜像，勿单独部署 20a0c58。
+
+### 2026-12-21 · E-005 普通消息因待确认日程查询崩溃 · DONE
+
+- 修复 cfc7c90。src/eureka/tasks/meeting_draft.py 移除不存在的 write_operations.tool 及对应绑定参数。沿用本人、会话、授权、有效期和确认模板限制，解密且核对摘要后按 WritePlan.tool 校验。没有数据库迁移或新增权限。
+- .venv/Scripts/python.exe -m pytest -q --tb=short tests/test_unified_agent_loop_postgres.py tests/test_calendar_reschedule.py -k 'pending_calendar_confirmation or test_calendar_reschedule' --basetemp=<独立临时目录>，19 通过。临时 PostgreSQL 覆盖无卡、创建卡、其他工具、其他会话。git diff --check 及离线容器导入通过。
+- docker build --platform linux/amd64、docker push fix-cfc7c90，镜像 sha256:589c719565ed5e973fb86b34ea810508483df89e9eb0bd93aed9eca1bfd6ab4b。kubernetes-admin@kubernetes / alpha-eureka-dev 通过 kubectl set image 更新 Worker、API、Bot，三项 rollout status 成功。沿用实时配置，Helm v81 早于现网，未用其覆盖部署。回退可对三项恢复发布前摘要 sha256:69725f22fd67a2cc326ba087b87d4de500b9bf902a8be014c757ffa228b7c3ba，该版本含原故障。
+- 运行时身份只读执行修复后的查询成功，/health/live 与 /health/ready 均 200。17:39:24 文档搜索与 17:39:55 消息搜索均获工具 ok，完成核对各经一次修复，任务 SUCCEEDED，最终卡片 ACCEPTED。17:39:06 另有一条 FAILED 并返回帮助。未重放旧任务，未验收客户端展示或真实日程写入。
+
+### 2026-12-21 · E-005 换时间卡重置 · IN_PROGRESS
+
+- d327158 涉及 bot、batch_selection、question_card、model_query、delivery_handlers、Helm、模板生成脚本与测试。17:42:55 记录 ignored，17:43:02 记录 submitted 和 ACCEPTED。旧日志不能确认两条回调来自同一张卡。新增回调分类只记录结构类型。
+- .venv/Scripts/python.exe -m pytest -q --tb=short --basetemp=<独立临时目录> tests/test_unified_agent_loop_postgres.py tests/test_calendar_reschedule.py tests/test_batch_selection.py -k "reschedule_reset or native_in_place or native_cancel or test_calendar_reschedule or test_batch_selection"，35 通过，2 失败。两个失败均在 0ba31d3 独立复现，分别是批量修改候选数量及已拆分的批量创建工具。临时 PostgreSQL 与模拟接口验证了按钮和勾选重置、旧值隔离、伪造令牌拒绝、重复提交、无写入、保留选项与有效期。Helm 合成参数渲染及模板 JSON 结构检查通过。
+- 仅本地。模板未发布，Alpha 未部署。上线后用新卡分别核验日期弹窗、卡片提交、重置和重复点击。移除自定义模板配置可恢复勾选重置，代码回滚前先排空在途重置任务。
+
+### 2026-12-21 · E-005 换时间卡 Alpha 发布 · IN_PROGRESS
+
+- 版本 0dfa717，包含 d327158。使用独立临时 PostgreSQL 执行 pytest -q tests/test_unified_agent_loop_postgres.py tests/test_calendar_reschedule.py -k "reschedule_reset or reschedule_non_submit or reschedule_cleared_picker or dual_selection or reschedule_form_card"，11 通过。docker build、容器离线导入和 docker push feat-0dfa717 通过。
+- kubernetes-admin@kubernetes / alpha-eureka-dev 通过 kubectl set image 仅更新 Worker、API、Bot，摘要 sha256:671688639bb4f2fea73179b5271115f2f437212dd9eb89370bc5673b57829e40。三项 rollout status 成功，检查时均零重启。live、ready 均 HTTP 200。新 Worker 中合成表单生成与重置解析、新 Bot 中外层点击及非提交事件分类均通过。
+- 公用模板勾选重置已部署，未配置独立按钮模板，外层点击禁用尚未上线。真实客户端回调待验。回滚前排空重置请求，三个服务可恢复至 sha256:60a71c55b983f5d22b5ac7235e184ef09d1187e8ed5946645872d3dc1a0a6f25，无迁移。

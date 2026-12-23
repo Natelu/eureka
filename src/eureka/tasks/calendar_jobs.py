@@ -3,11 +3,11 @@ from psycopg.pq import TransactionStatus
 
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar_write import (
-    _request_body, calendar_delete_plan, calendar_update_plan, calendar_write_plan,
+    _request_body, calendar_delete_plan, calendar_participant_plan, calendar_update_plan, calendar_write_plan,
     submit_calendar_write, verify_calendar_write,
 )
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
-from eureka.tasks.calendar_request import COMMAND, parse_calendar_request
+from eureka.tasks.calendar_request import COMMAND, parse_queued_calendar_request
 from eureka.tasks.leases import _require_owner, claim, finish_with_reply, requeue_after
 from eureka.tasks.write_operations import load_write_plan
 
@@ -35,8 +35,11 @@ def discard_expired_calendar_requests(conn, tenant, installation):
         """, (tenant, installation))
 
 
-def _propose(conn, lease, principal, arguments, cipher, resolve_source):
-    source = resolve_source(principal, None)
+def _propose(conn, lease, principal, arguments, cipher, resolve_source, expected_ref):
+    if expected_ref is None:
+        source = resolve_source(principal, None)
+    else:
+        source = resolve_source(principal, None, expected_ref=expected_ref)
     with conn.transaction():
         _require_owner(conn, lease)
         pending = conn.execute("""
@@ -48,7 +51,8 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source):
             _park(conn, lease, "FAILED")
         elif not pending[0]:
             _park(conn, lease, "EXPIRED")
-        elif source is None or source.credential_ref is None:
+        elif (source is None or source.credential_ref is None
+              or (expected_ref is not None and source.credential_ref != expected_ref)):
             _park(conn, lease, "FAILED")
         else:
             try:
@@ -62,6 +66,8 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source):
                     if action == "delete":
                         plan = calendar_delete_plan(source, event_id=req["event_id"],
                                                     meeting_guard=req.get("meeting_guard"))
+                    elif action in ("add_attendees", "remove_attendees"):
+                        plan = calendar_participant_plan(source, action=action, **req)
                     elif action == "update":
                         plan = calendar_update_plan(source, **req)
                     else:
@@ -74,7 +80,7 @@ def _propose(conn, lease, principal, arguments, cipher, resolve_source):
                 _park(conn, lease, "FAILED")
 
 
-def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *, pilot_actor=None):
+def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *, pilot_actor=None, session_cipher=None):
     """Prepare a private proposal or resume a confirmed job with a verified calendar binding."""
     if conn.info.transaction_status != TransactionStatus.IDLE:
         raise ValueError("calendar worker requires its own transactions")
@@ -96,6 +102,7 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
                 return lease.task_id
         principal = Principal(tenant, installation, lease.actor)
         arguments = None
+        expected_ref = None
         if status is None:
             draft = conn.execute("""
                 SELECT CASE WHEN expires_at>clock_timestamp() THEN ciphertext END
@@ -106,7 +113,9 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
                     _park(conn, lease, "EXPIRED")
                     return lease.task_id
                 try:
-                    arguments = parse_calendar_request(cipher.open_calendar_request(principal, lease.task_id, draft[0]))
+                    arguments, expected_ref = parse_queued_calendar_request(
+                        cipher.open_calendar_request(principal, lease.task_id, draft[0]),
+                    )
                 except (PermissionError, ValueError):
                     _park(conn, lease, "FAILED")
                     return lease.task_id
@@ -115,7 +124,7 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
             return lease.task_id
 
     if arguments is not None:
-        _propose(conn, lease, principal, arguments, cipher, resolve_source)
+        _propose(conn, lease, principal, arguments, cipher, resolve_source, expected_ref)
         return lease.task_id
     operation_id, plan = recovered
     source = resolve_source(principal, plan)
@@ -147,7 +156,8 @@ def process_calendar_write(conn, tenant, installation, cipher, resolve_source, *
             _park(conn, lease, "UNKNOWN")
             return lease.task_id
 
-    if not verify_calendar_write(conn, lease, source, plan, operation_id):
+    if not verify_calendar_write(conn, lease, source, plan, operation_id,
+                                 session_cipher=session_cipher):
         with conn.transaction():
             _park(conn, lease, "QUEUED" if attempt[0] < MAX_READBACK_ATTEMPTS else "UNKNOWN")
     return lease.task_id

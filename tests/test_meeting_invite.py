@@ -1,6 +1,10 @@
 """Unit tests for C12 freebusy query, unionId mapping, and C13 multi-attendee meeting plans."""
+from contextlib import nullcontext
+from model_http import streamed
+
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
@@ -12,7 +16,7 @@ from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.oauth import resolve_attendee_staff_ids
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.calendar_freebusy import (
-    query_freebusy_dws_mcp, resolve_staff_union_ids,
+    _parse_schedule_rows, query_freebusy_dws_mcp, resolve_staff_union_ids,
 )
 from eureka.integrations.dingtalk.calendar_write import _request_body, calendar_write_plan
 from eureka.integrations.dingtalk.dws_mcp import (
@@ -20,8 +24,89 @@ from eureka.integrations.dingtalk.dws_mcp import (
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
+from eureka.tools import gateway_meeting
+from eureka.workplace.entities import Candidate, Resolution
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+@pytest.mark.parametrize("last_match", ["resolved", "partial", "no_match"])
+def test_group_meeting_resolves_extras_without_readding_group_members_or_requester(monkeypatch, last_match):
+    principal = Principal("T", "I", "A")
+    binding = StreamBinding("T", "I", "bot")
+    settings = DwsMcpSettings(binding, frozenset({"A"}), group_messages_enabled=True)
+    original = {"staff_id": "B", "name": "群成员", "hint": "原部门"}
+    group = Candidate("T", "I", "person", "B", "同事乙")
+    requester = Candidate("T", "I", "person", "A", "本人")
+    extra = Candidate("T", "I", "person", "C", "同事丙")
+    last = Candidate("T", "I", "person", "D", "同事丁", "新部门")
+    candidates = {
+        "resolved": (last,),
+        "partial": (group, requester, extra, last),
+        "no_match": (),
+    }
+    lookup = Mock(side_effect=[
+        Resolution("resolved", (group,)),
+        Resolution("resolved", (requester,)),
+        Resolution("resolved", (extra,)),
+        Resolution(last_match, candidates[last_match]),
+    ])
+    build = Mock(return_value=("proposal", "confirmed-request"))
+    monkeypatch.setattr(gateway_meeting, "_require_owner", lambda *_: ("A", "dm-a", "private", "model_query"))
+    monkeypatch.setattr(gateway_meeting, "resolve_active_delegated_token", lambda *_, expected_ref: (expected_ref, "access-token"))
+    monkeypatch.setattr(gateway_meeting, "resolve_group_member_staff_mcp",
+                        Mock(return_value=SimpleNamespace(status="ok", info=None, resolved_staff=(original,))))
+    monkeypatch.setattr(gateway_meeting, "resolve_contact_search", lookup)
+    monkeypatch.setattr(gateway_meeting, "build_confirmed_meeting_request", build)
+    conn = SimpleNamespace(transaction=nullcontext)
+    oauth = SimpleNamespace(cipher=SimpleNamespace(credential_is_current=lambda *_: True))
+    lease = SimpleNamespace(tenant="T", installation="I")
+    request = serialize_calendar_request({
+        "summary": "评审会", "is_all_day": False,
+        "start": "2026-12-11T16:00:00+08:00", "end": "2026-12-11T17:00:00+08:00",
+        "time_zone": "Asia/Shanghai",
+    })
+
+    kind, result = gateway_meeting.resolve_group_meeting_proposal(
+        conn, oauth, lease, request, conversation_id="original-group", expected_ref="grant-ref",
+        extra_attendee_names=("同事乙", "本人", "同事丙", "同事丁"),
+        pilot_actor="A", dws_mcp=settings, form_card_enabled=True,
+    )
+
+    fixed = [original, {"staff_id": "C", "name": "同事丙", "hint": ""}]
+    if last_match == "resolved":
+        assert (kind, result) == ("proposal", "confirmed-request")
+        build.assert_called_once_with(
+            conn, oauth, principal, request, [*fixed, {"staff_id": "D", "name": "同事丁", "hint": "新部门"}],
+            dws_mcp=settings,
+        )
+    else:
+        build.assert_not_called()
+        if last_match == "partial":
+            assert kind == "batch" and len(result.items) == 1
+            option = json.loads(result.items[0].request_json)
+            assert option["fixed_attendees"] == fixed
+            assert option["candidate"]["staff_id"] == "D"
+            assert "以下仅展示部分候选" in result.description
+        else:
+            assert kind == "notice" and "未找到额外参会人：同事丁" in result
+@pytest.mark.parametrize("reverse", [False, True])
+def test_freebusy_summary_keeps_conflicting_or_missing_participants_unknown(reverse):
+    start = datetime(2026, 12, 8, 14, tzinfo=SHANGHAI)
+    end = datetime(2026, 12, 8, 15, tzinfo=SHANGHAI)
+    free = {"userId": "C", "scheduleItems": []}
+    rows = [
+        {"userId": "A", "scheduleItems": []},
+        {"userId": "A", "error": "synthetic error"},
+        {"userId": "B", "error": None},
+        free,
+        dict(free),
+    ]
+    result = _parse_schedule_rows(
+        rows[::-1] if reverse else rows, [("A", "甲"), ("B", "乙"), ("C", "丙")], start, end,
+    )
+    assert [item.status for item in result.attendees] == ["unknown", "unknown", "free"]
+    assert result.summary_line() == "未查到忙闲：甲、乙。另有 1 人空闲"
 
 
 def _source():
@@ -36,7 +121,7 @@ def _mcp_json(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_: iter([text.encode("utf-8")])),
         json=Mock(return_value=payload),
         close=Mock(),
     )
@@ -248,9 +333,9 @@ def test_calendar_write_plan_and_request_body_with_attendees():
 def test_planner_meeting_invite_schema_gating(monkeypatch):
     captured = {}
 
-    def fake_post(url, *, headers, allow_redirects, timeout, json):
+    def fake_post(url, *, headers, allow_redirects, timeout, stream, json):
         captured["body"] = json
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {
@@ -268,7 +353,7 @@ def test_planner_meeting_invite_schema_gating(monkeypatch):
                     }],
                 },
             }],
-        })
+        }))
 
     monkeypatch.setattr(requests, "post", fake_post)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
@@ -287,12 +372,64 @@ def test_planner_meeting_invite_schema_gating(monkeypatch):
     assert "attendee_names" in propose_schema["properties"]
 
     # When meeting_invite_enabled=False, schema does NOT advertise attendee_names
-    planner.plan_tool(
-        "明天下午3点建周会",
-        calendar_write_enabled=True, meeting_invite_enabled=False,
-    )
+    from eureka.agent.planner import PlanningFailed
+
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool(
+            "明天下午3点建周会",
+            calendar_write_enabled=True, meeting_invite_enabled=False,
+        )
     solo_schema = next(
         t["function"]["parameters"] for t in captured["body"]["tools"]
         if t["function"]["name"] == CALENDAR_PROPOSE_FUNCTION
     )
     assert "attendee_names" not in solo_schema["properties"]
+
+
+def test_calendar_readback_rejects_boolean_reminder_minutes():
+    from eureka.integrations.dingtalk.calendar_write import observed_calendar_plan
+
+    principal = Principal("tenant", "installation", "employee")
+    source = OwnCalendarSource(principal, "employee-union", "main", "fixture", lambda: True)
+    start = datetime(2026, 12, 9, 6, tzinfo=timezone.utc)
+    plan = calendar_write_plan(
+        source, summary="测试日程", start=start, end=start.replace(hour=7),
+        time_zone="Asia/Shanghai", reminder_minutes=1,
+    )
+    body = {
+        "id": "event", "summary": "测试日程", "isAllDay": False, "attendees": [],
+        "start": {"dateTime": "2026-12-09T14:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "end": {"dateTime": "2026-12-09T15:00:00+08:00", "timeZone": "Asia/Shanghai"},
+        "reminders": [{"method": "dingtalk", "minutes": True}],
+    }
+    observed = observed_calendar_plan(source, plan, "event", body)
+    assert observed is None or observed.arguments != plan.arguments
+    body["reminders"][0]["minutes"] = 1
+    assert observed_calendar_plan(source, plan, "event", body) == plan
+
+
+def test_meeting_time_clarification_keeps_original_relative_day_after_midnight():
+    from eureka.tasks.pending_question import PendingQuestion
+    from eureka.tools.ask_user_question import ASK_USER_QUESTION
+
+    first = datetime(2026, 12, 10, 15, 59, tzinfo=timezone.utc)
+    followup = datetime(2026, 12, 10, 16, 1, tzinfo=timezone.utc)
+    asked = ASK_USER_QUESTION.parse_arguments({"questions": [{"question": "哪一刻开始？"}]}).user_questions
+    pending = PendingQuestion.start("帮我约李明明天下午开会", first, "first", asked, business_tool="example")
+    context = pending.context("2 点半", followup)
+    assert context["requested_at"] == "2026-12-10T23:59:00+08:00"
+    assert context["current"]["answered_at"] == "2026-12-11T00:01:00+08:00"
+    assert context["current"]["answer"] == "2 点半"
+
+
+def test_meeting_selection_time_formats_cross_day_and_all_day():
+    from eureka.tasks.calendar_request import meeting_card_time, parse_calendar_request
+
+    crossing = parse_calendar_request(
+        "2099-12-22T23:30:00+08:00 2099-12-23T00:30:00+08:00 Asia/Shanghai 夜班交接"
+    )
+    assert meeting_card_time(crossing) == "待建会议：12-22 23:30 至 12-23 00:30（北京时间）"
+    all_day = parse_calendar_request(
+        '{"summary":"交接","is_all_day":true,"start_date":"2099-12-22","end_date":"2099-12-24"}'
+    )
+    assert meeting_card_time(all_day) == "待建会议：12-22 至 12-23 全天"

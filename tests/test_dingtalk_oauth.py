@@ -162,3 +162,57 @@ def test_oauth_settings_allow_explicit_prefixed_callback_path():
         with pytest.raises(ValueError):
             OAuthSettings(binding, f"https://test.invalid{bad_path}",
                           "app", "fixture", "postgresql://example.invalid/db", cipher, callback_path=bad_path)
+
+def test_installation_feature_scopes_require_own_delegation(monkeypatch):
+    from base64 import b64encode
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+    from uuid import uuid4
+
+    from eureka.apps.write_pilot import WritePilot
+    from eureka.identity.admission import INSTALLATION, actor_admitted
+    from eureka.integrations.dingtalk.dws_mcp import DwsMcpSettings
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.integrations.dingtalk.oauth import send_invitation
+    from eureka.tasks.model_tool_executors import ToolCapabilities
+
+    monkeypatch.setenv("EUREKA_OAUTH_ENABLED", "1")
+    for kind in ("TODO", "CALENDAR"):
+        monkeypatch.setenv(f"EUREKA_{kind}_PILOT_ENABLED", "1")
+        monkeypatch.setenv(f"EUREKA_{kind}_PILOT_KEY", b64encode(bytes(32)).decode())
+    todo, calendar = WritePilot.from_env("TODO"), WritePilot.from_env("CALENDAR")
+    assert todo.actor is calendar.actor is INSTALLATION
+    assert not actor_admitted("employee", "*")
+    binding = StreamBinding("T", "I", "bot")
+    oauth = SimpleNamespace(binding=binding, cipher=Mock(), client_id="app", redirect_uri="https://test.invalid")
+    oauth.cipher.read_pending_state.return_value = "fixture"
+    dws = DwsMcpSettings(binding, doc_search_enabled=True)
+
+    def capabilities(principal, settings):
+        return ToolCapabilities.for_request(principal, settings, calendar_actor=INSTALLATION,
+                                            calendar_pilot=calendar, todo_pilot=todo, todo_mcp=None,
+                                            dws_mcp=dws, form_card_enabled=False)
+
+    for actor in ("A", "new-employee"):
+        principal = Principal("T", "I", actor)
+        caps = capabilities(principal, oauth)
+        assert caps.calendar_enabled and caps.calendar_write_enabled and caps.todo_write_enabled
+        assert caps.doc_search_enabled and not caps.group_messages_enabled
+        sender = Mock()
+        send_invitation(None, principal, uuid4(), settings=oauth, sender=sender,
+                        calendar_read_actor=INSTALLATION, calendar_write_actor=calendar.actor,
+                        todo_write_actor=todo.actor)
+        destination, url = sender.send_authorization.call_args.args
+        assert destination == actor
+        assert set(parse_qs(urlsplit(url).query)["scope"][0].split()) == {
+            "openid", "corpid", "Calendar.Calendar.Read", "Calendar.Event.Read",
+            "Calendar.Event.Write", "Todo.PersonalTodo.Write",
+        }
+    for caps in (capabilities(Principal("T", "I", "A"), None),
+                 capabilities(Principal("T", "other", "A"), oauth)):
+        assert not (caps.calendar_enabled or caps.doc_search_enabled or caps.todo_write_enabled)
+    monkeypatch.setenv("EUREKA_TODO_PILOT_ENABLED", "0")
+    assert WritePilot.from_env("TODO") is None
+    monkeypatch.setenv("EUREKA_OAUTH_ENABLED", "0")
+    with pytest.raises(ValueError):
+        WritePilot.from_env("CALENDAR")

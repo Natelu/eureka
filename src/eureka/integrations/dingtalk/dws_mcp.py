@@ -1,15 +1,17 @@
 """Direct DingTalk DWS MCP HTTP client reusing E-004 per-user delegated OAuth tokens."""
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import json
 import os
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import requests
 
+from eureka.identity.admission import INSTALLATION, FeatureScope, actor_admitted, valid_employee
 from eureka.identity.authorization import Principal
-from eureka.integrations.dingtalk.todo import MAX_LIST_PAGES, TodoItem, TodoListResult
+from eureka.integrations.dingtalk.todo import MAX_LIST_PAGES, TodoItem, TodoListResult, TodoPageResults
 from eureka.integrations.dingtalk.todo_mcp import MCP_TOOL_LIST_ORG, _parse_mcp_todo_card
 
 # Verified routes from dingtalk-workspace-cli v1.0.71 (overridable via env/ConfigMap).
@@ -32,6 +34,8 @@ SERVER_TODO = "todo"
 SERVER_CALENDAR = "calendar"
 SERVER_IM = "im"
 SERVER_IM_MESSAGES = "im_messages"
+SERVER_DOC = "doc"
+DEFAULT_DOC_MCP_URL = "https://mcp-gw.dingtalk.com/server/doc"
 IM_MCP_URL = (
     "https://mcp-gw.dingtalk.com/server/"
     "450eede6b54d83e030140e66ec77c98a2e89a0869ef4db481f8217a98a42f821"
@@ -70,39 +74,23 @@ def _validate_dingtalk_https_url(value: str, label: str) -> None:
         raise ValueError(f"invalid {label}: must be an https *.dingtalk.com URL")
 
 
-def _parse_admitted_actors(raw_actors: str | None, single_actor: str | None) -> frozenset[str]:
-    actors: set[str] = set()
-    if raw_actors is not None and raw_actors.strip():
-        try:
-            parsed = json.loads(raw_actors)
-        except ValueError:
-            raise ValueError("EUREKA_DWS_MCP_ACTORS must be a JSON list of staff IDs") from None
-        if not isinstance(parsed, list) or not all(
-            isinstance(a, str) and a.strip() and not any(c.isspace() for c in a)
-            for a in parsed
-        ):
-            raise ValueError("EUREKA_DWS_MCP_ACTORS must be a JSON list of staff IDs")
-        actors.update(parsed)
-    if single_actor is not None and single_actor.strip():
-        if any(c.isspace() for c in single_actor):
-            raise ValueError("invalid EUREKA_DWS_MCP_ACTOR")
-        actors.add(single_actor)
-    if not actors:
-        raise ValueError("at least one admitted DWS MCP actor is required")
-    return frozenset(actors)
-
-
 @dataclass(frozen=True)
 class DwsMcpSettings:
     binding: object
-    actors: frozenset[str]
+    actors: FeatureScope | frozenset[str] = INSTALLATION
     admission_url: str = DEFAULT_ADMISSION_URL
     contact_url: str = DEFAULT_CONTACT_MCP_URL
     todo_url: str = DEFAULT_TODO_MCP_URL
     calendar_url: str = DEFAULT_CALENDAR_MCP_URL
+    doc_url: str = DEFAULT_DOC_MCP_URL
     extra_servers: tuple[tuple[str, str], ...] = ()
     group_search_enabled: bool = False
     group_messages_enabled: bool = False
+    doc_search_enabled: bool = False
+    group_summary_model_enabled: bool = False
+    composed_read_enabled: bool = False
+    evidence_comparison_enabled: bool = False
+    composed_group_ref: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls):
@@ -110,36 +98,41 @@ class DwsMcpSettings:
             return None
         from eureka.integrations.dingtalk.inbound import StreamBinding
 
-        actors = _parse_admitted_actors(
-            os.getenv("EUREKA_DWS_MCP_ACTORS"),
-            os.getenv("EUREKA_DWS_MCP_ACTOR"),
-        )
+        composed = os.getenv("EUREKA_COMPOSED_READ_ENABLED") == "1"
+        group_ref = os.getenv("EUREKA_COMPOSED_GROUP_REF")
+        if composed and (not group_ref or not group_ref.isprintable() or any(c.isspace() for c in group_ref)):
+            raise ValueError("composed reads require an approved group reference")
         return cls(
             binding=StreamBinding(
                 os.environ["DINGTALK_TENANT_ID"],
                 os.environ["DINGTALK_INSTALLATION_ID"],
                 os.environ["DINGTALK_ROBOT_CODE"],
             ),
-            actors=actors,
             admission_url=os.getenv("EUREKA_DWS_MCP_ADMISSION_URL") or DEFAULT_ADMISSION_URL,
             contact_url=os.getenv("EUREKA_DWS_MCP_CONTACT_URL") or DEFAULT_CONTACT_MCP_URL,
             todo_url=os.getenv("EUREKA_DWS_MCP_TODO_URL") or DEFAULT_TODO_MCP_URL,
             calendar_url=os.getenv("EUREKA_DWS_MCP_CALENDAR_URL") or DEFAULT_CALENDAR_MCP_URL,
+            doc_url=os.getenv("EUREKA_DWS_MCP_DOC_URL") or DEFAULT_DOC_MCP_URL,
             group_search_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_SEARCH_ENABLED") == "1",
             group_messages_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED") == "1",
+            doc_search_enabled=os.getenv("EUREKA_DWS_MCP_DOC_SEARCH_ENABLED") == "1",
+            group_summary_model_enabled=os.getenv("EUREKA_GROUP_SUMMARY_MODEL_ENABLED") == "1",
+            composed_read_enabled=composed,
+            composed_group_ref=group_ref,
+            evidence_comparison_enabled=os.getenv("EUREKA_EVIDENCE_COMPARISON_ENABLED") == "1",
         )
 
     def __post_init__(self):
-        if not isinstance(self.actors, frozenset) or not self.actors or not all(
-            isinstance(a, str) and a.strip() and not any(c.isspace() for c in a)
-            for a in self.actors
+        if self.actors is not INSTALLATION and (
+            not isinstance(self.actors, frozenset) or not self.actors or not all(map(valid_employee, self.actors))
         ):
-            raise ValueError("invalid DWS MCP actors allowlist")
+            raise ValueError("invalid DWS MCP subject restriction")
         _validate_dingtalk_https_url(self.admission_url, "DWS MCP admission_url")
         _validate_dingtalk_https_url(self.contact_url, "DWS MCP contact_url")
         _validate_dingtalk_https_url(self.todo_url, "DWS MCP todo_url")
         _validate_dingtalk_https_url(self.calendar_url, "DWS MCP calendar_url")
-        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES}
+        _validate_dingtalk_https_url(self.doc_url, "DWS MCP doc_url")
+        seen = {SERVER_CONTACT, SERVER_TODO, SERVER_CALENDAR, SERVER_IM, SERVER_IM_MESSAGES, SERVER_DOC}
         for name, url in self.extra_servers:
             if not isinstance(name, str) or not name.strip() or name in seen:
                 raise ValueError("invalid DWS MCP extra server name")
@@ -150,7 +143,7 @@ class DwsMcpSettings:
         return (
             principal.tenant == self.binding.tenant_id
             and principal.installation == self.binding.installation_id
-            and principal.actor in self.actors
+            and actor_admitted(principal.actor, self.actors)
         )
 
     def server_url(self, server_key: str) -> str | None:
@@ -164,6 +157,8 @@ class DwsMcpSettings:
             return IM_MCP_URL if (self.group_search_enabled or self.group_messages_enabled) else None
         if server_key == SERVER_IM_MESSAGES:
             return IM_MESSAGES_MCP_URL if self.group_messages_enabled else None
+        if server_key == SERVER_DOC:
+            return self.doc_url if self.doc_search_enabled else None
         for name, url in self.extra_servers:
             if name == server_key:
                 return url
@@ -174,6 +169,9 @@ class DwsMcpSettings:
 
     def allows_group_messages(self, principal: Principal) -> bool:
         return self.group_messages_enabled and self.allows(principal)
+
+    def allows_doc_search(self, principal: Principal) -> bool:
+        return self.doc_search_enabled and self.allows(principal)
 
 
 def _error_code(obj: dict) -> str | None:
@@ -192,8 +190,11 @@ def _unwrap_objects(data: dict):
             yield from _unwrap_objects(child)
 
 
-def _decode_bounded_response(response) -> dict | None:
-    headers = response.headers if hasattr(response, "headers") and isinstance(response.headers, dict) else {}
+def _decode_bounded_response(response, *, deadline=None) -> dict | None:
+    if deadline is not None and monotonic() >= deadline:
+        return None
+    headers = getattr(response, "headers", None)
+    headers = headers if isinstance(headers, Mapping) else {}
     content_type = ""
     for k, v in headers.items():
         if isinstance(k, str) and k.lower() == "content-type" and isinstance(v, str):
@@ -208,17 +209,23 @@ def _decode_bounded_response(response) -> dict | None:
             buf = bytearray()
             valid_stream = True
             for chunk in iterator:
+                if deadline is not None and monotonic() >= deadline:
+                    return None
                 if not isinstance(chunk, (bytes, bytearray)):
                     valid_stream = False
                     break
                 if len(buf) + len(chunk) > MAX_RESPONSE_BYTES:
                     return None
                 buf.extend(chunk)
-            if valid_stream and buf:
+            if valid_stream:
                 raw_bytes = bytes(buf)
-        except (TypeError, requests.RequestException):
+        except requests.RequestException:
+            return None
+        except TypeError:
             raw_bytes = None
 
+    if deadline is not None and monotonic() >= deadline:
+        return None
     if raw_bytes is not None:
         try:
             text = raw_bytes.decode("utf-8")
@@ -260,19 +267,31 @@ def _decode_bounded_response(response) -> dict | None:
 class DwsMcpClient:
     """Stateless HTTP JSON-RPC client for admitted DingTalk DWS MCP endpoints."""
 
-    def __init__(self, settings: DwsMcpSettings):
+    def __init__(self, settings: DwsMcpSettings, *, deadline=None):
         self.settings = settings
+        self.deadline = deadline
+
+    def _timeout(self, read_seconds):
+        if self.deadline is None:
+            return 3, read_seconds
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            return None
+        return min(3, remaining / 2), min(read_seconds, remaining / 2)
 
     def check_cli_admission(self, access_token: str) -> str:
         """Return 'allowed', 'denied', or 'unavailable' from DingTalk's org CLI admission gate."""
         if not isinstance(access_token, str) or not access_token.strip():
             return "denied"
+        timeout = self._timeout(10)
+        if timeout is None:
+            return "unavailable"
         try:
             response = requests.get(
                 self.settings.admission_url,
                 headers={"x-user-access-token": access_token},
                 allow_redirects=False,
-                timeout=(3, 10),
+                timeout=timeout,
                 stream=True,
             )
         except requests.RequestException:
@@ -282,7 +301,7 @@ class DwsMcpClient:
                 return "denied"
             if response.status_code != 200:
                 return "unavailable"
-            body = _decode_bounded_response(response)
+            body = _decode_bounded_response(response, deadline=self.deadline)
         finally:
             close = getattr(response, "close", None)
             if callable(close):
@@ -306,11 +325,19 @@ class DwsMcpClient:
     def call_tool(self, server_key: str, tool_name: str, arguments: dict, access_token: str,
                   *, request_id: int = 1) -> tuple[str, list[dict] | None]:
         """Invoke a statically registered MCP tool over JSON-RPC 2.0 with bounded parsing."""
+        from eureka.ops.detail import mcp_call
+        return mcp_call(tool_name, arguments, lambda: self._call_tool(
+            server_key, tool_name, arguments, access_token, request_id=request_id))
+
+    def _call_tool(self, server_key, tool_name, arguments, access_token, *, request_id):
         endpoint = self.settings.server_url(server_key)
         if endpoint is None or not isinstance(tool_name, str) or not tool_name.strip():
             return "denied", None
         if not isinstance(arguments, dict) or not isinstance(access_token, str) or not access_token.strip():
             return "denied", None
+        timeout = self._timeout(15)
+        if timeout is None:
+            return "unavailable", None
         try:
             response = requests.post(
                 endpoint,
@@ -327,7 +354,7 @@ class DwsMcpClient:
                     "params": {"name": tool_name, "arguments": arguments},
                 },
                 allow_redirects=False,
-                timeout=(3, 15),
+                timeout=timeout,
                 stream=True,
             )
         except requests.RequestException:
@@ -337,7 +364,7 @@ class DwsMcpClient:
                 return "denied", None
             if response.status_code != 200:
                 return "unavailable", None
-            envelope = _decode_bounded_response(response)
+            envelope = _decode_bounded_response(response, deadline=self.deadline)
         finally:
             close = getattr(response, "close", None)
             if callable(close):
@@ -439,8 +466,7 @@ class DwsTodoMcpSource:
         if identity != "verified":
             return TodoListResult("denied" if identity == "denied" else "unavailable", coverage=cov)
 
-        seen_ids: set[str] = set()
-        items: list[TodoItem] = []
+        items = TodoPageResults()
         for page in range(1, MAX_LIST_PAGES + 1):
             if self.grant_is_current() is not True:
                 return TodoListResult("denied", coverage=cov)
@@ -478,9 +504,7 @@ class DwsTodoMcpSource:
                 item = _parse_mcp_todo_card(card)
                 if item is None:
                     return TodoListResult("unavailable", coverage=cov)
-                if item.ref not in seen_ids:
-                    seen_ids.add(item.ref)
-                    items.append(item)
+                items.add(item)
             if has_more is not True:
-                return TodoListResult("ok" if items else "no_match", tuple(items), coverage=cov)
-        return TodoListResult("partial", tuple(items), coverage=cov)
+                return items.result(complete=True, coverage=cov)
+        return items.result(complete=False, coverage=cov)

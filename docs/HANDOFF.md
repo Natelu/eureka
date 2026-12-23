@@ -1,0 +1,157 @@
+# Eureka 每日开发交接
+
+## 2026-12-23
+
+### 下次先做
+
+- E-OPS-001 如继续发布，先核对 `src/eureka/ops/oa.py` 和 `deploy/alpha-ops-oa.yaml` 的环境绑定，验收企业与用户共同校验、越权拒绝、失败列表稳定返回和回调隔离。等待推送及部署授权。原有业务验收事项见 12 月 22 日。
+
+### 当前状态
+
+- 本地分支 `codex/agent-loop-ops` 基于 5cfb23a，仅合入运维。测试与限制见 [WBS](WBS.md)。未推送或变更部署，真实环境镜像此前标注为 5cfb23a。新分支未真机验证。
+
+### 本日记录
+
+- 10:24 · E-OPS-001 解决采集和 Markdown、群聊署名、问候路由冲突，汇合两条迁移历史。定向测试、前端构建、Helm lint 通过。扩测一次列表异常未复现。停在本地集成。
+
+## 2026-12-22
+
+### 下次先做
+
+- **IM-04（12月23日续做）**：按用户 21:06 新要求，所有非交互回复统一原生 Markdown；确认/澄清/选人/快捷操作卡保留，停用 Worker 的新增只读流式卡。日常对话结合当前准入能力及经过校验的来信昵称；显示名不是身份授权，原问题和昵称由现有密文封装隔离，不新增数据迁移。发布后验收普通闲聊、身份和功能问答、日程/联系人/文档查询富文本、签名实际渲染，以及选人和写确认一次点击、选人后结果另发富文本。普通 Markdown 客户端颜色及副标题能力尚未真机确认。本地锁定依赖全量 1165 passed / 51 skipped，定向 16 passed，Helm lint 通过。旧版只读选人卡原地结果断言调整为最终富文本投递且成功/失败/不确定均不重复发送。未发布。
+
+- **IM-03**：20:56 真机问候仍重复介绍，帮助卡像说明书，AI 署名占用正文。用户认可优化：简单问候保持普通文本、语气自然简短；帮助卡用实际办公示例与既有快捷操作；富文本卡片署名移至独立小号灰色辅助行，流式卡末尾弱化，原生表单保留描述区署名。普通文本接口无副标题，文字回应只支持人发消息；保留单行明确署名，不加新卡片、不伪造已完成或已读状态。本地全量 1159 passed / 51 skipped，补充帮助示例与群续接卡后定向 84 passed。未发布。发布后真机复验 PC/手机、深色/浅色、按钮和确认卡签名。
+
+- **CAL-ATTENDEE-02**：20:17 真机追加参会人（简称匹配两个员工）后补全姓名被当成新请求。根因是 Gateway 将歧义返回普通 notice 而非可恢复的选人任务。已改为绑定原会议、动作、已确定名单和候选的加密澄清；回复唯一全名、部门或编号后复核身份、重新读取原事件并生成确认卡，不重判意图。定向 58 passed，最终全量 1156 passed / 51 skipped。下一批发布后优先复验同一会议两轮追加和移除，勿重复确认真实日程。无迁移；回退至旧 Worker 前先处理完或等待新选人澄清过期（30 分钟）。
+
+- **CAL-ATTENDEE / CONTACT-DETAIL**：本地实现参会人增删（仅本人组织的非重复主日历事件）及唯一联系人详情；等待本批发布授权后在专用测试会议验收。先读取会议、追加一名同意测试的员工、仅点击一次确认、独立回查名单；再移除该员工并回查。联系人仅在当前委托授权范围内读取，部门负责人/总监未获得明确权威字段，不猜测。见 [验收记录](evidence/E-005/calendar-participants-contact-details.md)。
+
+
+- **MEM-04**：用户继续 revision 48 验收，暂缓发布。下一批发布后验证新建会议确认→追加参会人→撤销原会议确认草稿；联系人同名选择→电话追问不重复消歧。两项独立能力已本地接入，真实接口及授权待验。
+
+- **IM-02**：待授权发布确认回执解耦修复，用户在 Eureka 单聊对合法测试草稿仅点击一次确认，检查 ack_ms、确认账本仅一次、最终卡片状态和回查；不要重复真实写入。
+
+- **CHAT-02**：revision 48 两个查询按钮已在 19:11 真机返回 query_queued；最终客户端显示和已授权问候另行核实。
+
+- **CHAT-01**：待用户确认发布后，用真实模型在 Eureka 单聊执行 [CHAT-01 验收语料](evidence/E-005/chat-01-conversation.md)，先测零工具闲聊、日程概览、多轮续接和写入确认边界，再决定其他领域综述范围。
+
+1. **C09 文档联调**。部分结果交付已完成本地修复，等待用户发布后在 Eureka 单聊用「找下周报相关的文档」人工复验。验收可见候选列表及部分结果提示。
+2. **MSG-01** 从 `src/eureka/tools/group_tools.py` 和 `src/eureka/tasks/agent_message_search.py` 验证单聊历史澄清和检索范围。
+
+### 当前状态
+
+- CAL-ATTENDEE / CONTACT-DETAIL：本地锁定依赖全量 1150 passed / 51 skipped，新增同任务联系人详情用例定向 1 passed。增删使用独立日历接口和完整名单前后回查，联系人仅交付明确可见字段，未发布。
+
+- MEM-04：真机截图显示已建会议追加参会人返回本人资料错误、撤销引用旧日程、选中同事后电话追问再次消歧。本地修复联系人文本投递模板与短期会话不匹配；日程完成回查后原子保存已验证资源引用，按已交付、原员工和有效委托约束加载，优先使用准确引用生成取消草稿。两个未准入能力返回具体限制，不冒充成功。相关回归 387 passed / 6 skipped，最新目标用例 7 passed。未发布。
+
+- IM-02：revision 48 用户反馈确认需点击两次；API 19:13:15.903 confirmed / card_updated=True，19:13:15.942 already_confirmed，Worker 19:13:16.848 VERIFIED。没有第二次确认。回调原来同步等待刷新卡片，可能影响交互感受（未记录首次请求起始时间，不能断言端到端原因）。本地修改为已提交确认后先 ACK、后台刷新，保持卡行锁和终态保护；相关回归 244 passed / 3 skipped，未部署。
+
+- CHAT-02 真机：测试集群 API 日志 10 次 onboarding 回调拒绝，原因 model question cipher unavailable；仅核对环境变量名发现 API 缺少 EUREKA_MODEL_QUESTION_KEY，Worker 已具备，群交互关闭。修复 API Helm 注入条件与已授权问候绕过模型的问题。本地提交 d18b4b1，定向 101 passed / 2 skipped。用户授权发布后全量 1115 passed / 51 skipped，Helm lint、build/push、rollout 及 live/ready smoke 通过；eureka-dev/eureka-v2 revision 48，镜像 20261222-d18b，API 1/1、Bot 1/1、Worker 2/2 Ready、0 重启。三个 Deployment 都注入了问题密钥引用，群交互关闭。尚待用户真机复验。
+
+- CHAT-01 基于本地 `ca27daf` 实现：REPLY、统一系统提示词、短期对话历史和日程分析展示。本地完整回归 1106 passed / 51 skipped；随后补旧读取身份哈希兼容性，定向 16 passed。本次提交收录代码、测试与文档；未推送、未部署。真机待验。
+
+- `eureka-dev/eureka-v2` revision 44 已使用镜像 `20261222-1e48` 恢复。迁移 Job 完成，保留统一迁移链。API 1/1、Bot 1/1、Worker 2/2 Ready，live 与 ready smoke 通过。钉钉单聊收发正常，用户确认个人授权、日程、待办和群消息人工核验通过，文档入口关闭提示符合预期。
+
+- 主仓 `agent-loop@a7f2e50` 已包含 MERGE-02 修复。发布候选 `20261222-a7f2` 全量 1081 passed / 51 skipped，Helm lint 和镜像推送通过。候选未上线。
+- `eureka-dev/eureka-v2` revision 40 的 pre-upgrade Job 找不到 `0054_conversation_memory`，Helm 自动回滚。当前 revision 41 对应回滚至 39，旧版 API、Bot 和 Worker 副本全部 Ready。发布未进入 smoke，未做真实钉钉验证。见 [WBS](WBS.md)。
+- 本地工作树新增到 `0064_legacy_clear_history` 的兼容路径。隔离 PostgreSQL 从原始 `3586b04` 迁移历史建库后验证清除屏障、完整回执、运行权限、并发升级、授权失败回滚和升级前备份恢复。全量 1082 passed / 51 skipped，定向 47 passed，Helm lint 通过。未提交、未重发，实际业务库未验证。
+- 已在 revision 41 的旧版用本机钉钉 Eureka 单聊完成只读抽测。本人委托、日程、视频会议列表空结果、找群、通讯录与日程续接可用。待办条数未遵循指令，群消息关键词偏离，文档查询回帮助。未执行真实业务写操作。见 [验收明细](evidence/E-005/live-2026-12-22-r41.md)。
+- 工作树已修复单聊群消息显式关键词、待办展示限制与总数、DWS Doc MCP 的 `/find-doc` 入口和 Helm 配置联动。全量 1088 passed / 51 skipped，Helm lint 与文档开关正反渲染通过。候选未重发，现网未改。
+- 修复已提交为 `1e48c66`。revision 42 迁移 Job 完成后应用部署超时，revision 43 回到旧镜像，两个 Worker 因旧表缺失无法启动。随后由 revision 44 恢复。
+- 对照：base3811 111 failed/1 passed，merge99 112 failed，修复副本从 78 failed/34 passed 降为 **0 failed / 62 passed / 50 skipped**（12:11 复跑，50 项旧流程测试按用户确认标 skip）。
+- 已适配：统一 Agent Loop 的 goal review（测试模型需回 `{"completed":…,"remaining":[]}`）、新的文档 AI 卡片文案与编号、PII/引用分类检查点步号、`plan_tool`-only 旧 planner 的单次读取收尾。
+- 112 项对照中的 50 项 skip 覆盖 d1483be 统一 Loop 重构删掉的旧流程。后续恢复功能时重新评估对应测试。
+
+
+### 本日记录
+
+- 19:31 · MEM-04 已完成会议和联系人跨轮引用改造的本地回归，明确追加参会人与电话查阅为待准入能力；继续累积，未发布、未真实改动日程。
+
+- 19:16 · IM-02 分析真机重复点击并修复确认 HTTP 回执关键路径，保留原写账本和终态交付，相关回归通过。
+
+- 18:47 · CHAT-02 经用户授权发布 revision 48（d18b4b1），全量回归和 smoke 通过，核对 API 问题密钥引用及四个 Pod 就绪。待用户点击卡片复验。
+
+- 18:42 · CHAT-02 真机帮助卡片无反应，定位回调 403 根因，已本地修复并验证 Helm 配置与私聊问候路径，待发布复验。
+
+- 18:33 · CHAT-01 按用户要求创建本地提交，复用已通过的测试记录，仅包含本次对话决策改造；未推送或部署。
+
+- 17:45 · CHAT-01 对话决策改造，本地 Worker/Outbox/重启及日程卡片用例通过，完整回归通过，记录供发布后真机验收。
+
+- 16:50 · C09 本地修复单一文档搜索目标的部分结果交付。全量回归 1090 passed / 51 skipped，定向回归 114 passed / 3 skipped，覆盖三页 30 条仍有下一页、AI 卡片与 Outbox 备用交付。待人工复验。
+
+- 16:45 · C09 核对 revision 45 文档真机失败。集成开关启用，文档工具返回 30 条部分结果，目标审查缺少完成证据，客户端只收到中断提示。生产路径未修改。
+
+- 16:35 · 记录 revision 44 人工核验结果，更新 eureka-dev 默认集成配置，启用文档搜索供下次部署使用。
+
+- 16:22 · 获授权使用已推送镜像完成 revision 44 恢复，四个 Pod 就绪且重启均为 0，smoke 通过。钉钉回显个人授权提示后，按用户要求将剩余业务核验转人工。
+
+- 16:18 · MERGE-01 核对 revision 42 迁移成功、应用回滚与 Worker 崩溃的因果。已定位应用镜像与数据库结构不匹配，未修改集群或数据库。
+- 15:55 · E-005 / C08 / C09 / C14 修复旧版真机发现的问题及当前分支兼容入口，隔离 PostgreSQL 回归通过。按要求暂停发布。
+- 15:41 · E-004 / E-005 完成旧版 revision 41 的 Eureka 单聊只读实测，记录通过项及群消息、文档和待办偏差。候选未部署。
+- 15:22 · MERGE-01 完成旧版 0054 兼容迁移及隔离验收，Helm 迁移与运行授权同一事务提交。用户要求先不重发，停在本地工作树。
+- 15:01 · MERGE-01 核查 `a7f2e50` 发布中的旧迁移缺失与 Helm 回滚。在隔离 PostgreSQL 复现并确认仅补文件也不能完成升级。未修改集群或业务库，迁移修复待做。
+- 12:20 · MERGE-02 群消息卡片用例续修：摘要恢复改走文本 Outbox、B 无群结果走 goal review、摘要转待办补 propose 工具调用；仍卡在“群替换后旧引用不得再生成待办”的安全断言，未通过。剩余 50 项几乎都指向 d1483be 统一 Loop 重构删除的旧流程（composed_read 已无调用方、message_todo.py 已删、document_directory_read.py 已删、旧执行模式/文档批量选择已删），待决定标记 obsolete 还是恢复旧实现。
+- 12:11 · MERGE-02 按用户确认把 50 项旧流程测试标为 pytest.skip 并写明 d1483be 统一 Loop 重构原因（composed_read/message_todo/R3/document_directory/旧三模式/文档批量选择等）。112 项对照：62 passed / 50 skipped / 0 failed。
+- 12:05 · MERGE-02 修复撤权后 AI 卡片断言：`finish_ai_card` 现在固定 `failed=False`，失败标记只体现在正文的 ✕ 文案；全量 50 failed / 62 passed。日历与身份 25 项已全通过。
+- 12:04 · MERGE-02 `test_model_tool_path_keeps_identity_outside_the_model` 全 25 项通过：非法参数/未注册工具/并行调用/超时改为按三次校验或中断路径断言，不再期待旧 Transient profile 结果；日历读取补 goal review，前一天场景补目标 TTL，meeting_disabled 改测统一 Loop 不提供写工具、只读日历。全量 51 failed / 61 passed。
+- 12:01 · MERGE-02 继续按统一 Loop 协议修测试模拟：单条消息搜索恢复改走 goal review 与文本 Outbox，暂停卡断言按是否已开始卡片区分，编号追问补同群同日期范围，日程冲突卡用新文案；全量 63 failed / 49 passed。
+- 11:58 · MERGE-02 适配文档卡片断言、消息历史分类 checkpoint 步号与群总结 goal review、待办读取的 review 响应；群详情/群消息旧 `plan_tool` 读取可完成。112 项对照为 68 failed / 44 passed，剩 68 项。
+- 10:31 · MERGE-01 对齐 PR #5 的合并方向，保留本地目标分支额外提交。代码、迁移和测试与已验证的合并结果一致。
+- 10:24 · MERGE-01 保留统一 Loop 和 0063 迁移链，移植固定步骤和消息范围校验，更新日程测试、能力矩阵与研发记录。见 [ADR](adr/DECISIONS.md#merge-01)。
+
+## 2026-12-21
+
+### 下次先做
+
+1. E-004 / E-005 发布前检查 README.md 与 deploy/helm/eureka/values.yaml，核对应用范围和写入开关。整合并行改动后经授权在 Alpha 用两名员工验证独立授权、私有文档隔离、撤权和本人确认。由用户操作钉钉，不发送真实消息。
+2. 保留视频会议、优先级和已取消日程的真机回归。
+
+### 当前状态
+
+- 本地 93f011e 修复 C08、C16 四项测试，未推送。分支跟踪基线 d44c4dc 已包含查询卡片与授权改动。卡片及消息定向验证见 [WBS](WBS.md)。
+- 本次未查询集群或部署。上次交接记录为 Alpha 81。真实双员工可见性、撤权、写入确认、卡片展示与编号追问仍待验证。
+
+### 本日记录
+
+- 14:08 · E-005 / E-008 修正消息查询模拟与跨日测试条件，4 项 PostgreSQL 集成及 52 项相关测试通过。
+- 10:42 · E-005 / E-008 统一查询列表、计数与中断提示，核对跨天日程顺序，记录消息查询回归停点。
+- 10:08 · E-004 / E-005 完成安装内自主授权改造及本地定向回归。核实 goal_policy.py 磁盘内容与提交一致，导入和关联测试通过。
+
+## 合并记录（此前停点）
+
+- 日期：2026-12-21
+- 分支：`codex/merge-agent-loop`
+- 当前基线：已完成与远端 `origin/codex/merge-agent-loop`（`2ee695d`）的合并对齐（merge commit `59b5ad6`），并叠加了远端真正缺失的两项能力：**每日交接机制**与 **个人视频会议能力（`video_meetings`）**。
+- 上次已部署环境：`kubernetes-admin@kubernetes` / `alpha-eureka-dev`（Helm release `alpha-eureka-v2`，Revision 81，对应合并前的 `2ee695d`）。本次合并对齐及新增能力尚未推送与部署。
+
+## 本次合并与叠加明细
+
+1. **合并对齐远端 `2ee695d`（commit `59b5ad6`）**：
+   - 完整保留远端已上线的：对话式原地修改待建会议选人卡（`meeting_draft.py` / `meeting_edits.py`）、周期日程已取消实例过滤（`a6a4707`）、待办相对截止时间与高优先级筛选（`todo_filters.py`）、日程详情与空闲时段读取（`calendar_read_scenes.py`）、消息上下文邻近阅读（`message_neighbors.py`）、私聊短期记忆清理屏障（`0062_clear_private_memory.py`）、可点击澄清卡片（`question_card.py`）、文档卡片排版优化。
+   - 同时保留本地 `3a4d9c8` 的：`runtime_turns` / `turn.py` / `skills.py` / `tool_search`、待办精确日期范围 `due_after`/`due_before`（与 `due`/`priority` 兼容共存）、共享修复预算与重复读拦截。
+2. **新增每日交接（来自 `origin/agent-loop`）**：
+   - `.agents/skills/eureka-handoff/SKILL.md` 与 `agents/openai.yaml`
+   - `docs/HANDOFF.md`（本文件；按本地规则未修改 `AGENTS.md`）
+3. **新增个人视频会议只读能力 `video_meetings`（来自 `origin/agent-loop` `f763b08`）**：
+   - `src/eureka/tools/video_meetings.py`：`VIDEO_LIST`（`list_my_video_meetings`）、`VIDEO_JOIN`（`get_my_video_meeting_join_info`）、仅核验 `onlineMeetingInfo.type == "dingtalk"` 且严格校验 `https://meeting.dingtalk.com/j/...` 或绑定同 `confId` 的 `dingtalk://dingtalkclient/page/videoConfFromCalendar?...` 链接。
+   - `src/eureka/integrations/dingtalk/calendar.py`：`CalendarEvent.video_meeting`、`CalendarResult.video_only`。
+   - `src/eureka/tools/gateway_calendar.py`：`read_video_meeting_join_info`（复用 `resolve_own_calendar` + `fetch_calendar_event_detail` + `expected_ref` 绑定校验）。
+   - `src/eureka/tasks/calendar_read_reply.py`、`agent_calendar.py`、`model_read_outcomes.py`、`agent_execution.py`、`tools/registry.py`、`agent/goal_policy.py`、`agent/conversation.py`、`agent/tool_availability.py`：完成统一 Agent Loop 接入。
+   - `tests/test_video_meetings.py`：覆盖契约注册、参数校验、HTTPS 与原生入会链接安全核验、回复格式、Gateway 调用。
+
+## 下一最小步骤
+
+1. 等待用户确认后，提交「每日交接 + `video_meetings`」并推送 `codex/merge-agent-loop`。
+2. 如需真机验收，构建镜像并部署到 `alpha-eureka-dev`（Helm release `alpha-eureka-v2`），在钉钉单聊验证：
+   - 「我今天有哪些视频会议？」
+   - 「查看第一场视频会议的入会信息」
+   - 「查一下明天的高优先级未完成待办」
+
+## 已验证与未验证
+
+- **已验证（本地定向 pytest）**：`test_video_meetings.py`、`test_dingtalk_calendar.py`、`test_calendar_read_scenes.py`、`test_todo_read_filters.py`、`test_dingtalk_todo.py`、`test_meeting_draft.py`、`test_selection_routing.py`、`test_message_neighbors.py`、`test_document_card_layout.py`、`test_deferred_tools.py`、`test_p2_p3_agent_loop.py`、`test_write_clarification_handoff.py`。
+- **未验证**：尚未构建新镜像、尚未部署到 `alpha-eureka-dev`、尚未执行真机钉钉单聊验收。
+
+## 阻塞项 / 风险
+
+- 无硬阻塞。注意合并引入了 `migrations/versions/0062_clear_private_memory.py`（`alpha-eureka-dev` Revision 81 已执行过该迁移，后续升级幂等无冲突）。

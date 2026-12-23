@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: alpha-ops-oa, namespace: alpha-eureka-dev}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: alpha-ops-oa}
+  template:
+    metadata:
+      labels: {app: alpha-ops-oa}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: console
+          image: crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:97b979cea1851dc996f9570f949a5a408e464b1a6e19958af2a4a831234cff86
+          command: ["/app/.venv/bin/uvicorn","eureka.ops.oa:create","--factory","--host","0.0.0.0","--port","8080","--no-access-log","--no-proxy-headers"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: 300m, memory: 192Mi}
+          readinessProbe:
+            httpGet: {path: /alpha/admin/, port: 8080}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: roster, mountPath: /etc/ops, readOnly: true}
+          env:
+            - name: DINGTALK_TENANT_ID
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-installation, key: DINGTALK_TENANT_ID}
+            - name: DINGTALK_INSTALLATION_ID
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-installation, key: DINGTALK_INSTALLATION_ID}
+            - name: DINGTALK_CLIENT_ID
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-installation, key: DINGTALK_CLIENT_ID}
+            - name: DINGTALK_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-installation, key: DINGTALK_CLIENT_SECRET}
+            - name: EUREKA_OPS_IDENTITY_KEY
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-ops-collector, key: EUREKA_OPS_IDENTITY_KEY}
+            - name: EUREKA_OPS_READ_DSN
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-ops-reader, key: EUREKA_OPS_READ_DSN}
+            - name: EUREKA_OPS_REVIEW_DSN
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-ops-review, key: EUREKA_OPS_REVIEW_DSN}
+            - name: EUREKA_OPS_PAYLOAD_KEY
+              valueFrom:
+                secretKeyRef: {name: alpha-eureka-ops-review, key: EUREKA_OPS_PAYLOAD_KEY}
+      volumes:
+        - name: roster
+          secret:
+            secretName: alpha-eureka-installation
+            items:
+              - {key: EUREKA_PRIVATE_MEMBERS, path: members}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: alpha-ops-oa, namespace: alpha-eureka-dev}
+spec:
+  selector: {app: alpha-ops-oa}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}

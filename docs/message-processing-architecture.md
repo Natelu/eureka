@@ -151,7 +151,8 @@ sequenceDiagram
 
 - **单次动作确认（`ConfirmationCardSpec`）**：绑定原用户、原私聊、操作 ID、256 位随机回调令牌（或一次性文本确认码）和计划哈希，禁止卡片转发（`enableForward=false`）；回调与终态投递共用卡片行锁，避免迟到回调覆盖终态。首批接入单条日程创建/修改/取消（`calendar_jobs.process_calendar_write()`）与个人待办创建（`gateway_todo.run_todo_pilot()` → `todo_jobs.process_todo_write()` → `todo.submit_personal_todo()` / `verify_personal_todo()`）。 [profile_check.py](../src/eureka/tasks/profile_check.py#L77) · [confirmation_card.py](../src/eureka/tasks/confirmation_card.py#L34) · [card_callback.py](../src/eureka/apps/card_callback.py#L104) · [private_confirmation.py](../src/eureka/tasks/private_confirmation.py#L51) · [delivery.py](../src/eureka/tasks/delivery.py#L32) · [calendar_jobs.py](../src/eureka/tasks/calendar_jobs.py#L76) · [todo_jobs.py](../src/eureka/tasks/todo_jobs.py#L54) · [gateway_todo.py](../src/eureka/tools/gateway_todo.py#L134) · [todo.py](../src/eureka/integrations/dingtalk/todo.py#L329)
 - **多选 / 二次选择（`BatchSelectionSpec`）**：基于钉钉新版互动卡片（`MULTI_CHECKBOX_GROUP`）与 Stream 回调，禁止转发（`supportForward=false`），客户端本地勾选、单次提交并校验主体与当前委托；执行前先落 `CONFIRMED -> RUNNING` 围栏防崩溃重发，每条独立回查并原位刷新终态。首批接入日程批量创建/修改/取消（上限 10 条）与多人会议重名参会人消歧，并在处理期间原位展示真实步骤或 `i/N` 进度。 [batch_selection.py](../src/eureka/tasks/batch_selection.py#L50) · [batch_selection.py](../src/eureka/tasks/batch_selection.py#L235) · [batch_selection.py](../src/eureka/tasks/batch_selection.py#L322) · [delivery.py](../src/eureka/tasks/delivery.py#L158) · [gateway_calendar.py](../src/eureka/tools/gateway_calendar.py#L70)
-- **官方 AI 流式查询卡片（`AICardStreamReporter`）**：复用钉钉官方 AI 卡片模板（默认 `382e4302-551d-4880-bf29-a30acfab2e71.schema`，流式变量键 `msgContent`，`EUREKA_AI_CARD_ENABLED=1` 开启，需 `Card.Instance.Write` + `Card.Streaming.Write`）与 `createAndDeliver` + `PUT /v1.0/card/streaming` + `flowStatus` 生命周期。**仅用于只读查询（查日程、查待办、找同事、找群、核验授权）**：查询中显示当前步骤，查完并复核委托凭证未撤权后，**直接在原 AI 卡片上以「一行精简耗时摘要 + 最终查询结果」原地覆盖**（不再重复发第二条文本消息；卡片接口失败时自动降级回 Outbox 文本投递）。写操作（约会议、建改删日程、建待办）直接弹出 `FormCard` / `StandardCard`，不额外前置独立进度卡以减少卡片堆积。 [ai_card_stream.py](../src/eureka/tasks/ai_card_stream.py#L1) · [reply.py](../src/eureka/integrations/dingtalk/reply.py#L314) · [profile_check.py](../src/eureka/tasks/profile_check.py#L166)
+- **非交互消息（IM-04）**：默认通过 RobotReplies 统一发送原生 `sampleMarkdown`（title/text），使用醒目标识、可信终态提示、加粗标题和独立斜体 AI 署名。不使用未确认支持的 HTML 颜色或原生副标题；普通回复、只读结果、授权链接和通知均走 Outbox，不再创建只读 AI 进度卡。需要用户操作时才创建确认、澄清、选人、帮助快捷操作等卡片；原互动卡回调及终态更新保留，选人后的只读查询结果另发富文本。旧 AI 流式卡生命周期代码仅保留兼容与测试，不作为 Worker 新卡入口。投递异常不盲目重发。
+- **日常对话（IM-04）**：统一 Agent Loop 的首轮提示词结合服务端当前用户准入能力；验证钉钉入站主体后，昵称经长度及字符校验随原加密问题传递，只在 user-role 消息中作为非权威显示标签。无昵称不猜测，不从昵称推断身份或权限；业务动作仍须 Gateway 准入和确认。
 
 ## 5. 其他入站路由
 
@@ -163,10 +164,23 @@ sequenceDiagram
 | `/whoami` | `profile_check.process_profile_check()` → `gateway_delegated.invoke()` |
 | 「查我的待办」 | `ChatPlanner.plan_tool()` → `gateway_todo.read_todo_list()`（DWS MCP 优先 / OAuth 2.1 MCP / OpenAPI 降级）→ `todo_read_reply.stage_todo_reply()`，详见 [Eureka DWS MCP 通道架构](dws-mcp-architecture.md) |
 | 「帮我找某某群」 | `ChatPlanner.plan_tool()` → `gateway_groups.search_visible_groups()` → DWS IM MCP 与 `EntitySource` → `group_read_reply.stage_group_reply()` → 加密私聊 Outbox。按员工与 `dwsMcp.groupSearchEnabled` 准入 |
-| `/find-doc 关键词` | `document_jobs.process_document_search()` → `gateway_documents.search_document_pilot()` |
+| `/find-doc 关键词` | Eureka 单聊显式搜索。入站进入 `model_query`，统一 Agent Loop 固定执行 `workplace.docs.search`，经 Tool Gateway 调用 DWS Doc MCP。自然语言与 `/ask` 在同一准入下由模型选用该工具 |
 | `/propose-calendar`、`/propose-todo` | 直接创建对应待确认子任务，进入第 4 节通用确认分支 |
 | 卡片回调（HTTP 确认卡 / Stream 表单卡） | `card_callback.card_callback_router()`（`POST /callbacks/dingtalk/card/{token}`）、`bot.FormCardCallbackHandler`（Stream `/v1.0/card/instances/callback`） |
 
 命令识别及启用条件见 [inbound.py](../src/eureka/integrations/dingtalk/inbound.py#L59)。Worker 各任务入口见 [worker.py](../src/eureka/apps/worker.py#L90)。
 
+文档搜索需要 `dwsMcp.enabled=true`、`dwsMcp.docSearchEnabled=true`、`model.askEnabled=true` 和有效的个人委托及组织 CLI 准入。DWS Secret 可通过 `EUREKA_DWS_MCP_DOC_URL` 覆盖仓库记录的官方 Doc 路由 `https://mcp-gw.dingtalk.com/server/doc`。旧版变量 `EUREKA_DWS_MCP_DOCUMENT_URL` 已退役。文档开关关闭时，显式命令给出功能未启用的提示。
 
+
+
+
+## IM-03 · 对话式呈现及 AI 署名（2026-12-22）
+
+消息呈现独立于 Agent Runtime 和业务确认：简单问候/感谢用自然短句和普通消息；用户询问能力或使用 /help 时给办公场景与权限筛选后的快捷操作；任务查询才使用进度及结果卡；消歧和真实写入继续复用原来的选人/确认卡和回查账本。
+
+- 入站消息上的「收到」是文字表情回应，不是出站消息副标题。钉钉 [渠道 SDK 规范](https://github.com/DingTalk-Real-AI/dingtalk-channel-sdk-python/blob/main/SPEC.zh-CN.md) 指出文字回应只能附在人发送的消息上，机器人消息不支持。现有 [普通单聊发送接口](https://dingtalk.apifox.cn/api-140273128) 没有独立副标题参数，仅用 sampleText 保留紧凑一行署名。不可将发送回执 processQueryKey 冒充可加表情的消息 ID。
+- [钉钉 Markdown 变量](https://s.apifox.cn/apidoc/docs-site/467052/doc-3596136) 支持主题色及辅助字号；StandardCard 在正文、操作区之后独立追加小号主题灰色「由 AI 代发」，AI 流式卡以同一辅助样式收尾；共享表单卡的 question_desc 保留文本署名，不向未经核实的模板注入变量或 HTML。统一常量及展示函数位于 presentation.py。PC、手机实际样式待发布后真机检查；不是原生气泡外副标题。
+- 状态与来源分开：收到仅意味着任务持久化；将来如增设「处理中 / 等待补充 / 待确认 / 完成」，必须来自既有任务/业务账本及投递的事实，不将普通问候或发送受理当成业务已完成。本次不改变状态回执时序。
+
+本地全量 `make test` 1159 passed / 51 skipped；之后补充帮助例子和群续接卡署名，定向 84 passed。无数据库迁移，未推送或部署。

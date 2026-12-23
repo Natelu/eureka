@@ -1,10 +1,11 @@
 """Candidate adapter for a verified employee's own main calendar view."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
 from uuid import UUID
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -21,12 +22,14 @@ class CalendarEvent:
     start: datetime | date
     end: datetime | date
     summary: str = field(repr=False)
+    video_meeting: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
 class CalendarResult:
     status: Literal["ok", "no_match", "denied", "unavailable", "partial"]
     events: tuple[CalendarEvent, ...] = field(default=(), repr=False)
+    video_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,8 @@ class OwnCalendarSource:
         user, calendar = (quote(value, safe="") for value in (self.calendar_user_id, self.primary_calendar_id))
         url = f"{ORIGIN}/v1.0/calendar/users/{user}/calendars/{calendar}/eventsview"
         params = {"timeMin": dates.start_utc.isoformat(), "timeMax": dates.end_utc.isoformat(), "maxResults": PAGE_SIZE}
+        zone = ZoneInfo(dates.timezone)
+        outside_range = False
         events = {}
         seen = set()
         complete = False
@@ -67,6 +72,13 @@ class OwnCalendarSource:
                 break
             entries, cursor = page
             for event in entries:
+                start, end = event.start, event.end
+                if not isinstance(start, datetime):
+                    start = datetime.combine(start, time.min, zone)
+                    end = datetime.combine(end, time.min, zone)
+                if end <= dates.start_utc or start >= dates.end_utc:
+                    outside_range = True
+                    continue
                 identity = (event.ref, event.start)
                 if identity in events and events[identity] != event:
                     return CalendarResult("unavailable")
@@ -81,6 +93,8 @@ class OwnCalendarSource:
 
         if self.grant_is_current() is not True:
             return CalendarResult("denied")
+        if outside_range:
+            return CalendarResult("partial", tuple(events.values()))
         if complete:
             return CalendarResult("ok" if events else "no_match", tuple(events.values()))
         return CalendarResult("partial" if events or seen else "unavailable", tuple(events.values()))
@@ -101,7 +115,9 @@ def _fetch(url, params, token):
             raw_events = body["events"]
             if not isinstance(raw_events, list):
                 return None
-        elif isinstance(body.get("requestId"), str) and body["requestId"].strip():
+        elif (body.keys() <= {"requestId", "nextToken"}
+              and isinstance(body.get("requestId"), str) and body["requestId"].strip()):
+            # Empty pages may omit events. A request ID alone cannot validate a different payload shape.
             raw_events = []
         else:
             return None
@@ -109,7 +125,11 @@ def _fetch(url, params, token):
         if (cursor not in (None, "") and (not isinstance(cursor, str) or not cursor.strip())
                 or len(raw_events) > PAGE_SIZE):
             return None
-        return tuple(_event(item) for item in raw_events), cursor
+        # eventsview also returns cancelled instances of recurring events.
+        # Exclude them before numbering meetings or computing busy intervals.
+        if any(not isinstance(item, dict) for item in raw_events):
+            return None
+        return tuple(_event(item) for item in raw_events if item.get("status") != "cancelled"), cursor
     except (requests.RequestException, ValueError, TypeError, KeyError, OverflowError):
         return None
 
@@ -121,7 +141,9 @@ def _event(item):
     start, end = (_time(item[boundary], all_day) for boundary in ("start", "end"))
     if start >= end:
         raise ValueError("invalid event range")
-    return CalendarEvent(ref, start, end, summary)
+    info = item.get("onlineMeetingInfo")
+    video = isinstance(info, dict) and info.get("type") == "dingtalk"
+    return CalendarEvent(ref, start, end, summary, video_meeting=video)
 
 
 def _time(value, all_day):

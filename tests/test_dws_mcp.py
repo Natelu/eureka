@@ -11,6 +11,7 @@ from eureka.integrations.dingtalk.dws_mcp import (
     DEFAULT_ADMISSION_URL,
     DEFAULT_CALENDAR_MCP_URL,
     DEFAULT_CONTACT_MCP_URL,
+    DEFAULT_DOC_MCP_URL,
     DEFAULT_TODO_MCP_URL,
     DwsMcpClient,
     DwsMcpSettings,
@@ -20,6 +21,7 @@ from eureka.integrations.dingtalk.dws_mcp import (
     MAX_RESPONSE_BYTES,
     SERVER_CALENDAR,
     SERVER_CONTACT,
+    SERVER_DOC,
     SERVER_IM,
     SERVER_IM_MESSAGES,
     SERVER_TODO,
@@ -99,15 +101,20 @@ def test_dws_mcp_settings_validation_and_extensibility(monkeypatch):
     assert s.server_url(SERVER_CALENDAR) == DEFAULT_CALENDAR_MCP_URL
     assert s.server_url(SERVER_IM) is None
     assert s.server_url(SERVER_IM_MESSAGES) is None
+    assert s.server_url(SERVER_DOC) is None
     assert s.allows_group_messages(ACTOR_A) is False
+    assert s.allows_doc_search(ACTOR_A) is False
     assert s.server_url("chat") == "https://mcp-gw.dingtalk.com/server/chat123"
     assert s.server_url("unknown") is None
 
-    s_msg = _settings(actors=frozenset({"A"}), group_messages_enabled=True)
+    s_msg = _settings(actors=frozenset({"A"}), group_messages_enabled=True, doc_search_enabled=True)
     assert s_msg.allows_group_messages(ACTOR_A) is True
     assert s_msg.allows_group_messages(ACTOR_B) is False
+    assert s_msg.allows_doc_search(ACTOR_A) is True
+    assert s_msg.allows_doc_search(ACTOR_B) is False
     assert s_msg.server_url(SERVER_IM) == IM_MCP_URL
     assert s_msg.server_url(SERVER_IM_MESSAGES) == IM_MESSAGES_MCP_URL
+    assert s_msg.server_url(SERVER_DOC) == DEFAULT_DOC_MCP_URL
 
     for bad in (
         {"actors": frozenset()},
@@ -134,10 +141,16 @@ def test_dws_mcp_settings_validation_and_extensibility(monkeypatch):
     monkeypatch.setenv("DINGTALK_ROBOT_CODE", "bot")
     monkeypatch.setenv("EUREKA_DWS_MCP_ACTORS", '["A","B"]')
     monkeypatch.setenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED", "1")
+    monkeypatch.setenv("EUREKA_DWS_MCP_DOC_SEARCH_ENABLED", "1")
     monkeypatch.delenv("EUREKA_DWS_MCP_ACTOR", raising=False)
     loaded = DwsMcpSettings.from_env()
-    assert loaded is not None and loaded.actors == frozenset({"A", "B"})
+    assert loaded is not None
+    assert loaded.allows(Principal("T", "I", "new-employee"))
+    assert not loaded.allows(Principal("T", "other", "new-employee"))
+    assert not loaded.allows(Principal("other", "I", "new-employee"))
+    assert not loaded.allows(Principal("T", "I", ""))
     assert loaded.group_messages_enabled is True
+    assert loaded.doc_search_enabled is True
 
 
 def test_dws_mcp_admission_and_bounded_body(monkeypatch):
@@ -252,3 +265,37 @@ def test_dws_todo_source_paginates_deduplicates_and_enforces_revocation(monkeypa
     ]))
     empty = source.list_personal_todos(ACTOR_A, is_done=False)
     assert empty.status == "no_match" and empty.items == () and empty.coverage == COVERAGE_PERSONAL_ORG_DELEGATED
+
+
+def test_dws_deadline_caps_transport_and_stops_further_calls(monkeypatch):
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr("eureka.integrations.dingtalk.dws_mcp.monotonic", clock)
+
+    def chunks(*_args, **_kwargs):
+        yield b"{"
+        clock.return_value = 2.0
+        yield b"}"
+        pytest.fail("response past the deadline must not consume another chunk")
+
+    response = Mock(status_code=200, headers={}, iter_content=chunks)
+    post = Mock(return_value=response)
+    monkeypatch.setattr("requests.post", post)
+    get = Mock()
+    monkeypatch.setattr("requests.get", get)
+    client = DwsMcpClient(_settings(), deadline=2.0)
+    assert client.call_tool(SERVER_CONTACT, "fixture", {}, "fixture-token") == ("unavailable", None)
+    assert post.call_args.kwargs["timeout"] == (1.0, 1.0)
+    response.close.assert_called_once()
+    assert client.check_cli_admission("fixture-token") == "unavailable"
+    assert client.call_tool(SERVER_CONTACT, "fixture", {}, "fixture-token") == ("unavailable", None)
+    post.assert_called_once()
+    get.assert_not_called()
+
+
+def test_dws_transport_failure_does_not_read_the_response_again(monkeypatch):
+    response = Mock(status_code=200, headers={}, iter_content=Mock(side_effect=requests.ReadTimeout))
+    monkeypatch.setattr("requests.post", Mock(return_value=response))
+    client = DwsMcpClient(_settings())
+    assert client.call_tool(SERVER_CONTACT, "fixture", {}, "fixture-token") == ("unavailable", None)
+    response.json.assert_not_called()
+    response.close.assert_called_once()

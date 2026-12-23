@@ -35,7 +35,6 @@ from fastapi import FastAPI
 
 from eureka.agent.planner import ChatPlanner, FUNCTION
 from eureka.apps.bot import InboxHandler
-from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.grant_runtime import main as grant_runtime
 from eureka.apps.oauth_callback import CALLBACK_PATH, OAuthSettings, oauth_router
@@ -45,7 +44,6 @@ from eureka.identity.installations import is_active_installation
 from eureka.identity.vault import CredentialCipher
 from eureka.integrations.dingtalk.calendar import OwnCalendarSource
 from eureka.integrations.dingtalk.calendar_write import calendar_write_plan
-from eureka.integrations.dingtalk.documents import WorkspaceDocumentSource
 from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
 from eureka.integrations.dingtalk.reply import RobotReplies
 from eureka.integrations.dingtalk.todo import (
@@ -54,10 +52,10 @@ from eureka.integrations.dingtalk.todo import (
 from eureka.tasks.calendar_confirmation import prepare_calendar_confirmation
 from eureka.tasks.calendar_jobs import COMMAND, process_calendar_write
 from eureka.tasks.delivery import deliver_one, verify_one
-from eureka.tasks.document_jobs import process_document_search
 from eureka.tasks.inbox import InboundEvent, receive
 from eureka.tasks.leases import claim, finish_with_reply
-from eureka.tasks.profile_check import process_model_query, process_profile_check
+from eureka.tasks.model_query import process_model_query
+from eureka.tasks.profile_check import process_profile_check
 from eureka.tasks.todo_jobs import process_todo_write
 from eureka.tasks.write_operations import confirm_write, discard_expired_write_plans, offer_write
 from eureka.tools.gateway import run_calendar_pilot, run_todo_pilot
@@ -384,40 +382,9 @@ with psycopg.connect(runtime_dsn, autocommit=True) as conn:
         assert deliver_one(conn, *actor.scope[:2], sender)
         send.assert_called_once_with(actor.actor, "todo_unknown_v1")
     print("Personal todo timeout queued one uncertain private outcome")
-    doc_cipher = CredentialCipher(base64.b64encode(os.urandom(32)).decode())
-    doc_pilot = DocumentPilot(actor.actor, "fixture-doc-scope", doc_cipher)
-    doc_handler = InboxHandler(binding, runtime_dsn, authorization_enabled=True, document_pilot=doc_pilot)
-    doc_event = dict(event, msgId="test-doc-search", text={"content": "/find-doc synthetic query"})
-    doc_task = doc_handler.persist(BOT_TOPIC, doc_event)
-    assert doc_task is not None and doc_handler.persist(BOT_TOPIC, doc_event) == doc_task
-    with patch("requests.post", side_effect=(
-        Mock(status_code=200, json=lambda: {"accessToken": "fixture-app-token"}),
-        Mock(status_code=200, json=lambda: {"errcode": 0, "result": {"userid": actor.actor, "contact_type": 0}}),
-    )), patch("requests.get", side_effect=(
-        Mock(status_code=200, json=lambda: {"unionId": "fixture-union"}),
-        Mock(status_code=200, json=lambda: {"hasMore": False, "docs": [{
-            "nodeBO": {"nodeId": "fixture-doc-node", "originName": "Synthetic document"},
-            "workspaceBO": {"workspaceId": doc_pilot.workspace},
-        }]}),
-        Mock(status_code=200, json=lambda: {"node": {
-            "nodeId": "fixture-doc-node", "workspaceId": doc_pilot.workspace, "permissionRole": "READER",
-        }}),
-    )):
-        assert process_document_search(conn, oauth, doc_pilot) == doc_task
-    with patch("eureka.tools.gateway.resolve_employee_union_id", return_value="fixture-union"), patch(
-        "requests.get", return_value=Mock(status_code=200, json=lambda: {"node": {
-            "nodeId": "fixture-doc-node", "workspaceId": doc_pilot.workspace, "permissionRole": "READER",
-        }}),
-    ), patch.object(sender, "send_document_reply",
-                      return_value=("ACCEPTED", "fixture-doc-receipt")) as send:
-        assert deliver_one(conn, *actor.scope[:2], sender, document_pilot=doc_pilot, oauth=oauth)
-        recipient, preview = send.call_args.args
-        assert recipient == actor.actor and "Synthetic document" in preview
-    assert conn.execute("SELECT count(*) FROM eureka_secrets.document_payloads").fetchone() == (0,)
-    print("Private document query used the delegated gateway and one encrypted outbox reply")
     revoke_event = dict(event, msgId="test-revoke", text={"content": "/revoke"})
-    revoke_task = doc_handler.persist(BOT_TOPIC, revoke_event)
-    assert revoke_task is not None and doc_handler.persist(BOT_TOPIC, revoke_event) == revoke_task
+    revoke_task = todo_handler.persist(BOT_TOPIC, revoke_event)
+    assert revoke_task is not None and todo_handler.persist(BOT_TOPIC, revoke_event) == revoke_task
     assert process_revocation(conn, *actor.scope[:2]) == revoke_task
     assert process_revocation(conn, *actor.scope[:2]) is None
     with patch.object(sender, "send_revocation", return_value=("ACCEPTED", "fixture-revoke-receipt")) as send:
@@ -539,23 +506,6 @@ except ValueError:
 else:
     raise AssertionError("Context accepted an unknown citation")
 print("Private context and citation bounds passed with synthetic data")
-
-document = {
-    "nodeBO": {"nodeId": "synthetic-node", "originName": "Synthetic result"},
-    "workspaceBO": {"workspaceId": scope.container_ref},
-}
-doc_source = WorkspaceDocumentSource(actor, scope, "fixture-operator", "fixture-doc-token",
-                                    lambda: True, lambda candidate: candidate.resource_ref == "synthetic-node")
-response = Mock(status_code=200, json=lambda: {"docs": [document], "hasMore": False})
-with patch("requests.get", return_value=response) as http:
-    result = retrieve(doc_source, actor, request)
-    assert result.status == "ok" and [item.resource_ref for item in result.items] == ["synthetic-node"]
-    assert http.call_args.args[0] == "https://api.dingtalk.com/v1.0/doc/docs"
-    assert http.call_args.kwargs["params"]["workspaceId"] == scope.container_ref
-    document["workspaceBO"]["workspaceId"] = "another-workspace"
-    result = retrieve(doc_source, actor, request)
-    assert result.status == "unavailable" and not result.items
-print("Document OpenAPI response scope and delegated lookup passed with simulated HTTP")
 """
 
 SECURITY = {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,

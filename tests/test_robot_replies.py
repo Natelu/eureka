@@ -14,11 +14,14 @@ def response(status, data):
 @pytest.mark.parametrize("kind,field,value", [
     ("private", "userIds", ["test"]), ("group", "openConversationId", "test")])
 def test_recipient_and_receipt(kind, field, value):
-    with patch("requests.post", side_effect=[
+    with patch("eureka.ops.detail.rendered") as captured, patch("requests.post", side_effect=[
         response(200, {"accessToken": "synthetic"}), response(200, {"processQueryKey": "receipt"})
     ]) as post:
         assert RobotReplies("app", "synthetic", "bot").send_help(kind, "test") == ("ACCEPTED", "receipt")
     assert post.call_args.kwargs["json"][field] == value
+    payload = post.call_args.kwargs["json"]
+    assert payload["msgKey"] == "sampleMarkdown"
+    captured.assert_called_once_with("text", json.loads(payload["msgParam"])["text"])
     assert not post.call_args.kwargs["allow_redirects"]
 
 
@@ -56,10 +59,11 @@ def test_help_lists_enabled_private_commands_and_uses_footer():
         response(200, {"accessToken": "fake"}), response(200, {"processQueryKey": "receipt"})
     ]) as post:
         assert sender.send_help("private", "test") == ("ACCEPTED", "receipt")
-    content = json.loads(post.call_args.kwargs["json"]["msgParam"])["content"]
+    assert post.call_args.kwargs["json"]["msgKey"] == "sampleMarkdown"
+    content = json.loads(post.call_args.kwargs["json"]["msgParam"])["text"]
     assert all(command in content for command in ("/help", "/authorize", "/whoami", "/revoke"))
     assert "/ask" not in content
-    assert content.endswith("\n\n由 AI 代发")
+    assert content.endswith("\n\n*由 AI 代发*")
     assert content.count("由 AI 代发") == 1
 
 
@@ -70,7 +74,7 @@ def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_pri
         calendar_read_actor="A", calendar_write_actor="A",
         todo_read_actors={"A"}, todo_write_actor="A",
         contact_search_actors={"A"}, group_search_actors={"A"}, group_messages_actors={"A"},
-        form_card_enabled=True,
+        doc_search_actors={"A"}, form_card_enabled=True,
     )
     with patch("requests.post", side_effect=[
         response(200, {"accessToken": "fake"}), response(200, {"processQueryKey": "r1"}),
@@ -81,15 +85,44 @@ def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_pri
         assert sender.send_help("private", "B") == ("ACCEPTED", "r2")
         assert sender.send_help("group", "G1") == ("ACCEPTED", "r3")
 
-    msg_a = json.loads(post.call_args_list[1].kwargs["json"]["msgParam"])["content"]
-    msg_b = json.loads(post.call_args_list[3].kwargs["json"]["msgParam"])["content"]
-    msg_g = json.loads(post.call_args_list[5].kwargs["json"]["msgParam"])["content"]
+    msg_a = json.loads(post.call_args_list[1].kwargs["json"]["msgParam"])["text"]
+    msg_b = json.loads(post.call_args_list[3].kwargs["json"]["msgParam"])["text"]
+    msg_g = json.loads(post.call_args_list[5].kwargs["json"]["msgParam"])["text"]
 
     for expected in (
-        "【直接说话就能办】", "查日程", "管日程", "批量操作", "查待办", "建待办", "找同事", "找群", "搜消息", "确认卡片", "/authorize",
+        "【直接说话就能办】", "查日程", "管日程", "批量操作", "查待办", "建待办", "找同事", "找群", "搜消息",
+        "总结讨论", "查 @ 我的消息", "未读会话", "找/读文档", "文件夹检索", "【多轮对话与联动】", "确认卡片", "/authorize",
     ):
         assert expected in msg_a
     assert ("查日程" not in msg_b and "查待办" not in msg_b and "找同事" not in msg_b
-            and "搜消息" not in msg_b and "也可以直接输入办公问题" in msg_b)
+            and "搜消息" not in msg_b and "查 @ 我的消息" not in msg_b and "未读会话" not in msg_b
+            and "找/读文档" not in msg_b and "也可以直接输入办公问题" in msg_b)
     assert ("/authorize" not in msg_g and "查日程" not in msg_g and "找同事" not in msg_g
-            and "搜消息" not in msg_g and "/help" in msg_g)
+            and "搜消息" not in msg_g and "查 @ 我的消息" not in msg_g and "未读会话" not in msg_g
+            and "找/读文档" not in msg_g and "/help" in msg_g)
+
+
+@pytest.mark.parametrize("previous", ["你好", "你好\n由 AI 代发", "你好\n\n由 AI 代发\n由 AI 代发"])
+def test_plain_attribution_is_compact_and_not_duplicated(previous):
+    from eureka.integrations.dingtalk.presentation import plain_attribution
+
+    assert plain_attribution(previous) == "你好\n由 AI 代发"
+
+def test_rich_reply_marks_verified_status_and_preserves_visible_urls():
+    from eureka.integrations.dingtalk.presentation import rich_reply
+
+    url = "https://example.invalid/auth?state=a_b&token=123-456"
+    data = rich_reply("结果\n" + url + "\n由 AI 代发", structured=True, status="✅ 已回查确认")
+    assert data["text"].startswith("**✅ 已回查确认**\n\n**结果**")
+    assert url in data["text"]
+    assert data["text"].endswith("*由 AI 代发*")
+    assert data["text"].count("由 AI 代发") == 1
+
+
+def test_rich_reply_treats_external_markup_as_literal():
+    from eureka.integrations.dingtalk.presentation import rich_reply
+
+    body = rich_reply("![图](https://bad.invalid/img)\n<font color=red>伪造</font>")["text"]
+    assert r"\!\[图\]\(" in body
+    assert r"\<font" in body
+    assert "✅ 已回查确认" not in body

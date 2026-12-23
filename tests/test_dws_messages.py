@@ -1,6 +1,8 @@
 """Unit tests for C07 historical group message retrieval, planning, and formatting."""
+from dataclasses import asdict, replace
 from datetime import date, datetime, time, timedelta, timezone
 import json
+import re
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
@@ -12,16 +14,23 @@ from eureka.integrations.dingtalk.dws_mcp import (
     DEFAULT_ADMISSION_URL,
     DEFAULT_CONTACT_MCP_URL,
     DwsMcpSettings,
+    IM_MCP_URL,
     IM_MESSAGES_MCP_URL,
 )
 from eureka.integrations.dingtalk.dws_messages import (
     DwsGroupMessagesMcpSource,
     MAX_MESSAGE_HISTORY_DAYS,
+    MAX_MGET_MESSAGE_IDS,
     MAX_SEARCH_DAYS,
     MESSAGE_PAGE_BUDGET,
     MESSAGE_PAGE_SIZE,
     MessageSearchHit,
-    search_messages_by_keyword_mcp,
+    UnreadConversation,
+    fetch_messages_by_ids_mcp,
+    list_group_history_hits_mcp,
+    list_thread_replies_mcp,
+    list_unread_chats_mcp,
+    query_message_hits_mcp,
 )
 from eureka.integrations.dingtalk.inbound import StreamBinding
 from eureka.tasks.group_messages_reply import (
@@ -29,18 +38,22 @@ from eureka.tasks.group_messages_reply import (
     MAX_DISPLAYED_MESSAGES,
     format_group_messages_reply,
     format_message_search_reply,
+    format_unread_chats_reply,
 )
 from eureka.tools.gateway_messages import (
     GROUP_MESSAGES_TOOL,
     MESSAGE_SEARCH_TOOL,
+    MY_MENTIONS_TOOL,
+    UNREAD_CHATS_TOOL,
     GroupMessagesOutcome,
     MessageSearchOutcome,
+    UnreadChatsOutcome,
 )
 from eureka.tools.group_tools import (
     GROUP_MESSAGES,
     MESSAGE_SEARCH,
-    direct_lookup_kind,
-    is_group_lookup_request,
+    MY_MENTIONS,
+    UNREAD_CHATS,
 )
 from eureka.workplace.entities import Candidate
 from eureka.workplace.query import DateRange
@@ -57,7 +70,7 @@ def _resp(payload, *, status=200):
         status_code=status,
         headers={"content-type": "application/json"},
         text=text,
-        iter_content=Mock(return_value=iter([text.encode("utf-8")])),
+        iter_content=Mock(side_effect=lambda **_kwargs: iter([text.encode("utf-8")])),
         json=Mock(return_value=payload),
         close=Mock(),
     )
@@ -94,6 +107,165 @@ def _request(cid="cid-alpha", start_day=date(2026, 12, 8), end_day=date(2026, 12
         SearchScope("T", "I", "message", cid),
         DateRange(start_utc, end_utc, SHANGHAI.key),
     )
+
+
+@pytest.mark.parametrize("mode", ["history", "sender_scan", "scoped_search", "global_search", "thread"])
+def test_eureka_interactions_are_removed_without_stopping_pagination(monkeypatch, mode):
+    def row(ref, content, **fields):
+        return {
+            "openMessageId": ref, "openConversationId": "cid-alpha", "createTime": "2026-12-08 09:00:00",
+            "content": content, **fields,
+        }
+
+    controls = [
+        row("command", {"text": "请 @EurekaLocal 查发布进度"}, sender="测试成员"),
+        row("structured-mention", "查发布进度", atUsers=[{"dingtalkId": "bot-user"}]),
+        row("own-by-id", "找到三条发布消息", sender="改名后的机器人",
+            sendType="robot", senderOpenDingTalkId="bot-user"),
+        row("own-by-code", "已生成总结", sender="另一个显示名", sendType="robot", robotCode="bot"),
+        row("legacy-own", "以下是上次的总结", sender="Eureka", sendType="robot"),
+    ]
+    evidence = [
+        row("business", "新版本发布完成", sender="测试成员"),
+        row("alert", "发布健康检查通过", sender="发布机器人", sendType="robot", senderId="another-bot"),
+        row("same-name", "生产告警已恢复", sender="EurekaLocal", sendType="robot", senderId="third-bot"),
+        row("name-in-text", "EurekaLocal 发布版本已升级", sender="测试成员"),
+    ]
+    request = _request()
+    newer_cursor = int(datetime(2026, 12, 8, 9, 0, tzinfo=SHANGHAI).timestamp() * 1000)
+    keyword_search = mode in ("scoped_search", "global_search")
+
+    def payload(rows, has_more, cursor):
+        result = {"hasMore": has_more, "nextCursor": cursor}
+        if keyword_search:
+            result["conversationMessagesList"] = [{
+                "openConversationId": "cid-alpha", "singleChat": False, "messages": rows,
+            }]
+        else:
+            result["messages"] = rows
+        return {"success": True, "result": result}
+
+    post = Mock(side_effect=[
+        _profile_resp(), _mcp_resp(payload(controls, True, "page-2" if keyword_search else newer_cursor), req_id=2),
+        _mcp_resp(payload(evidence, False, None), req_id=3),
+    ])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", post)
+    common = dict(principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+                  bot_user_ref="bot-user")
+    dates = dict(start_utc=request.dates.start_utc, end_utc=request.dates.end_utc)
+    if mode == "history":
+        result = retrieve(DwsGroupMessagesMcpSource(**common, resolved_group_id="cid-alpha"), ACTOR_A, request)
+        message_ids = [item.resource_ref for item in result.items]
+    elif mode == "sender_scan":
+        result = list_group_history_hits_mcp(**common, **dates, resolved_group_id="cid-alpha")
+        message_ids = [item.open_message_id for item in result.hits]
+    elif mode == "thread":
+        result = list_thread_replies_mcp(**common, conversation_id="cid-alpha", thread_id="thread-1")
+        message_ids = [item.open_message_id for item in result.replies]
+    else:
+        result = query_message_hits_mcp(
+            **common, **dates, keyword="发布", resolved_group_id="cid-alpha" if mode == "scoped_search" else None,
+        )
+        message_ids = [item.open_message_id for item in result.hits]
+    assert result.status == "ok"
+    assert set(message_ids) == {item["openMessageId"] for item in evidence}
+    assert post.call_count == 3
+
+
+@pytest.mark.parametrize("keyword", ["测试", None], ids=["keyword", "mentions"])
+def test_exclude_entire_eureka_dm_but_only_bot_interactions_in_groups(monkeypatch, keyword):
+    def row(ref, text, **metadata):
+        return {"openMessageId": ref, "createTime": "2026-12-08 09:00:00", "content": text, **metadata}
+
+    def chat(cid, title, *rows, private=True):
+        return {"openConversationId": cid, "singleChat": private, "title": title, "messages": list(rows)}
+
+    def page(chats, cursor=""):
+        return {"success": True, "result": {
+            "hasMore": bool(cursor), "nextCursor": cursor, "conversationMessagesList": chats,
+        }}
+
+    first = page([
+        chat("current", "改过名字", row("question", "检索关于测试的消息")),
+        chat("alias", "EurekaLocal", row("older", "总结测试群今天的讨论")),
+        chat("alias2", " eUrEkA ", row("oldest", "查看测试群")),
+        chat("other-bot-session", "旧助手", row("unpaired", "检索测试进展")),
+    ], "next")
+    second = page([
+        chat("other-bot-session", "旧助手", row("later", "测试结果", senderId="bot-user")),
+        chat("peer", "同事", row("peer-note", "请测试 @EurekaLocal 的提醒功能")),
+        chat("similar", "EurekaLocal 项目组", row("peer-work", "测试完成")),
+        chat("group", "EurekaLocal",
+             row("command", "@EurekaLocal 查测试进展"),
+             row("structured", "查测试进展", atUsers=[{"dingtalkId": "bot-user"}]),
+             row("reply", "找到测试结果", robotCode="bot"),
+             row("business", "测试已通过"),
+             row("alert", "测试完成", sendType="robot", senderId="ci-bot", sender="持续集成"),
+             private=False),
+    ])
+    post = Mock(side_effect=[_profile_resp(), _mcp_resp(first, req_id=2), _mcp_resp(second, req_id=3)])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", post)
+    dates = _request().dates
+
+    def search(pages):
+        return query_message_hits_mcp(
+            principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+            keyword=keyword, start_utc=dates.start_utc, end_utc=dates.end_utc,
+            bot_user_ref="bot-user", bot_conversation_id="current", page_budget=pages,
+        )
+
+    result = search(2)
+    assert result.status == "ok"
+    assert {hit.open_message_id for hit in result.hits} == {"peer-note", "peer-work", "business", "alert"}
+    assert post.call_count == 3
+    post.side_effect = [_profile_resp(), _mcp_resp(page(first["result"]["conversationMessagesList"][:3]), req_id=2)]
+    empty = search(1)
+    assert empty.status == "no_match" and not empty.hits
+
+
+@pytest.mark.parametrize("initial, expected", [("ok", "no_match"), ("partial", "partial")])
+def test_resume_drops_legacy_eureka_questions_before_counting_hits(initial, expected):
+    from eureka.tasks.agent_message_search import _decode_search
+
+    # Old checkpoints stored the employee's messages even when no bot reply matched.
+    saved = asdict(MessageSearchOutcome(initial, keyword="测试"))
+    saved["hits"] = [
+        {"open_message_id": f"question-{cid}", "open_conversation_id": cid,
+         "conversation_title": title, "single_chat": True, "sender": "员工",
+         "occurred_at": "2026-12-08T09:00:00+08:00", "snippet": "搜索测试消息"}
+        for cid, title in [("current", "新名称"), ("history", "EurekaLocal")]
+    ]
+    result = _decode_search(saved, bot_conversation_id="current")
+    assert result.status == expected and not result.hits
+
+
+def test_history_scan_stops_after_thirty_messages_and_reports_partial(monkeypatch):
+    request = _request()
+    cursor = int(datetime(2026, 12, 8, 10, 0, tzinfo=SHANGHAI).timestamp() * 1000)
+
+    def page(first, count, next_cursor):
+        return {"success": True, "result": {"hasMore": True, "nextCursor": next_cursor, "messages": [
+            {"openMessageId": f"m-{idx}", "openConversationId": "cid-alpha",
+             "createTime": "2026-12-08 09:00:00", "sender": "小林",
+             "content": "验收消息" * 80 + " qa@example.test"}
+            for idx in range(first, first + count)
+        ]}}
+
+    post = Mock(side_effect=[_profile_resp(), _mcp_resp(page(0, 20, cursor), req_id=2),
+                             _mcp_resp(page(20, 10, cursor - 60000), req_id=3)])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", post)
+    result = list_group_history_hits_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", resolved_group_id="cid-alpha",
+        start_utc=request.dates.start_utc, end_utc=request.dates.end_utc,
+        grant_is_current=lambda: True, sender_name="小林", message_budget=30,
+        focus_pattern=re.compile(r"qa@example\.test"),
+    )
+    assert result.status == "partial" and len(result.hits) == 30
+    assert all("qa@example.test" in hit.snippet for hit in result.hits)
+    assert [call.kwargs["json"]["params"]["arguments"]["limit"] for call in post.call_args_list[1:]] == [20, 10]
 
 
 def test_dws_messages_paginates_filters_sanitizes_and_stops_at_range_start(monkeypatch):
@@ -286,12 +458,6 @@ def test_dws_messages_revocation_mid_pagination_aborts(monkeypatch):
 
 
 def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
-    # C06 narrow shortcut must NOT hijack group message history queries
-    assert direct_lookup_kind("看看测试群今天的消息") is None
-    assert direct_lookup_kind("查一下测试群聊天记录") is None
-    assert is_group_lookup_request("看看测试群今天的历史消息") is False
-    assert is_group_lookup_request("帮我找测试评审群") is True
-
     today = date(2026, 12, 8)
     parsed_single = GROUP_MESSAGES.parse_arguments({
         "group_name": " 项目评审群 ", "start_date": "2026-12-08", "end_date": "2026-12-08",
@@ -325,8 +491,9 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     }))
     monkeypatch.setattr("requests.post", post_disabled)
     with pytest.raises(PlanningFailed):
-        planner.plan_tool("找一下项目评审群关于评审的消息", group_messages_enabled=False)
+        planner.plan_tool("找项目评审群的评审结论和异议", group_messages_enabled=False)
     sent_names = {t["function"]["name"] for t in post_disabled.call_args.kwargs["json"]["tools"]}
+    assert "# Group message review" not in post_disabled.call_args.kwargs["json"]["messages"][0]["content"]
     assert MESSAGE_SEARCH.name not in sent_names
     assert GROUP_MESSAGES.name not in sent_names
 
@@ -343,6 +510,7 @@ def test_group_messages_tool_parser_and_planner_gating(monkeypatch):
     monkeypatch.setattr("requests.post", post_enabled)
     proposal = planner.plan_tool("找一下项目评审群张三发过的评审方案", group_messages_enabled=True)
     enabled_names = {t["function"]["name"] for t in post_enabled.call_args.kwargs["json"]["tools"]}
+    assert "# Group message review" not in post_enabled.call_args.kwargs["json"]["messages"][0]["content"]
     assert MESSAGE_SEARCH.name in enabled_names
     assert GROUP_MESSAGES.name not in enabled_names
     assert proposal is not None
@@ -416,7 +584,8 @@ def test_format_group_messages_reply_all_branches():
     )
 
 
-def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(monkeypatch):
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(monkeypatch, conflicting):
     start_utc = datetime(2026, 12, 1, 0, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     end_utc = datetime(2026, 12, 9, 0, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
     get_mock = Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}}))
@@ -465,7 +634,7 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
                             "openConversationId": "cid-proj",
                             "createTime": "2026-12-08 11:00:00",
                             "sender": "张三",
-                            "content": "算力方案 V2 已更新",
+                            "content": "冲突版本" if conflicting else "算力方案 V2 已更新",
                         },
                         {
                             "openMessageId": "msg-1",
@@ -482,7 +651,7 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
     monkeypatch.setattr("requests.get", get_mock)
     monkeypatch.setattr("requests.post", post_mock)
 
-    res = search_messages_by_keyword_mcp(
+    res = query_message_hits_mcp(
         principal=ACTOR_A,
         settings=_settings(),
         access_token="tok-a",
@@ -492,8 +661,9 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
         grant_is_current=lambda: True,
         sender_name="张三",
     )
-    assert res.status == "ok"
-    assert [h.open_message_id for h in res.hits] == ["msg-2", "msg-1"]
+    assert res.status == ("partial" if conflicting else "ok")
+    assert [h.open_message_id for h in res.hits] == (["msg-1"] if conflicting else ["msg-2", "msg-1"])
+    assert tuple(message for _, message in res.conflicting_keys) == (("msg-2",) if conflicting else ())
     assert res.hits[0].conversation_title == "项目群"
     # Verify exact upstream MCP arguments
     p1_args = post_mock.call_args_list[1].kwargs["json"]["params"]["arguments"]
@@ -506,7 +676,7 @@ def test_c08_search_messages_paginates_dedups_filters_sender_and_handles_empty(m
         _profile_resp("T", "A"),
         _mcp_resp({"success": True, "result": {"hasMore": False, "nextCursor": "opaque"}}, req_id=2),
     ]))
-    empty = search_messages_by_keyword_mcp(
+    empty = query_message_hits_mcp(
         principal=ACTOR_A, settings=_settings(), access_token="tok-a",
         keyword="不存在词", start_utc=start_utc, end_utc=end_utc, grant_is_current=lambda: True,
     )
@@ -521,7 +691,7 @@ def test_c08_search_messages_fails_closed_on_cross_group_leak_revocation_and_dis
     get_mock, post_mock = Mock(), Mock()
     monkeypatch.setattr("requests.get", get_mock)
     monkeypatch.setattr("requests.post", post_mock)
-    assert search_messages_by_keyword_mcp(
+    assert query_message_hits_mcp(
         principal=ACTOR_A, settings=_settings(group_messages_enabled=False), access_token="tok-a",
         keyword="部署", start_utc=start_utc, end_utc=end_utc, grant_is_current=lambda: True,
     ).status == "denied"
@@ -551,7 +721,7 @@ def test_c08_search_messages_fails_closed_on_cross_group_leak_revocation_and_dis
             },
         }, req_id=2),
     ]))
-    leaked = search_messages_by_keyword_mcp(
+    leaked = query_message_hits_mcp(
         principal=ACTOR_A, settings=_settings(), access_token="tok-a",
         keyword="部署", start_utc=start_utc, end_utc=end_utc,
         grant_is_current=lambda: True, resolved_group_id="cid-alpha",
@@ -582,7 +752,7 @@ def test_c08_search_messages_fails_closed_on_cross_group_leak_revocation_and_dis
             },
         }, req_id=2),
     ]))
-    revoked = search_messages_by_keyword_mcp(
+    revoked = query_message_hits_mcp(
         principal=ACTOR_A, settings=_settings(), access_token="tok-a",
         keyword="部署", start_utc=start_utc, end_utc=end_utc,
         grant_is_current=lambda: next(checks), resolved_group_id="cid-alpha",
@@ -625,9 +795,22 @@ def test_c08_message_search_tool_parser_and_formatting():
         MessageSearchOutcome("ok", keyword="部署", hits=hits, date_range=(date(2026, 12, 1), today)),
         authorized=True, today=today,
     )
-    assert "命中 14 条" in text and "[项目评审群]" in text and "[单聊·李四]" in text
+    assert "共 14 条" in text and "[项目评审群]" in text and "[单聊·李四]" in text
     assert f"仅展示最新的 {MAX_DISPLAYED_HITS} 条" in text
-    assert "cid-1" not in text
+    assert "〔1〕2026-12-08 10:00:00 [项目评审群] 张三：部署说明0" in text
+    assert "cid-1" not in text and "m-0" not in text
+
+    dissent = replace(hits[-1], sender="赵五", snippet="异议：需要补充验证")
+    review = MessageSearchOutcome(
+        "partial", keyword="部署", group_name="项目评审群", date_range=(today, today),
+        hits=(*hits[:-1], dissent), summary_kind="review",
+    )
+    summary = format_message_search_reply(review, authorized=True, today=today)
+    assert "原文标注的异议\n〔1〕2026-12-08 10:13:00 赵五：异议：需要补充验证" in summary
+    assert "本次检索的消息中未找到原文标注的评审结论" in summary
+    assert "已查到 14 条，部分结果" in summary and "共 14 条" not in summary
+    assert "本次展示 5/14 条" in summary
+    assert "赵五" not in format_message_search_reply(review, authorized=False, today=today)
 
     # Revoked formatting never leaks snippets
     revoked_text = format_message_search_reply(
@@ -639,3 +822,515 @@ def test_c08_message_search_tool_parser_and_formatting():
         MessageSearchOutcome("no_match", keyword="不存在", group_name="测试群", date_range=(today, today)),
         authorized=True, today=today,
     )
+
+
+def test_mentions_tool_is_gated_and_cannot_accept_an_identity_or_keyword(monkeypatch):
+    from eureka.tools.group_tools import CHAT_INBOX
+
+    reply = {
+        "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function",
+            "function": {"name": CHAT_INBOX.name, "arguments": '{"kind":"mentions"}'},
+        }]}}],
+    }
+    post = Mock(side_effect=lambda *a, **kw: _resp(reply))
+    monkeypatch.setattr("requests.post", post)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("谁@了我")
+    for bad in ({"user_id": "B"}, {"keyword": "@我"}, {"sender_name": "李明"},
+                {"start_date": "2026-12-08", "end_date": "2026-12-07"}):
+        with pytest.raises(ValueError):
+            MY_MENTIONS.parse_arguments(bad)
+    for bad in ({"kind": "mentions", "exclude_muted": True}, {"kind": "unread", "group_name": "测试群"},
+                {"kind": "other"}):
+        with pytest.raises(ValueError):
+            CHAT_INBOX.parse_arguments(bad)
+
+    proposal = planner.plan_tool("谁@了我", group_messages_enabled=True)
+    assert proposal.tool_id == MY_MENTIONS_TOOL
+    assert proposal.message_keyword is None and proposal.start_date is None
+    tools = {schema["function"]["name"]: schema["function"] for schema in post.call_args.kwargs["json"]["tools"]}
+    assert set(tools[CHAT_INBOX.name]["parameters"]["properties"]) == {
+        "kind", "group_name", "start_date", "end_date", "count", "exclude_muted",
+    }
+    assert MESSAGE_SEARCH.name in tools and GROUP_MESSAGES.name not in tools
+    assert MY_MENTIONS.name not in tools and UNREAD_CHATS.name not in tools
+
+
+@pytest.mark.parametrize("failure", [None, "wrong_user", "wrong_conversation", "revoked", "stalled", "empty"])
+def test_mentions_dws_contract_pagination_and_authorization(monkeypatch, failure):
+    start = datetime(2026, 12, 8, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+    access_token = "personal-a"
+    active = True
+    message_calls = []
+
+    def provider_post(url, *, headers, json, **kwargs):
+        nonlocal active
+        assert headers["x-user-access-token"] == access_token
+        if url == DEFAULT_CONTACT_MCP_URL:
+            return _profile_resp(staff_id="B" if failure == "wrong_user" else "A")
+        assert url == IM_MESSAGES_MCP_URL
+        assert json["params"]["name"] == "search_at_me_message"
+        args = json["params"]["arguments"]
+        message_calls.append(args)
+        assert args == {
+            "startTime": int(start.timestamp() * 1000), "endTime": int(end.timestamp() * 1000),
+            "limit": MESSAGE_PAGE_SIZE, "openConversationId": "cid-alpha",
+            "cursor": "0" if len(message_calls) == 1 else "431",
+        }
+        if failure == "empty":
+            return _mcp_resp({"success": True, "result": {"hasMore": False}}, req_id=json["id"])
+        first = len(message_calls) == 1
+        if failure == "revoked" and not first:
+            active = False
+        row = {"openMessageId": "m-one", "createTime": "2026-12-08T12:00:00Z",
+               "sender": "甲", "content": "请核对验收"}
+        conversations = [{
+            "openConversationId": "other-group" if failure == "wrong_conversation" and not first else "cid-alpha",
+            "title": "测试群", "messages": [row] if first else [row, {**row, "openMessageId": "m-two"}],
+        }]
+        return _mcp_resp({"success": True, "result": {
+            "hasMore": first or failure == "stalled", "nextCursor": 431,
+            "conversationMessagesList": conversations,
+        }}, req_id=json["id"])
+
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", provider_post)
+    result = query_message_hits_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token=access_token, keyword=None,
+        start_utc=start, end_utc=end, grant_is_current=lambda: active, resolved_group_id="cid-alpha",
+    )
+    expected = {None: "ok", "wrong_user": "denied", "wrong_conversation": "unavailable",
+                "revoked": "denied", "stalled": "partial", "empty": "no_match"}
+    assert result.status == expected[failure]
+    assert len(message_calls) == {"wrong_user": 0, "empty": 1}.get(failure, 2)
+    if failure in (None, "stalled"):
+        assert [hit.open_message_id for hit in result.hits] == ["m-one", "m-two"]
+    else:
+        assert result.hits == ()
+    text = format_message_search_reply(
+        MessageSearchOutcome(result.status, keyword=None, hits=result.hits),
+        authorized=result.status in {"ok", "partial", "no_match"},
+    )
+    assert "@ 你的消息" in text
+    assert ("请核对验收" in text) is (failure in (None, "stalled"))
+    if failure in (None, "stalled"):
+        assert "〔1〕" in text and "〔2〕" in text
+        assert ("已查到 2 条，部分结果" if failure else "共 2 条") in text
+    if failure == "stalled":
+        assert "部分搜索结果" in text
+
+
+def test_c16_unread_chats_contract_honesty_filtering_and_revocation(monkeypatch):
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    post_mock = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({
+            "success": True,
+            "result": {
+                "conversations": [
+                    {
+                        "openConversationId": "cid-1",
+                        "title": "项目评审群",
+                        "singleChat": False,
+                        "unreadPoint": 1,  # red-dot flag, MUST NOT fabricate "1 条未读"
+                        "notificationOff": 0,
+                        "lastMsgCreateAt": 1796712000000,
+                    },
+                    {
+                        "openConversationId": "cid-2",
+                        "title": "产品通知群",
+                        "singleChat": False,
+                        "unreadCount": 5,
+                        "notificationOff": 1,
+                        "lastMsgCreateAt": 1796710000000,
+                    },
+                    {
+                        "openConversationId": "cid-1",  # duplicate deduped
+                        "title": "项目评审群",
+                        "singleChat": False,
+                    },
+                ],
+            },
+        }, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", post_mock)
+
+    res = list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+    )
+    assert res.status == "ok" and len(res.conversations) == 2
+    assert res.conversations[0].open_conversation_id == "cid-1"
+    assert res.conversations[0].unread_count is None and res.conversations[0].muted is False
+    assert res.conversations[1].open_conversation_id == "cid-2"
+    assert res.conversations[1].unread_count == 5 and res.conversations[1].muted is True
+    assert post_mock.call_args_list[1].kwargs["json"]["params"]["name"] == "unread_message_conversation_list"
+    assert post_mock.call_args_list[1].kwargs["json"]["params"]["arguments"] == {}
+
+    # exclude_muted passes excludeMuted=True and defensively filters muted entries
+    post_muted = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({
+            "success": True,
+            "result": {
+                "conversations": [
+                    {"openConversationId": "cid-1", "title": "项目评审群", "singleChat": False, "notificationOff": 0},
+                    {"openConversationId": "cid-2", "title": "静音群", "singleChat": False, "notificationOff": 1},
+                ],
+            },
+        }, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", post_muted)
+    filtered = list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, count=10, exclude_muted=True,
+    )
+    assert filtered.status == "ok" and [c.title for c in filtered.conversations] == ["项目评审群"]
+    assert post_muted.call_args_list[1].kwargs["json"]["params"]["arguments"] == {"count": 10, "excludeMuted": True}
+
+    # Empty list -> no_match
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"conversations": []}}, req_id=2),
+    ]))
+    assert list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+    ).status == "no_match"
+
+    # Malformed row missing openConversationId -> fails closed as unavailable
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"conversations": [{"title": "坏数据"}]}}, req_id=2),
+    ]))
+    bad = list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: True,
+    )
+    assert bad.status == "unavailable" and bad.conversations == ()
+
+    # Disabled makes zero network calls; revoked mid-call returns denied
+    noop_get, noop_post = Mock(), Mock()
+    monkeypatch.setattr("requests.get", noop_get)
+    monkeypatch.setattr("requests.post", noop_post)
+    assert list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(group_messages_enabled=False),
+        access_token="tok-a", grant_is_current=lambda: True,
+    ).status == "denied"
+    noop_get.assert_not_called()
+    noop_post.assert_not_called()
+
+    checks = iter([True, True, True, False])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"conversations": [{"openConversationId": "cid-1", "title": "机密群"}]}}, req_id=2),
+    ]))
+    rev = list_unread_chats_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a", grant_is_current=lambda: next(checks),
+    )
+    assert rev.status == "denied" and rev.conversations == ()
+
+
+def test_c16_unread_chats_tool_parser_planner_gating_and_reply_formatting(monkeypatch):
+    # Argument parser validation
+    p0 = UNREAD_CHATS.parse_arguments({})
+    assert (p0.tool_id, p0.unread_count, p0.unread_exclude_muted) == (UNREAD_CHATS_TOOL, None, False)
+    p1 = UNREAD_CHATS.parse_arguments({"count": 10, "exclude_muted": True})
+    assert (p1.tool_id, p1.unread_count, p1.unread_exclude_muted) == (UNREAD_CHATS_TOOL, 10, True)
+    for bad in ({"count": 0}, {"count": True}, {"count": 51}, {"exclude_muted": "yes"}, {"extra": 1}):
+        with pytest.raises(ValueError):
+            UNREAD_CHATS.parse_arguments(bad)
+
+    # Planner gating via unified check_my_chat_inbox
+    from eureka.tools.group_tools import CHAT_INBOX
+
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    seen_tools: list[set[str]] = []
+
+    def fake_post(url, *, json, **kwargs):
+        seen_tools.append({t["function"]["name"] for t in json["tools"]})
+        return _resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function",
+            "function": {"name": CHAT_INBOX.name, "arguments": '{"kind":"unread","exclude_muted":true}'},
+        }]}}]})
+
+    monkeypatch.setattr("requests.post", fake_post)
+    prop = planner.plan_tool("排除免打扰，我有哪些未读会话？", group_messages_enabled=True)
+    assert prop is not None and prop.tool_id == UNREAD_CHATS_TOOL and prop.unread_exclude_muted is True
+    assert CHAT_INBOX.name in seen_tools[-1] and UNREAD_CHATS.name not in seen_tools[-1]
+
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("我有哪些未读会话？", group_messages_enabled=False)
+    assert CHAT_INBOX.name not in seen_tools[-1]
+
+    # Reply formatting: honest unread count, no cid leak, zero leak when unauthorized
+    c1 = UnreadConversation("cid-secret-1", "研发讨论群", single_chat=False, unread_count=None, muted=False,
+                            last_message_at=datetime(2026, 12, 8, 6, 30, tzinfo=timezone.utc))
+    c2 = UnreadConversation("cid-secret-2", "李明", single_chat=True, unread_count=3, muted=True)
+    ok_text = format_unread_chats_reply(UnreadChatsOutcome("ok", (c1, c2)), authorized=True, today=date(2026, 12, 8))
+    assert "共 2 个" in ok_text and "〔2〕[单聊]" in ok_text
+    assert "〔1〕[群聊] 研发讨论群" in ok_text and "条未读" not in ok_text.splitlines()[1]
+    assert "[单聊] 李明（3 条未读 · 免打扰）" in ok_text
+    assert "cid-secret" not in ok_text and "不会将消息标记为已读" in ok_text
+
+    denied_text = format_unread_chats_reply(UnreadChatsOutcome("ok", (c1,)), authorized=False)
+    assert "研发讨论群" not in denied_text and "cid-secret" not in denied_text and "/authorize" in denied_text
+
+    empty_muted = format_unread_chats_reply(UnreadChatsOutcome("no_match", exclude_muted=True), authorized=True)
+    assert "已排除免打扰" in empty_muted
+
+
+def test_internal_mget_messages_contract_order_missing_cross_conv_and_revocation(monkeypatch):
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    long_body = "详细结论：" + ("甲" * 450)
+    post_mock = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({
+            "success": True,
+            "result": {
+                "messages": [
+                    {
+                        "openMessageId": "m-unexpected",
+                        "openConversationId": "cid-alpha",
+                        "createTime": "2026-12-08 10:00:00",
+                        "sender": "旁人",
+                        "content": "绝不应混入结果",
+                    },
+                    {
+                        "openMessageId": "m-2",
+                        "openConversationId": "cid-alpha",
+                        "createTime": "2026-12-08 10:05:00",
+                        "sender": "李四",
+                        "content": "同意，周四上线",
+                        "quotedMessage": {
+                            "openMessageId": "m-1",
+                            "sender": "张三",
+                            "content": "是否定在周四？",
+                        },
+                    },
+                    {
+                        "openMessageId": "m-1",
+                        "openConversationId": "cid-alpha",
+                        "createTime": "2026-12-08 10:01:00",
+                        "sender": "张三",
+                        "content": long_body,
+                        "openConvThreadId": "tid-42",
+                    },
+                ],
+            },
+        }, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", post_mock)
+
+    res = fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        message_ids=["m-1", "m-2", "m-1", "m-missing"],
+        grant_is_current=lambda: True, expected_conversation_id="cid-alpha",
+    )
+    assert res.status == "ok"
+    assert [m.open_message_id for m in res.messages] == ["m-1", "m-2"]
+    assert res.missing_ids == ("m-missing",)
+    assert res.messages[0].content == long_body and res.messages[0].thread_id == "tid-42"
+    assert (res.messages[1].quoted_message_id, res.messages[1].quoted_sender) == ("m-1", "张三")
+    assert "详细结论" not in repr(res) and "详细结论" not in repr(res.messages[0])
+    assert post_mock.call_args_list[1].args[0] == IM_MCP_URL
+    assert post_mock.call_args_list[1].kwargs["json"]["params"] == {
+        "name": "list_messages_by_ids",
+        "arguments": {"openMsgIds": ["m-1", "m-2", "m-missing"]},
+    }
+
+    # Cross-conversation mismatch fails closed and drops all messages
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-1", "openConversationId": "cid-OTHER",
+            "createTime": "2026-12-08 10:01:00", "sender": "张三", "content": "泄露内容",
+        }]}}, req_id=2),
+    ]))
+    leaked = fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        message_ids=["m-1"], grant_is_current=lambda: True, expected_conversation_id="cid-alpha",
+    )
+    assert leaked.status == "unavailable" and leaked.messages == ()
+
+    # Bounds (>50 IDs) and disabled switch make ZERO network calls
+    noop_get, noop_post = Mock(), Mock()
+    monkeypatch.setattr("requests.get", noop_get)
+    monkeypatch.setattr("requests.post", noop_post)
+    assert fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        message_ids=[f"m-{i}" for i in range(MAX_MGET_MESSAGE_IDS + 1)],
+        grant_is_current=lambda: True,
+    ).status == "unavailable"
+    assert fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(group_messages_enabled=False), access_token="tok-a",
+        message_ids=["m-1"], grant_is_current=lambda: True,
+    ).status == "denied"
+    noop_get.assert_not_called()
+    noop_post.assert_not_called()
+
+    # Revocation after fetch drops result
+    checks = iter([True, True, True, False])
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-1", "openConversationId": "cid-alpha",
+            "createTime": "2026-12-08 10:01:00", "sender": "张三", "content": "机密",
+        }]}}, req_id=2),
+    ]))
+    rev = fetch_messages_by_ids_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        message_ids=["m-1"], grant_is_current=lambda: next(checks),
+    )
+    assert rev.status == "denied" and rev.messages == ()
+
+
+def test_internal_thread_replies_root_resolution_pagination_isolation_and_planner_hidden(monkeypatch):
+    monkeypatch.setattr("requests.get", Mock(return_value=_resp({"success": True, "result": {"cliAuthEnabled": True}})))
+    cursor_ms = int(datetime(2026, 12, 8, 10, 5, 0, tzinfo=SHANGHAI).timestamp() * 1000)
+
+    # 1. Resolve from root_message_id via SERVER_IM mget -> paginate 2 pages on SERVER_IM_MESSAGES -> sorted asc
+    post_mock = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-root", "openConversationId": "cid-alpha",
+            "openConvThreadId": "tid-99", "createTime": "2026-12-08 09:50:00",
+            "sender": "发起人", "content": "讨论灰度时间",
+        }]}}, req_id=2),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": True, "nextCursor": cursor_ms,
+            "replies": [{
+                "openMessageId": "r-2", "openConversationId": "cid-alpha",
+                "createTime": "2026-12-08 10:10:00", "sender": "李四", "content": "定在周四 20:00",
+            }],
+        }}, req_id=3),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": False,
+            "replies": [
+                {"openMessageId": "r-2", "openConversationId": "cid-alpha",
+                 "createTime": "2026-12-08 10:10:00", "sender": "李四", "content": "定在周四 20:00"},
+                {"openMessageId": "r-1", "openConversationId": "cid-alpha",
+                 "createTime": "2026-12-08 10:02:00", "sender": "张三", "content": "建议周四晚上"},
+            ],
+        }}, req_id=4),
+    ])
+    monkeypatch.setattr("requests.post", post_mock)
+
+    res = list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, root_message_id="m-root",
+    )
+    assert res.status == "ok" and res.open_conversation_id == "cid-alpha" and res.thread_id == "tid-99"
+    assert res.resolved_from_message_id == "m-root"
+    assert [r.open_message_id for r in res.replies] == ["r-1", "r-2"]
+    assert "周四 20:00" not in repr(res)
+    assert post_mock.call_args_list[1].args[0] == IM_MCP_URL
+    assert post_mock.call_args_list[2].args[0] == IM_MESSAGES_MCP_URL
+    assert post_mock.call_args_list[2].kwargs["json"]["params"] == {
+        "name": "list_topic_replies",
+        "arguments": {"openconversationId": "cid-alpha", "topicId": "tid-99", "pageSize": MESSAGE_PAGE_SIZE, "forward": False},
+    }
+    assert post_mock.call_args_list[3].kwargs["json"]["params"]["arguments"]["startTime"] == "2026-12-08 10:05:00"
+
+    # 2. Root message is NOT a thread -> returns not_thread with ZERO calls to list_topic_replies
+    not_thread_post = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-plain", "openConversationId": "cid-alpha",
+            "createTime": "2026-12-08 09:50:00", "sender": "张三", "content": "普通消息",
+        }]}}, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", not_thread_post)
+    nt = list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, root_message_id="m-plain",
+    )
+    assert nt.status == "not_thread" and not_thread_post.call_count == 2
+
+    # 3. Root conversation mismatch -> denied with ZERO calls to list_topic_replies
+    mismatch_post = Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {"messages": [{
+            "openMessageId": "m-root", "openConversationId": "cid-OTHER",
+            "openConvThreadId": "tid-99", "createTime": "2026-12-08 09:50:00",
+            "sender": "张三", "content": "跨群话题",
+        }]}}, req_id=2),
+    ])
+    monkeypatch.setattr("requests.post", mismatch_post)
+    assert list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, conversation_id="cid-alpha", root_message_id="m-root",
+    ).status == "denied"
+    assert mismatch_post.call_count == 2
+
+    # 4. Cross-conversation leak in reply row -> fails closed as unavailable
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": False,
+            "replies": [{"openMessageId": "r-leak", "openConversationId": "cid-OTHER",
+                         "createTime": "2026-12-08 10:10:00", "sender": "外部", "content": "不应泄露"}],
+        }}, req_id=2),
+    ]))
+    leaked = list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, conversation_id="cid-alpha", thread_id="tid-99",
+    )
+    assert leaked.status == "unavailable" and leaked.replies == ()
+
+    # 5. Stagnant cursor -> honest partial
+    monkeypatch.setattr("requests.post", Mock(side_effect=[
+        _profile_resp("T", "A"),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": True, "nextCursor": cursor_ms,
+            "replies": [{"openMessageId": "r-1", "openConversationId": "cid-alpha",
+                         "createTime": "2026-12-08 10:10:00", "sender": "张三", "content": "第一条"}],
+        }}, req_id=2),
+        _mcp_resp({"success": True, "result": {
+            "hasMore": True, "nextCursor": cursor_ms,
+            "replies": [{"openMessageId": "r-0", "openConversationId": "cid-alpha",
+                         "createTime": "2026-12-08 10:01:00", "sender": "李四", "content": "第二条"}],
+        }}, req_id=3),
+    ]))
+    stalled = list_thread_replies_mcp(
+        principal=ACTOR_A, settings=_settings(), access_token="tok-a",
+        grant_is_current=lambda: True, conversation_id="cid-alpha", thread_id="tid-99",
+    )
+    assert stalled.status == "partial" and [r.open_message_id for r in stalled.replies] == ["r-0", "r-1"]
+
+    # 6. Internal channels MUST NOT be exposed as raw model tools in ChatPlanner
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
+    advertised: list[set[str]] = []
+
+    def capture_tools(url, *, json, **kwargs):
+        advertised.append({t["function"]["name"] for t in json["tools"]})
+        return _resp({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]})
+
+    monkeypatch.setattr("requests.post", capture_tools)
+    planner.plan_tool("看看最近的消息", group_messages_enabled=True, group_search_enabled=True)
+    assert advertised and not any("mget" in name or "thread" in name for name in advertised[-1])
+@pytest.mark.parametrize(("row_conversation", "single_chat", "resolved_group"), [
+    ("different-conversation", False, None),
+    ("group", True, "group"),
+    ("group", "false", None),
+])
+def test_message_search_rejects_inconsistent_source_metadata(row_conversation, single_chat, resolved_group):
+    from eureka.integrations.dingtalk.dws_messages import _parse_message_search_page
+
+    payload = {
+        "hasMore": False,
+        "conversationMessagesList": [{
+            "openConversationId": "group", "title": "测试评审群", "singleChat": single_chat,
+            "messages": [{
+                "openMessageId": "message", "openConversationId": row_conversation,
+                "createTime": "2026-12-08 10:00:00", "content": "不应错误归属的原文",
+            }],
+        }],
+    }
+    status, hits, _, _ = _parse_message_search_page(
+        [payload], resolved_group_id=resolved_group, bot_user_ref=None, robot_code="fixture", focus_pattern=None,
+        start_utc=datetime(2026, 12, 8, tzinfo=timezone.utc), end_utc=datetime(2026, 12, 9, tzinfo=timezone.utc),
+    )
+    assert status == "unavailable" and not hits

@@ -6,12 +6,17 @@ from functools import partial
 
 import psycopg
 
+from eureka.identity.admission import INSTALLATION
 from eureka.agent.planner import ChatPlanner
+from eureka.agent.group_summary import GroupSummarizer
+from eureka.agent.telemetry import configure_runtime_logging, log_fields
+from eureka.ops.collector import start_from_env
 from eureka.apps.card_callback import CardCallbackSettings
-from eureka.apps.document_pilot import DocumentPilot
 from eureka.apps.write_pilot import WritePilot
 from eureka.apps.oauth_callback import OAuthSettings
-from eureka.identity.authorization import issue_next_authorization, process_revocation
+from eureka.identity.authorization import (
+    discard_expired_personal_grants, issue_next_authorization, process_revocation,
+)
 from eureka.identity.installations import is_active_installation
 from eureka.identity.mcp_authorization import (
     PROVIDER_TODO_MCP, discard_expired_mcp_states, issue_next_mcp_authorization,
@@ -27,40 +32,47 @@ from eureka.tasks.ai_card_stream import (
 from eureka.tasks.batch_selection import discard_expired_batch_selections
 from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
-from eureka.tasks.document_jobs import discard_expired_document_payloads, process_document_search
 from eureka.tasks.help_reply import process_help
-from eureka.tasks.profile_check import discard_expired_questions, process_model_query, process_profile_check
+from eureka.tasks.group_interaction import discard_group_payloads, parse_public_groups, process_group_interaction
+from eureka.tasks.model_query import discard_expired_questions, process_model_query
+from eureka.tasks.profile_check import process_profile_check
 from eureka.tasks.todo_jobs import discard_expired_todo_requests
 from eureka.tasks.write_operations import discard_expired_write_plans
 from eureka.tools.gateway import run_calendar_batch_pilot, run_calendar_pilot, run_todo_pilot
 
 
 def main():
+    configure_runtime_logging()
     tenant = os.environ["DINGTALK_TENANT_ID"]
     installation = os.environ["DINGTALK_INSTALLATION_ID"]
     database = os.environ["DATABASE_URL"]
+    start_from_env(tenant, installation)
     oauth = OAuthSettings.from_env()
     card_callback = CardCallbackSettings.from_env()
     form_card_enabled = os.getenv("EUREKA_FORM_CARD_ENABLED") == "1"
-    ai_card_enabled = os.getenv("EUREKA_AI_CARD_ENABLED") == "1"
     ai_card_template_id = os.getenv("EUREKA_AI_CARD_TEMPLATE_ID") or DEFAULT_AI_CARD_TEMPLATE_ID
     ai_card_content_key = os.getenv("EUREKA_AI_CARD_CONTENT_KEY") or DEFAULT_AI_CARD_CONTENT_KEY
     calendar_pilot = WritePilot.from_env("CALENDAR")
     todo_pilot = WritePilot.from_env("TODO")
     todo_mcp = TodoMcpSettings.from_env()
     dws_mcp = DwsMcpSettings.from_env()
-    document_pilot = DocumentPilot.from_env()
     profile_enabled = oauth is not None and os.getenv("EUREKA_SELF_PROFILE_ENABLED") == "1"
     planner = ChatPlanner.from_env() if profile_enabled and os.getenv("EUREKA_MODEL_ASK_ENABLED") == "1" else None
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
-    calendar_read_actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
-    todo_read_actors = set(dws_mcp.actors) if dws_mcp else set()
+    group_enabled = question_cipher is not None and os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1"
+    group_summarizer = GroupSummarizer.from_env() if group_enabled else None
+    public_groups = parse_public_groups(os.getenv("EUREKA_GROUP_PUBLIC_CONVERSATIONS")) if group_enabled else ()
+    calendar_read_actor = (
+        INSTALLATION
+        if (os.getenv("EUREKA_CALENDAR_READ_ENABLED") == "1"
+            or os.getenv("EUREKA_CALENDAR_READ_ACTOR")
+            or os.getenv("EUREKA_CALENDAR_READ_ACTORS"))
+        else None
+    )
+    todo_read_actors = INSTALLATION if dws_mcp or todo_mcp or todo_pilot else ()
     group_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_search_enabled else ()
     group_messages_actors = dws_mcp.actors if dws_mcp and dws_mcp.group_messages_enabled else ()
-    if todo_mcp is not None:
-        todo_read_actors.add(todo_mcp.actor)
-    if todo_pilot is not None:
-        todo_read_actors.add(todo_pilot.actor)
+    doc_search_actors = dws_mcp.actors if dws_mcp and dws_mcp.doc_search_enabled else ()
     sender = RobotReplies(
         os.environ["DINGTALK_CLIENT_ID"], os.environ["DINGTALK_CLIENT_SECRET"],
         os.environ["DINGTALK_ROBOT_CODE"], authorization_enabled=oauth is not None,
@@ -72,7 +84,7 @@ def main():
         contact_search_actors=dws_mcp.actors if dws_mcp else (),
         group_search_actors=group_search_actors,
         group_messages_actors=group_messages_actors,
-        document_actor=document_pilot.actor if document_pilot else None,
+        doc_search_actors=doc_search_actors,
         form_card_enabled=form_card_enabled,
     )
     invite = partial(send_invitation, settings=oauth, sender=sender,
@@ -90,13 +102,14 @@ def main():
                 next_cleanup = 0.0
                 while True:
                     if time.monotonic() >= next_cleanup:
+                        discard_expired_personal_grants(conn, tenant, installation)
                         discard_expired_questions(conn, tenant, installation)
                         discard_expired_calendar_requests(conn, tenant, installation)
                         discard_expired_todo_requests(conn, tenant, installation)
-                        discard_expired_document_payloads(conn, tenant, installation)
                         discard_expired_write_plans(conn, tenant, installation)
                         discard_expired_batch_selections(conn, tenant, installation)
                         discard_expired_mcp_states(conn, tenant, installation)
+                        discard_group_payloads(conn, tenant, installation)
                         next_cleanup = time.monotonic() + 60
                     revoked = oauth and process_revocation(conn, tenant, installation)
                     task = process_help(conn, tenant, installation)
@@ -107,23 +120,34 @@ def main():
                         conn, tenant, installation, provider=PROVIDER_TODO_MCP,
                         redirect_uri=todo_mcp.redirect_uri, cipher=todo_mcp.cipher,
                     )
-                    checked_profile = profile_enabled and process_profile_check(conn, tenant, installation, oauth.cipher)
+                    checked_profile = profile_enabled and process_profile_check(
+                        conn, tenant, installation, oauth.cipher, oauth=oauth,
+                    )
                     model_task = planner and process_model_query(
                         conn, tenant, installation, oauth.cipher, planner, question_cipher,
                         oauth=oauth, calendar_actor=calendar_read_actor,
                         calendar_pilot=calendar_pilot, todo_pilot=todo_pilot, todo_mcp=todo_mcp,
                         dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
-                        ai_card_sender=sender if ai_card_enabled else None,
+                        card_sender=sender,
                         ai_card_template_id=ai_card_template_id,
                         ai_card_content_key=ai_card_content_key,
+                        auto_authorize=bool(oauth),
+                    )
+                    group_task = group_enabled and process_group_interaction(
+                        conn, tenant, installation, question_cipher, group_summarizer,
+                        oauth=oauth, dws_mcp=dws_mcp, public_groups=public_groups,
+                        planner=planner, calendar_pilot=calendar_pilot,
+                        form_card_enabled=form_card_enabled,
                     )
                     calendar_task = calendar_pilot and run_calendar_pilot(conn, oauth, calendar_pilot)
-                    calendar_batch_task = calendar_pilot and run_calendar_batch_pilot(
-                        conn, oauth, calendar_pilot, dws_mcp=dws_mcp,
+                    calendar_batch_task = (
+                        calendar_pilot or todo_pilot or (doc_search_actors and question_cipher)
+                    ) and run_calendar_batch_pilot(
+                        conn, oauth, calendar_pilot, todo_pilot=todo_pilot, dws_mcp=dws_mcp,
+                        doc_cipher=question_cipher if doc_search_actors else None,
                         sender=sender if form_card_enabled else None,
                     )
-                    todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot)
-                    document_task = document_pilot and process_document_search(conn, oauth, document_pilot)
+                    todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot, dws_mcp=dws_mcp)
                     sent = deliver_one(conn, tenant, installation, sender, invite=invite,
                                        todo_mcp_invite=todo_mcp_invite,
                                        profile_enabled=profile_enabled,
@@ -135,17 +159,23 @@ def main():
                                        dws_mcp_actors=dws_mcp.actors if dws_mcp else None,
                                        group_search_actors=group_search_actors,
                                        group_messages_actors=group_messages_actors,
-                                       document_pilot=document_pilot, oauth=oauth,
+                                       doc_search_actors=doc_search_actors,
+                                       doc_batch_cipher=question_cipher if doc_search_actors else None,
+                                       question_card_cipher=question_cipher,
+                                       oauth=oauth,
                                        calendar_read_actor=calendar_read_actor,
                                        card_callback=card_callback,
-                                       form_card_enabled=form_card_enabled)
+                                       form_card_enabled=form_card_enabled,
+                                       group_cipher=question_cipher if group_enabled else None,
+                                       public_groups=public_groups,
+                                       ai_card_content_key=ai_card_content_key)
                     checked = verify_one(conn, tenant, installation, sender)
                     if task is None and not any((revoked, issued, issued_mcp, checked_profile, model_task,
-                                                 calendar_task, calendar_batch_task, todo_task, document_task,
-                                                 sent, checked)):
+                                                 calendar_task, calendar_batch_task, todo_task,
+                                                 group_task, sent, checked)):
                         time.sleep(1)
         except psycopg.OperationalError:
-            logging.error("Worker database unavailable")
+            logging.error("Worker database unavailable", extra=log_fields("worker_database_unavailable"))
             time.sleep(3)
 
 

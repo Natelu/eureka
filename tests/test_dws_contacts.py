@@ -1,4 +1,6 @@
 """Unit tests for C05 DWS Contact MCP search, disambiguation, and model tool parsing."""
+from model_http import streamed
+
 import json
 from unittest.mock import Mock
 
@@ -142,7 +144,7 @@ def test_contact_search_same_name_different_departments_returns_clarify(monkeypa
 
 def test_contact_search_filters_inaccessible_stub_and_handles_empty(monkeypatch):
     # Matches observed DingTalk behavior for inaccessible/hidden employee IDs (stub with null fields).
-    monkeypatch.setattr(requests, "get", Mock(return_value=_admission_ok()))
+    monkeypatch.setattr(requests, "get", Mock(side_effect=lambda *_args, **_kwargs: _admission_ok()))
     monkeypatch.setattr(requests, "post", Mock(side_effect=[
         _profile_ok("T", "A"),
         _mcp_result({"userId": ["hidden-1", "visible-1"]}, req_id=2),
@@ -222,7 +224,7 @@ def test_contact_search_denies_revocation_wrong_corp_and_unadmitted_actor(monkey
 
     # 2. Mid-flight revocation after search call returns denied without calling detail
     checks = iter([True, True, True, False])
-    monkeypatch.setattr(requests, "get", Mock(return_value=_admission_ok()))
+    monkeypatch.setattr(requests, "get", Mock(side_effect=lambda *_args, **_kwargs: _admission_ok()))
     post_rev = Mock(side_effect=[
         _profile_ok("T", "A"),
         _mcp_result({"userId": ["staff-1"]}, req_id=2),
@@ -248,9 +250,9 @@ def test_contact_search_denies_revocation_wrong_corp_and_unadmitted_actor(monkey
 def test_planner_contact_search_tool_gating_and_parsing(monkeypatch):
     captured = {}
 
-    def fake_post(url, *, headers, allow_redirects, timeout, json):
+    def fake_post(url, *, headers, allow_redirects, timeout, stream, json):
         captured["body"] = json
-        return Mock(status_code=200, json=lambda: {
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{
                 "finish_reason": "tool_calls",
                 "message": {
@@ -260,7 +262,7 @@ def test_planner_contact_search_tool_gating_and_parsing(monkeypatch):
                     }],
                 },
             }],
-        })
+        }))
 
     monkeypatch.setattr(requests, "post", fake_post)
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "key")
@@ -289,3 +291,39 @@ def test_planner_contact_search_tool_gating_and_parsing(monkeypatch):
                     "message": {"tool_calls": [{"type": "function", "function": {"name": CONTACT_SEARCH_FUNCTION, "arguments": bad_args}}]},
                 }],
             }, allowed)
+
+
+@pytest.mark.parametrize(
+    ("first_number", "second_number", "second_corp", "status", "expected_refs"),
+    [
+        ("EMP-10", "EMP-20", "T", "resolved", ("staff-2",)),
+        (None, "EMP-20", "T", "partial", ("staff-2",)),
+        ("EMP-20", "EMP-20", "T", "clarify", ("staff-1", "staff-2")),
+        ("EMP-10", "EMP-30", "T", "no_match", ()),
+        ("EMP-10", "EMP-20", None, "partial", ()),
+        ("EMP-10", "EMP-20", "OTHER", "denied", ()),
+    ],
+)
+def test_contact_search_requires_verified_job_number_for_exact_identity(
+    monkeypatch, first_number, second_number, second_corp, status, expected_refs,
+):
+    monkeypatch.setattr(requests, "get", Mock(return_value=_admission_ok()))
+    details = [{
+        "orgEmployeeModel": {
+            "corpId": corp, "orgUserId": f"staff-{index}", "orgUserName": "李明",
+            "jobNumber": number, "depts": [{"deptName": f"合成部门{index}"}],
+        },
+    } for index, (number, corp) in enumerate(((first_number, "T"), (second_number, second_corp)), 1)]
+    post = Mock(side_effect=[
+        _profile_ok(),
+        _mcp_result({"userId": ["staff-1", "staff-2"]}, req_id=2),
+        _mcp_result({"result": details}, req_id=3),
+    ])
+    monkeypatch.setattr(requests, "post", post)
+    source = DwsContactMcpSource(ACTOR_A, _settings(), "tok-a", lambda: True, expected_job_number="EMP-20")
+    result = resolve_contact_search(source, ACTOR_A, "李明")
+
+    assert result.status == status
+    assert tuple(candidate.ref for candidate in result.candidates) == expected_refs
+    assert "EMP-20" not in repr(result) and "EMP-20" not in repr(source)
+    assert all("EMP-20" not in str(call.kwargs.get("json")) for call in post.call_args_list)

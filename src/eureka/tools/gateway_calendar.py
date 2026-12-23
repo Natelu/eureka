@@ -3,21 +3,27 @@ from datetime import date, datetime, time, timedelta, timezone
 from time import monotonic
 from zoneinfo import ZoneInfo
 
+from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult, _event
 from eureka.integrations.dingtalk.calendar_binding import resolve_own_calendar
 from eureka.integrations.dingtalk.calendar_freebusy import (
     CONFLICT_NOTE_PREFIX, POSSIBLE_CONFLICT_NOTE_PREFIX,
-    AttendeeFreebusy, FreebusyResult, MAX_FREEBUSY_USERS, query_freebusy_dws_mcp, with_reschedule_overlap,
+    AttendeeFreebusy, FreebusyResult, MAX_FREEBUSY_USERS, query_freebusy_dws_mcp, resolve_staff_union_ids, with_reschedule_overlap,
 )
-from eureka.integrations.dingtalk.calendar_write import calendar_meeting_guard, fetch_calendar_event_detail
+from eureka.integrations.dingtalk.calendar_write import (
+    _attendee_ids, _is_organizer, calendar_meeting_guard, calendar_participant_guard, fetch_calendar_event_detail,
+)
+from eureka.integrations.dingtalk.dws_contacts import DwsContactMcpSource, resolve_contact_search
 from eureka.integrations.dingtalk.oauth import resolve_attendee_staff_ids
 from eureka.tasks.batch_selection import (
     BatchOption, BatchSelectionSpec, MAX_BATCH_ITEMS, build_form_card_update, process_calendar_batch,
 )
 from eureka.tasks.calendar_jobs import process_calendar_write
-from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
+from eureka.tasks.calendar_request import MAX_ATTENDEES, parse_calendar_request, serialize_calendar_request
 from eureka.tasks.leases import profile_subject
+from eureka.tools.gateway_contacts import resolve_named_staff
+from eureka.tools.participant_selection import participant_clarification
 from eureka.tools.gateway_delegated import gateway_dep
 from eureka.workplace.query import DateRange
 
@@ -27,13 +33,14 @@ MAX_CALENDAR_DAYS = 14
 RESCHEDULE_BUSY_PREVIEW_SECONDS = 35
 
 
-def read_today_calendar(conn, oauth, lease, *, pilot_actor):
+def read_today_calendar(conn, oauth, lease, *, pilot_actor, day=None, expected_ref=None):
     """Use the private task's actor and a server-defined day for the calendar tool."""
-    day = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=pilot_actor)
+    if day is None:
+        day = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    return read_calendar_range(conn, oauth, lease, day, day, pilot_actor=pilot_actor, expected_ref=expected_ref)
 
 
-def read_calendar_range(conn, oauth, lease, start_date, end_date, *, pilot_actor):
+def read_calendar_range(conn, oauth, lease, start_date, end_date, *, pilot_actor, expected_ref=None):
     """Use the private task's actor and a bounded Asia/Shanghai inclusive date range."""
     if (type(start_date) is not date or type(end_date) is not date
             or start_date > end_date or (end_date - start_date).days >= MAX_CALENDAR_DAYS):
@@ -46,52 +53,183 @@ def read_calendar_range(conn, oauth, lease, start_date, end_date, *, pilot_actor
     end = datetime.combine(end_date + timedelta(days=1), time.min, zone)
     dates = DateRange(start.astimezone(timezone.utc), end.astimezone(timezone.utc), zone.key)
     pilot_fn = gateway_dep("read_calendar_pilot", read_calendar_pilot)
-    return pilot_fn(conn, oauth, principal, dates, pilot_actor=pilot_actor)
+    return pilot_fn(conn, oauth, principal, dates, pilot_actor=pilot_actor, expected_ref=expected_ref)
 
 
-def read_calendar_pilot(conn, oauth, principal, dates, *, pilot_actor):
+def read_calendar_pilot(conn, oauth, principal, dates, *, pilot_actor, expected_ref=None):
     """Read the approved employee's main calendar using their delegated credential."""
-    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
-    if not pilot_actor or principal != expected:
+    if (principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
         return CalendarResult("denied")
     resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
     source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
-                        admitted=True)
+                        admitted=True, expected_ref=expected_ref)
     if source is None:
         return CalendarResult("unavailable")
     return source.list_events(principal, dates)
+
+
+def read_own_calendar_detail(conn, oauth, lease, event_ref, *, pilot_actor, expected_ref):
+    """Return only the permitted detail fields for an exact, verified primary-calendar event."""
+    subject_fn = gateway_dep("profile_subject", profile_subject)
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
+    if (oauth is None or not expected_ref
+            or principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
+        return {"status": "denied"}
+    resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
+    source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
+                        admitted=True, expected_ref=expected_ref)
+    if source is None or source.credential_ref != expected_ref:
+        return {"status": "unavailable"}
+    fetch = gateway_dep("fetch_calendar_event_detail", fetch_calendar_event_detail)
+    try:
+        body = fetch(source, event_ref)
+        if (not isinstance(body, dict) or body.get("id") != event_ref
+                or str(body.get("status", "")).strip().casefold() in {"cancelled", "canceled"}):
+            return {"status": "unavailable"}
+        event = _event(body)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return {"status": "unavailable"}
+
+    def clean(value):
+        return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:100] if isinstance(value, str) else ""
+
+    location, attendees = body.get("location"), body.get("attendees")
+    names = [clean(row.get("displayName")) for row in attendees[:10]
+             if isinstance(row, dict)] if isinstance(attendees, list) else []
+    return {"status": "ok", "title": clean(event.summary),
+            "time": _format_event_window(event, ZoneInfo("Asia/Shanghai")),
+            "location": clean(location.get("displayName") if isinstance(location, dict) else location),
+            "names": [name for name in names if name]}
+
+
+def read_video_meeting_join_info(conn, oauth, lease, event_ref, *, pilot_actor, expected_ref):
+    """Return verified DingTalk conference ID and join URL for an exact primary-calendar event."""
+    from eureka.tools.video_meetings import join_information
+
+    subject_fn = gateway_dep("profile_subject", profile_subject)
+    with conn.transaction():
+        principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
+    if (oauth is None or not expected_ref
+            or principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
+        return {"status": "denied"}
+    resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
+    source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
+                        admitted=True, expected_ref=expected_ref)
+    if source is None or source.credential_ref != expected_ref:
+        return {"status": "unavailable"}
+    fetch = gateway_dep("fetch_calendar_event_detail", fetch_calendar_event_detail)
+    try:
+        body = fetch(source, event_ref)
+        if (not isinstance(body, dict) or body.get("id") != event_ref
+                or str(body.get("status", "")).strip().casefold() in {"cancelled", "canceled"}):
+            return {"status": "unavailable"}
+        event = _event(body)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return {"status": "unavailable"}
+
+    def clean(value):
+        return " ".join("".join(c if c.isprintable() else " " for c in value).split())[:100] if isinstance(value, str) else ""
+
+    return {
+        "status": "ok",
+        "title": clean(event.summary),
+        "time": _format_event_window(event, ZoneInfo("Asia/Shanghai")),
+        "join": join_information(body),
+    }
 
 
 def run_calendar_pilot(conn, oauth, pilot):
     """Run only the fixed calendar workflow with the configured installation and employee."""
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
 
-    def resolve(principal, _plan):
+    def resolve(principal, _plan, *, expected_ref=None):
         resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
         return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
-                          admitted=principal == Principal(tenant, installation, pilot.actor))
+                          admitted=(principal.scope[:2] == (tenant, installation)
+                                    and actor_admitted(principal.actor, pilot.actor)),
+                          **({"expected_ref": expected_ref} if expected_ref is not None else {}))
 
-    return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor)
+    return process_calendar_write(conn, tenant, installation, pilot.cipher, resolve, pilot_actor=pilot.actor,
+                                  session_cipher=oauth.cipher)
 
 
-def run_calendar_batch_pilot(conn, oauth, pilot, *, dws_mcp=None, sender=None):
-    """Run one confirmed calendar batch selection job (including meeting attendee disambiguation)."""
+MAX_DOC_CARD_SELECTIONS = 3
+
+
+def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mcp=None,
+                             doc_cipher=None, sender=None):
+    """Run one confirmed batch selection job (calendar, meeting attendees, todos, or doc_read)."""
+    from eureka.tasks.doc_read_reply import format_doc_read_reply
+    from eureka.tools.gateway_documents import parse_doc_selection_payload, read_my_doc_by_query
     from eureka.tools.gateway_meeting import build_confirmed_meeting_request
+    from eureka.tools.gateway_todo import make_todo_dws_resolver, make_todo_open_resolver
 
     tenant, installation = oauth.binding.tenant_id, oauth.binding.installation_id
 
-    def resolve(principal, _plan):
-        resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
-        return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
-                          admitted=principal == Principal(tenant, installation, pilot.actor))
+    resolve_calendar = None
+    handoff_meeting = None
+    if pilot is not None:
+        def resolve_calendar(principal, _plan):
+            resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
+            return resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret,
+                              admitted=principal.scope[:2] == (tenant, installation) and actor_admitted(principal.actor, pilot.actor))
 
-    def handoff_meeting(db_conn, principal, base_request_json, combined_staff, *, on_step=None):
-        if principal != Principal(tenant, installation, pilot.actor):
-            return "notice", "当前员工未获得会议邀请试点授权。"
-        return build_confirmed_meeting_request(
-            db_conn, oauth, principal, base_request_json, combined_staff,
-            dws_mcp=dws_mcp, on_step=on_step,
-        )
+        def handoff_meeting(db_conn, principal, base_request_json, combined_staff, *, on_step=None):
+            if principal.scope[:2] != (tenant, installation) or not actor_admitted(principal.actor, pilot.actor):
+                return "notice", "当前员工未获得会议邀请试点授权。"
+            return build_confirmed_meeting_request(
+                db_conn, oauth, principal, base_request_json, combined_staff,
+                dws_mcp=dws_mcp, on_step=on_step,
+            )
+
+    resolve_todo_open = make_todo_open_resolver(conn, oauth, todo_pilot.actor) if todo_pilot is not None else None
+    resolve_todo_dws = make_todo_dws_resolver(conn, oauth, dws_mcp, todo_pilot.actor) if todo_pilot is not None else None
+
+    resolve_doc_read = None
+    doc_actors = dws_mcp.actors if (dws_mcp is not None and dws_mcp.doc_search_enabled) else None
+    if doc_cipher is not None and dws_mcp is not None and dws_mcp.doc_search_enabled:
+        def resolve_doc_read(db_conn, lease, principal, credential_ref, selected_items, *, on_step=None):
+            if not dws_mcp.allows_doc_search(principal):
+                msg = "读取文档正文需要有效的个人授权，请检查权限或发送 /authorize。"
+                return msg, msg, "FAILED"
+            chosen = selected_items[:MAX_DOC_CARD_SELECTIONS]
+            sections: list[str] = []
+            titles: list[str] = []
+            any_ok = False
+            for idx, item in enumerate(chosen, start=1):
+                try:
+                    spec_data = parse_doc_selection_payload(item.request_json)
+                except ValueError:
+                    sections.append(f"无法读取「{item.label}」：文档参数无效。")
+                    continue
+                if on_step is not None and len(chosen) > 1:
+                    on_step(f"读取第 {idx}/{len(chosen)} 篇文档：{spec_data['name']}")
+                outcome = read_my_doc_by_query(
+                    db_conn, oauth, lease, spec_data["query"],
+                    node_id=spec_data["node_id"],
+                    content_keyword=spec_data["content_keyword"] or None,
+                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                )
+                authorized = outcome.status not in ("denied", "unavailable")
+                if authorized:
+                    any_ok = True
+                sections.append(format_doc_read_reply(outcome, authorized=authorized))
+                titles.append(outcome.doc.name if outcome.doc is not None else spec_data["name"])
+            if len(selected_items) > MAX_DOC_CARD_SELECTIONS:
+                sections.append(f"（单次最多同时读取 {MAX_DOC_CARD_SELECTIONS} 篇文档，已按勾选顺序读取前 {MAX_DOC_CARD_SELECTIONS} 篇。）")
+            body = "\n\n────────────\n\n".join(sections) if sections else "未能读取所选文档，请稍后重试。"
+            if len(titles) == 1:
+                card_summary = f"已选定「{titles[0]}」，正文已发送至下方。" if any_ok else f"未能读取「{titles[0]}」，详情见下方提示。"
+            else:
+                card_summary = (
+                    f"已选定 {len(chosen)} 篇文档，结果已发送至下方。"
+                    if any_ok else "所选文档未能读取，详情见下方提示。"
+                )
+            return card_summary, body, ("SUCCEEDED" if any_ok else "FAILED")
 
     on_batch_progress = None
     if sender is not None and callable(getattr(sender, "update_form_card", None)):
@@ -109,9 +247,19 @@ def run_calendar_batch_pilot(conn, oauth, pilot, *, dws_mcp=None, sender=None):
                 pass
 
     return process_calendar_batch(
-        conn, tenant, installation, pilot.cipher, resolve,
-        pilot_actor=pilot.actor, resolve_meeting_handoff=handoff_meeting,
+        conn, tenant, installation,
+        pilot.cipher if pilot is not None else None,
+        resolve_calendar,
+        pilot_actor=pilot.actor if pilot is not None else None,
+        resolve_meeting_handoff=handoff_meeting,
         on_batch_progress=on_batch_progress,
+        todo_cipher=todo_pilot.cipher if todo_pilot is not None else None,
+        todo_pilot_actor=todo_pilot.actor if todo_pilot is not None else None,
+        resolve_todo_open_source=resolve_todo_open,
+        resolve_todo_dws_source=resolve_todo_dws,
+        doc_cipher=doc_cipher if doc_actors else None,
+        doc_actors=doc_actors,
+        resolve_doc_read=resolve_doc_read,
     )
 
 
@@ -246,8 +394,9 @@ def _build_modification_payload(source, match, detail: dict | None, spec: dict, 
         if meeting_guard is None or _event(detail) != match:
             return None
         if spec["action"] == "update" and (
-            not isinstance(match.start, datetime) or not ({"offset_minutes", "new_start_at"} & spec.keys())
-            or {"new_summary", "new_location", "new_description", "new_is_all_day"} & spec.keys()
+            not isinstance(match.start, datetime)
+            or not ({"offset_minutes", "new_start_at", "new_online_meeting", "new_location", "new_description"} & spec.keys())
+            or {"new_summary", "new_is_all_day"} & spec.keys()
         ):
             return None
 
@@ -341,6 +490,9 @@ def _build_modification_payload(source, match, detail: dict | None, spec: dict, 
     if "new_description" in spec:
         payload["description"] = spec["new_description"]
         change_notes.append("更新备注")
+    if spec.get("new_online_meeting") is True:
+        payload["online_meeting"] = True
+        change_notes.append("钉钉视频会议")
 
     suffix = f" → {' '.join(change_notes)}" if change_notes else ""
     label = f"{compact_time} {orig_summary[:24]}{meeting_label}{suffix}"
@@ -357,17 +509,97 @@ def _build_modification_payload(source, match, detail: dict | None, spec: dict, 
     return serialize_calendar_request(payload), label, bool(meeting_guard)
 
 
-def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False, dws_mcp=None):
+def _resolve_participant_change(source, oauth, match, detail, spec, attendee_names, selected_staff, dws_mcp, zone):
+    action = spec["action"]
+    if not _is_organizer(source, detail) or detail.get("recurrence") or detail.get("seriesMasterId"):
+        return "notice", "仅可修改由本人组织且非重复的日程。"
+    ids = _attendee_ids(source, detail)
+    if ids is None or _event(detail) != match or source.grant_is_current() is not True:
+        return "notice", "会议详情不完整或已变化，请重新查询。"
+    # Participant changes use the current employee's visible directory and never
+    # trust names/raw IDs from the model or substitute stale selected contacts.
+    if not dws_mcp or not dws_mcp.allows(source.principal):
+        return "denied", "参会人身份核验缺少通讯录授权。"
+    if not attendee_names:
+        return "notice", "请明确需要添加或移除的参会人姓名。"
+    contact_source = DwsContactMcpSource(
+        source.principal, dws_mcp, source.access_token, source.grant_is_current, source.credential_ref,
+    )
+    matches = resolve_named_staff(contact_source, source.principal, attendee_names,
+                                  lookup=resolve_contact_search, selected_staff=selected_staff)
+    if matches.error:
+        return "notice", "未能核验参会人身份，请检查个人授权或稍后重试。"
+    if matches.ambiguous and not (matches.missing or matches.partial):
+        clarification = participant_clarification(spec, match, matches)
+        if clarification is not None:
+            return "clarify_participants", clarification
+    if matches.missing or matches.ambiguous or matches.partial:
+        lines = ["未唯一核验所有参会人，未生成确认卡。请补充准确姓名或部门："]
+        for name, candidates in matches.ambiguous:
+            labels = [f"{c.label}（{c.hint or '未显示部门信息'}）" for c in candidates[:5]]
+            lines.append(f"{name}：" + "、".join(labels))
+        if matches.missing:
+            lines.append("未找到：" + "、".join(matches.missing))
+        return "notice", "\n".join(lines)
+    if not matches.staff or len(matches.staff) > MAX_ATTENDEES or source.grant_is_current() is not True:
+        return "notice", "未能核验参会人名单，请重新发起。"
+    staff = matches.staff
+    mapper = gateway_dep("resolve_staff_union_ids", resolve_staff_union_ids)
+    mapped = mapper(oauth.client_id, oauth.client_secret, [item["staff_id"] for item in staff])
+    if not mapped or source.grant_is_current() is not True or any(not mapped.get(item["staff_id"]) for item in staff):
+        return "notice", "暂时无法核验所有参会人的钉钉身份，未生成确认卡。"
+    attendees = [
+        {"union_id": mapped[item["staff_id"]], "name": item["name"],
+         **({"hint": item["hint"]} if item.get("hint") else {})}
+        for item in staff
+    ]
+    if len({a["union_id"] for a in attendees}) != len(attendees):
+        return "notice", "参会人身份存在重复，无法可靠核验。"
+    if source.calendar_user_id in {a["union_id"] for a in attendees}:
+        return "notice", "不能添加或移除会议组织者本人。"
+    incorrect = [a["name"] for a in attendees
+                 if (a["union_id"] in ids) == (action == "add_attendees")]
+    if incorrect:
+        note = "已经是参会人" if action == "add_attendees" else "不在参会名单中"
+        return "notice", "、".join(incorrect) + f"：{note}。未进行本次更改。"
+    guard = calendar_participant_guard(source, detail, action, attendees)
+    if guard is None:
+        return "notice", "仅可修改由本人组织、参会人完整且非重复的日程。"
+    summary = " ".join(match.summary.split())[:120] or "未命名日程"
+    payload = {
+        "action": action, "event_id": match.ref, "summary": summary, "original_summary": summary,
+        "original_time_text": _format_event_window(match, zone), "attendees": attendees,
+        "participant_guard": guard,
+    }
+    if isinstance(match.start, datetime) and isinstance(match.end, datetime):
+        payload.update(is_all_day=False, start=match.start.astimezone(zone).isoformat(timespec="seconds"),
+                       end=match.end.astimezone(zone).isoformat(timespec="seconds"), time_zone=zone.key)
+    else:
+        payload.update(is_all_day=True, start_date=match.start.isoformat(), end_date=match.end.isoformat())
+    location = detail.get("location")
+    if isinstance(location, dict) and isinstance(location.get("displayName"), str):
+        name = " ".join(location["displayName"].split())[:120]
+        if name:
+            payload["original_location"] = name
+    try:
+        return "proposal", serialize_calendar_request(payload)
+    except ValueError:
+        return "notice", "会议或参会人参数无法校验，未生成确认卡。"
+
+
+def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor, form_card_enabled=False,
+                                  dws_mcp=None, expected_ref=None, attendee_names=(), selected_staff=None):
     """Locate editable event(s) on the requester's main calendar and build a single or batch confirmation draft."""
     subject_fn = gateway_dep("profile_subject", profile_subject)
     with conn.transaction():
         principal = Principal(lease.tenant, lease.installation, subject_fn(conn, lease))
-    expected = Principal(oauth.binding.tenant_id, oauth.binding.installation_id, pilot_actor)
-    if not pilot_actor or principal != expected:
+    if (principal.scope[:2] != (oauth.binding.tenant_id, oauth.binding.installation_id)
+            or not actor_admitted(principal.actor, pilot_actor)):
         return "denied", "当前未启用日程修改/取消试点，或缺少有效个人授权。"
     resolve_fn = gateway_dep("resolve_own_calendar", resolve_own_calendar)
-    source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret, admitted=True)
-    if source is None:
+    source = resolve_fn(conn, principal, oauth.cipher, oauth.client_id, oauth.client_secret, admitted=True,
+                        **({"expected_ref": expected_ref} if expected_ref is not None else {}))
+    if source is None or (expected_ref is not None and source.credential_ref != expected_ref):
         return "notice", "暂时无法访问本人主日历，请先检查个人授权或稍后重试。"
 
     zone = ZoneInfo("Asia/Shanghai")
@@ -384,9 +616,16 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     if result.status == "unavailable":
         return "notice", "暂时无法读取本人主日历，请稍后重试。"
 
+    participant_action = spec.get("action") in ("add_attendees", "remove_attendees")
+    if (spec.get("select_one") or participant_action) and result.status == "partial":
+        return "notice", "日程查询结果不完整，无法可靠地确定修改对象，请缩小日期范围后重试。"
+
     query = (spec.get("target_summary") or "").strip()
     generic_terms = frozenset({"会议", "日程", "安排", "活动", "约会", "那个会", "这个会", "所有日程", "全部日程", "所有会议", "全部会议", "event", "meeting"})
-    candidates = list(result.events)
+    allowed_refs = spec.get("context_refs")
+    candidates = [ev for ev in result.events if allowed_refs is None or ev.ref in allowed_refs]
+    if allowed_refs is not None and {ev.ref for ev in candidates} != set(allowed_refs):
+        return "notice", "刚才查询的日程已变更，请重新查询后再修改。"
     if query:
         query_cf = query.casefold()
         exact = [ev for ev in candidates if ev.summary.strip().casefold() == query_cf]
@@ -416,7 +655,7 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
         return _reschedule_busy_note(source, oauth, dws_mcp, staff_cache, deadline, match, detail, payload)
 
     if len(matches) > 1:
-        if not form_card_enabled:
+        if not form_card_enabled or participant_action:
             header = (f"在 {span_label} 找到多条匹配「{query}」的日程，请补充更具体的标题或开始时间后重试："
                       if query and query.casefold() not in generic_terms
                       else f"在 {span_label} 找到多条日程，请明确要操作的标题或开始时间后重试：")
@@ -428,6 +667,7 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
 
         options: list[BatchOption] = []
         skipped = 0
+        unavailable_details = 0
         has_meetings = False
         single_day = start_day == end_day
         for ev in matches[:MAX_BATCH_ITEMS]:
@@ -436,14 +676,26 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
                                                 check_freebusy=check_freebusy)
             if built is None:
                 skipped += 1
+                if detail is None:
+                    unavailable_details += 1
                 continue
             req_json, label, is_meeting = built
             has_meetings |= is_meeting
             options.append(BatchOption(index=f"opt_{len(options) + 1}", label=label, request_json=req_json))
         if not options:
             examined = f"检查了前 {MAX_BATCH_ITEMS} 条日程" if len(matches) > MAX_BATCH_ITEMS else "检查了匹配的日程"
+            if unavailable_details == skipped:
+                return "notice", f"在 {span_label} {examined}，暂时无法核实这些日程的详情，请稍后重试。"
             return "notice", (f"在 {span_label} {examined}，其中没有可执行本次操作的日程。多人会议须由本人组织、"
                               "核实参会人且为非重复日程，支持改期或取消。")
+        if spec.get("select_one"):
+            return "batch", BatchSelectionSpec(
+                kind="calendar_target",
+                title="请选择要修改的一场会议",
+                description="请只勾选一项。选定后将收到包含修改详情的确认卡片。",
+                field_label="会议",
+                items=tuple(options),
+            )
         if len(options) == 1:
             return "proposal", options[0].request_json
         action_verb = "取消" if spec["action"] == "delete" else "修改"
@@ -470,6 +722,11 @@ def resolve_calendar_modification(conn, oauth, lease, spec: dict, *, pilot_actor
     detail = detail_fn(source, match.ref)
     if detail is None or detail.get("status") == "cancelled":
         return "notice", f"未能核实日程「{match.summary}」的最新详情（可能已被取消），请刷新日历后重试。"
+    if participant_action:
+        try:
+            return _resolve_participant_change(source, oauth, match, detail, spec, attendee_names, selected_staff, dws_mcp, zone)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return "notice", "会议详情无法可靠核验，未生成确认卡。"
     built = _build_modification_payload(source, match, detail, spec, zone, check_freebusy=check_freebusy)
     if built is None:
         if not isinstance(match.start, datetime) and "offset_minutes" in spec:

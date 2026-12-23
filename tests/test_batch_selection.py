@@ -1,4 +1,6 @@
 """Unit tests for native multi-select form cards, batch calendar tools, and multi-match routing."""
+from model_http import streamed
+
 from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
@@ -359,7 +361,7 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
     assert spec_free.items[1].label.endswith("其他参会人有空") and "测试同事" not in spec_free.items[1].label
     assert parse_calendar_request(spec_free.items[1].request_json)["freebusy_note"] == "已查忙闲：其他参会人在新时段均有空"
 
-    # A combined location change remains available for personal events.
+    # The organizer can change time and location together while retaining the meeting guard.
     kind_upd, spec_upd = resolve_calendar_modification(
         _FakeConn(), oauth, lease,
         {"action": "update", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04",
@@ -367,7 +369,10 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
         pilot_actor="A", form_card_enabled=True,
     )
     assert kind_upd == "batch" and spec_upd.kind == "calendar_update"
-    assert [item.index for item in spec_upd.items] == ["opt_1", "opt_2"]
+    assert [item.index for item in spec_upd.items] == ["opt_1", "opt_2", "opt_3"]
+    updated_meeting = parse_calendar_request(spec_upd.items[1].request_json)
+    assert updated_meeting["meeting_guard"]["count"] == 2
+    assert updated_meeting["location"] == "B会议室" and updated_meeting["start"].hour == 15
     req0 = parse_calendar_request(spec_upd.items[0].request_json)
     assert req0["start"].hour == 11 and req0["end"].hour == 12 and req0["location"] == "B会议室"
     assert "→ 11:00-12:00 B会议室" in spec_upd.items[0].label
@@ -382,19 +387,49 @@ def test_resolve_calendar_modification_returns_batch_spec_when_form_card_enabled
         )
         assert status == "batch" and len(spec.items) == 2 and "已自动跳过 1 条" in spec.description
 
+    monkeypatch.setattr("eureka.tools.gateway.fetch_calendar_event_detail", lambda _s, _eid: None)
+    status, notice = resolve_calendar_modification(
+        _FakeConn(), oauth, lease,
+        {"action": "update", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "offset_minutes": 60},
+        pilot_actor="A", form_card_enabled=True,
+    )
+    assert status == "notice" and "暂时无法核实这些日程的详情" in notice
+
 
 def test_planner_advertises_batch_create_only_when_form_card_enabled(monkeypatch):
+    from eureka.agent.planner import CALENDAR_MANAGE_FUNCTION, CALENDAR_PROPOSE_FUNCTION
+
     planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test-model", "k")
     captured = []
 
     def fake_post(_url, **kwargs):
-        captured.append([t["function"]["name"] for t in kwargs["json"]["tools"]])
-        return Mock(status_code=200, json=lambda: {
+        captured.append({t["function"]["name"]: t["function"]["parameters"]["properties"] for t in kwargs["json"]["tools"]})
+        return streamed(Mock(status_code=200, json=lambda: {
             "choices": [{"finish_reason": "stop", "message": {"content": ""}}],
-        })
+        }))
 
     monkeypatch.setattr("eureka.agent.planner.requests.post", fake_post)
     planner.plan_tool("帮我建两个日程", calendar_enabled=True, calendar_write_enabled=True, form_card_enabled=False)
     planner.plan_tool("帮我建两个日程", calendar_enabled=True, calendar_write_enabled=True, form_card_enabled=True)
-    assert CALENDAR_BATCH_CREATE_FUNCTION not in captured[0]
-    assert CALENDAR_BATCH_CREATE_FUNCTION in captured[1]
+    # Single-event creation stays narrow. Batch creation has its own discoverable tool.
+    assert set(captured[0]) == {"list_my_calendar_events", CALENDAR_PROPOSE_FUNCTION, CALENDAR_MANAGE_FUNCTION}
+    assert set(captured[1]) == {"list_my_calendar_events", CALENDAR_PROPOSE_FUNCTION, CALENDAR_MANAGE_FUNCTION}
+    assert "events" not in captured[0][CALENDAR_PROPOSE_FUNCTION]
+    assert "events" not in captured[1][CALENDAR_PROPOSE_FUNCTION]
+
+    from eureka.agent.turn import assemble_turn
+    from eureka.tasks.model_tool_executors import ToolCapabilities
+
+    for enabled in (False, True):
+        caps = ToolCapabilities(
+            calendar_enabled=True, calendar_write_enabled=True, form_card_enabled=enabled,
+            todo_read_enabled=False, todo_write_enabled=False, todo_manage_enabled=False,
+            todo_mcp_enabled=False, dws_mcp_enabled=False, contact_search_enabled=False,
+            group_search_enabled=False, group_messages_enabled=False, doc_search_enabled=False,
+            meeting_invite_enabled=False,
+        )
+        turn = assemble_turn(caps, {"discovered_tools": [CALENDAR_BATCH_CREATE_FUNCTION]})
+        contracts = {tool.name: tool.parameters for tool in turn.tools}
+        assert (CALENDAR_BATCH_CREATE_FUNCTION in contracts) is enabled
+        if enabled:
+            assert "events" in contracts[CALENDAR_BATCH_CREATE_FUNCTION]["required"]

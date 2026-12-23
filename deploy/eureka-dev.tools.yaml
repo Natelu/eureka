@@ -1,0 +1,32 @@
+# Default tool profile for the existing eureka-dev test release.
+# Secret references are scoped to the approved pilot employees.
+runtime:
+  bot: true
+  worker: true
+oauth:
+  enabled: true
+  selfProfile: true
+  calendarRead: true
+  conditionalTodo: true
+model:
+  askEnabled: true
+calendarPilot:
+  enabled: true
+  secretName: eureka-v2-calendar-pilot
+todoPilot:
+  enabled: true
+  secretName: eureka-v2-todo-pilot
+dwsMcp:
+  enabled: true
+  groupSearchEnabled: true
+  groupMessagesEnabled: true
+  docSearchEnabled: true
+  messageSearchFollowup: true
+  secretName: eureka-v2-dws-mcp
+confirmationCard:
+  enabled: true
+formCard:
+  enabled: true
+# Historical configuration for old releases; IM-04 Worker creates no new read-only cards.
+aiCard:
+  enabled: false

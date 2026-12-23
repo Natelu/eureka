@@ -1,4 +1,7 @@
 """Unit tests for calendar update and cancel tools, request parsing, and event matching."""
+from model_http import streamed
+
+from dataclasses import replace
 from datetime import date, datetime, timezone
 import json
 from types import SimpleNamespace
@@ -7,8 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from eureka.agent.planner import (
-    CALENDAR_CANCEL_FUNCTION, CALENDAR_CANCEL_TOOL,
-    CALENDAR_UPDATE_FUNCTION, CALENDAR_UPDATE_TOOL,
+    CALENDAR_CANCEL_TOOL, CALENDAR_MANAGE_FUNCTION, CALENDAR_UPDATE_TOOL,
     ChatPlanner, PlanningFailed,
 )
 from eureka.identity.authorization import Principal
@@ -17,7 +19,8 @@ from eureka.integrations.dingtalk.calendar_freebusy import (
     AttendeeFreebusy, BusyInterval, FreebusyResult, with_reschedule_overlap,
 )
 from eureka.integrations.dingtalk.calendar_write import (
-    _request_body, calendar_delete_plan, calendar_meeting_guard, calendar_update_plan,
+    CALENDAR_DETAIL_ATTENDEE_LIMIT, _request_body, calendar_delete_plan, calendar_meeting_guard,
+    calendar_update_plan, fetch_calendar_event_detail,
 )
 from eureka.tasks.batch_selection import BatchOption, _execute_single_calendar_item
 from eureka.tasks.calendar_request import parse_calendar_request, serialize_calendar_request
@@ -27,8 +30,25 @@ ACTOR = Principal("T", "I", "A")
 SOURCE = OwnCalendarSource(ACTOR, "union-a", "primary-cal", "tok-a", lambda: True)
 
 
+def test_calendar_event_detail_uses_provider_supported_attendee_limit(monkeypatch):
+    detail = {
+        "id": "evt-123", "summary": "测试会", "isAllDay": False,
+        "attendees": [{"self": True, "id": "union-a"}],
+    }
+    provider_json = Mock(return_value=detail)
+    monkeypatch.setattr("eureka.integrations.dingtalk.calendar_write._provider_json", provider_json)
+
+    assert fetch_calendar_event_detail(SOURCE, "evt-123") == detail
+    assert CALENDAR_DETAIL_ATTENDEE_LIMIT == 500
+    assert provider_json.call_args.kwargs["params"] == {"maxAttendees": 500}
+
+    too_many = {**detail, "attendees": [{"id": f"user-{index}", "self": False}
+                                       for index in range(CALENDAR_DETAIL_ATTENDEE_LIMIT)]}
+    assert calendar_meeting_guard(SOURCE, too_many) is None
+
+
 def _mock_model_tool_call(name, arguments):
-    return Mock(status_code=200, json=lambda: {
+    return streamed(Mock(status_code=200, json=lambda: {
         "choices": [{
             "finish_reason": "tool_calls",
             "message": {"tool_calls": [{
@@ -36,7 +56,7 @@ def _mock_model_tool_call(name, arguments):
                 "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
             }]},
         }],
-    })
+    }))
 
 
 def test_calendar_update_and_delete_request_and_plan_roundtrip():
@@ -88,14 +108,15 @@ def test_planner_exposes_and_validates_calendar_update_and_cancel(monkeypatch):
     planner = ChatPlanner("https://api.example.test/v1/chat/completions", "test-model", "test-key")
 
     # Disabled when calendar_write_enabled=False
-    resp_cancel = _mock_model_tool_call(CALENDAR_CANCEL_FUNCTION, {
+    resp_cancel = _mock_model_tool_call(CALENDAR_MANAGE_FUNCTION, {
+        "action": "cancel",
         "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "target_summary": "测试日程",
     })
     monkeypatch.setattr("requests.post", Mock(return_value=resp_cancel))
     with pytest.raises(PlanningFailed):
         planner.plan_tool("取消明天测试日程", calendar_enabled=True, calendar_write_enabled=False)
 
-    # Enabled: cancel
+    # Enabled: cancel via unified manage_my_calendar_events
     proposal = planner.plan_tool("取消明天测试日程", calendar_enabled=True, calendar_write_enabled=True)
     assert proposal.tool_id == CALENDAR_CANCEL_TOOL
     assert proposal.calendar_modify == {
@@ -105,8 +126,18 @@ def test_planner_exposes_and_validates_calendar_update_and_cancel(monkeypatch):
         "target_summary": "测试日程",
     }
 
+    # Cancel rejects update-only fields
+    bad_cancel = _mock_model_tool_call(CALENDAR_MANAGE_FUNCTION, {
+        "action": "cancel",
+        "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "offset_minutes": 60,
+    })
+    monkeypatch.setattr("requests.post", Mock(return_value=bad_cancel))
+    with pytest.raises(PlanningFailed):
+        planner.plan_tool("取消明天日程", calendar_enabled=True, calendar_write_enabled=True)
+
     # Enabled: update with new_start_at only (duration preserved server-side)
-    resp_update = _mock_model_tool_call(CALENDAR_UPDATE_FUNCTION, {
+    resp_update = _mock_model_tool_call(CALENDAR_MANAGE_FUNCTION, {
+        "action": "update",
         "target_start_date": "2026-12-04",
         "target_end_date": "2026-12-04",
         "target_summary": "评审会",
@@ -123,7 +154,8 @@ def test_planner_exposes_and_validates_calendar_update_and_cancel(monkeypatch):
     assert update_prop.calendar_modify["new_location"] == "B会议室"
 
     # Reject update with zero changed fields
-    bad_update = _mock_model_tool_call(CALENDAR_UPDATE_FUNCTION, {
+    bad_update = _mock_model_tool_call(CALENDAR_MANAGE_FUNCTION, {
+        "action": "update",
         "target_start_date": "2026-12-04", "target_end_date": "2026-12-04", "target_summary": "评审会",
     })
     monkeypatch.setattr("requests.post", Mock(return_value=bad_update))
@@ -218,8 +250,15 @@ def test_resolve_calendar_modification_matching_disambiguation_and_safety(monkey
         }, pilot_actor="A")
     assert kind == "proposal" and parse_calendar_request(payload)["event_id"] == "evt-1"
 
+    lookups = fake_source.list_events.call_count
+    fake_source.credential_ref = "replacement-ref"
+    kind, _ = resolve_calendar_modification(mock_conn, oauth, lease, {
+        "action": "delete", "target_start_date": "2026-12-04", "target_end_date": "2026-12-04",
+    }, pilot_actor="A", expected_ref="original-ref")
+    assert kind == "notice" and fake_source.list_events.call_count == lookups
 
-@pytest.mark.parametrize("scenario", ["shift", "lost_attendee", "cancel", "changed", "not_organizer", "recurring"])
+@pytest.mark.parametrize("scenario", ["shift", "lost_attendee", "cancel", "changed", "location", "description", "not_organizer", "recurring",
+                                      "attendee_limit_reached"])
 def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeypatch, scenario):
     original = {
         "id": "evt-meeting", "summary": "测试评审会", "isAllDay": False,
@@ -241,10 +280,17 @@ def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeyp
     snapshot = original.copy()
     if scenario == "changed":
         snapshot["attendees"] = original["attendees"] + [{"id": "union-c", "self": False}]
+    elif scenario == "location":
+        snapshot["location"] = {"displayName": "新会议室"}
+    elif scenario == "description":
+        snapshot["description"] = "更新后的会议说明"
     elif scenario == "not_organizer":
         snapshot["organizer"] = {"id": "union-b", "self": False}
     elif scenario == "recurring":
         snapshot["seriesMasterId"] = "series-1"
+    elif scenario == "attendee_limit_reached":
+        # The original participant IDs alone do not prove completeness at the limit.
+        snapshot["attendees"] = original["attendees"] * (CALENDAR_DETAIL_ATTENDEE_LIMIT // 2)
     updated = {**original,
                "start": {**original["start"], "dateTime": request.get("start")},
                "end": {**original["end"], "dateTime": request.get("end")}}
@@ -259,7 +305,8 @@ def test_batch_meeting_mutation_rechecks_original_and_verifies_each_item(monkeyp
     monkeypatch.setattr("requests.delete", delete)
 
     status, _ = _execute_single_calendar_item(SOURCE, item)
-    if scenario in ("changed", "not_organizer", "recurring"):
+    assert get.call_args_list[0].kwargs["params"] == {"maxAttendees": 500}
+    if scenario in ("changed", "location", "description", "not_organizer", "recurring", "attendee_limit_reached"):
         assert status == "failed" and get.call_count == 1
         put.assert_not_called()
         delete.assert_not_called()
@@ -288,3 +335,23 @@ def test_reschedule_busy_overlap_distinguishes_original_meeting_from_new_conflic
     assert summary.startswith("存在冲突：测试同事乙")
     assert "可能冲突：测试同事甲（与原会议时间重叠）" in summary
     assert "测试同事丙" not in summary and "另有 1 人空闲" in summary
+
+
+def test_batch_create_does_not_verify_after_revocation_during_readback(monkeypatch):
+    active = True
+    source = replace(SOURCE, grant_is_current=lambda: active)
+    item = BatchOption("opt_1", "测试会", serialize_calendar_request({
+        "summary": "测试会", "start": "2026-12-04T10:00:00+08:00", "end": "2026-12-04T11:00:00+08:00",
+        "time_zone": "Asia/Shanghai",
+    }))
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"id": "evt"}))
+
+    def readback(*_args, **_kwargs):
+        nonlocal active
+        active = False
+        return Mock(status_code=200, json=lambda: post.call_args.kwargs["json"] | {"id": "evt", "attendees": []})
+
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr("requests.get", readback)
+    assert _execute_single_calendar_item(source, item)[0] == "unknown"
+    post.assert_called_once()

@@ -1,0 +1,30 @@
+:root { color-scheme: light; }
+body { margin: 0; }
+.shell { min-height: 100dvh; }
+.shell .topbar { display: flex; align-items: center; justify-content: space-between; padding: 0 max(24px, calc((100% - 1120px) / 2)); background: #12213a; }
+.brand { display: flex; align-items: center; gap: 12px; white-space: nowrap; color: #fff; font-size: 19px; font-weight: 650; }
+.brand-icon { display: inline-grid; place-items: center; width: 30px; height: 30px; line-height: 1; border-radius: 8px; background: #3c5de6; color: #fff; }
+.brand-sub { color: #cad5ec; font-weight: 450; font-size: 15px; }
+.header-tag { margin-inline-end: 0; color: #e2eafe; background: #273d61; border-color: #53709e; }
+.body { max-width: 1168px; padding: 24px 24px 48px; margin: 0 auto; }
+nav .ant-menu { border-radius: 10px 10px 0 0; }
+.heading { display: flex; justify-content: space-between; gap: 14px; align-items: flex-end; margin: 26px 0 20px; flex-wrap: wrap; }
+.heading .ant-typography { margin-bottom: 4px; }
+.heading .back { padding-inline-start: 0; }
+.full { width: 100%; }
+.panel-state { min-height: 160px; display: grid; place-items: center; }
+.pager { margin-top: 14px; }
+.timeline { list-style: none; padding: 0 0 0 12px; margin: 6px 0 0; border-left: 2px solid #dbe3f2; }
+.timeline li { position: relative; padding: 0 0 17px 6px; overflow-wrap: anywhere; }
+.timeline li:last-child { padding-bottom: 0; }
+.timeline li::before { content: ''; position: absolute; top: 8px; left: -18px; width: 10px; height: 10px; border-radius: 50%; background: #3458d5; border: 2px solid white; }
+.timeline-time { margin-top: 3px; }
+.timeline-details { margin-top: 4px; }
+@media (max-width: 540px) { .body { padding: 12px 14px 36px; } .shell .topbar { padding: 0 14px; } }
+
+.attempt { margin-top: 6px; }
+.checks { list-style: none; margin: 6px 0; padding-inline-start: 8px; }
+.checks li { margin-block-end: 4px; }
+.evidence { margin-top: 14px; padding: 14px 0 2px; border-top: 1px solid #e5eaf1; }
+.evidence pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; background: #f5f7fb; padding: 16px; border-radius: 8px; }
+.shell input[type=password] { padding: 7px 10px; border: 1px solid #c9d2e2; border-radius: 6px; }

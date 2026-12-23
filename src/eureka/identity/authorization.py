@@ -169,7 +169,7 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
             FROM event_inbox e
             WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s AND t.status='WAITING_AUTH'
               AND (e.tenant_id, e.installation_id, e.event_key)=(t.tenant_id, t.installation_id, t.event_key)
-            RETURNING t.status
+            RETURNING t.status, e.event_key
         """, key).fetchone()
         if queued is None:
             raise PermissionError("task no longer waiting")
@@ -180,9 +180,12 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
             )
         """, principal.scope)
         conn.execute("""
-            INSERT INTO personal_grants VALUES (%s,%s,%s,%s,%s)
+            INSERT INTO personal_grants
+                (tenant_id, installation_id, actor_ref, credential_ref, expires_at, idle_expires_at)
+            VALUES (%s,%s,%s,%s,%s,clock_timestamp()+interval '2 hours')
             ON CONFLICT (tenant_id, installation_id, actor_ref) DO UPDATE SET
-              credential_ref=excluded.credential_ref, expires_at=excluded.expires_at
+              credential_ref=excluded.credential_ref, expires_at=excluded.expires_at,
+              idle_expires_at=excluded.idle_expires_at
         """, (*principal.scope, credential_ref, expires_at))
         if sealed_token is not None:
             conn.execute("""
@@ -192,7 +195,61 @@ def complete_authorization(conn, verified_principal, state, redirect_uri, creden
             """, (credential_ref, sealed_token, sealed_refresh))
         if queued[0] == "QUEUED":
             conn.execute("INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)", key)
+        elif isinstance(queued[1], str) and queued[1].startswith("auto-auth:"):
+            try:
+                origin_task_id = UUID(queued[1][len("auto-auth:"):])
+            except ValueError:
+                origin_task_id = None
+            if origin_task_id is not None:
+                resumed = conn.execute("""
+                    UPDATE tasks t SET status='QUEUED'
+                    FROM event_inbox e
+                    WHERE t.tenant_id=%s AND t.installation_id=%s AND t.task_id=%s
+                      AND t.status='WAITING_AUTH'
+                      AND (e.tenant_id, e.installation_id, e.event_key)=(t.tenant_id, t.installation_id, t.event_key)
+                      AND e.actor_ref=%s AND e.command='model_query' AND e.conversation_kind='private'
+                    RETURNING t.task_id
+                """, (*principal.scope[:2], origin_task_id, principal.actor)).fetchone()
+                if resumed is not None:
+                    conn.execute("""
+                        INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s,%s,%s)
+                        ON CONFLICT DO NOTHING
+                    """, (*principal.scope[:2], origin_task_id))
     return row[0]
+
+
+def record_personal_activity(conn, principal: Principal, *, credential_ref: UUID | None = None) -> bool:
+    """Extend an unexpired grant in the transaction that admits a new user action."""
+    if conn.info.transaction_status != TransactionStatus.INTRANS:
+        raise ValueError("personal activity requires the inbound transaction")
+    row = conn.execute("""
+        UPDATE personal_grants
+        SET idle_expires_at=GREATEST(idle_expires_at, clock_timestamp()+interval '2 hours')
+        WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
+          AND idle_expires_at>clock_timestamp()
+          AND (%s::uuid IS NULL OR credential_ref=%s)
+        RETURNING credential_ref
+    """, (*principal.scope, credential_ref, credential_ref)).fetchone()
+    return row is not None
+
+
+def discard_expired_personal_grants(conn, tenant, installation):
+    """Remove idle grants and their encrypted tokens once their deadline has passed."""
+    with conn.transaction():
+        # Match the OAuth callback and revoke lock order before cascading to token rows.
+        expired = conn.execute("""
+            SELECT 1 FROM installations i WHERE tenant_id=%s AND installation_id=%s AND active
+              AND EXISTS (
+                SELECT 1 FROM personal_grants g WHERE g.tenant_id=i.tenant_id
+                  AND g.installation_id=i.installation_id AND g.idle_expires_at<=clock_timestamp()
+              ) FOR UPDATE OF i
+        """, (tenant, installation)).fetchone()
+        if expired is None:
+            return
+        conn.execute("""
+            DELETE FROM personal_grants WHERE tenant_id=%s AND installation_id=%s
+              AND idle_expires_at<=clock_timestamp()
+        """, (tenant, installation))
 
 
 def refresh_personal_grant(conn, principal: Principal, expected_ref: UUID, new_expires_at: datetime,
@@ -207,6 +264,7 @@ def refresh_personal_grant(conn, principal: Principal, expected_ref: UUID, new_e
             UPDATE personal_grants SET expires_at=%s
             WHERE tenant_id=%s AND installation_id=%s AND actor_ref=%s
               AND credential_ref=%s AND %s::timestamptz>clock_timestamp()
+              AND idle_expires_at>clock_timestamp()
             RETURNING credential_ref
         """, (new_expires_at, *principal.scope, expected_ref, new_expires_at)).fetchone()
         if row is None:
@@ -290,6 +348,12 @@ def _revoke_locked(conn, principal):
     """, principal.scope)
     conn.execute("""
         DELETE FROM eureka_secrets.document_payloads p USING tasks t, event_inbox e
+        WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
+          AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
+          AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s
+    """, principal.scope)
+    conn.execute("""
+        DELETE FROM eureka_secrets.calendar_context p USING tasks t, event_inbox e
         WHERE (p.tenant_id,p.installation_id,p.task_id)=(t.tenant_id,t.installation_id,t.task_id)
           AND (t.tenant_id,t.installation_id,t.event_key)=(e.tenant_id,e.installation_id,e.event_key)
           AND p.tenant_id=%s AND p.installation_id=%s AND e.actor_ref=%s

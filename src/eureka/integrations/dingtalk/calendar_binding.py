@@ -31,7 +31,7 @@ def _primary_calendar(response):
     return candidates[0]
 
 
-def resolve_own_calendar(conn, principal, cipher, client_id, client_secret, *, admitted):
+def resolve_own_calendar(conn, principal, cipher, client_id, client_secret, *, admitted, expected_ref=None):
     """Discover one main calendar; the caller must establish the scope and provider admission."""
     if admitted is not True:
         return None
@@ -40,6 +40,8 @@ def resolve_own_calendar(conn, principal, cipher, client_id, client_secret, *, a
     try:
         ref, token = cipher.active_credential(conn, principal)
     except PermissionError:
+        return None
+    if expected_ref is not None and ref != expected_ref:
         return None
 
     def current():

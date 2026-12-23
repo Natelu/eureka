@@ -13,8 +13,10 @@ from eureka.workplace.query import DateRange
 
 def main():
     oauth = OAuthSettings.from_env()
-    actor = os.getenv("EUREKA_CALENDAR_READ_ACTOR")
-    if oauth is None or not actor:
+    actor = os.getenv("EUREKA_PROBE_ACTOR")
+    if not actor:
+        raise SystemExit("Set EUREKA_PROBE_ACTOR to the approved test subject")
+    if oauth is None or os.getenv("EUREKA_CALENDAR_READ_ENABLED") != "1":
         raise SystemExit("Calendar read pilot is disabled")
 
     zone = ZoneInfo("Asia/Shanghai")

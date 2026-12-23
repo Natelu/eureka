@@ -17,8 +17,6 @@ stringData:
   DINGTALK_CLIENT_ID: "<ding-client-id>"
   # 同一钉钉应用的 Client Secret，对应旧 APP_SECRET。
   DINGTALK_CLIENT_SECRET: "<ding-client-secret>"
-  # 旧 BOT_CONFIG.members，使用 JSON 数组。[] 禁止所有私聊请求。
-  EUREKA_PRIVATE_MEMBERS: '["", ""]'
 # 旧 personalScopes 对应已获批的 OAuth 功能开关，见 Helm values。
 ---
 apiVersion: v1
@@ -70,25 +68,10 @@ stringData:
 # apiVersion: v1
 # kind: Secret
 # metadata:
-#   name: eureka-v2-calendar-read
-#   namespace: eureka-dev
-# type: Opaque
-# stringData:
-#   EUREKA_CALENDAR_READ_ACTOR: "<calendar-pilot-staff-id>"
-#
-# 其他试点 Secret 参照 Helm values 绑定。日程写入 CALENDAR 与待办 TODO
-# 使用 EUREKA_<功能>_PILOT_ACTOR 和 EUREKA_<功能>_PILOT_KEY。
-# 文档 DOCUMENT 另外需要 EUREKA_DOCUMENT_PILOT_WORKSPACE。
-#
-# ---
-# apiVersion: v1
-# kind: Secret
-# metadata:
 #   name: eureka-v2-calendar-pilot
 #   namespace: eureka-dev
 # type: Opaque
 # stringData:
-#   EUREKA_CALENDAR_PILOT_ACTOR: "<pilot-staff-id>"
 #   EUREKA_CALENDAR_PILOT_KEY: "<existing-base64-key>"
 #
 # ---
@@ -99,17 +82,4 @@ stringData:
 #   namespace: eureka-dev
 # type: Opaque
 # stringData:
-#   EUREKA_TODO_PILOT_ACTOR: "<pilot-staff-id>"
 #   EUREKA_TODO_PILOT_KEY: "<existing-base64-key>"
-#
-# ---
-# apiVersion: v1
-# kind: Secret
-# metadata:
-#   name: eureka-v2-document-pilot
-#   namespace: eureka-dev
-# type: Opaque
-# stringData:
-#   EUREKA_DOCUMENT_PILOT_ACTOR: "<pilot-staff-id>"
-#   EUREKA_DOCUMENT_PILOT_KEY: "<existing-base64-key>"
-#   EUREKA_DOCUMENT_PILOT_WORKSPACE: "<approved-workspace-id>"
