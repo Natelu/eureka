@@ -5,8 +5,8 @@ export type Load<T> =
   | { status: 'error'; code: number }
   | { status: 'ready'; data: T };
 
-export const oa = location.pathname === '/alpha/admin/';
-export const root = oa ? '/alpha/admin/' : '/admin/';
+export const oa = ['/alpha/admin/','/ops/admin/'].includes(location.pathname);
+export const root = oa ? location.pathname : '/admin/';
 export const api = (path: string, params?: URLSearchParams) =>
   `${root}api/${path}${params ? `?${params.toString()}` : ''}`;
 

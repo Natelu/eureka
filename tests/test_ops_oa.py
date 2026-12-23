@@ -94,3 +94,54 @@ def test_web_login_bound_to_browser_and_members(tmp_path, monkeypatch):
             assert result.status_code == (303 if code=="A" else 403)
             assert c.get(path,params=params).status_code == 403
         assert oa.COOKIE in c.cookies
+
+
+def test_cross_company_login(tmp_path, monkeypatch):
+    from urllib.parse import urlsplit, parse_qs
+    remote = tmp_path/"alpha"
+    local = tmp_path/"local"
+    remote.write_text('["shared","alpha-only"]')
+    local.write_text('["shared","local-only"]')
+    for page in ("login","index"):
+        (tmp_path/(page+".html")).write_text(page)
+    monkeypatch.setenv("OPS_BRIDGE_TOKEN","k"*32)
+    monkeypatch.setenv("DINGTALK_TENANT_ID","alpha")
+    monkeypatch.setenv("DINGTALK_CLIENT_ID","remote-client")
+    monkeypatch.setattr(oa,"Path",lambda _:remote)
+    monkeypatch.setattr(oa,"exchange",lambda code:code)
+    monkeypatch.setattr(oa,"web_exchange",lambda code,client,tenant:code)
+    service = TestClient(oa.identity_service())
+    assert service.post("/verify",json={"action":"identity"}).status_code == 403
+
+    class Bridge:
+        def call(self, action, value=""):
+            r = service.post("/verify",json={"action":action,"value":value},
+                             headers={"Authorization":"Bearer "+"k"*32})
+            if r.status_code != 200:
+                oa.reject(r.status_code)
+            return r.json()
+
+    app = FastAPI()
+    login = oa.Login(local,"local","app",b"key",Bridge())
+    mount_ops_admin(app,Settings("local","I","","","",tmp_path),oa=login)
+    p = "/ops/admin/"
+    h = {"Origin":oa.ORIGIN,"X-Ops-Action":"login"}
+    with TestClient(app,base_url=oa.ORIGIN,follow_redirects=False) as c:
+        assert c.get(p+"identity?org=alpha").json()["corpId"] == "alpha"
+        assert c.get(p+"identity").json()["corpId"] == "local"
+        assert c.get(p+"identity?org=wrong").status_code == 400
+        assert c.post(p+"login",headers=h,json={"code":"alpha-only"}).status_code == 403
+        assert c.post(p+"login?org=alpha",headers=h,json={"code":"local-only"}).status_code == 403
+        assert c.post(p+"login?org=alpha",headers=h,json={"code":"shared"}).status_code == 204
+        assert c.get(p).text == "index"
+        remote.write_text('["alpha-only"]')
+        assert c.get(p).text == "login"
+        assert c.post(p+"login",headers=h,json={"code":"shared"}).status_code == 204
+        local.write_text("[]")
+        assert c.get(p).text == "login"
+        args = parse_qs(urlsplit(c.get(p+"login?org=alpha").headers["location"]).query)
+        assert args["client_id"] == ["remote-client"]
+        params = {"authCode":"alpha-only","state":args["state"][0]}
+        assert c.get(p+"login",params=params).status_code == 303
+        assert c.get(p).text == "index"
+        assert c.get(p+"login",params=params).status_code == 403

@@ -1,4 +1,17 @@
 import * as dd from 'dingtalk-jsapi';
+const real=location.pathname==='/ops/admin/';
+const alpha=real && new URLSearchParams(location.search).get('org')==='alpha';
+const org=alpha?'?org=alpha':'';
+if(real){
+  document.querySelector('small')!.textContent='EUREKA　/　'+(alpha?'Alpha 企业登录':'本企业登录');
+  const link=document.querySelector<HTMLAnchorElement>('#switch')!;
+  link.hidden=false;
+  if(alpha){
+    link.href='./';
+    link.textContent='使用本企业身份登录';
+    document.querySelector<HTMLAnchorElement>('a[href="./login"]')!.href='./login'+org;
+  }
+}
 const status = document.querySelector('p')!;
 const button = document.querySelector('button')!;
 async function codeFromClient(config:{clientId:string;corpId:string}) {
@@ -25,10 +38,10 @@ async function login() {
   button.disabled=true;
   status.textContent='正在验证钉钉身份…';
   try {
-    const config=await (await fetch('./identity',{cache:'no-store'})).json();
+    const config=await (await fetch('./identity'+org,{cache:'no-store'})).json();
     const code=await codeFromClient(config);
     if(!code) return;
-    const r=await fetch('./login',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json','X-Ops-Action':'login'},body:JSON.stringify({code})});
+    const r=await fetch('./login'+org,{method:'POST',redirect:'error',headers:{'Content-Type':'application/json','X-Ops-Action':'login'},body:JSON.stringify({code})});
     if(r.status===204){location.replace('./');return}
     status.textContent=r.status===403?'钉钉身份未通过白名单验证。':'登录服务暂时不可用，请稍后再试。';
   } catch {

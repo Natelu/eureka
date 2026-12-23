@@ -1,4 +1,4 @@
-"""Install just the Alpha admin location. Never print the shared callback configuration."""
+"""Install just the requested admin location. Never print the shared callback configuration."""
 import json
 from pathlib import Path
 import subprocess
@@ -62,6 +62,13 @@ def change(before, after, dry=False):
 
 if __name__ == "__main__":
     mode, = sys.argv[1:]
+    route, zone_name = "/alpha/admin", "alpha_ops_login"
+    if mode.startswith("dev-"):
+        mode = mode.removeprefix("dev-")
+        route, zone_name = "/ops/admin", "dev_ops_login"
+        zone = zone.replace("/alpha/admin",route).replace("alpha_ops","dev_ops")
+        location = (location.replace("/alpha/admin",route).replace("alpha_ops_login",zone_name)
+                    .replace("alpha-ops-oa.alpha-eureka-dev","eureka-ops-oa.eureka-dev"))
     old = get()["data"]["eureka.conf"]
     if edge("cat","/etc/nginx/conf.d/eureka.conf") != old.encode():
         raise SystemExit("Wait for current projection")
@@ -76,7 +83,7 @@ if __name__ == "__main__":
         new = old.removeprefix(zone).replace(location,"",1)
     elif mode in ("check","apply"):
         anchor = "    location / {"
-        if old.count(anchor)!=1 or "/alpha/admin" in old or "alpha_ops_login" in old:
+        if old.count(anchor)!=1 or route in old or zone_name in old:
             raise SystemExit("Unexpected existing route")
         new = zone+old.replace(anchor,location+anchor,1)
         assert new.removeprefix(zone).replace(location,"",1)==old

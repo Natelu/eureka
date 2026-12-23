@@ -50,10 +50,78 @@ def reject(status):
     raise HTTPException(status, "Access denied", headers=SECURITY_HEADERS)
 
 
+class AlphaBridge:
+    """Only pseudonymous, allowlisted identities leave the Alpha namespace."""
+    endpoint = "https://ops-identity.alpha-eureka-dev.svc.cluster.local:8443/verify"
+
+    def __init__(self):
+        self.token = os.environ["OPS_BRIDGE_TOKEN"]
+        if len(self.token) < 32:
+            raise RuntimeError("Missing bridge credential")
+
+    def call(self, action, value=""):
+        try:
+            with requests.Session() as client:
+                client.trust_env = False
+                r = client.post(self.endpoint, json={"action":action,"value":value},
+                                headers={"Authorization":"Bearer " + self.token},
+                                verify="/etc/bridge/tls.crt", timeout=(2,12), allow_redirects=False)
+                if r.status_code == 403:
+                    reject(403)
+                if r.status_code != 200:
+                    reject(503)
+                return r.json()
+        except (requests.RequestException, ValueError):
+            reject(503)
+
+
+def identity_service():
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    token = os.environ["OPS_BRIDGE_TOKEN"]
+    if len(token) < 32:
+        raise RuntimeError("Missing bridge credential")
+    login = Login(Path("/etc/ops/members"), os.environ["DINGTALK_TENANT_ID"],
+                  os.environ["DINGTALK_CLIENT_ID"], token.encode())
+
+    def pseudonym(user):
+        return hmac.digest(login.key, (login.tenant + "/" + user).encode(), "sha256").hex()
+
+    @app.post("/verify")
+    def verify(request: Request, payload: dict):
+        if not hmac.compare_digest(request.headers.get("authorization","").encode(), ("Bearer "+token).encode()):
+            reject(403)
+        action, value = payload.get("action"), payload.get("value")
+        if action == "identity":
+            return {"clientId": login.client, "corpId": login.tenant}
+        if not isinstance(value,str) or not 1 <= len(value) <= 1024:
+            reject(400)
+        if action == "check":
+            return {"allowed": any(hmac.compare_digest(pseudonym(a).encode(), value.encode())
+                                   for a in login.roster())}
+        if action not in ("web","client"):
+            reject(400)
+        try:
+            actor = web_exchange(value,login.client,login.tenant) if action=="web" else exchange(value)
+        except AuthorizationRejected:
+            reject(403)
+        except AuthorizationUnavailable:
+            reject(503)
+        if not login.allowed(actor):
+            reject(403)
+        return {"id":pseudonym(actor)}
+
+    return app
+
+
 class Login:
     prefix = "/alpha/admin"
 
-    def __init__(self, members, tenant, client, identity_key):
+    def __init__(self, members, tenant, client, identity_key, bridge=None):
+        self.bridge = bridge
+        if bridge:
+            self.prefix = "/ops/admin"
+        self.cookie = "__Secure-eureka_ops" if bridge else COOKIE
+        self.state_cookie = "__Secure-eureka_state" if bridge else STATE
         self.members, self.tenant, self.client = members, tenant, client
         self.key = identity_key
         self.sessions = {}
@@ -108,13 +176,18 @@ class Login:
                     item["display_name"] = name
 
     def current(self, request):
-        sid = request.cookies.get(COOKIE)
+        sid = request.cookies.get(self.cookie)
         with self.lock:
-            actor, expiry = self.sessions.get(sid, (None, 0))
-            if expiry <= monotonic() or not self.allowed(actor):
-                self.sessions.pop(sid, None)
-                return None
-            return actor
+            actor, expiry, remote = self.sessions.get(sid, (None, 0, False))
+        if actor and expiry > monotonic():
+            if remote:
+                if self.bridge.call("check", actor).get("allowed") is True:
+                    return "alpha/" + actor
+            elif self.allowed(actor):
+                return "local/" + actor if self.bridge else actor
+        with self.lock:
+            self.sessions.pop(sid, None)
+        return None
 
     def require(self, request: Request):
         actor = self.current(request)
@@ -135,9 +208,19 @@ class Login:
             page = "index.html" if self.current(request) else "login.html"
             return FileResponse(static / page, headers=SECURITY_HEADERS)
 
+        def organization(request):
+            if not request.query_params:
+                return False
+            if self.bridge and list(request.query_params.multi_items()) == [("org","alpha")]:
+                return True
+            reject(400)
+
+        def config(remote):
+            return self.bridge.call("identity") if remote else {"corpId":self.tenant, "clientId":self.client}
+
         @app.get(self.prefix + "/identity")
-        def identity():
-            return JSONResponse({"corpId": self.tenant, "clientId": self.client}, headers=SECURITY_HEADERS)
+        def identity(request: Request):
+            return JSONResponse(config(organization(request)), headers=SECURITY_HEADERS)
 
         @app.post(self.prefix + "/login")
         def login(request: Request, payload: dict):
@@ -145,65 +228,72 @@ class Login:
             code = payload.get("code")
             if set(payload) != {"code"} or not isinstance(code, str) or not 1 <= len(code.strip()) <= 1024:
                 reject(400)
-            return finish(request, code)
+            return finish(request, code, remote=organization(request))
 
         @app.get(self.prefix + "/login")
         def web(request: Request):
             params = request.query_params
-            if not params:
+            if not params or "org" in params:
+                remote = organization(request)
+                provider = config(remote)
                 state, browser = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
                 with self.lock:
                     now = monotonic()
                     self.pending = {s:v for s,v in self.pending.items() if v[1] > now}
                     if len(self.pending) >= 512:
                         reject(429)
-                    self.pending[state] = (browser, now+300)
+                    self.pending[state] = (browser, now+300, remote)
                 url = AUTHORIZATION_URL + "?" + urlencode({
-                    "client_id":self.client, "corpId":self.tenant, "response_type":"code",
+                    "client_id":provider["clientId"], "corpId":provider["corpId"], "response_type":"code",
                     "redirect_uri":ORIGIN+self.prefix+"/login", "scope":"openid corpid",
                     "state":state, "prompt":"consent"}, quote_via=quote)
                 response = RedirectResponse(url, status_code=303, headers=SECURITY_HEADERS)
-                response.set_cookie(STATE,browser,secure=True,httponly=True,samesite="lax",
+                response.set_cookie(self.state_cookie,browser,secure=True,httponly=True,samesite="lax",
                                     max_age=300,path=self.prefix+"/login")
                 return response
             states, codes = params.getlist("state"), params.getlist("authCode")
             if len(states)!=1 or len(codes)!=1 or not 1 <= len(codes[0].strip()) <= 1024:
                 reject(400)
             with self.lock:
-                browser, expires = self.pending.get(states[0], ("",0))
+                browser, expires, remote = self.pending.get(states[0], ("",0,False))
                 if expires <= monotonic() or not hmac.compare_digest(
-                        browser.encode(),request.cookies.get(STATE,"").encode()):
+                        browser.encode(),request.cookies.get(self.state_cookie,"").encode()):
                     reject(403)
                 del self.pending[states[0]]
-            return finish(request,codes[0],web_login=True)
+            return finish(request,codes[0],web_login=True, remote=remote)
 
-        def finish(request, code, web_login=False):
+        def finish(request, code, web_login=False, remote=False):
             if not self.slots.acquire(False):
                 reject(429)
             try:
-                actor = web_exchange(code,self.client,self.tenant) if web_login else exchange(code)
+                if remote:
+                    actor = self.bridge.call("web" if web_login else "client", code).get("id")
+                    if not isinstance(actor, str) or len(actor) != 64:
+                        reject(403)
+                else:
+                    actor = web_exchange(code,self.client,self.tenant) if web_login else exchange(code)
             except AuthorizationRejected:
                 reject(403)
             except AuthorizationUnavailable:
                 reject(503)
             finally:
                 self.slots.release()
-            if not self.allowed(actor):
+            if not remote and not self.allowed(actor):
                 reject(403)
             sid = secrets.token_urlsafe(32)
             with self.lock:
                 now = monotonic()
                 self.sessions = {k:v for k,v in self.sessions.items() if v[1] > now}
-                self.sessions.pop(request.cookies.get(COOKIE), None)
+                self.sessions.pop(request.cookies.get(self.cookie), None)
                 if len(self.sessions) >= 256:
                     reject(429)
-                self.sessions[sid] = (actor, now+7200)
+                self.sessions[sid] = (actor, now+7200, remote)
             if web_login:
                 response = RedirectResponse(self.prefix+"/",status_code=303,headers=SECURITY_HEADERS)
-                response.delete_cookie(STATE,path=self.prefix+"/login",secure=True,httponly=True)
+                response.delete_cookie(self.state_cookie,path=self.prefix+"/login",secure=True,httponly=True)
             else:
                 response = Response(status_code=204, headers=SECURITY_HEADERS)
-            response.set_cookie(COOKIE, sid, path=self.prefix+"/", max_age=7200,
+            response.set_cookie(self.cookie, sid, path=self.prefix+"/", max_age=7200,
                                 secure=True, httponly=True, samesite="lax" if web_login else "strict")
             return response
 
@@ -211,9 +301,9 @@ class Login:
         def logout(request: Request):
             self.check_post(request, "logout")
             with self.lock:
-                self.sessions.pop(request.cookies.get(COOKIE), None)
+                self.sessions.pop(request.cookies.get(self.cookie), None)
             response = Response(status_code=204, headers=SECURITY_HEADERS)
-            response.delete_cookie(COOKIE, path=self.prefix+"/", secure=True, httponly=True, samesite="strict")
+            response.delete_cookie(self.cookie, path=self.prefix+"/", secure=True, httponly=True, samesite="strict")
             return response
 
 
@@ -225,6 +315,7 @@ def create():
     if len(key) != 32 or not os.environ["EUREKA_OPS_REVIEW_DSN"] or not os.environ["DINGTALK_CLIENT_SECRET"]:
         raise RuntimeError("Missing console configuration")
     oa = Login(Path("/etc/ops/members"), settings.tenant, os.environ["DINGTALK_CLIENT_ID"],
-               hmac.digest(key, b"oa-audit", "sha256"))
+               hmac.digest(key, b"oa-audit", "sha256"),
+               AlphaBridge() if os.getenv("OPS_BRIDGE_TOKEN") else None)
     mount_ops_admin(app, settings, oa=oa)
     return app

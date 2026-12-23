@@ -60,7 +60,12 @@ class Search(Input):
 # Only use a unique actor/session. Mixed evidence is not attributed by guessing.
 ROWS = """
 WITH outcome_page AS MATERIALIZED (
- SELECT task_id,status,classification,tenant_id,installation_id FROM eureka_ops.outcomes
+ SELECT task_id,status,classification,tenant_id,installation_id,
+   CASE WHEN status IN ('FAILED','UNKNOWN') THEN jsonb_build_object(
+     'task_id',task_id,'reason',reason,'is_help',is_help,'delivery_status',delivery_status,
+     'classification',classification,'stage',stage,'observed_name',observed_name,
+     'observed_step',observed_step,'observed_outcome',observed_outcome,'status',status)
+   END AS failure FROM eureka_ops.outcomes
  WHERE tenant_id=%(tenant)s AND installation_id=%(installation)s
  AND created_at>=now()-%(hours)s*interval '1 hour'
 ), first_capture AS (
@@ -73,7 +78,7 @@ WITH outcome_page AS MATERIALIZED (
  WHERE tenant_id=%(tenant)s AND installation_id=%(installation)s
    AND created_at>=now()-%(hours)s*interval '1 hour'
 ), grouped AS (
- SELECT t.task_id,t.created_at,o.status,o.classification,t.conversation_kind,t.card_accepted,
+ SELECT t.task_id,t.created_at,o.status,o.classification,o.failure,t.conversation_kind,t.card_accepted,
         i.origin,coalesce(t.created_at < f.started,false) AS historical,
         s.*,e.user_key,e.tokens,coalesce(e.worker_build,s.worker_span_build,s.span_build) AS build,
         d.delivery_status AS delivery,d.child AS write_child,r.rating,r.revision,
@@ -151,7 +156,7 @@ ORDER BY created_at DESC,task_id LIMIT 26 OFFSET %(offset)s
 """
 
 
-def mount(router, scope, oa, connection, guard, dsn, key, headers, annotate_failures):
+def mount(router, scope, oa, connection, guard, dsn, key, headers):
     @contextmanager
     def review_db(response):
         if not guard.acquire(blocking=False):
@@ -177,7 +182,9 @@ def mount(router, scope, oa, connection, guard, dsn, key, headers, annotate_fail
     def conversations(query: Search, request: Request, response: Response):
         with connection(response) as conn:
             rows = conn.execute(ROWS, dict(query.model_dump(), tenant=scope[0], installation=scope[1])).fetchall()
-            annotate_failures(conn, [r for r in rows[:25] if r["status"] in ("FAILED","UNKNOWN")])
+        for row in rows:
+            if row["failure"] is None:
+                del row["failure"]
         items = rows[:25]
         keyword = query.keyword.strip().casefold()
         if items and (keyword or query.preview):

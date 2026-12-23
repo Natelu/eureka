@@ -21,7 +21,8 @@ async function post<T>(path:string, body?:unknown, signal?:AbortSignal):Promise<
   const res=await fetch(api(path),{method:'POST',cache:'no-store',credentials:'same-origin',
     redirect:'error',signal,headers:{'Content-Type':'application/json','X-Ops-Action':'review'},
     body: JSON.stringify(body)});
-  if(!res.ok) throw new Error(res.status===409?'其他人已更新评价，请重新载入后核对。':
+  if(!res.ok) throw new Error(res.status===503?'运维查询暂不可用，请稍后刷新。':
+    res.status===409?'其他人已更新评价，请重新载入后核对。':
     res.status===422?'请检查分类、处理状态和备注，不能填写密钥或链接。':
     [401,403].includes(res.status)?'会话失效或无权访问，请重新登录。':'请求失败，请刷新核对后再操作。');
   return res.json();

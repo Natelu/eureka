@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import hmac
 import json
 import hashlib
+import logging
 import os
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -126,7 +127,9 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None, *, oa=None):
             with psycopg.connect(settings.dsn, connect_timeout=2, row_factory=dict_row,
                                  options="-c default_transaction_read_only=on -c statement_timeout=1200 -c lock_timeout=200") as conn:
                 yield conn
-        except psycopg.Error:
+        except psycopg.Error as exc:
+            logging.getLogger(__name__).warning("ops_read_failed type=%s state=%s",
+                                                type(exc).__name__, exc.sqlstate or "connection")
             raise HTTPException(503, "Statistics unavailable", headers=SECURITY_HEADERS) from None
         finally:
             guard.release()
@@ -374,7 +377,7 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None, *, oa=None):
 
     if oa:
         from eureka.ops import reviews
-        reviews.mount(router, scope, oa, connection, guard, audit_dsn, key, SECURITY_HEADERS, annotate_failures)
+        reviews.mount(router, scope, oa, connection, guard, audit_dsn, key, SECURITY_HEADERS)
         oa.mount(app, settings.static_dir)
     app.include_router(router)
     assets = settings.static_dir / "assets"
