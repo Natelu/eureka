@@ -14,6 +14,7 @@ import requests
 
 from eureka.agent.budget import MAX_MODEL_COMPLETION_TOKENS, MAX_MODEL_REQUEST_BYTES, model_usage_count
 from eureka.agent.context_usage import record_request, record_response
+from eureka.agent.activity import report_model_phase
 from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
 from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, context_tools
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLANNING_TOOLS
@@ -1513,6 +1514,7 @@ class ChatPlanner:
 
 
     def _request_selection(self, question, system_prompt, tools, *, phase="initial", session=None):
+        report_model_phase(phase)
         payload = {
             "model": self._model,
             "messages": [

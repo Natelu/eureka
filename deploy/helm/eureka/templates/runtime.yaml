@@ -135,6 +135,14 @@ spec:
                   key: EUREKA_GROUP_PUBLIC_CONVERSATIONS
             {{- end }}
             {{- end }}
+            {{- if $.Values.agentActivity.enabled }}
+            - name: EUREKA_AGENT_ACTIVITY_ENABLED
+              value: "1"
+            - name: EUREKA_ACTIVITY_FRAMES
+              value: {{ $.Values.agentActivity.frames | quote }}
+            - name: EUREKA_ACTIVITY_INTERVAL_SECONDS
+              value: {{ $.Values.agentActivity.intervalSeconds | quote }}
+            {{- end }}
             {{- if $.Values.model.askEnabled }}
             - name: EUREKA_MODEL_ASK_ENABLED
               value: "1"

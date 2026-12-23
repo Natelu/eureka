@@ -4602,3 +4602,135 @@ def test_displayed_calendar_detail_uses_only_verified_private_number(conn, monke
             assert "已核实" in sender.send_calendar_read_result.call_args.args[1]
     else:
         detail.assert_not_called()
+
+
+def _activity_request(conn, *, event_key="activity-msg", enabled=True):
+    from base64 import b64encode
+    from eureka.identity.vault import CredentialCipher
+    from eureka.integrations.dingtalk.inbound import BOT_TOPIC, StreamBinding, accept_callback
+    receipts = []
+    data = dict(senderCorpId="T", chatbotCorpId="T", robotCode="bot", msgId=event_key,
+                senderId="sender", chatbotUserId="robot", senderStaffId="A", conversationId="dm",
+                conversationType="1", msgtype="text", text={"content":"找周报"})
+    task = accept_callback(conn, StreamBinding("T","I","bot"), BOT_TOPIC,data,
+                           authorization_enabled=True,profile_enabled=True,
+                           model_cipher=CredentialCipher(b64encode(bytes(32)).decode()),
+                           on_received=lambda *key: receipts.append(key),agent_activity_enabled=enabled)
+    return task, receipts
+
+
+def test_dynamic_original_message_lifecycle_and_no_duplicate_frames(conn):
+    from unittest.mock import Mock
+    from eureka.agent.activity import report_step_label, observe_event
+    from eureka.tasks.message_activity import deliver_activity_one, runtime_activity
+    from eureka.tasks.leases import claim, finish_with_reply
+    from eureka.tasks.delivery import deliver_one
+
+    task, receipts = _activity_request(conn)
+    assert receipts == []  # exactly one path owns this source's stickers
+    assert conn.execute("SELECT count(*) FROM message_activity").fetchone() == (1,)
+    sender = Mock()
+    sender.replace_activity_emotion.return_value = "ACCEPTED"
+    sender.send_help.return_value = ("ACCEPTED", "receipt")
+
+    def due():
+        conn.execute("UPDATE message_activity SET next_at=clock_timestamp() WHERE task_id=%s",(task,))
+        assert deliver_activity_one(conn,"T","I",sender)
+
+    due()
+    sender.replace_activity_emotion.assert_called_with("dm","activity-msg",None,"收到")
+    with conn.transaction():
+        lease = claim(conn,"T","I",command="model_query",seconds=120)
+    with runtime_activity(conn,lease,enabled=True):
+        report_step_label("搜索可见文档：「PRIVATE」")
+        due()
+        sender.replace_activity_emotion.assert_called_with("dm","activity-msg","收到","◐ 搜索文档")
+        due()
+        sender.replace_activity_emotion.assert_called_with("dm","activity-msg","◐ 搜索文档","◓ 搜索文档")
+        observe_event("agent_tool_result", {"tool_id":"workplace.docs.search","item_count":30,"outcome":"ok"})
+        due()
+        sender.replace_activity_emotion.assert_called_with("dm","activity-msg","◓ 搜索文档","◑ 找到30篇文档")
+    with conn.transaction():
+        finish_with_reply(conn,lease,template="help_v1")
+    due()
+    assert "正在回复" in sender.replace_activity_emotion.call_args.args[-1]
+    assert deliver_one(conn,"T","I",sender)
+    due()
+    assert sender.replace_activity_emotion.call_args.args[-1] == "✅ 已回复"
+    conn.execute("UPDATE message_activity SET next_at=clock_timestamp() WHERE task_id=%s",(task,))
+    assert not deliver_activity_one(conn,"T","I",sender)
+    assert "PRIVATE" not in str(sender.mock_calls)
+    assert conn.execute("SELECT done FROM message_activity WHERE task_id=%s",(task,)).fetchone() == (True,)
+
+
+def test_activity_failure_does_not_affect_task_and_cannot_reopen_disabled_sticker(conn):
+    from unittest.mock import Mock
+    from eureka.tasks.message_activity import deliver_activity_one, runtime_activity
+    from eureka.tasks.leases import claim
+    from eureka.agent.activity import report_step_label
+
+    task, _ = _activity_request(conn)
+    sender = Mock()
+    sender.replace_activity_emotion.return_value = "UNKNOWN"
+    assert deliver_activity_one(conn,"T","I",sender)
+    assert conn.execute("SELECT done,disabled FROM message_activity WHERE task_id=%s",(task,)).fetchone() == (True,True)
+    with conn.transaction():
+        lease = claim(conn,"T","I",command="model_query")
+    with runtime_activity(conn,lease,enabled=True):
+        report_step_label("搜索可见文档")
+    assert not deliver_activity_one(conn,"T","I",sender)
+    sender.replace_activity_emotion.assert_called_once()
+    assert conn.execute("SELECT status FROM tasks WHERE task_id=%s",(task,)).fetchone() == ("RUNNING",)
+
+
+def test_activity_single_claim_across_workers_and_cancel(conn,database):
+    from unittest.mock import Mock
+    from eureka.tasks.message_activity import deliver_activity_one
+    task, _ = _activity_request(conn)
+    sender = Mock()
+    sender.replace_activity_emotion.return_value = "ACCEPTED"
+    barrier = Barrier(2)
+    def run():
+        with psycopg.connect(database,autocommit=True) as session:
+            barrier.wait(timeout=5)
+            return deliver_activity_one(session,"T","I",sender)
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(run) for _ in range(2)]
+        assert sorted(f.result() for f in futures) == [False,True]
+    sender.replace_activity_emotion.assert_called_once()
+    conn.execute("UPDATE tasks SET status='CANCELLED' WHERE task_id=%s",(task,))
+    conn.execute("UPDATE message_activity SET next_at=clock_timestamp() WHERE task_id=%s",(task,))
+    assert deliver_activity_one(conn,"T","I",sender)
+    assert sender.replace_activity_emotion.call_args.args[-1] == "⏹ 已取消"
+    assert not deliver_activity_one(conn,"T","I",sender)
+
+
+def test_activity_opt_in_and_expired_claim_not_replayed(conn):
+    from unittest.mock import Mock
+    from eureka.tasks.message_activity import deliver_activity_one
+    _, receipts = _activity_request(conn, event_key="no-activity",enabled=False)
+    assert receipts == [("dm","no-activity")]
+    assert conn.execute("SELECT count(*) FROM message_activity").fetchone() == (0,)
+    task, _ = _activity_request(conn)
+    conn.execute("UPDATE message_activity SET claim_token=gen_random_uuid(),claim_until=clock_timestamp()-interval '1 second' WHERE task_id=%s",(task,))
+    sender = Mock()
+    assert not deliver_activity_one(conn,"T","I",sender)
+    assert conn.execute("SELECT disabled FROM message_activity WHERE task_id=%s",(task,)).fetchone() == (True,)
+    sender.replace_activity_emotion.assert_not_called()
+
+
+def test_late_pause_frame_cannot_close_resumed_activity(conn,database):
+    from unittest.mock import Mock
+    from eureka.tasks.message_activity import deliver_activity_one
+    task, _ = _activity_request(conn)
+    conn.execute("UPDATE tasks SET status='PAUSED' WHERE task_id=%s",(task,))
+    sender = Mock()
+    def resume_during_frame(*args):
+        # Simulates another worker resuming a task while a sticker is in flight.
+        with psycopg.connect(database,autocommit=True) as other:
+            other.execute("UPDATE tasks SET status='RUNNING' WHERE task_id=%s",(task,))
+            other.execute("UPDATE message_activity SET phase='resume',done=false WHERE task_id=%s",(task,))
+        return "ACCEPTED"
+    sender.replace_activity_emotion.side_effect = resume_during_frame
+    assert deliver_activity_one(conn,"T","I",sender)
+    assert conn.execute("SELECT phase,done FROM message_activity WHERE task_id=%s",(task,)).fetchone() == ("resume",False)

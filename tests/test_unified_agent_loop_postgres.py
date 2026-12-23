@@ -2004,3 +2004,25 @@ def test_bad_private_reply_never_delivers_onboarding_help(conn, database, monkey
     sender.send_help.assert_not_called()
     sender.send_confirmation_card.assert_not_called()
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
+def test_activity_updates_during_real_runtime_entry_and_stops_after_outbox(conn,database,monkeypatch):
+    from eureka.tasks.message_activity import deliver_activity_one
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions","fixture","key",runtime_turns=True)
+    task = receive(conn, InboundEvent("T","I","activity-runtime","A","dm-A","private","model_query"),
+                   question="你好",cipher=questions,track_activity=True)
+    def fake_post(url, **kwargs):
+        phase = conn.execute("SELECT phase FROM message_activity WHERE task_id=%s",(task,)).fetchone()[0]
+        assert phase == "understand"
+        return _json_resp({"choices":[{"finish_reason":"stop","message":{"content":'{"reply":"你好"}'}}]})
+    monkeypatch.setattr("requests.post",fake_post)
+    assert process_model_query(conn,"T","I",cipher,planner,questions,oauth=oauth,activity_enabled=True)==task
+    sender=Mock()
+    sender.replace_activity_emotion.return_value="ACCEPTED"
+    sender.send_calendar_read_result.return_value=("ACCEPTED","receipt")
+    assert deliver_one(conn,"T","I",sender,oauth=oauth)
+    assert deliver_activity_one(conn,"T","I",sender)
+    sender.replace_activity_emotion.assert_called_once_with("dm-A","activity-runtime",None,"✅ 已回复")

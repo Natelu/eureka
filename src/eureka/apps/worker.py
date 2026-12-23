@@ -32,6 +32,7 @@ from eureka.tasks.ai_card_stream import (
 from eureka.tasks.batch_selection import discard_expired_batch_selections
 from eureka.tasks.calendar_jobs import discard_expired_calendar_requests
 from eureka.tasks.delivery import deliver_one, verify_one
+from eureka.tasks.message_activity import ActivitySettings, start_activity_dispatcher
 from eureka.tasks.help_reply import process_help
 from eureka.tasks.group_interaction import discard_group_payloads, parse_public_groups, process_group_interaction
 from eureka.tasks.model_query import discard_expired_questions, process_model_query
@@ -93,6 +94,9 @@ def main():
                      calendar_write_actor=calendar_pilot.actor if calendar_pilot else None,
                      todo_write_actor=todo_pilot.actor if todo_pilot else None) if oauth else None
     todo_mcp_invite = partial(send_todo_mcp_invitation, settings=todo_mcp, sender=sender) if todo_mcp else None
+    activity_enabled = os.getenv("EUREKA_AGENT_ACTIVITY_ENABLED") == "1"
+    if activity_enabled:
+        start_activity_dispatcher(database, tenant, installation, sender, ActivitySettings.from_env(os.environ))
     while True:
         try:
             with psycopg.connect(database, connect_timeout=5) as conn:
@@ -131,7 +135,7 @@ def main():
                         card_sender=sender,
                         ai_card_template_id=ai_card_template_id,
                         ai_card_content_key=ai_card_content_key,
-                        auto_authorize=bool(oauth),
+                        auto_authorize=bool(oauth), activity_enabled=activity_enabled,
                     )
                     group_task = group_enabled and process_group_interaction(
                         conn, tenant, installation, question_cipher, group_summarizer,

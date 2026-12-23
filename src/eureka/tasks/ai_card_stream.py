@@ -9,6 +9,7 @@ import time
 from uuid import UUID
 
 from eureka.integrations.dingtalk.presentation import AI_SIGNATURE_MARKDOWN
+from eureka.agent.activity import report_step_label
 DEFAULT_AI_CARD_TEMPLATE_ID = "382e4302-551d-4880-bf29-a30acfab2e71.schema"
 DEFAULT_AI_CARD_CONTENT_KEY = "msgContent"
 CANCELLED_CARD_TEXT = f"办公请求已撤回。\n\n{AI_SIGNATURE_MARKDOWN}"
@@ -189,6 +190,7 @@ class AICardStreamReporter:
         return self._started
 
     def start_step(self, label: str) -> None:
+        report_step_label(label)
         if self._closed or not self.enabled:
             return
         if not isinstance(label, str) or not label.strip():

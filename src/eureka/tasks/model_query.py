@@ -28,6 +28,7 @@ from eureka.tools.domain_tools import LOCAL_TOOLS
 from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.agent.context_usage import capture_context_usage
 from eureka.tasks.context_usage import persist_context_usage
+from eureka.tasks.message_activity import runtime_activity
 from eureka.ops.collector import task_event
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
@@ -272,7 +273,7 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                         ai_card_sender=None, card_sender=None,
                         ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
                         ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False,
-                        conditional_todo_mode=None, auto_authorize=False):
+                        conditional_todo_mode=None, auto_authorize=False, activity_enabled=False):
     if isinstance(planner, ChatPlanner):
         goal_continuation.enqueue_verified(conn, tenant, installation, cipher, question_cipher)
     return _process(conn, tenant, installation, cipher, command="model_query",
@@ -281,7 +282,7 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     ai_card_sender=ai_card_sender, card_sender=card_sender,
                     ai_card_template_id=ai_card_template_id,
-                    ai_card_content_key=ai_card_content_key, auto_authorize=auto_authorize)
+                    ai_card_content_key=ai_card_content_key, auto_authorize=auto_authorize, activity_enabled=activity_enabled)
 
 
 def _stage_auto_authorize(conn, lease) -> bool:
@@ -649,7 +650,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
              dws_mcp=None, form_card_enabled=False, ai_card_sender=None, card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, auto_authorize=False):
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, auto_authorize=False, activity_enabled=False):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
         if lease is None:
@@ -687,7 +688,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     try:
         if previous_progress and not checkpoint_paused:
             close_pending()
-        with task_log_context(lease), capture_context_usage() as usage:
+        with task_log_context(lease), capture_context_usage() as usage, runtime_activity(
+                conn, lease, enabled=activity_enabled and command == "model_query"):
             result, stream = _read(
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
