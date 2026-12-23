@@ -1,5 +1,13 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-23 · E-OPS-001 · 运维平台选择性合并（本地 DONE）
+
+在 `codex/agent-loop-ops` 上基于 `origin/agent-loop@5cfb23a` 集成运维采集、权限、复核、回归、版本与诊断。改动位于 src/eureka/ops、任务与投递采集点、web/admin、migrations、deploy、scripts 和 tests。保留目标分支业务，排除 f7155d4、92f1ede、c14ba22。见 [决策记录](adr/DECISIONS.md)。提交可用 `git log -1 --grep=E-OPS-001` 定位。
+
+- 本地 `python -m pytest -q` 定向首轮 40 passed，覆盖 test_legacy_memory_migration、test_merge_scope 单头、test_ops_admin、test_ops_oa、test_onboarding_cards、test_robot_replies 和 test_unified_agent_loop_postgres 的未读消息组合流程。新增 Markdown 正文校验通过。扩测 0068 路径曾有一次失败列表响应缺少 items，补充 HTTP 状态断言后未复现，原因未确认。两条升级路径的 test_business_trace_and_audited_evidence 及 test_inbox_postgres 的并发投递、帮助回放复跑共 4 passed。
+- `alembic heads` 仅 0069_merge_ops_heads。临时 PostgreSQL 从 0064_legacy_clear_history、0068_ops_outcomes 升级并回退至 0062，通过。仅在临时库做降级验证。前端 `npm run build --prefix web/admin` 通过，有大包提示。`helm lint deploy/helm/eureka` 通过，未提供真实镜像参数。
+- 未推送、部署或修改集群数据库，无本次真机验收。放弃集成可切回原分支。发布前需复核真实企业 OA 配置、失败查询稳定性和回调隔离，保留原镜像与数据库备份。
+
 ## 2026-12-22 · MERGE-01 · 兼容迁移本地验证完成，发布挂起
 
 将 `codex/merge-agent-loop@3811b4c` 合入本地 `agent-loop@3586b04`。采用 [合并决策](adr/DECISIONS.md#merge-01)，保留统一运行时、个人委托、日程与待办确认、视频会议及短期记忆。原分支进度见 [历史归档](WBS-archive.md)，当时的单员工真机证据不计入合并版验收。用 `git log --first-parent --merges -1 --format="%h %p %s"` 定位合并提交。
@@ -71,6 +79,25 @@
 - **本地修复，待人工复验**。单一文档搜索目标有可见候选时，复用现有部分结果回复直接交付，保留已查到的文档与覆盖范围提示。该信号不作为完整证据。使用隔离 PostgreSQL 复现三页 30 条仍有下一页，验证 AI 卡片和 Outbox 备用交付，定向 114 passed / 3 skipped，全量 1090 passed / 51 skipped。
 
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
+
+- Alpha 分类统计与分步诊断已发布。35 项定向测试通过。线上复核 9 条历史问候均已排除，截图案例归类为正常问候。实际能力咨询、不同异常分支的真人验收待补。部署、回滚和未验证范围见 [统计分类验收](evidence/E-OPS-001/alpha-outcomes.md)。提交可通过 git log --grep="classify onboarding" 定位。
+
+- Alpha 失败诊断已发布，线上 OA 真人页面待验。通过 migrations/versions/0067_ops_failure_facts.py 和 deploy/ops-review-grants.sql 预建只读视图，不变更业务迁移版本。ops/admin.py、reviews.py 和 web/admin/src 下的 diagnosis、main、types、conversations 展示失败码、投递结果和原问题入口。pytest tests/test_ops_oa.py tests/test_ops_admin.py 共 10 项通过。前端构建和 Chrome 模拟失败链路跳转通过。只读复核用户样例为 Unsupported，帮助卡已送达，无法确认历史具体分支。
+- kubernetes-admin@kubernetes / alpha-eureka-dev 仅滚动更新 alpha-ops-oa，镜像摘要 afca4af60c98，rollout 成功。首页首次检查超时，复测和新版脚本 200，匿名总览和链路 401。业务 Pod 未变。回退可核对部署后使用 rollout undo deployment/alpha-ops-oa 恢复 031f16a8d28c，保留视图。提交见 git log --grep="explain failures"。
+
+- Alpha 采集归属与执行版本修复已发布。复算 609 条任务，589 条早于首条采集请求，9 条为采集期回调或续办，11 条为采集期用户消息，其中 4 条有提问与回复，另 7 条有写入子任务投递记录。发布后首次抽样 2 条真实消息问答均有记录，含 1 条确认卡。见 [采集与版本验收](evidence/E-OPS-001/alpha-turns.md)。更多写入终态、回调组合待验。
+
+- 阶段三、四已部署 Alpha，真实钉钉侧栏人工验收待完成。见 [对话中心与问题中心验证记录](evidence/E-OPS-001/alpha-reviews.md)。本次只发布独立运维服务，保留现有回调与业务部署。采集存在缺口，缺少正文时不推断结果。提交可用 git log --grep="Alpha conversation review" 定位。
+
+- Alpha 用户姓名展示（IN_PROGRESS，待钉钉页面确认）。ops/collector、oa、admin、web/admin、deploy/alpha-ops-oa.yaml 和 tests/test_ops_oa.py 已更新。仅 OA 白名单成员参与姓名匹配，目录失败回退短编号。pytest tests/test_ops_oa.py tests/test_ops_admin.py 共 8 项通过，npm run build 通过。kubernetes-admin@kubernetes / alpha-eureka-dev 仅更新 alpha-ops-oa，镜像摘要 7a1e841b692e，rollout 成功。Pod 内只读验证匹配 1/1，公网匿名请求用户接口返回 401。无迁移，回滚用 kubectl rollout undo deployment/alpha-ops-oa 在同一命名空间恢复上一版本。提交见 git log --grep="show roster names"。
+
+- Alpha OA 独立入口已发布，真人免登待确认。见 [运维说明](ops-admin.md)。独立镜像摘要 166641ba06ed，部署文件 deploy/alpha-ops-oa.yaml。未更新业务镜像、库和原回调。白名单使用安装 Secret 中原有三人名单，允许同等审阅并记录身份假名。
+- pytest -q tests/test_ops_oa.py tests/test_ops_admin.py 7 通过，npm run build 通过。Nginx 独立配置 nginx -t、服务端预检、挂载比对与热加载通过。变更前后两条 Alpha 精确回调无参数 GET 均为 400 / 404，不等同于真实卡片或授权执行。公网 8443 首页和脚本 200，五个匿名数据接口 401，无 Basic 挑战，错误来源 403。初版钉钉侧边栏取码失败，已增加兼容调用和独立网页登录，Chrome 实测跳转到钉钉登录页，未代用户确认。回滚先运行 scripts/ops_edge.py rollback 撤回独立入口，不重启业务 Pod。
+
+- 2026-12-22 Alpha 阶段一已部署，阶段二采集已启用，真实对话验收待完成。应用 9fc6df1，Helm revision 84。脱敏证据、部署变化和回滚说明见 [Alpha 验证](evidence/E-OPS-001/alpha-84.md)。不代表生产准入或正式 Benchmark 已完成。
+
+- 阶段一、二在当前合并分支实现。0063/0064 仅新增运维对象。业务视图复用任务和投递状态，独立采集会话输入、工具、观察与回复，审阅单独授权。详见 docs/ops-admin.md。Alpha 限本次批准的安装。未迁移 eureka-dev。
+- 定向 pytest 20 通过（含 PostgreSQL、权限、有效期、单群聊、多工具开关和满队列）。前端生产构建通过。额外旧用例 test_e005_three_way_calendar_todo_comparison 在本分支和独立 3811b4c 上均因 conditional_todo.read_calendar_range 已移除而失败。没有把合成测试视作钉钉客户端验收。
 
 - 隔离分支：`codex/eureka-ops-admin`，基于 `714af9e`；React/Vite 界面、同源只读接口、独立统计 schema 和二元评测 CLI。默认关闭；部署/回滚和统计口径见 [运维说明](ops-admin.md)。
 - 本地：npm 生产构建、Chromium + FastAPI + 合成 PostgreSQL 数据冒烟、Helm lint 和开关渲染通过。回归选集 275 通过，另有 47 项失败与原基线失败项完全相同；没有把选集报告为全绿。

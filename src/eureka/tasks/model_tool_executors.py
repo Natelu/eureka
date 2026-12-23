@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from eureka.identity.admission import Admission, actor_admitted
+from eureka.ops import detail
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -476,4 +477,4 @@ def execute_tool(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
     executor = TOOL_EXECUTORS.get(proposal.tool_id)
     if executor is None:
         return profile_outcome("Unsupported"), None
-    return executor(ctx, proposal)
+    return detail.observe(detail.for_job(getattr(ctx, "lease", None)), proposal, lambda: executor(ctx, proposal))

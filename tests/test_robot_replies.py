@@ -14,11 +14,14 @@ def response(status, data):
 @pytest.mark.parametrize("kind,field,value", [
     ("private", "userIds", ["test"]), ("group", "openConversationId", "test")])
 def test_recipient_and_receipt(kind, field, value):
-    with patch("requests.post", side_effect=[
+    with patch("eureka.ops.detail.rendered") as captured, patch("requests.post", side_effect=[
         response(200, {"accessToken": "synthetic"}), response(200, {"processQueryKey": "receipt"})
     ]) as post:
         assert RobotReplies("app", "synthetic", "bot").send_help(kind, "test") == ("ACCEPTED", "receipt")
     assert post.call_args.kwargs["json"][field] == value
+    payload = post.call_args.kwargs["json"]
+    assert payload["msgKey"] == "sampleMarkdown"
+    captured.assert_called_once_with("text", json.loads(payload["msgParam"])["text"])
     assert not post.call_args.kwargs["allow_redirects"]
 
 

@@ -83,9 +83,11 @@ edgeNginx:
   tlsHostPath: /opt/eureka/nginx/tls
 
 opsAdmin:
+  detailEnabled: false
+  reviewSecretName: ""
   # Alpha: expose only via an approved private HTTPS route. Never publish through the bot ingress.
   enabled: false
   captureEnabled: false
   adminSecretName: ""
   collectorSecretName: ""
-  buildSha: ""
+  # Collection uses the runtime source fingerprint and image.digest.

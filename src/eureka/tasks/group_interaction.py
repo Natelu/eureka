@@ -9,6 +9,7 @@ from eureka.identity.admission import actor_admitted
 from eureka.agent.planner import PlanningFailed
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.presentation import attribution_component
+from eureka.ops import detail
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.agent_execution import (
     execute_group_agent_loop,
@@ -99,6 +100,7 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
         return lease.task_id
 
     request = GroupRequest.decode(cipher.open_group_payload(principal, lease.task_id, "request", row[0]))
+    traced_read = detail.group_reader(detail.for_job(lease), read_group_interaction)
     if lease.bot_user_ref is not None:
         request = replace(request, bot_user_ref=lease.bot_user_ref)
     ctx = RequestContext.from_group(lease, principal, request)
@@ -176,7 +178,7 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
                 loop_result = execute_group_agent_loop(
                     conn, principal, request, ctx, initial_decision,
                     oauth=oauth, dws_mcp=dws_mcp, planner=planner,
-                    read_fn=read_group_interaction, private=private,
+                    read_fn=traced_read, private=private,
                 )
                 if loop_result.date_window_error:
                     with conn.transaction():
@@ -288,7 +290,7 @@ def process_group_interaction(conn, tenant, installation, cipher, summarizer, *,
             read_kwargs = {"private": private}
             if slots is not None:
                 read_kwargs["slots"] = slots
-            material = read_group_interaction(
+            material = traced_read(
                 conn, oauth, dws_mcp, principal, request, **read_kwargs,
             )
             if material.status == "authorization_required":

@@ -6,6 +6,7 @@ from psycopg import Connection
 from psycopg.pq import TransactionStatus
 
 from eureka.ops.collector import ingress_event
+from eureka.ops import detail
 from eureka.identity.authorization import Principal, record_personal_activity
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND, parse_todo_request, serialize_todo_request
 from eureka.tasks.calendar_request import COMMAND as CALENDAR_COMMAND, parse_calendar_request
@@ -42,6 +43,11 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
     task_id = _receive(connection, event, user_action=True, **payload)
     if event.command in {"model_query", "group_interaction"}:
         ingress_event(event, task_id)
+        binding = detail.target(event.tenant_id, event.installation_id, task_id,
+                                event.actor_ref, event.conversation_ref, event.conversation_kind)
+        if binding:
+            question = payload.get("question") or getattr(payload.get("group_payload"), "question", "")
+            detail.record(binding, "question", "question", question)
     return task_id
 
 

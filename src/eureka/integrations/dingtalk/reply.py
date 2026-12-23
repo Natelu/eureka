@@ -6,6 +6,7 @@ import requests
 
 from eureka.identity.admission import actor_admitted
 from eureka.integrations.dingtalk.presentation import rich_reply
+from eureka.ops import detail
 
 ORIGIN = "https://api.dingtalk.com"
 PROFILE_REPLIES = {
@@ -240,6 +241,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED", None
+        detail.rendered("form_card", detail.visible_card(card_param_map))
         body = {
             "cardTemplateId": template_id,
             "outTrackId": out_track_id,
@@ -289,6 +291,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED"
+        detail.rendered("form_update", detail.visible_card(card_param_map))
         body = {
             "outTrackId": out_track_id,
             "cardData": {
@@ -317,6 +320,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED", None
+        detail.rendered("confirmation", detail.visible_card(card_data))
         body = {
             "cardTemplateId": "StandardCard",
             "robotCode": self.robot_code,
@@ -354,6 +358,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED"
+        detail.rendered("confirmation_update", detail.visible_card(card_data))
         body = {
             "cardBizId": card_biz_id,
             "cardData": json.dumps(card_data, ensure_ascii=False),
@@ -533,9 +538,10 @@ class RobotReplies:
 
         # Noninteractive replies share one native Markdown transport. The application
         # owns formatting; do not reinterpret provider content as interactive markup.
+        formatted = rich_reply(text, title=title, structured=structured, status=status)
+        detail.rendered("text", formatted["text"])
         body = {"robotCode": self.robot_code, "msgKey": "sampleMarkdown",
-                "msgParam": json.dumps(rich_reply(text, title=title, structured=structured, status=status),
-                                       ensure_ascii=False)}
+                "msgParam": json.dumps(formatted, ensure_ascii=False)}
         if kind == "private":
             path = "/v1.0/robot/oToMessages/batchSend"
             body["userIds"] = [destination]
