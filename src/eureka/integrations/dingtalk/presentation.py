@@ -1,4 +1,6 @@
 """DingTalk presentation-only attribution, separate from business content."""
+import re
+
 AI_SIGNATURE = "由 AI 代发"
 # DingTalk card Markdown supports themed color tokens and auxiliary font size.
 # Native sampleText and the shared form template cannot carry this Markdown safely.
@@ -18,3 +20,40 @@ def plain_attribution(text):
     if text == AI_SIGNATURE:
         return text
     return f"{text}\n{AI_SIGNATURE}" if text else AI_SIGNATURE
+
+
+# Ordinary robot Markdown is not the card Markdown renderer: avoid HTML styles and
+# provider-supplied markup. Only our own headings, status markers and AI note render.
+_URL = re.compile(r"https?://[^\s<>\[\]`*\\|!，。；、！？”’]+", re.IGNORECASE)
+_MARKUP = re.compile(r"([\\`*_\[\]<>!~&#|()])")
+_LEGACY_ESCAPED = re.compile(r"\\([\\`*_\[\]<>!~&#|()])")
+
+
+def _literal_markdown(value):
+    # Some existing domain formatters already escaped card text; normalize to one layer.
+    value = _LEGACY_ESCAPED.sub(r"\1", value)
+    parts, end = [], 0
+    for match in _URL.finditer(value):
+        parts.append(_MARKUP.sub(r"\\\1", value[end:match.start()]))
+        # Keep the original visible URL, including query parameters. Do not hide the
+        # destination behind provider-controlled link text or permit image/link markup.
+        parts.append(match.group())
+        end = match.end()
+    parts.append(_MARKUP.sub(r"\\\1", value[end:]))
+    return "".join(parts)
+
+
+def rich_reply(text, *, title="Eureka", structured=False, status=None):
+    """Return the sampleMarkdown contract. All content is treated as literal data.
+
+    Formatting falls back to common Markdown syntax, without unverified HTML colors.
+    Status is selected by the already-authorized delivery method, never parsed from text.
+    """
+    body = plain_attribution(text).removesuffix(AI_SIGNATURE).rstrip()
+    lines = [_literal_markdown(line) for line in body.splitlines() if line.strip()]
+    if structured and lines:
+        lines[0] = "**" + lines[0] + "**"
+    if status:
+        lines.insert(0, "**" + status + "**")
+    lines.append("*" + AI_SIGNATURE + "*")
+    return {"title": title, "text": "\n\n".join(lines)}

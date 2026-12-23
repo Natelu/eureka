@@ -446,7 +446,7 @@ def test_dynamic_help_mentions_full_todo_lifecycle(monkeypatch):
     def fake_post(url, **kwargs):
         if url.endswith("/v1.0/oauth2/accessToken"):
             return Mock(status_code=200, json=lambda: {"accessToken": "app-tok"})
-        sent["text"] = json.loads(kwargs["json"]["msgParam"])["content"]
+        sent["text"] = json.loads(kwargs["json"]["msgParam"])["text"]
         return Mock(status_code=200, json=lambda: {"processQueryKey": "pq-1"})
 
     monkeypatch.setattr("requests.post", fake_post)

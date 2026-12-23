@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
+import unicodedata
 from typing import Literal
 from uuid import UUID
 
@@ -23,8 +24,21 @@ class QuotedWrite:
     group_facts: dict | None = field(default=None, repr=False)
 
 
-def encode_question(question: str, quoted_write: QuotedWrite | None) -> str:
-    if quoted_write is None and not question.startswith(_PREFIX):
+def clean_display_name(value) -> str | None:
+    """A bounded callback display label; never an authoritative identity or instruction."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    value = unicodedata.normalize("NFKC", value).strip()
+    if not 1 <= len(value) <= 24 or len(value.split()) > 3 or not any(c.isalpha() for c in value):
+        return None
+    if not all(c.isalnum() or c in " ·.-" for c in value):
+        return None
+    return value
+
+
+def encode_question(question: str, quoted_write: QuotedWrite | None, *, sender_display_name=None) -> str:
+    name = clean_display_name(sender_display_name)
+    if quoted_write is None and name is None and not question.startswith(_PREFIX):
         return question
     quote = None
     if quoted_write is not None:
@@ -39,19 +53,25 @@ def encode_question(question: str, quoted_write: QuotedWrite | None) -> str:
             "group_name": quoted_write.group_name,
             "group_facts": quoted_write.group_facts,
         }
-    return _PREFIX + json.dumps({"question": question, "quote": quote}, ensure_ascii=False)
+    return _PREFIX + json.dumps({"question": question, "quote": quote, "sender_display_name": name}, ensure_ascii=False)
 
 
 def decode_question(payload: str) -> tuple[str, QuotedWrite | None]:
+    question, quote, _ = decode_request_question(payload)
+    return question, quote
+
+
+def decode_request_question(payload: str) -> tuple[str, QuotedWrite | None, str | None]:
     if not payload.startswith(_PREFIX):
-        return payload, None
+        return payload, None, None
     try:
         data = json.loads(payload.removeprefix(_PREFIX))
         question, quote = data["question"], data["quote"]
         if not isinstance(question, str) or not 1 <= len(question.encode()) <= 2048:
             raise ValueError
+        name = clean_display_name(data.get("sender_display_name"))
         if quote is None:
-            return question, None
+            return question, None, name
         kind, text = quote["kind"], quote["text"]
         requested_at = datetime.fromisoformat(quote["requested_at"])
         quoted_at = datetime.fromisoformat(quote["quoted_at"]) if quote.get("quoted_at") is not None else None
@@ -82,6 +102,6 @@ def decode_question(payload: str) -> tuple[str, QuotedWrite | None]:
             clarification=quote.get("clarification"),
             group_name=group_name,
             group_facts=group_facts,
-        )
+        ), name
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError("invalid quoted model question") from None

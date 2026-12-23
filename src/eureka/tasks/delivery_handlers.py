@@ -36,7 +36,7 @@ from eureka.tasks.group_interaction import (
 from eureka.tasks.group_read_reply import TEMPLATE as GROUP_READ_REPLY
 from eureka.tasks.onboarding_cards import build_help_card, build_welcome_card, sign_onboarding_token
 from eureka.tasks.private_confirmation import take_confirmation_entry
-from eureka.tasks.question_card import question_card_params, question_result_track
+from eureka.tasks.question_card import question_card_params
 from eureka.tasks.todo_confirmation import TEMPLATE as TODO_CONFIRMATION
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_READ_REPLY, TEMPLATE as TODO_READ_REPLY, take_todo_reply
 
@@ -190,23 +190,6 @@ def _deliver_read(ctx: DeliveryContext, take, method: str, *args, **kwargs):
     message = _read_payload(take, ctx.conn, ctx.principal, ctx.task_id, *args, **kwargs)
     if message is None:
         return FAILED
-    if (ctx.form_card_enabled and ctx.question_card_cipher is not None and ctx.kind == "private"
-            and len(message.encode()) <= 1200 and callable(getattr(ctx.sender, "update_form_card", None))):
-        track = _read_payload(question_result_track, ctx.conn, ctx.principal, ctx.task_id,
-                              ctx.question_card_cipher)
-        if track is not None:
-            try:
-                status = ctx.sender.update_form_card(
-                    out_track_id=track,
-                    card_param_map=build_form_card_update(
-                        card_status="submitted", description=message, button_text="查看结果",
-                    ),
-                )
-            except Exception:
-                # The update may already have reached DingTalk. Do not send a duplicate.
-                return "UNKNOWN", None
-            if status != "FAILED":
-                return status, None
     return getattr(ctx.sender, method)(ctx.destination, message)
 
 

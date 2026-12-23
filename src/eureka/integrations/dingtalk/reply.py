@@ -5,7 +5,7 @@ from uuid import uuid4
 import requests
 
 from eureka.identity.admission import actor_admitted
-from eureka.integrations.dingtalk.presentation import plain_attribution
+from eureka.integrations.dingtalk.presentation import rich_reply
 
 ORIGIN = "https://api.dingtalk.com"
 PROFILE_REPLIES = {
@@ -64,7 +64,7 @@ class RobotReplies:
             return None
 
     def send_group_interaction(self, kind, destination, message):
-        return self._send_text(kind, destination, message)
+        return self._send_rich(kind, destination, message)
     def mark_received(self, conversation, message):
         token = self._token()
         if token is None:
@@ -91,7 +91,7 @@ class RobotReplies:
             ]
             if kind == "group":
                 lines.append("请在群里 @Eureka 并发送文本消息或命令。")
-            return self._send_text(kind, destination, "\n".join(lines))
+            return self._send_rich(kind, destination, "\n".join(lines))
 
         nl_ready = self.authorization_enabled and self.profile_enabled and self.model_enabled
         capabilities: list[str] = []
@@ -179,58 +179,58 @@ class RobotReplies:
             else:
                 lines.extend(("", "请使用上方命令操作。"))
         lines.extend(("", "请在单聊中发送文本消息。"))
-        return self._send_text(kind, destination, "\n".join(lines))
+        return self._send_rich(kind, destination, "\n".join(lines))
 
     def send_authorization(self, employee, url):
-        return self._send_text("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}")
+        return self._send_rich("private", employee, f"请在 5 分钟内完成个人授权，然后返回钉钉。\n{url}")
 
     def send_todo_mcp_authorization(self, employee, url):
-        return self._send_text("private", employee, f"请在 5 分钟内完成钉钉个人待办授权，然后返回钉钉。\n{url}")
+        return self._send_rich("private", employee, f"请在 5 分钟内完成钉钉个人待办授权，然后返回钉钉。\n{url}")
 
     def send_revocation(self, employee):
-        return self._send_text("private", employee, "Eureka 已清除你在本次安装中的个人授权。需要继续时请重新发起授权。")
+        return self._send_rich("private", employee, "Eureka 已清除你在本次安装中的个人授权。需要继续时请重新发起授权。")
 
     def send_profile_result(self, employee, template):
-        return self._send_text("private", employee, PROFILE_REPLIES[template])
+        return self._send_rich("private", employee, PROFILE_REPLIES[template])
 
     def send_calendar_verified(self, employee):
-        return self._send_text("private", employee, CALENDAR_VERIFIED_REPLY)
+        return self._send_rich("private", employee, CALENDAR_VERIFIED_REPLY, title="日程结果", status="✅ 已回查确认")
 
     def send_todo_verified(self, employee):
-        return self._send_text("private", employee, TODO_VERIFIED_REPLY)
+        return self._send_rich("private", employee, TODO_VERIFIED_REPLY, title="待办结果", status="✅ 已回查确认")
 
     def send_todo_confirmation(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message)
 
     def send_calendar_read_result(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message)
 
     def send_todo_read_result(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message, title="待办", structured=True)
 
     def send_memory_cleared(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message)
 
     def send_request_cancellation(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message)
 
     def send_contact_read_result(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message, title="通讯录", structured=True)
 
     def send_group_read_result(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message, title="查询结果", structured=True)
 
     def send_calendar_confirmation(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message)
 
     def send_calendar_outcome(self, employee, template):
-        return self._send_text("private", employee, CALENDAR_OUTCOME_REPLIES[template])
+        return self._send_rich("private", employee, CALENDAR_OUTCOME_REPLIES[template], title="日程状态", status="⚠️ 请核对")
 
     def send_todo_outcome(self, employee, template):
-        return self._send_text("private", employee, TODO_OUTCOME_REPLIES[template])
+        return self._send_rich("private", employee, TODO_OUTCOME_REPLIES[template], title="待办状态", status="⚠️ 请核对")
 
     def send_batch_result_text(self, employee, message):
-        return self._send_text("private", employee, message)
+        return self._send_rich("private", employee, message, title="操作结果", structured=True)
 
     def send_form_card(self, employee, *, out_track_id, template_id, card_param_map):
         """Create and deliver a DingTalk native form card to a single private-chat user."""
@@ -524,17 +524,18 @@ class RobotReplies:
             return "UNKNOWN"
         return "FAILED"
 
-    def _send_text(self, kind, destination, text):
+    def _send_rich(self, kind, destination, text, *, title="Eureka", structured=False, status=None):
         if kind not in {"private", "group"} or not destination:
             raise ValueError("invalid reply destination")
         token = self._token()
         if token is None:
             return "FAILED", None
 
-        # Older queued replies can still contain the attribution on its own line.
-        text = plain_attribution(text)
-        body = {"robotCode": self.robot_code, "msgKey": "sampleText",
-                "msgParam": json.dumps({"content": text}, ensure_ascii=False)}
+        # Noninteractive replies share one native Markdown transport. The application
+        # owns formatting; do not reinterpret provider content as interactive markup.
+        body = {"robotCode": self.robot_code, "msgKey": "sampleMarkdown",
+                "msgParam": json.dumps(rich_reply(text, title=title, structured=structured, status=status),
+                                       ensure_ascii=False)}
         if kind == "private":
             path = "/v1.0/robot/oToMessages/batchSend"
             body["userIds"] = [destination]

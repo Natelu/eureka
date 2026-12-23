@@ -27,5 +27,6 @@ confirmationCard:
   enabled: true
 formCard:
   enabled: true
+# Historical configuration for old releases; IM-04 Worker creates no new read-only cards.
 aiCard:
-  enabled: true
+  enabled: false

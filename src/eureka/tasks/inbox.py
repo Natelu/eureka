@@ -46,7 +46,8 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
 
 
 def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None, todo_draft=None,
-             group_payload=None, quoted_write=None, cipher=None, user_action=False, on_received=None):
+             group_payload=None, quoted_write=None, cipher=None, user_action=False, on_received=None,
+             sender_display_name=None):
     if (event.command == "group_interaction") != (group_payload is not None):
         raise ValueError("unexpected group interaction payload")
     if group_payload is not None and (
@@ -134,7 +135,7 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
             INSERT INTO jobs (tenant_id, installation_id, task_id) VALUES (%s, %s, %s)
         """, (*installation, task_id))
         if question is not None:
-            packed = encode_question(question, quoted_write)
+            packed = encode_question(question, quoted_write, sender_display_name=sender_display_name)
             sealed = cipher.seal_question(Principal(*installation, event.actor_ref), task_id, packed)
             connection.execute("""
                 INSERT INTO eureka_secrets.model_questions (tenant_id, installation_id, task_id, ciphertext)

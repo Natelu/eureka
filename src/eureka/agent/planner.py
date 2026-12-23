@@ -17,7 +17,7 @@ from eureka.agent.runtime import AgentState, DecisionContext, ModelDecision
 from eureka.tools.context_tools import MESSAGE_TODO, PROGRESS, READ_PROGRESS, context_tools
 from eureka.tools.domain_tools import ENABLE_TOOLS_TOOL, PLANNING_TOOLS
 from eureka.agent.turn import assemble_turn
-from eureka.agent.system_prompt import PRIVATE_ASSISTANT_PROMPT
+from eureka.agent.system_prompt import PRIVATE_ASSISTANT_PROMPT, available_capability_summary
 from eureka.agent.loop_memory import LoopMemory
 from eureka.agent.goal_policy import READ_KINDS, goal_conflict, goal_items, read_identity
 from eureka.agent.telemetry import log_fields
@@ -568,10 +568,16 @@ class ChatPlanner:
 
             prompt = (
                 f"{_format_time_note(today, now or ctx.received_at)}. "
-                + PRIVATE_ASSISTANT_PROMPT + " " + turn.guidance
+                + PRIVATE_ASSISTANT_PROMPT + available_capability_summary(caps) + " " + turn.guidance
             )
+            payload = ctx.question
+            if getattr(ctx, "sender_display_name", None):
+                prompt += " The current user message is a server-built request/display-name JSON envelope."
+                payload = json.dumps({
+                    "request": ctx.question, "sender_display_name": ctx.sender_display_name,
+                }, ensure_ascii=False)
             proposal = self._validated_selection(
-                ctx.question, prompt, turn.tools, parse_initial, checkpoint, session=session,
+                payload, prompt, turn.tools, parse_initial, checkpoint, session=session,
             )
             return self._decision(proposal)
 

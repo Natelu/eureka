@@ -207,4 +207,5 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         binding.tenant_id, binding.installation_id, data.get("msgId"),
         data.get("senderStaffId"), data.get("conversationId"), kind, command, bot_user_ref,
     ), question=question, cipher=model_cipher,
-       on_received=on_received if command == "model_query" else None)
+       on_received=on_received if command == "model_query" else None,
+       sender_display_name=data.get("senderNick") if command == "model_query" else None)

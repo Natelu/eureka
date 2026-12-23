@@ -45,7 +45,7 @@ from eureka.tasks.model_read_outcomes import ReadOutcome
 from eureka.tasks.onboarding_cards import is_onboarding_greeting
 from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, execute_tool
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
-from eureka.tasks.quoted_write import decode_question
+from eureka.tasks.quoted_write import decode_question, decode_request_question
 from eureka.tasks.request_context import RequestContext
 from eureka.tasks.question_card import (
     RESET_TIME_ANSWER, question_card_params, question_choice_source, question_reset_source,
@@ -1016,7 +1016,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 todo_pilot=todo_pilot, todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
             )
             try:
-                question, quote = decode_question(question)
+                question, quote, sender_display_name = decode_request_question(question)
             except ValueError:
                 return ReadResult(ProfileCheck("InvalidArgument")), None
             doc_command, _, doc_keyword = question.partition(" ")
@@ -1097,7 +1097,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 )
             request_ctx = RequestContext.from_private(
                 lease, principal, question,
-                received_at=execution.received_at, quoted_write=quote,
+                received_at=execution.received_at, quoted_write=quote, sender_display_name=sender_display_name,
             )
 
             if checkpoint and quote is None and not card_source and not resumed and not fixed_doc:

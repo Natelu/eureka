@@ -25,6 +25,7 @@ class RequestContext:
     trigger_message_id: str | None = None
     trigger_open_message_id: str | None = None
     conversation: ConversationContext | None = field(default=None, repr=False, compare=False)
+    sender_display_name: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.conversation_kind not in ("private", "group"):
@@ -71,6 +72,7 @@ class RequestContext:
         *,
         received_at: datetime | None = None,
         quoted_write=None,
+        sender_display_name: str | None = None,
     ) -> "RequestContext":
         if lease.kind != "private" or lease.actor != principal.actor:
             raise PermissionError("private request context requires the original private requester")
@@ -83,6 +85,7 @@ class RequestContext:
             quoted_message=quoted_write.text if quoted_write is not None else None,
             bot_user_ref=lease.bot_user_ref,
             received_at=received_at,
+            sender_display_name=sender_display_name,
         )
 
     @classmethod
