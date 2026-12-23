@@ -96,3 +96,37 @@ def context_usage_label(usage=None):
         # Keep over-limit percentages above 100% so the cause is visible.
         parts.append(f"请求预算 {size / MAX_MODEL_REQUEST_BYTES:.0%}")
     return " · ".join(parts)
+
+
+def _progress_bar(numerator, denominator):
+    # The visual width is capped; the number preserves actual overshoot.
+    # A partial final segment must not visually claim 100%.
+    filled = min(10, numerator * 10 // denominator)
+    return f"{'▰' * filled}{'▱' * (10 - filled)} {numerator / denominator:.0%}"
+
+
+def context_usage_visual_label(usage=None):
+    """A compact one-line display of the measured window or local request limit.
+
+    Show a true model-context bar only for a verified token limit and observed
+    same-call peak. Otherwise clearly display the local request-budget bar.
+    The numeric-only metrics are already bound to the individual Outbox task.
+    """
+    usage = _REPLY.get() if usage is None else usage
+    if not isinstance(usage, dict):
+        return ""
+    peak = _count(usage, "peak_window_tokens")
+    prompt = _count(usage, "peak_input_tokens")
+    limit = _count(usage, "window_limit_tokens")
+    size = _count(usage, "peak_request_bytes")
+    parts = []
+    if peak is not None and limit:
+        parts.append(f"Context {_progress_bar(peak, limit)}（{peak:,}/{limit:,} tokens）")
+        if size is not None:
+            parts.append(f"请求预算 {size / MAX_MODEL_REQUEST_BYTES:.0%}")
+    else:
+        if size is not None:
+            parts.append(f"请求预算 {_progress_bar(size, MAX_MODEL_REQUEST_BYTES)}")
+        if prompt is not None:
+            parts.append(f"输入 {prompt:,} tokens")
+    return " · ".join(parts)

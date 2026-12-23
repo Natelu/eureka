@@ -1820,7 +1820,7 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
     def captured_send(destination, message):
         from eureka.integrations.dingtalk.presentation import rich_reply
         rendered = rich_reply(message)["text"]
-        assert "由 AI 发送 · 窗口峰值 1,230/16,000 tokens（8%） · 请求预算" in rendered
+        assert "> *由 AI 发送* · Context ▱▱▱▱▱▱▱▱▱▱ 8%（1,230/16,000 tokens） · 请求预算" in rendered
         return ("ACCEPTED", None)
     sender.send_calendar_read_result.side_effect = captured_send
     assert deliver_one(conn, "T", "I", sender, oauth=oauth)

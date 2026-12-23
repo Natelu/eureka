@@ -60,7 +60,7 @@ def test_help_lists_enabled_private_commands_and_uses_footer():
     content = json.loads(post.call_args.kwargs["json"]["msgParam"])["text"]
     assert all(command in content for command in ("/help", "/authorize", "/whoami", "/revoke"))
     assert "/ask" not in content
-    assert content.endswith("\n\n由 AI 发送")
+    assert content.endswith("\n\n> *由 AI 发送*")
     assert content.count("由 AI 发送") == 1
 
 
@@ -112,7 +112,7 @@ def test_rich_reply_marks_verified_status_and_preserves_visible_urls():
     data = rich_reply("结果\n" + url + "\n由 AI 代发", structured=True, status="✅ 已回查确认")
     assert data["text"].startswith("**✅ 已回查确认**\n\n**结果**")
     assert url in data["text"]
-    assert data["text"].endswith("由 AI 发送")
+    assert data["text"].endswith("> *由 AI 发送*")
     assert data["text"].count("由 AI 发送") == 1
 
 
@@ -166,10 +166,10 @@ def test_standard_footer_uses_plain_label_and_task_peak_only():
              "peak_window_tokens": 4000, "window_limit_tokens": 16000}
     with reply_context_usage(usage):
         text = rich_reply("查询结果\n由 AI 代发")["text"]
-        assert text.endswith("由 AI 发送 · 窗口峰值 4,000/16,000 tokens（25%） · 请求预算 75%")
+        assert text.endswith("> *由 AI 发送* · Context ▰▰▱▱▱▱▱▱▱▱ 25%（4,000/16,000 tokens） · 请求预算 75%")
         assert text.count("由 AI 发送") == 1
         assert "由 AI 代发" not in text
-    assert rich_reply("你好")["text"].endswith("由 AI 发送")
+    assert rich_reply("你好")["text"] == "你好\n\n> *由 AI 发送*"
     assert "请求预算" not in rich_reply("你好")["text"]
 
 
@@ -180,3 +180,17 @@ def test_unknown_model_window_does_not_invent_ratio():
     )
     assert context_usage_label({"peak_request_bytes": 16384}) == "请求预算 50%"
     assert context_usage_label({"peak_input_tokens": "untrusted", "peak_request_bytes": True}) == ""
+
+
+@pytest.mark.parametrize("usage,expected", [
+    ({"peak_input_tokens": 7568, "peak_request_bytes": 32520, "window_limit_tokens": 0},
+     "请求预算 ▰▰▰▰▰▰▰▰▰▱ 99% · 输入 7,568 tokens"),
+    ({"peak_request_bytes": 40960}, "请求预算 ▰▰▰▰▰▰▰▰▰▰ 125%"),
+    ({"peak_request_bytes": 0}, "请求预算 ▱▱▱▱▱▱▱▱▱▱ 0%"),
+    ({"peak_request_bytes": 32768}, "请求预算 ▰▰▰▰▰▰▰▰▰▰ 100%"),
+    ({"peak_input_tokens": 1200}, "输入 1,200 tokens"),
+    (None, ""),
+])
+def test_visual_context_bar_preserves_limit_semantics(usage, expected):
+    from eureka.agent.context_usage import context_usage_visual_label
+    assert context_usage_visual_label(usage) == expected

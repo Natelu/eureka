@@ -1,7 +1,7 @@
 """DingTalk presentation-only attribution, separate from business content."""
 import re
 
-from eureka.agent.context_usage import context_usage_label
+from eureka.agent.context_usage import context_usage_visual_label
 
 AI_SIGNATURE = "由 AI 代发"
 STANDARD_AI_SIGNATURE = "由 AI 发送"
@@ -85,6 +85,9 @@ def rich_reply(text, *, title="Eureka", structured=False, status=None):
         lines[0] = "**" + lines[0] + "**"
     if status:
         lines.insert(0, "**" + status + "**")
-    usage = context_usage_label()
-    lines.append(STANDARD_AI_SIGNATURE + (f" · {usage}" if usage else ""))
+    usage = context_usage_visual_label()
+    # Markdown block quote creates a subdued, indented auxiliary area without
+    # changing message type or relying on undocumented HTML/font attributes.
+    # This is a badge-like footer inside the robot bubble, not a native badge.
+    lines.append(f"> *{STANDARD_AI_SIGNATURE}*" + (f" · {usage}" if usage else ""))
     return {"title": title, "text": "\n\n".join(lines)}
