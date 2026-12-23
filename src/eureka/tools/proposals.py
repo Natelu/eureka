@@ -44,6 +44,8 @@ class ToolProposal:
     doc_extensions: tuple[str, ...] = ()
     doc_recent_mode: str | None = None
     doc_content_keyword: str | None = None
+    doc_summarize: bool = False
+    doc_summary_focus: str | None = None
     calendar_invite_source_group: bool = False
     document_keyword: str | None = None
     document_node: str | None = None

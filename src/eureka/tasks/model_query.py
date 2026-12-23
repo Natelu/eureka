@@ -1206,10 +1206,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return resolve_reference(conn, lease, execution, cipher, caps, conversation, key)
 
             def tool_context():
+                doc_summarizer = None
+                if caps.doc_summary_enabled and hasattr(planner, "_url") and hasattr(planner, "_model") and hasattr(planner, "_key"):
+                    from eureka.agent.doc_summary import DocumentSummarizer
+                    doc_summarizer = DocumentSummarizer.from_planner(planner)
                 return ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                    calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
                                    previous.source_group if previous else request_ctx.source_group_id, question_cipher,
-                                   received_at=execution.received_at)
+                                   received_at=execution.received_at, doc_summarizer=doc_summarizer)
 
             def dispatch(proposal, *, recent_node_id=None, message_step=None, participant_resume=None):
                 if participant_resume is not None:

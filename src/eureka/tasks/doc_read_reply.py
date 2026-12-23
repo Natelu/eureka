@@ -210,9 +210,25 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
     if not content:
         return f"{header}\n\n当前文档正文为空。"
 
+    summary = getattr(outcome, "summary", None)
+    if summary is not None and getattr(summary, "markdown", ""):
+        summary_header = f"文档总结「{title}」"
+        if doc_url:
+            summary_header = f"{summary_header} · [打开原文档]({doc_url})"
+        blocks = [summary_header]
+        focus_label = (getattr(summary, "focus", "") or getattr(outcome, "summary_focus", "") or "").strip()
+        if focus_label:
+            blocks.append(f"关注点：{focus_label}")
+        blocks.append(summary.markdown.strip())
+        blocks.append(f"（{summary.coverage_note()}）")
+        return "\n\n".join(blocks)
+
     display_truncated = outcome.truncated or len(content) > MAX_CARD_DOC_EXCERPT_CHARS
     excerpt = content[:MAX_CARD_DOC_EXCERPT_CHARS].rstrip() if len(content) > MAX_CARD_DOC_EXCERPT_CHARS else content
-    lines = [header, "", excerpt]
+    lines = [header]
+    if getattr(outcome, "summary_failed", False):
+        lines.extend(("", "暂时无法生成文档摘要，以下先展示文档前段原文预览："))
+    lines.extend(("", excerpt))
     if display_truncated:
         end_tip = "点击上方链接查看原文档" if doc_url else "在钉钉中打开原文件查看"
         lines.extend((
@@ -258,6 +274,17 @@ def format_doc_read_card_reply(outcome, *, authorized: bool) -> str:
         blocks.append(kind)
 
     needle = (outcome.content_keyword or "").strip()
+    summary = getattr(outcome, "summary", None)
+    if not needle and summary is not None and getattr(summary, "markdown", ""):
+        focus_label = (getattr(summary, "focus", "") or getattr(outcome, "summary_focus", "") or "").strip()
+        if focus_label:
+            blocks.append(f"**关注点**：{_card_literal(focus_label)}")
+        blocks.append(summary.markdown.strip())
+        blocks.append(f"_{_card_literal(summary.coverage_note())}_")
+        if doc is not None and (link := _original_link(doc.doc_url or "")):
+            blocks.append(link)
+        return "\n\n".join(blocks)
+
     if needle:
         matches = outcome.keyword_matches or ()
         lines = [f"**关键词匹配：{_card_literal(needle)}**"]
@@ -291,7 +318,8 @@ def format_doc_read_card_reply(outcome, *, authorized: bool) -> str:
             remaining -= len(clean)
             preview.append(_card_literal(clean))
         if preview:
-            blocks.append("**正文预览（非摘要）**\n\n" + "\n\n".join(preview))
+            prefix = "暂时无法生成文档摘要，以下为" if getattr(outcome, "summary_failed", False) else ""
+            blocks.append(f"**{prefix}正文预览（非摘要）**\n\n" + "\n\n".join(preview))
         else:
             blocks.append("未取得可展示的正文。")
         if clipped:

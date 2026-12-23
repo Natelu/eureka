@@ -87,6 +87,7 @@ class DwsMcpSettings:
     group_search_enabled: bool = False
     group_messages_enabled: bool = False
     doc_search_enabled: bool = False
+    doc_summary_enabled: bool = False
     group_summary_model_enabled: bool = False
     composed_read_enabled: bool = False
     evidence_comparison_enabled: bool = False
@@ -116,6 +117,7 @@ class DwsMcpSettings:
             group_search_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_SEARCH_ENABLED") == "1",
             group_messages_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED") == "1",
             doc_search_enabled=os.getenv("EUREKA_DWS_MCP_DOC_SEARCH_ENABLED") == "1",
+            doc_summary_enabled=os.getenv("EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED") == "1",
             group_summary_model_enabled=os.getenv("EUREKA_GROUP_SUMMARY_MODEL_ENABLED") == "1",
             composed_read_enabled=composed,
             composed_group_ref=group_ref,
@@ -172,6 +174,9 @@ class DwsMcpSettings:
 
     def allows_doc_search(self, principal: Principal) -> bool:
         return self.doc_search_enabled and self.allows(principal)
+
+    def allows_doc_summary(self, principal: Principal) -> bool:
+        return self.doc_search_enabled and self.doc_summary_enabled and self.allows(principal)
 
 
 def _error_code(obj: dict) -> str | None:

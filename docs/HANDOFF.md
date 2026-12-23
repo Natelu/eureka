@@ -4,13 +4,21 @@
 
 ### 下次先做
 
+- **E-009（文档总结第一步：档位 1 + 档位 3）**：本地已实现并完成定向单测与 PostgreSQL 集成回归，未提交、未部署。入口 `src/eureka/agent/doc_summary.py`、`src/eureka/tools/doc_tools.py`、`src/eureka/tools/gateway_documents.py`。下一步按需补充真机灰度发布（需在 Helm 开启 `dwsMcp.docSearchEnabled=true` 与 `dwsMcp.docSummaryEnabled=true`）并验收短/长文档、PDF/Word/Excel/在线文档总结、灵活结构排版、截断诚实提示、失败降级与 A/B 权限隔离；后续第二步再补档位 2（大纲定向精读）。
 - E-OPS-005 用白名单身份在 Alpha 问题中心复核多轮定位与关闭后筛选保留。E-OPS-006 在 codex/agent-loop-ops 延续开发。先按 [运维手册](ops-admin.md) 真人复核 Alpha 评测中心，入口 web/admin/src/quality.tsx。验收脱敏案例、不同版本评分与红线阻断，待有合规本机模型再验证真实裁判。E-OPS-001 真实环境仍待仓库推送权限，其他业务验收沿用 12 月 22 日清单。
 
 ### 当前状态
 
+- 工作区（`codex/agent-loop-ops`）新增 **E-009 文档总结第一步（档位 1 单次直读 + 档位 3 结构感知切块并发 Map-Reduce）**，零 DB 迁移、零新第三方依赖，默认关闭开关 `dwsMcp.docSummaryEnabled`（`EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED`）。本地定向单元测试 `68 passed`（`test_doc_summary.py`、`test_dws_docs.py`、`test_document_card_layout.py`、`test_deferred_tools.py`），PostgreSQL 端到端集成测试 `2 passed`（`test_doc_summary_postgres.py`）。未提交、未执行 Helm lint（本机 PATH 无 `helm`）、未构建镜像或部署、未做真机钉钉与真实模型验证。
 - Alpha 独立运维台已更新为 5c9c8f81，前端 0d4c8d5，后端 876a334，导入工具 2a99638。业务和回调 Pod 没有替换。上次全量 1155 passed / 72 skipped，合成回归两侧各 200 passed。运维镜像已推送，本地 Git 提交未推送。真实环境没有变更。见 [WBS](WBS.md)。
 
 ### 本日记录
+
+- 17:35 · E-009 本地实现文档总结第一步（档位 1 单次 Stuff + 档位 3 结构感知切块并发 Map-Reduce），复用 `read_my_doc_content`（`summarize`/`focus`）、选卡透传、防外链/注入清洗、服务端 Coverage 声明与失败降级原文预览；新增默认关闭开关 `dwsMcp.docSummaryEnabled`。定向单测 68 passed，隔离 PostgreSQL 端到端集成 2 passed；未提交、未部署、真机与真实模型待验。
+
+- 16:29 · E-OPS-005/006 只读核对 Alpha，7 天及 30 天异常筛选分别 64 和 140 条，问题中心均 0 条。自动分组与候选入库仅为建议。
+
+- 16:05 · E-OPS-006 核对 Alpha 基准来源和 MiniMax Code 第 6 节。只读统计有 1 份回归报告，脱敏案例与评分均为 0。自动更新仅为建议，未改服务。
 
 - 15:49 E-OPS-005 修复多轮入口沿用问题筛选导致上下文缺失。构建和 Chrome 合成回归通过。仅更新 Alpha 运维台静态资源，公网脚本一致，匿名查询 401，业务 Pod 未替换。真人免登与正文待复核。
 
