@@ -1476,6 +1476,13 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                             return dispatch(draft)
                     decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
                                               pending_question=previous, loop_memory=memory)
+                    logging.getLogger(__name__).info("pending_dialogue_decision", extra=log_fields(
+                        "pending_dialogue_decision", outcome=("new_request" if decision.reason == "NEW_REQUEST"
+                            else "switch" if decision.reason.startswith("SWITCH ")
+                            else "cancel" if decision.reason == "CANCEL"
+                            else "reply" if decision.kind == "REPLY" else "resume"),
+                        tool_id=decision.tool_id,
+                    ))
                     if card_source and (decision.kind == "REPLY" or decision.reason == "NEW_REQUEST"
                                         or decision.reason.startswith("SWITCH ")):
                         raise PlanningFailed("card selection cannot change the bound goal")

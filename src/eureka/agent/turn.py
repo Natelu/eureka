@@ -180,8 +180,16 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
             initial and tool.tool_id == DOC_SEARCH.tool_id and conversation is not None
             and getattr(conversation, "latest_document_query", None) is not None
         )
+        # A delivered document focus adds a bound search schema and needs its
+        # previous query in the model context. Defer unrelated write schemas
+        # until the model discovers them or selects a declared goal. The same
+        # scoped catalog is rebuilt during tool-search execution and replay.
+        document_focused = (initial and conversation is not None
+                            and getattr(conversation, "latest_document_query", None) is not None)
+        defer_write = document_focused and spec.category == "propose"
         if (constraints.kind is None and spec.category != "clarify"
-                and tool.name not in _DIRECT_TOOLS and tool.name not in discovered and not direct_refinement):
+                and (tool.name not in _DIRECT_TOOLS or defer_write)
+                and tool.name not in discovered and not direct_refinement):
             deferred.add(tool.name)
             continue
         tools.append(tool)

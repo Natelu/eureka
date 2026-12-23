@@ -783,6 +783,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
             def control(value):
                 return {"choices": [{"finish_reason": "stop", "message": {"content": value}}]}
             if answer == second:
+                assert "First decide the relation" in prompt and "standalone additional request" in prompt
                 return control("NEW_REQUEST")
             if answer == "你能做什么":
                 return control(json.dumps({"reply": "可以帮你查日程、处理待办。", "kind": "capability",

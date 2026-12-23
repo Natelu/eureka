@@ -89,6 +89,7 @@ def interruption_notice(reason, *, saved_results="", verified_writes=0):
         "goal_conflict": "下一步操作与原请求不符，已暂停。",
         "repeated_write": "为避免重复操作，已暂停提交。",
         "continuation_limit": "本次请求较长，建议分成几步处理。",
+        "request_too_large": "本次请求与会话上下文超出处理范围，请缩短请求或分步处理。",
         "timeout": "处理超时，请稍后再试。",
         "response_deadline_exceeded": "处理超时，请稍后再试。",
         "transport_error": "服务连接失败，请稍后再试。",
