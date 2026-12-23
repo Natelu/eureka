@@ -16,6 +16,8 @@ DOC_READ_FUNCTION = "read_my_doc_content"
 
 _ALLOWED_DOC_SEARCH_KEYS = frozenset({"keyword", "extensions", "recent_mode", "folder"})
 _ALLOWED_DOC_READ_KEYS = frozenset({"query", "keyword"})
+_ALLOWED_DOC_READ_SUMMARY_KEYS = frozenset({"query", "keyword", "summarize", "focus"})
+_MAX_SUMMARY_FOCUS = 120
 _EXT_PATTERN = re.compile(r"[a-zA-Z0-9]{1,12}")
 _MAX_EXTENSIONS = 5
 _TITLE_QUOTES = "《》「」『』“”\"'‘’"
@@ -78,8 +80,9 @@ def _parse_doc_search_args(arguments) -> ToolProposal:
     )
 
 
-def _parse_doc_read_args(arguments) -> ToolProposal:
-    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(_ALLOWED_DOC_READ_KEYS) or "query" not in arguments:
+def _parse_doc_read_args(arguments, *, allow_summarize: bool = False) -> ToolProposal:
+    allowed_keys = _ALLOWED_DOC_READ_SUMMARY_KEYS if allow_summarize else _ALLOWED_DOC_READ_KEYS
+    if not isinstance(arguments, dict) or not set(arguments.keys()).issubset(allowed_keys) or "query" not in arguments:
         raise ValueError("unexpected document read arguments")
     raw_q = arguments.get("query")
     if not isinstance(raw_q, str):
@@ -99,7 +102,35 @@ def _parse_doc_read_args(arguments) -> ToolProposal:
             raise ValueError("invalid document content keyword")
         content_kw = cleaned_ckw
 
-    return ToolProposal(DOC_READ_TOOL, doc_query=cleaned, doc_content_keyword=content_kw)
+    summarize = False
+    focus: str | None = None
+    if allow_summarize:
+        raw_summarize = arguments.get("summarize")
+        if raw_summarize is not None:
+            if type(raw_summarize) is not bool:
+                raise ValueError("invalid document summarize flag")
+            summarize = raw_summarize
+        raw_focus = arguments.get("focus")
+        if raw_focus not in (None, ""):
+            if not isinstance(raw_focus, str):
+                raise ValueError("invalid document summary focus")
+            cleaned_focus = " ".join(raw_focus.strip().split())
+            if (not cleaned_focus or len(cleaned_focus) > _MAX_SUMMARY_FOCUS
+                    or not all(ch.isprintable() for ch in cleaned_focus)):
+                raise ValueError("invalid document summary focus")
+            if not summarize:
+                raise ValueError("focus requires summarize=true")
+            focus = cleaned_focus
+        if summarize and content_kw:
+            raise ValueError("summarize cannot be combined with in-doc keyword search")
+
+    return ToolProposal(
+        DOC_READ_TOOL,
+        doc_query=cleaned,
+        doc_content_keyword=content_kw,
+        doc_summarize=summarize,
+        doc_summary_focus=focus,
+    )
 
 
 DOC_SEARCH = ModelTool(
@@ -191,20 +222,61 @@ DOC_READ = ModelTool(
 )
 
 
-def with_recent_documents(count: int, *, positions=None) -> ModelTool:
+def doc_read_tool(*, summarize_enabled: bool = False) -> ModelTool:
+    """Return the admitted read_my_doc_content contract, enabling summarize/focus only when approved."""
+    if not summarize_enabled:
+        return DOC_READ
+    parameters = DOC_READ.function_schema()["function"]["parameters"]
+    parameters["properties"]["summarize"] = {
+        "type": "boolean",
+        "description": (
+            "OPTIONAL. Set true to summarize or analyze the document; omit/false for raw preview or keyword search. "
+            "Cannot be combined with keyword."
+        ),
+    }
+    parameters["properties"]["focus"] = {
+        "type": "string",
+        "description": (
+            f"OPTIONAL (only when summarize=true, 1-{_MAX_SUMMARY_FOCUS} chars). "
+            "Specific angle or question to focus the summary on."
+        ),
+    }
+    return replace(
+        DOC_READ,
+        description=(
+            DOC_READ.description
+            + " Set summarize=true (and optional focus) to summarize the document."
+        ),
+        parameters=parameters,
+        parse_arguments=lambda arguments: _parse_doc_read_args(arguments, allow_summarize=True),
+    )
+
+
+def with_recent_documents(count: int, *, positions=None, summarize_enabled: bool = False) -> ModelTool:
     """Extend the admitted read contract only for a delivered document list."""
+    base = doc_read_tool(summarize_enabled=summarize_enabled)
+    extra_keys = {"position", "keyword", "summarize", "focus"} if summarize_enabled else {"position", "keyword"}
+
     def parse(arguments):
         if not isinstance(arguments, dict) or "position" not in arguments:
-            return _parse_doc_read_args(arguments)
+            return base.parse_arguments(arguments)
         position = arguments["position"]
         allowed = positions if positions is not None else range(1, count + 1)
         if (type(position) is not int or position not in allowed
-                or set(arguments) - {"position", "keyword"}):
+                or set(arguments) - extra_keys):
             raise ValueError("invalid document position")
-        proposal = _parse_doc_read_args({"query": f"第{position}份文档", "keyword": arguments.get("keyword")})
+        forward = {"query": f"第{position}份文档"}
+        if "keyword" in arguments:
+            forward["keyword"] = arguments["keyword"]
+        if summarize_enabled:
+            if "summarize" in arguments:
+                forward["summarize"] = arguments["summarize"]
+            if "focus" in arguments:
+                forward["focus"] = arguments["focus"]
+        proposal = base.parse_arguments(forward)
         return replace(proposal, recent_doc_position=position)
 
-    parameters = DOC_READ.function_schema()["function"]["parameters"]
+    parameters = base.function_schema()["function"]["parameters"]
     parameters["required"] = []
     parameters["properties"]["query"]["description"] = "Explicit title or URL. Omit when using position."
     parameters["properties"]["position"] = {
@@ -216,6 +288,6 @@ def with_recent_documents(count: int, *, positions=None) -> ModelTool:
             "type": "integer", "enum": positions,
             "description": "Number from the verified document reference. D2 always means position 2.",
         }
-    return replace(DOC_READ, parameters=parameters, parse_arguments=parse,
-                   description=DOC_READ.description + " Supply exactly one of query or position. "
+    return replace(base, parameters=parameters, parse_arguments=parse,
+                   description=base.description + " Supply exactly one of query or position. "
                    "For a reference like 第二份 use position=2. If ambiguous, call no tool.")

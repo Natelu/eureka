@@ -658,9 +658,11 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         if ai_card_sender and command == "model_query" and has_earlier_reply(conn, lease):
             # Keep the final reply behind an earlier pending text instead of overtaking it via a card.
             ai_card_sender = None
-        dispatched, checkpoint_paused, previous_progress = conn.execute("""
-            SELECT read_card_dispatched, checkpoint_paused, ai_progress_reserved
-            FROM tasks WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
+        dispatched, checkpoint_paused, previous_progress, origin_conversation, origin_event_key = conn.execute("""
+            SELECT t.read_card_dispatched, t.checkpoint_paused, t.ai_progress_reserved,
+                   e.conversation_ref, e.event_key
+            FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
+            WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
         """, lease.key).fetchone()
         if dispatched:
             _finish_task_without_outbox(conn, lease, None, status="UNKNOWN", command=command)
@@ -686,6 +688,18 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             # A replacement worker or the cancellation outbox owns the card.
             logging.getLogger(__name__).info("Progress cleanup skipped after lease loss")
 
+    def finish_reaction():
+        if (command != "model_query" or not origin_conversation or not origin_event_key
+                or ":" in origin_event_key or cleanup_sender is None):
+            return
+        mark_done = getattr(cleanup_sender, "mark_completed", None)
+        if callable(mark_done):
+            try:
+                mark_done(origin_conversation, origin_event_key)
+            except Exception:
+                pass
+
+    mark_done_on_exit = False
     try:
         if previous_progress and not checkpoint_paused:
             close_pending()
@@ -717,6 +731,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     logging.getLogger(__name__).info("reply_card_finished", extra=log_fields(
                         "reply_card_finished", outcome="UNKNOWN" if stream.final_delivery_unknown else "ACCEPTED",
                     ))
+                mark_done_on_exit = True
                 return lease.task_id
         with goal_controller.finish_turn(conn, lease, command):
             actor = profile_subject(conn, lease)
@@ -726,6 +741,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 ok = cipher.credential_is_current(conn, principal, result.credential_ref)
                 _finish_task_without_outbox(conn, lease, None, status="SUCCEEDED" if ok else "FAILED",
                                             command=command)
+                mark_done_on_exit = True
                 return lease.task_id
             if command == "model_query" and not (isinstance(result, BatchHandoff) and result.replaces):
                 # A draft replacement is scoped by its delivered, encrypted batch, not session memory.
@@ -744,6 +760,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 )
             if isinstance(result, WriteHandoff):
                 if _handoff_write_proposal(conn, lease, principal, result, cipher):
+                    mark_done_on_exit = True
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, BatchHandoff):
@@ -752,6 +769,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     if stage_batch_selection(conn, lease, principal, result.credential_ref,
                                              result.spec, result.active_cipher, replaces=result.replaces,
                                              refresh_from=result.refresh_from):
+                        mark_done_on_exit = True
                         return lease.task_id
                 except MeetingSelectionAlreadyOpen:
                     blocked_by_open_card = True
@@ -869,6 +887,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     finish_with_reply(conn, lease, template="help_v1", status="SUCCEEDED")
                     return lease.task_id
                 if _stage_auto_authorize(conn, lease):
+                    mark_done_on_exit = True
                     return lease.task_id
             conn.execute("""
                 INSERT INTO self_profile_checks (tenant_id, installation_id, task_id, result_code)
@@ -888,11 +907,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             else:
                 finish_with_reply(conn, lease, template="profile_unavailable_v1", status="FAILED")
     except CheckpointPaused:
+        mark_done_on_exit = False
         progress.pause()
         with task_log_context(lease):
             logging.getLogger(__name__).info("agent_paused", extra=log_fields("agent_paused", outcome="PAUSED"))
         return lease.task_id
     except PermissionError:
+        mark_done_on_exit = False
         with conn.transaction():
             cancelled = conn.execute("""
                 SELECT 1 FROM tasks WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s) AND status='CANCELLED'
@@ -904,6 +925,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         # A replacement worker or disabled installation owns the next transition.
         return None
     except Exception:
+        mark_done_on_exit = False
         # Keep the original error and checkpoint recovery semantics. Cancellation,
         # a replacement worker or an unavailable DB must not be bypassed.
         if progress.attempted:
@@ -912,6 +934,9 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             except Exception as cleanup_error:
                 logging.getLogger(__name__).warning("Progress cleanup deferred (%s)", type(cleanup_error).__name__)
         raise
+    finally:
+        if mark_done_on_exit:
+            finish_reaction()
     return lease.task_id
 
 
@@ -1206,10 +1231,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return resolve_reference(conn, lease, execution, cipher, caps, conversation, key)
 
             def tool_context():
+                doc_summarizer = None
+                if caps.doc_summary_enabled and hasattr(planner, "_url") and hasattr(planner, "_model") and hasattr(planner, "_key"):
+                    from eureka.agent.doc_summary import DocumentSummarizer
+                    doc_summarizer = DocumentSummarizer.from_planner(planner)
                 return ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                    calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
                                    previous.source_group if previous else request_ctx.source_group_id, question_cipher,
-                                   received_at=execution.received_at)
+                                   received_at=execution.received_at, doc_summarizer=doc_summarizer)
 
             def dispatch(proposal, *, recent_node_id=None, message_step=None, participant_resume=None):
                 if participant_resume is not None:

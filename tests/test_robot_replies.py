@@ -126,3 +126,28 @@ def test_rich_reply_treats_external_markup_as_literal():
     assert r"\!\[图\]\(" in body
     assert r"\<font" in body
     assert "✅ 已回查确认" not in body
+
+
+def test_emotion_reaction_marks_processing_then_recalls_and_marks_completed(monkeypatch):
+    from unittest.mock import Mock
+    from eureka.integrations.dingtalk.reply import RobotReplies
+
+    calls = []
+
+    def fake_post(url, *, headers=None, json=None, allow_redirects=False, timeout=None):
+        calls.append((url, json))
+        if url.endswith("/oauth2/accessToken"):
+            return Mock(status_code=200, json=Mock(return_value={"accessToken": "tok"}))
+        return Mock(status_code=200)
+
+    monkeypatch.setattr("eureka.integrations.dingtalk.reply.requests.post", fake_post)
+    sender = RobotReplies("cid", "csec", "bot")
+    assert sender.mark_received("conv-1", "msg-1") is True
+    assert sender.mark_completed("conv-1", "msg-1") is True
+
+    emotion_calls = [(u, j["emotionName"]) for u, j in calls if "/emotion/" in u]
+    assert emotion_calls == [
+        ("https://api.dingtalk.com/v1.0/robot/emotion/reply", "处理中"),
+        ("https://api.dingtalk.com/v1.0/robot/emotion/recall", "处理中"),
+        ("https://api.dingtalk.com/v1.0/robot/emotion/reply", "已完成"),
+    ]

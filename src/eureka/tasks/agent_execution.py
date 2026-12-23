@@ -586,10 +586,15 @@ def execute_unified_agent_loop(
         outcome, _ = dispatch(proposal, recent_node_id=node_override)
         raw = outcome.raw if isinstance(outcome, ReadOutcome) else None
         status = getattr(raw, "status", "ok" if outcome is not None else "unavailable")
+        summary_obj = getattr(raw, "summary", None) if raw is not None else None
         logger.info("doc_read_finished", extra=log_fields(
             "agent_tool_result", tool_id=DOC_READ_TOOL, step_id=step,
             tool_call_id=f"{lease.task_id}:{step}", outcome=status,
             has_content_keyword=bool(proposal.doc_content_keyword),
+            summarize=bool(proposal.doc_summarize),
+            summary_tier=getattr(summary_obj, "tier", "") if summary_obj is not None else "",
+            summary_chunks=getattr(summary_obj, "chunks_covered", 0) if summary_obj is not None else 0,
+            summary_fallback=bool(getattr(raw, "summary_failed", False)) if raw is not None else False,
             failure_stage=getattr(raw, "failure_stage", ""),
             elapsed_ms=int((monotonic() - started) * 1000),
         ))
@@ -621,7 +626,9 @@ def execute_unified_agent_loop(
                     projected_steps[f"step_{prior_steps + step}_doc_matches"] = (
                         "已扫描范围未找到匹配片段" if getattr(raw, "search_truncated", False) else "文档正文中未找到匹配片段"
                     )
-            if getattr(raw, "content", None):
+            if summary_obj is not None and getattr(summary_obj, "markdown", ""):
+                projected_steps[f"step_{prior_steps + step}_doc_summary"] = _trim(summary_obj.markdown, limit=600)
+            elif getattr(raw, "content", None):
                 projected_steps[f"step_{prior_steps + step}_doc_preview"] = _trim(raw.content, limit=600)
         return Observation(status, status in {"ok", "no_match"}, (DOC_READ_TOOL, outcome))
 

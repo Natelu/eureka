@@ -4,13 +4,33 @@
 
 ### 下次先做
 
-- E-OPS-001 如继续发布，先核对 `src/eureka/ops/oa.py` 和 `deploy/alpha-ops-oa.yaml` 的环境绑定，验收企业与用户共同校验、越权拒绝、失败列表稳定返回和回调隔离。等待推送及部署授权。原有业务验收事项见 12 月 22 日。
+- **E-009（文档总结第一步：档位 1 + 档位 3）**：已提交 `905f769` 并部署至 `kubernetes-admin@kubernetes` / `alpha-eureka-dev` 的 `alpha-eureka-v2-worker`（镜像 `sha256:906b019b...`，`EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`）。已修复长文档总结期间未续租导致 `remaining_agent_seconds < 30s` 触发 `profile_unavailable_v1`、单次直读上限调至 40,000 字适配 128K 模型、放宽单次/Map/Reduce 超时并改用 `log_fields` 结构化遥测。下一步由用户在钉钉单聊重测长 PDF 总结与普通文档总结。
+- E-OPS-005 用白名单身份在 Alpha 问题中心复核多轮定位与关闭后筛选保留。E-OPS-006 在 codex/agent-loop-ops 延续开发。先按 [运维手册](ops-admin.md) 真人复核 Alpha 评测中心，入口 web/admin/src/quality.tsx。验收脱敏案例、不同版本评分与红线阻断，待有合规本机模型再验证真实裁判。E-OPS-001 真实环境仍待仓库推送权限，其他业务验收沿用 12 月 22 日清单。
 
 ### 当前状态
 
-- 本地分支 `codex/agent-loop-ops` 基于 5cfb23a，仅合入运维。测试与限制见 [WBS](WBS.md)。未推送或变更部署，真实环境镜像此前标注为 5cfb23a。新分支未真机验证。
+- **E-009 文档总结第一步**已提交 `0f0c89a`（`codex/agent-loop-ops`，未推送远端 Git），并仅滚动更新 `alpha-eureka-dev` 的 `alpha-eureka-v2-worker` 至不可变镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:0b7034273b38f5e2f3eaa1d19170a31be6456d56ebc452a976a286692ca1d347`（启用 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`）。API、Bot、Ops 台与数据库未变更；API/Bot/Worker 均 1/1 Running、0 重启，live/ready 200，容器内核验 `doc_search=True`、`doc_summary=True`、`disable_thinking=True`、`single_max=22000`、`max_chunks=6`。Helm lint 0 failed，模板正反渲染通过；本地定向单测 68 passed，PostgreSQL 集成 2 passed。真机钉钉单聊与真实模型总结效果待验；回滚可直接 `kubectl rollout undo deployment/alpha-eureka-v2-worker -n alpha-eureka-dev` 回到 `sha256:bb14fe10...`。
+- Alpha 独立运维台已更新为 5c9c8f81，前端 0d4c8d5，后端 876a334，导入工具 2a99638。业务和回调 Pod 没有替换。上次全量 1155 passed / 72 skipped，合成回归两侧各 200 passed。运维镜像已推送，本地 Git 提交未推送。真实环境没有变更。见 [WBS](WBS.md)。
 
 ### 本日记录
+
+- 18:13 · E-009 排查 18:08 真机总结日志命中 `outcome=request_too_large`：Step 1/2 连续 `tool_search` 加载两个文档工具后，默认工具 + 会话历史 + 中文描述经 `ensure_ascii=True` 编码顶穿 `MAX_MODEL_REQUEST_BYTES=32KB`。提交 `b93e5f5` 放宽至 `64KB` 并精简文档总结工具描述为英文，定向单测 75 passed，构建推送 `sha256:4690dbb90fd447a77cdf8836647755ce4d2a8ea775b5aff5bd0baf9c98ef6825` 并完成 `alpha-eureka-dev/alpha-eureka-v2-worker` 滚动发布。
+
+- 18:06 · E-005 从 `f7155d4` / `c14ba22` 迁移消息文字表情「处理中 → 已完成」切换逻辑至 `codex/agent-loop-ops`（`reply.py`、`delivery.py`、`model_query.py`、`test_robot_replies.py`），定向单测 37 passed，提交 `48d7e16`，构建推送 `sha256:dca0efb8a6e8492e72819c50b85e5fdb157ff84f9150b6d0314980f071307264` 并完成 `alpha-eureka-dev/alpha-eureka-v2-worker` 滚动发布。
+
+- 17:56 · E-009 排查真机总结 86.5s 后触发 `summary_fallback` 并回 `profile_unavailable_v1` 根因：长 PDF 触发 Map-Reduce 且总结期间未续租，导致剩余租约 `< 30s` 拒绝后续模型步骤；同时 `doc_summary` 日志未走 `log_fields`。提交 `905f769` 修复续租、将单次直读上限提至 40,000 字（适配 `DeepSeek-V4.1-Flash-1017`）、放宽超时并补齐结构化遥测；定向单测 38 passed，构建推送 `sha256:906b019bf46f74bbc012de1ba36ba51ec8741cb1bd963211648a2255cc1322ed` 并完成 `alpha-eureka-v2-worker` 滚动发布。
+
+- 17:45 · E-009 提交 `0f0c89a`，完成 Helm lint 与 `docSummaryEnabled` 模板渲染验证，构建并推送 `linux/amd64` 镜像 `sha256:0b7034273b38f5e2f3eaa1d19170a31be6456d56ebc452a976a286692ca1d347`，滚动更新 `alpha-eureka-dev/alpha-eureka-v2-worker`（开启 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`）。API/Bot/Ops 与数据库未改动；三个业务 Pod 全部 1/1 Running 0 重启，live/ready 探针与 Worker 进程内配置核验通过。真机钉钉单聊待测。
+
+- 17:35 · E-009 本地实现文档总结第一步（档位 1 单次 Stuff + 档位 3 结构感知切块并发 Map-Reduce），复用 `read_my_doc_content`（`summarize`/`focus`）、选卡透传、防外链/注入清洗、服务端 Coverage 声明与失败降级原文预览；新增默认关闭开关 `dwsMcp.docSummaryEnabled`。定向单测 68 passed，隔离 PostgreSQL 端到端集成 2 passed；未提交、未部署、真机与真实模型待验。
+
+- 16:29 · E-OPS-005/006 只读核对 Alpha，7 天及 30 天异常筛选分别 64 和 140 条，问题中心均 0 条。自动分组与候选入库仅为建议。
+
+- 16:05 · E-OPS-006 核对 Alpha 基准来源和 MiniMax Code 第 6 节。只读统计有 1 份回归报告，脱敏案例与评分均为 0。自动更新仅为建议，未改服务。
+
+- 15:49 E-OPS-005 修复多轮入口沿用问题筛选导致上下文缺失。构建和 Chrome 合成回归通过。仅更新 Alpha 运维台静态资源，公网脚本一致，匿名查询 401，业务 Pod 未替换。真人免登与正文待复核。
+
+- 15:33 · E-OPS-005/006 在 Alpha 发布采集质量与评测中心，公网匿名拒绝、受限读库及服务健康检查通过。仅删除已完整合入的本地 codex/pre-agent-loop，保留其他分支。
 
 - 10:24 · E-OPS-001 解决采集和 Markdown、群聊署名、问候路由冲突，汇合两条迁移历史。定向测试、前端构建、Helm lint 通过。扩测一次列表异常未复现。停在本地集成。
 

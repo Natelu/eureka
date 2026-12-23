@@ -1,3 +1,4 @@
+import {Quality,Benchmark,GroupsTable} from './quality';
 import React, { Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import Alert from 'antd/es/alert';
@@ -57,6 +58,8 @@ const screens = {
   issues: { label: '问题中心', description: '按请求受理时间筛选团队标记的问题，进入详情更新处理进度。' },
   tools: { label: '工具', description: '工具执行次数与写入结果分开。已核实写入只计入提交后确认的结果，不计尝试或确认卡。' },
   users: { label: '用户', description: '按用户统计用量。未匹配到钉钉姓名时显示用户编号。' },
+  quality: { label: '采集质量',description:'检查记录覆盖率、阶段耗时和发布信息。' },
+  benchmark: { label: '评测中心',description:'从对话中心建立脱敏案例，按相同标准对比版本。' },
   evaluation: { label: '回归', description: '按套件查看基线与候选版本的结果。测试由独立 Runner 执行。' },
 } as const;
 type Screen = keyof typeof screens;
@@ -292,7 +295,21 @@ function Evidence({d}:{d:RequestInfo}) {
     } catch {setError('暂时无法查看')} finally {setBusy(false)}
   }
   const labels:Record<string,string> = {question:'用户提问',reply:'回复内容',proposal:'模型提出的参数',tool:'工具输入与结果',observation:'观察记录',mcp:'MCP 参数与返回',arguments:'实际查询条件'};
+  const timings=(items:EventRow[])=>{
+    const samples=items.flatMap(x=>x.duration_ms==null?[]:[x.duration_ms]);
+    return samples.length?ms(samples.reduce((a,b)=>a+b,0)):'—';
+  };
+  const model=d.events.filter(x=>x.kind==='model');
+  const first=model.find(x=>x.duration_ms!=null);
+  const before=first?Date.parse(first.created_at)-Number(first.duration_ms)-Date.parse(d.created_at):-1;
   return <Card title="执行时间线 · 回复按提交记录展示" size="small">
+    <Flex wrap gap="small" style={{marginBottom:14}}>
+      <Tag>首轮模型前（含排队） {before>=0?ms(before):'—'}</Tag>
+      <Tag>模型 {timings(model)}</Tag>
+      <Tag>工具 {timings(d.spans.filter(x=>x.kind==='tool'))}</Tag>
+      <Tag>发送 {timings(d.events.filter(x=>x.kind==='delivery'&&x.details?.event_type==='reply_send_finished'))}</Tag>
+      {d.truncated&&<Tag color="orange">仅统计已加载部分</Tag>}
+    </Flex>
     {!d.spans.length ? <Empty description="没有详细采集记录，历史正文不会回填" /> :
       <>{contents ? <Button onClick={()=>setContents(undefined)}>隐藏正文</Button> : d.review &&
         <form onSubmit={reveal} autoComplete="off"><Flex gap="small" wrap align="center">
@@ -400,6 +417,7 @@ function EvalView({ id, refresh, reload }: { id: string; refresh: number; reload
       { key: 'verifier', label: '裁判版本 / 环境', children: `${compact(d.summary.verifier_version)} / ${compact(d.summary.profile)}` },
     ]} />
     {d.summary.release_eligible === false && <Alert title="未满足本套件的发布条件" description="查看退化、无有效分、不稳定或关键用例失败的记录。" type="warning" showIcon />}
+    <GroupsTable groups={d.summary.groups}/>
     <Card title="逐条结果" size="small">
       <Table<EvalCase>
         size="small" dataSource={d.cases} scroll={{ x: 660 }}
@@ -411,7 +429,7 @@ function EvalView({ id, refresh, reload }: { id: string; refresh: number; reload
           <Col xs={24} md={12}><Attempts title="候选断言" side={row.candidate} /></Col>
         </Row> }}
         columns={[
-          { title: '用例', render: (_, row) => <Space wrap>{row.title || row.id}{row.critical && <Tag color="gold">关键</Tag>}</Space> },
+          { title: '用例', filters:[{text:'只看退化',value:'regressed'},{text:'无有效分',value:'invalid'},{text:'改进',value:'improved'}],onFilter:(v,r)=>r.delta===v, render: (_, row) => <Space wrap>{row.title || row.id}{row.critical && <Tag color="gold">关键</Tag>}</Space> },
           { title: '基线', render: (_, row) => grade(row.baseline) },
           { title: '候选', render: (_, row) => grade(row.candidate) },
           { title: '变化', render: (_, row) => <Delta value={row.delta} /> },
@@ -462,7 +480,7 @@ function App() {
     <Layout.Content>
       <div className="body">
         <nav aria-label="运维导航">
-          <Menu mode="horizontal" selectedKeys={[route.screen]} items={Object.entries(screens).filter(([key])=>oa||key!=='issues').map(([key, info]) => ({ key, label: info.label }))}
+          <Menu mode="horizontal" selectedKeys={[route.screen]} items={Object.entries(screens).filter(([key])=>oa||!['issues','quality','benchmark'].includes(key)).map(([key, info]) => ({ key, label: info.label }))}
             onClick={({ key }) => {setFilters({});go({ screen: key as Screen, trace: null, run: null })}} />
         </nav>
         <section className="heading">
@@ -472,7 +490,7 @@ function App() {
             <Text type="secondary">{trace ? '查看已记录事件及结果证据' : run ? '对同一用例比较两版分数' : screens[route.screen].description}</Text>
           </div>
           <Flex wrap gap="small">
-            {!trace && !run && <Segmented
+            {!trace && !run && route.screen!=='benchmark' && <Segmented
               aria-label="时间范围" value={route.screen === 'evaluation' ? evalHours : hours}
               onChange={route.screen === 'evaluation' ? setEvalHours : setHours}
               options={[{ label: '24 小时', value: 24 }, { label: '7 天', value: 168 }, { label: '30 天', value: 720 }]}
@@ -486,6 +504,8 @@ function App() {
             issues={route.screen==='issues'} hours={hours} refresh={refresh} filters={filters} change={setFilters} show={showTrace}/> :
           route.screen==='requests' ? <ListView<RequestRow> key={'requests-'+hours} path="requests" hours={hours} refresh={refresh} reload={reload} columns={requestCols(showTrace)} rowKey={r=>r.task_id}/> :
           run ? <EvalView id={run} refresh={refresh} reload={reload} /> :
+          oa && route.screen==='quality' ? <Quality hours={hours} refresh={refresh}/> :
+          oa && route.screen==='benchmark' ? <Benchmark refresh={refresh} show={id=>go({screen:'requests',trace:id,run:null})}/> :
           route.screen === 'overview' ? <OverviewView hours={hours} refresh={refresh} reload={reload} showTrace={showTrace} /> :
           route.screen === 'tools' ? <ListView<ToolRow> key={`tools-${hours}`} path="tools" hours={hours} refresh={refresh} reload={reload} columns={toolsCols} rowKey={r => r.name} /> :
           route.screen === 'users' ? <ListView<UserRow> key={`users-${hours}`} path="users" hours={hours} refresh={refresh} reload={reload} columns={usersCols(user=>{setFilters({user});go({screen:'requests',trace:null,run:null})})} rowKey={r => r.user_key} /> :

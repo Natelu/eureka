@@ -682,7 +682,7 @@ class ChatPlanner:
                   todo_read_enabled=False, todo_write_enabled=False, contact_search_enabled=False,
                   meeting_invite_enabled=False, group_search_enabled=False, group_messages_enabled=False,
                   form_card_enabled=False, today: date | None = None, now: datetime | None = None, checkpoint=None, calendar_context_dates=None,
-                  session=None, conditional_calendar=False, doc_search_enabled=False, todo_manage_enabled=False, interactive=False) -> ToolProposal | None:
+                  session=None, conditional_calendar=False, doc_search_enabled=False, doc_summary_enabled=False, todo_manage_enabled=False, interactive=False) -> ToolProposal | None:
         current_dt = now.astimezone(CALENDAR_ZONE) if isinstance(now, datetime) else datetime.now(CALENDAR_ZONE)
         reference_day = today if type(today) is date else current_dt.date()
         time_note = (
@@ -703,6 +703,7 @@ class ChatPlanner:
             group_search_enabled=group_search_enabled,
             group_messages_enabled=group_messages_enabled,
             doc_search_enabled=doc_search_enabled,
+            doc_summary_enabled=doc_summary_enabled,
             todo_manage_enabled=todo_manage_enabled,
             form_card_enabled=form_card_enabled,
             session=session,
@@ -762,12 +763,18 @@ class ChatPlanner:
             rules.append("Use search_visible_groups only to find groups, never for chat messages.")
 
         if doc_search_enabled:
-            rules.append(
+            doc_rule = (
                 "Use search_my_docs for finding/listing documents. For a specified folder pass folder and "
                 "the separate keyword to search_my_docs, including for full-text matches. "
                 "Use read_my_doc_content directly for a specific document title, "
                 "alidocs.dingtalk.com URL, or in-doc keyword."
             )
+            if doc_summary_enabled:
+                doc_rule += (
+                    " Set summarize=true (and optional focus) on read_my_doc_content when the user "
+                    "asks to summarize, distill, or analyze a document."
+                )
+            rules.append(doc_rule)
 
         calendar_reference = ""
         if calendar_context_dates is not None:

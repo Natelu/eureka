@@ -152,7 +152,7 @@ WHERE (%(user)s='' OR user_key=%(user)s)
    WHEN 'failed' THEN status IN ('FAILED','UNKNOWN') OR lower(delivery)='failed'
        OR (classification NOT IN ('greeting','capability') AND rating->>'completion'='失败')
    ELSE true END
-ORDER BY created_at DESC,task_id LIMIT 26 OFFSET %(offset)s
+ORDER BY CASE WHEN %(session)s<>'' THEN created_at END ASC,created_at DESC,task_id LIMIT 26 OFFSET %(offset)s
 """
 
 
@@ -177,6 +177,9 @@ def mount(router, scope, oa, connection, guard, dsn, key, headers):
         conn.execute("""INSERT INTO eureka_ops.access_audit(tenant_id,installation_id,task_id,operator_name)
                         SELECT %s,%s,unnest(%s::uuid[]),%s""", (*scope, ids, operator))
         conn.commit()
+
+    from eureka.ops import quality
+    quality.mount(router, scope, connection, review_db, audit, key)
 
     @router.post("/api/conversations")
     def conversations(query: Search, request: Request, response: Response):

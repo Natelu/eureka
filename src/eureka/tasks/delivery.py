@@ -172,6 +172,13 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         "reply_send_finished", task_id=row[0], trace_id=row[2], template=row[1], outcome=status,
         elapsed_ms=int((monotonic() - started) * 1000),
     ))
+    if (row[6] == "model_query" and status in ("ACCEPTED", "DELIVERED")
+            and row[4] and row[7] and ":" not in row[7]
+            and callable(getattr(sender, "mark_completed", None))):
+        try:
+            sender.mark_completed(row[4], row[7])
+        except Exception:
+            pass
     return True
 
 

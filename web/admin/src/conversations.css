@@ -16,3 +16,20 @@
 .execution pre {overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#f6f8fd;max-height:360px}
 .execution summary {cursor:pointer;color:#2549be;padding:6px 0}
 @media(max-width:760px){.coverage {grid-template-columns:repeat(3,1fr);gap:12px}.body{padding:12px}.ops-fields{grid-template-columns:repeat(2,minmax(0,1fr))}.heading{margin:14px 0}.chat-row .ant-btn-link{padding:0}}
+
+.thread-pane{position:fixed;inset:0 0 0 auto;width:min(620px,100vw);max-width:100vw;height:100dvh;max-height:100dvh;margin:0;border:none;background:white;padding:0;color:#162849;box-shadow:-8px 0 40px #182a501f}
+.thread-pane::backdrop{background:#101d374d}
+.thread-pane>section{display:flex;flex-direction:column;height:100%;text-align:left}
+.thread-pane header,.thread-pane footer{padding:18px 22px;flex:none}
+.thread-pane h2{font-size:21px;margin:0 0 10px}
+.thread-pane header p,.thread-pane footer small,.thread-meta{font-size:13px;color:#596987;line-height:1.6;margin:6px 0 0}
+.thread-pane footer small{margin:0 0 8px}
+.thread-stream{overflow:auto;overscroll-behavior:contain;position:relative;flex:1;min-height:0;padding:14px;background:#f3f6fb}
+.thread-stream article{padding:12px;margin:10px 0;border:2px solid transparent;border-radius:14px}
+.thread-stream article[aria-current=true]{background:#fff;border-color:#3456d9}
+.thread-meta b{color:white;background:#3456d9;border-radius:6px;padding:3px 7px;margin-right:8px}
+.thread-bubble{margin:10px 0;background:#e8edf5;border-radius:12px 12px 12px 2px;max-width:91%;width:fit-content;padding:10px 14px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
+.thread-bubble.ask{margin-left:auto;background:#dfe8ff;border-radius:12px 12px 2px}
+.thread-bubble b{display:block;font-size:12px;color:#405682}
+.thread-issue{color:#b33524}
+@media(max-width:520px){.thread-pane header,.thread-pane footer{padding:12px}.thread-stream{padding:6px}.thread-stream article{padding:8px}}

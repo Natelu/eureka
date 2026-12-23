@@ -226,6 +226,29 @@ def test_business_trace_and_audited_evidence(database, tmp_path, monkeypatch):
             assert page.status_code == 200, page.text
             assert page.json()["counts"]["pairs"] == 1 and "synthetic question" not in page.text
             assert page.json()["counts"]["message_pairs"] == 1
+            base = "/alpha/admin/api/"
+            report = oa_client.get(base+"quality").json()
+            assert sum(r["pairs"] for r in report["rows"]) == 1
+            assert sum(r["tools"] or 0 for r in report["rows"]) == 1
+            case = base+"benchmark/"+str(task)+"/case"
+            sample = dict(category="日程",difficulty="简单",question="合成问题",fixture="合成",
+                          tool="calendar",arguments="{}",expected="无会议",rubric="不编造",sanitized=True)
+            assert oa_client.post(case,json=sample).status_code == 403
+            assert oa_client.post(case,json={**sample,"fixture":"password=x"},headers=action).status_code == 422
+            assert oa_client.post(case,json=sample,headers=action).status_code == 200
+            assert oa_client.post(case,json=sample,headers=action).status_code == 409
+            assert oa_client.post(case,headers=action).json()["fixture"] == "合成"
+            assert oa_client.post(base+"benchmark/"+str(uuid4())+"/case",json=sample,headers=action).status_code == 404
+            catalog = oa_client.get(base+"benchmark")
+            assert "合成问题" not in catalog.text
+            grade = dict(target="a"*40,judge="human",safety="clear",
+                         grades={k:5 for k in catalog.json()["weights"]})
+            assess = case.removesuffix("case")+"score"
+            assert oa_client.post(assess,json=grade,headers=action).json()["score"] == 100
+            assert oa_client.post(assess,json={**grade,"grades":{}},headers=action).status_code == 422
+            grade.update(target="b"*40,safety="unconfirmed")
+            assert oa_client.post(assess,json=grade,headers=action).json()["blocked"]
+            assert client.get("/admin/api/benchmark",auth=AUTH).status_code == 404
             assert "failure" not in page.json()["items"][0]
             with psycopg.connect(database) as db:
                 db.execute("UPDATE tasks SET status='FAILED' WHERE task_id=%s", (task,))
@@ -290,7 +313,6 @@ def test_business_trace_and_audited_evidence(database, tmp_path, monkeypatch):
             assert oa_client.post(review,json=rating).status_code == 403
             assert oa_client.post(review,json=dict(rating, accuracy=6), headers=action).status_code == 422
             assert oa_client.post(review,json=dict(rating, note="password=123"), headers=action).status_code == 422
-            from uuid import uuid4
             assert oa_client.post(review.replace(str(task),str(uuid4())),json=rating,headers=action).status_code == 404
             assert oa_client.post(review,json=rating,headers=action).json() == {"revision":1}
             assert oa_client.post(review,json=rating,headers=action).status_code == 409
@@ -329,7 +351,6 @@ def test_runtime_identity_tracks_code(tmp_path, monkeypatch):
 
 
 def test_write_capture_scope_and_card_updates(monkeypatch):
-    from uuid import uuid4
     from types import SimpleNamespace
     from eureka.ops import detail
     from eureka.integrations.dingtalk import reply

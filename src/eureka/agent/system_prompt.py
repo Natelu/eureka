@@ -49,7 +49,10 @@ def available_capability_summary(caps) -> str:
         ("contact_search_enabled", "搜索联系人及读取可见详情（包括已核实直属上级）"),
         ("group_search_enabled", "搜索可见群聊"),
         ("group_messages_enabled", "检索和总结可访问消息"),
-        ("doc_search_enabled", "搜索及读取可访问文档"),
     )
     admitted = [label for flag, label in options if getattr(caps, flag, False)]
+    if getattr(caps, "doc_search_enabled", False):
+        admitted.append(
+            "搜索、读取及总结可访问文档" if getattr(caps, "doc_summary_enabled", False) else "搜索及读取可访问文档"
+        )
     return " Admitted office capabilities for this request: " + ("；".join(admitted) or "无") + "."

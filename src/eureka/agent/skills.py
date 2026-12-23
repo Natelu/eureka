@@ -14,7 +14,9 @@ SKILL_REGISTRY = {
     "messages": "Keep explicit search terms, source and date limits. For history or members, "
                 "resolve the named group first. Never substitute chat search for public news "
                 "or a knowledge-base document lookup.",
-    "docs": "Keep folder and keyword separate. Use a verified document reference for follow-up reads.",
+    "docs": "Keep folder and keyword separate. Use a verified document reference for follow-up reads. "
+            "When summarize is available and the user asks to summarize a document, call read_my_doc_content "
+            "with summarize=true (and focus if a specific angle is requested) instead of summarizing from memory.",
     "contacts": "Directory details are limited to authorized fields and a verified person reference. "
                 "Search/resolve the colleague first when there is no unique reference. "
                 "Do not infer reporting relationships from job titles or department names.",

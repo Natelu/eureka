@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import {AddCase} from './quality';
+import { useEffect, useState, useRef } from 'react';
 import Button from 'antd/es/button';
 import Card from 'antd/es/card';
 import Alert from 'antd/es/alert';
@@ -97,11 +98,123 @@ type Row={task_id:string;created_at:string;status:string;conversation_kind:strin
   build?:string;delivery?:string;steps:number;tokens?:number;elapsed?:number;rating?:Rating;
   question_text?:string;reply_text?:string};
 type Results={items:Row[];counts:Record<string,number>;more:boolean};
+type ThreadPage = {items:Row[];start:number;total:number};
+const batchSize=25;
+
+// Locate the selected request before asking for any audited previews. Never carry
+// issue, version, keyword or user list filters into the conversation.
+async function threadPage(anchor:Row,offset:number|null,signal:AbortSignal):Promise<ThreadPage>{
+  const fetchPage=(start:number,preview=false)=>post<Results>('conversations',{
+    session:anchor.session_key,hours:720,offset:start,preview
+  },signal);
+  let start=offset??0;
+  if(offset==null){
+    let low=0,high=2000,index=-1,total=0;
+    while(low<=high){
+      const page=low===0?0:Math.floor((low+high)/2);
+      const data=await fetchPage(page*batchSize);
+      if(!data.items.length)break;
+      total=data.counts.total;
+      high=Math.min(high,Math.ceil(total/batchSize)-1);
+      const pos=data.items.findIndex(r=>r.task_id===anchor.task_id);
+      if(pos!==-1){index=page*batchSize+pos;break}
+      const last=data.items[data.items.length-1];
+      // The endpoint orders by created_at ascending and task_id ascending for ties.
+      const time=anchor.created_at.localeCompare(last.created_at);
+      if(time>0||(time===0&&anchor.task_id>last.task_id))low=page+1;
+      else high=page-1;
+    }
+    if(index<0)throw new Error('近 30 天未找到这条记录，可能已超出保留范围。');
+    start=Math.max(0,Math.min(index-12,total-batchSize));
+  }
+  const data=await fetchPage(start,true);
+  if(!data.items.length||(offset==null&&!data.items.some(r=>r.task_id===anchor.task_id)))
+    throw new Error('会话记录已变化，请重新加载。');
+  return {items:data.items,start,total:data.counts.total};
+}
+
+function Thread({anchor,close,show}:{anchor:Row;close:()=>void;show:(id:string)=>void}){
+  const pane=useRef<HTMLDialogElement>(null);
+  const stream=useRef<HTMLDivElement>(null);
+  const [page,setPage]=useState<ThreadPage>();
+  const [error,setError]=useState('');
+  const [query,setQuery]=useState<{offset:number|null}>({offset:null});
+  const [expired,setExpired]=useState(false);
+  useEffect(()=>{
+    const dialog=pane.current!;
+    const overflow=document.body.style.overflow;
+    dialog.showModal();
+    document.body.style.overflow='hidden';
+    return ()=>{dialog.close();document.body.style.overflow=overflow};
+  },[]);
+  useEffect(()=>{
+    const controller=new AbortController();
+    let timer:number|undefined;
+    setPage(undefined);setError('');setExpired(false);
+    threadPage(anchor,query.offset,controller.signal).then(result=>{
+      if(controller.signal.aborted)return;
+      setPage(result);
+      timer=window.setTimeout(()=>{setPage(undefined);setExpired(true)},120000);
+    }).catch(e=>{if(!controller.signal.aborted)setError(e.message)});
+    return ()=>{controller.abort();window.clearTimeout(timer)};
+  },[anchor,query]);
+  useEffect(()=>{
+    const list=stream.current;
+    if(!list||!page)return;
+    const current=list.querySelector<HTMLElement>('[aria-current="true"]');
+    list.scrollTop=current&&query.offset==null?Math.max(0,current.offsetTop-68):0;
+  },[page,query]);
+  const reset=()=>setQuery({offset:null});
+  const end=page?page.start+page.items.length:0;
+  return <dialog className="thread-pane" ref={pane} aria-labelledby="thread-title"
+    onCancel={e=>{e.preventDefault();close()}} onClick={e=>{if(e.target===pane.current)close()}}>
+    <section>
+      <header>
+        <Button onClick={close} style={{float:'right'}}>关闭</Button>
+        <h2 id="thread-title">多轮会话</h2>
+        <strong>{userName(anchor)}</strong> · {anchor.conversation_kind==='group'?'群聊':'单聊'} · 近 30 天
+        <p>按时间显示同一用户在此聊天中的记录，可能包含不同任务。问答预览会被审计，2 分钟后隐藏。</p>
+      </header>
+      <div className="thread-stream" ref={stream}>
+        {expired?<Alert type="info" title="问答预览已隐藏" action={<Button onClick={reset}>重新查看</Button>}/>:
+          error?<Alert type="error" title={error} action={<Button onClick={reset}>重试</Button>}/>:
+          !page?<p role="status">正在定位当前消息…</p>:<>
+          {page.total===1&&<Alert type="info" title="近 30 天只记录了这一条，暂无其他轮次。"/>}
+          {page.items.map((r,i)=>{
+            const current=r.task_id===anchor.task_id;
+            return <article key={r.task_id} aria-current={current}>
+              <div className="thread-meta">{current&&<b>当前记录</b>}第 {page.start+i+1} 条 · {date(r.created_at)} · {origins[r.origin]||'未知来源'}</div>
+              <div className="thread-bubble ask"><b>用户</b>{r.question_text||(
+                r.origin!=='message'?'回调或自动续办，无独立提问':r.question?'提问已过期或不可用':'未采集提问')}</div>
+              <div className="thread-bubble"><b>Eureka · {replyKinds[r.reply_type||'']||'回复'}</b>
+                {r.reply_text||(r.reply?'回复已过期或不可用':r.delivery?'有投递记录，未留存正文':'未记录回复')}</div>
+              {r.failure&&<p className="thread-issue">{reason(r.failure)} · {receipt(r.failure)}</p>}
+              <Flex align="center" justify="space-between" wrap>
+                <small>{r.build?'工具 '+r.steps+' 步':'工具记录未知'}{r.limited?' · 有过滤或截断':''}</small>
+                <Button type="link" onClick={()=>show(r.task_id)}>查看完整链路与评价 →</Button>
+              </Flex>
+            </article>
+          })}
+        </>}
+      </div>
+      {page&&<footer>
+        <small>第 {page.start+1}–{end} 条，共 {page.total} 条 · 每段最多预览 160 字</small>
+        <Flex wrap gap="small">
+          <Button disabled={!page.start} onClick={()=>setQuery({offset:Math.max(0,page.start-batchSize)})}>更早</Button>
+          <Button onClick={reset}>定位当前记录</Button>
+          <Button disabled={end>=page.total||end>50000} onClick={()=>setQuery({offset:end})}>更晚</Button>
+        </Flex>
+      </footer>}
+    </section>
+  </dialog>;
+}
+
 export type Filters=Record<string,string>;
 export function Conversations({issues,hours,refresh,show,filters,change}:{
   issues:boolean;hours:number;refresh:number;show:(id:string)=>void;filters:Filters;change:(f:Filters)=>void
 }){
   const users=useRead<Page<UserRow>>(api('users',new URLSearchParams({limit:'100',hours:String(hours)})),refresh);
+  const [thread,setThread]=useState<Row>();
   const [page,setPage]=useState(0);
   const [preview,setPreview]=useState(false);
   const [keyword,setKeyword]=useState('');
@@ -126,12 +239,13 @@ export function Conversations({issues,hours,refresh,show,filters,change}:{
   const c=result?.counts;
   const people=users.status==='ready'?users.data.items:[];
   return <div className="conversations">
+    {thread&&<Thread anchor={thread} close={()=>setThread(undefined)} show={show}/>}
     <Card size="small">
       <form key={JSON.stringify(filters)+String(preview)+keyword} autoComplete="off" onSubmit={e=>{
         e.preventDefault();
         const fields=Object.fromEntries(new FormData(e.currentTarget)) as Filters;
         const term=fields.keyword.trim();delete fields.keyword;
-        setPage(0);change({...fields,session:filters.session||''});setKeyword(term);setPreview(!!term);
+        setPage(0);change(fields);setKeyword(term);setPreview(!!term);
       }}>
         <div className="ops-fields">
           <label>用户<select name="user" defaultValue={filters.user||''} key={people.length}>
@@ -160,7 +274,6 @@ export function Conversations({issues,hours,refresh,show,filters,change}:{
           <Button type="primary" htmlType="submit">筛选</Button>
           <Button htmlType="reset" onClick={()=>reset({})}>清空</Button>
           <Button onClick={()=>{setResult(undefined);setKeyword('');setPreview(!preview)}}>{preview?'隐藏问答':'预览本页问答'}</Button>
-          {filters.session&&<Tag color="blue" closable onClose={()=>reset({...filters,session:''})}>同一用户与会话 · {filters.session.slice(0,6)}</Tag>}
         </Flex>
       </form>
       <small>正文预览和搜索按每批 25 条审计，两分钟后隐藏。仅搜索已留存的提问和最后提交的回复。</small>
@@ -174,6 +287,7 @@ export function Conversations({issues,hours,refresh,show,filters,change}:{
       {result.items.map(r=><Card key={r.task_id} size="small" className="chat-row">
         <Flex align="center" gap="small" wrap>
           <strong>{userName(r)}</strong><small>{date(r.created_at)} · {r.conversation_kind==='group'?'群聊':'单聊'}</small>
+          {r.historical&&<Tag>历史记录 · 原文可能缺失</Tag>}
           <Tag>{origins[r.origin]||'未知来源'}</Tag>
           {['greeting','capability'].includes(r.classification||'')&&<Tag color="green">{classes[r.classification!]}</Tag>}
           {r.reply_type&&<Tag>{replyKinds[r.reply_type]||'回复'}</Tag>}
@@ -190,7 +304,8 @@ export function Conversations({issues,hours,refresh,show,filters,change}:{
           <div className="qa">{r.historical?'早于首条采集记录 · ':''}{r.question?'有提问':r.origin==='message'?'缺提问':'无独立提问'} · {r.reply?'有回复':r.delivery?'有投递记录，缺正文':'未记录回复'}</div>}
         <Flex gap="small" align="center" wrap>
           <small>{r.build?.startsWith('src-')?'执行版本 '+r.build:r.build?'旧上报值 '+r.build+'（未核实）':'执行版本未知'} · 工具 {r.build?r.steps:'—'} · {r.tokens??'—'} Token · {r.elapsed!=null&&r.elapsed>=0?r.elapsed+' ms':'—'}</small>
-          {r.session_key&&<Button size="small" onClick={()=>reset({session:r.session_key!})}>同会话</Button>}
+          {r.session_key&&<Button size="small" title="打开近 30 天会话，审计预览前后问答" onClick={()=>setThread(r)}>查看多轮会话</Button>}
+          <AddCase id={r.task_id}/>
           <Button type="link" onClick={()=>show(r.task_id)}>查看链路与评价 →</Button>
         </Flex>
       </Card>)}
