@@ -1,5 +1,11 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-23 · E-OPS-005 · Alpha 多轮时间线发布 DONE，真人复核 IN_PROGRESS
+
+- 0d4c8d5 修改 web/admin/src/conversations.tsx、conversations.css 及 scripts/ops_thread_check.cjs。独立打开近 30 天同会话时间线，定位当前轮，按页审计预览，关闭后保留原筛选。
+- npm run build 和 Chrome 合成检查通过，覆盖 80 轮定位、前后翻页、窄屏、权限拒绝、重试、两分钟隐藏和详情。未用真人身份读取正文。
+- deploy/alpha-ops-oa.yaml 固定 5c9c8f81。kubectl rollout status 通过，公网入口及脚本 200，脚本与构建一致，匿名查询 401。API、Bot、Worker UID 未变且重启数为零。未修改数据库、网关和真实环境。回滚可恢复 bb45318 的运维镜像 3dbd2e40。
+
 ## 2026-12-23 · E-OPS-005/006 · Alpha 运维发布 DONE，实机与离线模型验收 IN_PROGRESS
 
 - 876a334 新增运维质量汇总、多轮会话时间排序、加密案例、七维评分与安全阻断、版本对比和固定 200 项回归。2a99638 增加报告导入、裁判与覆盖率测试和说明。变更范围为 src/eureka/ops、web/admin、migrations/versions/0070_ops_benchmark.py、deploy、scripts、tests 和 [运维手册](ops-admin.md)。工作分支 codex/agent-loop-ops。
