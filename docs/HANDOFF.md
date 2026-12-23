@@ -14,6 +14,8 @@
 
 ### 本日记录
 
+- 18:06 · E-005 从 `f7155d4` / `c14ba22` 迁移消息文字表情「处理中 → 已完成」切换逻辑至 `codex/agent-loop-ops`（`reply.py`、`delivery.py`、`model_query.py`、`test_robot_replies.py`），定向单测 37 passed，提交 `48d7e16`，构建推送 `sha256:dca0efb8a6e8492e72819c50b85e5fdb157ff84f9150b6d0314980f071307264` 并完成 `alpha-eureka-dev/alpha-eureka-v2-worker` 滚动发布。
+
 - 17:56 · E-009 排查真机总结 86.5s 后触发 `summary_fallback` 并回 `profile_unavailable_v1` 根因：长 PDF 触发 Map-Reduce 且总结期间未续租，导致剩余租约 `< 30s` 拒绝后续模型步骤；同时 `doc_summary` 日志未走 `log_fields`。提交 `905f769` 修复续租、将单次直读上限提至 40,000 字（适配 `DeepSeek-V4.1-Flash-1017`）、放宽超时并补齐结构化遥测；定向单测 38 passed，构建推送 `sha256:906b019bf46f74bbc012de1ba36ba51ec8741cb1bd963211648a2255cc1322ed` 并完成 `alpha-eureka-v2-worker` 滚动发布。
 
 - 17:45 · E-009 提交 `0f0c89a`，完成 Helm lint 与 `docSummaryEnabled` 模板渲染验证，构建并推送 `linux/amd64` 镜像 `sha256:0b7034273b38f5e2f3eaa1d19170a31be6456d56ebc452a976a286692ca1d347`，滚动更新 `alpha-eureka-dev/alpha-eureka-v2-worker`（开启 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`）。API/Bot/Ops 与数据库未改动；三个业务 Pod 全部 1/1 Running 0 重启，live/ready 探针与 Worker 进程内配置核验通过。真机钉钉单聊待测。

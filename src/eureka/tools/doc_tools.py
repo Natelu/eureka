@@ -230,26 +230,22 @@ def doc_read_tool(*, summarize_enabled: bool = False) -> ModelTool:
     parameters["properties"]["summarize"] = {
         "type": "boolean",
         "description": (
-            "OPTIONAL. Set true when the user asks to SUMMARIZE, recap, distill key points, "
-            "risks, conclusions, or a specific angle of the document (e.g. '总结一下这份文档', "
-            "'提炼核心结论和风险'). Leave false/omitted when the user wants raw text preview or "
-            "in-doc keyword search. Cannot be combined with keyword."
+            "OPTIONAL. Set true to summarize or analyze the document; omit/false for raw preview or keyword search. "
+            "Cannot be combined with keyword."
         ),
     }
     parameters["properties"]["focus"] = {
         "type": "string",
         "description": (
             f"OPTIONAL (only when summarize=true, 1-{_MAX_SUMMARY_FOCUS} chars). "
-            "Specific angle or question the user wants the summary to focus on "
-            "(e.g. '成本预算与排期', '回滚方案与风险', '给管理层汇报的核心结论')."
+            "Specific angle or question to focus the summary on."
         ),
     }
     return replace(
         DOC_READ,
         description=(
             DOC_READ.description
-            + " Set summarize=true (and optional focus) when the user asks to summarize or analyze "
-            "the document instead of reading raw excerpts."
+            + " Set summarize=true (and optional focus) to summarize the document."
         ),
         parameters=parameters,
         parse_arguments=lambda arguments: _parse_doc_read_args(arguments, allow_summarize=True),
