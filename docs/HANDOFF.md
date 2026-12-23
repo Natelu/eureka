@@ -12,14 +12,17 @@
 
 ### 当前状态
 
-- 当前基线 `agent-loop@33fb2c2`，工作区已有 DP-01a/b、DP-02、DP-03、TS-01、CAP-01 本地代码候选。最终全量 `1192 passed / 51 skipped / 0 failed`，含临时 PostgreSQL。旧会话兼容与新元数据顶层存放已实现，发布前仍需验证混合 Worker 隔离。尚未提交、部署或真机验收。详情见[开发计划](WBS.md#dialogue-plan)。
+- 本地代码已提交为 `agent-loop@70f0d6e`，工作区在交接前干净。DP-01a/b、DP-02、DP-03、TS-01、CAP-01 全量 `1192 passed / 51 skipped / 0 failed`，含临时 PostgreSQL。旧会话兼容与新元数据顶层存放已实现。发布前仍需核对在途任务和回退边界。尚未构建、推送、部署或真机验收。详情见[开发计划](WBS.md#dialogue-plan)。
 
-- 已按 16:22 用户授权实施本地候选：初始回复协议及失败分流、加密文档查询条件的范围/关键词续接、受控 Markdown 强调/标题链接及签名偏好选择。复用 session_turns 与既有 Outbox，不新增迁移；真实 benchmark 暂缓。已确认前次 revision 50 实际模型输出未知，不声称在真实模型/钉钉端验证。锁定依赖全量 1177 passed / 51 skipped。
+- REL-01 只读预检显示 eureka-dev/eureka-v2 仍是 revision 50，同一旧镜像摘要用于 API、Bot、Worker，Worker 2 个就绪副本。`make lint` 通过，尚未执行镜像构建、服务端预演、发布或客户端联调。
 
-- 本地 `agent-loop@5cfb23a`，只更新交接与 WBS。只读核对 eureka-dev/eureka-v2 revision 50，三个 Deployment 镜像摘要前缀一致（5840d7b8a1da），未核实镜像对应提交。用户截图与时段日志可相互印证，未读取模型原文，未重发、未部署。
-- 合成探针复现文档条件丢失、自由选项无法转卡、链接转义及无工具响应分流。富文本定向 2 passed，四项仍待修复与真机复验。
+- 前一批本地候选覆盖初始回复协议、文档查询条件续接、受控 Markdown 和签名偏好选择，当时锁定依赖全量 1177 passed / 51 skipped。本次 `70f0d6e` 已在其上完成对话关系改造。真实 benchmark 暂缓，revision 50 模型原文未知。
+
+- 早先在 `agent-loop@5cfb23a` 对 revision 50 做只读核对，三个 Deployment 镜像摘要前缀一致（5840d7b8a1da），未核实镜像对应提交。用户截图与时段日志可相互印证，未读取模型原文。合成探针当时复现四项偏差，现以本次全量回归和待做的真机验收为准。
 
 ### 本日记录
+
+- 17:17 · REL-01 本地提交 `70f0d6e` 后工作区干净。只读核对 eureka-dev revision 50 与三个 Deployment 镜像，Helm lint 通过。未发布，发布与客户端验收仍待续。
 
 - 17:14 · DP-01 至 CAP-01 最终全量 1192 passed / 51 skipped / 0 failed。新增知识库范围受限后保留原词、同序号自动消歧及旧版载荷兼容用例。工作区未提交、未部署，REL-01 真机与回退演练待续。
 
