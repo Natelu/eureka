@@ -24,7 +24,8 @@ def _question(cipher, principal, task_id, sealed):
     if not raw.startswith(prefix):
         return None
     saved = json.loads(raw.removeprefix(prefix))
-    if saved["call_id"] != str(task_id) or saved["business_tool"] != "agent" or saved.get("interruption"):
+    if (saved["call_id"] != str(task_id) or saved["business_tool"] not in {"agent", "task_choice"}
+            or saved.get("interruption")):
         return None
     if not saved.get("asked"):
         return None
@@ -33,6 +34,13 @@ def _question(cipher, principal, task_id, sealed):
         return None
     item = asked.questions[0]
     refs = item["candidate_refs"]
+    if saved["business_tool"] == "task_choice":
+        choices = saved.get("task_choices") or {}
+        if (item["multi_select"] or len(refs) < 2 or len(refs) > 8
+                or set(refs) != set(choices)
+                or any(not re.fullmatch(r"Q[1-8]", ref) for ref in refs)):
+            return None
+        return {**item, "task_selector": True}
     if item.get("parameter") == "reschedule_time":
         if not 0 <= len(refs) <= 8 or len(refs) != len(item["options"]):
             return None
@@ -101,6 +109,11 @@ def question_card_params(conn, principal, task_id, cipher, model_cipher, *, rese
             custom_text_label="自选时间（优先）" if options else "自选时间",
             custom_text_placeholder="点击选择日期和时间",
             custom_field_type="DATETIME",
+        )
+    elif item.get("task_selector"):
+        spec = SimpleNamespace(
+            title="选择要继续的任务", description="选定任务后，会按原话继续处理；这一步不会确认写入。",
+            field_label=item["question"], field_type="SELECT", items=tuple(options),
         )
     elif item.get("participant_title"):
         spec = SimpleNamespace(

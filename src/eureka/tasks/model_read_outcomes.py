@@ -144,6 +144,9 @@ def doc_search_outcome(result, credential_ref, proposal=None):
                               extensions=proposal.doc_extensions if proposal else (),
                               recent_mode=proposal.doc_recent_mode if proposal else result.recent_mode or None,
                               coverage=result.status,
+                              scope_verified=not bool(result.folder_issue),
+                              displayed_count=min(len(result.items), MAX_DISPLAYED_DOCS),
+                              state_version=2,
                           ),
                       ), raw=result)
 

@@ -28,15 +28,23 @@ class DocumentQuery:
     extensions: tuple[str, ...] = ()
     recent_mode: str | None = None
     coverage: str = "ok"
+    scope_verified: bool = True
+    displayed_count: int = 0
+    state_version: int = 1
 
     def view(self):
         # A pasted folder URL may carry opaque provider identifiers. It stays encrypted.
         scope = self.folder
         if scope and "://" in scope:
             scope = "previous_folder_link"
-        return {"keyword": self.keyword, "folder": scope,
+        data = {"keyword": self.keyword, "folder": scope,
                 "extensions": self.extensions, "recent_mode": self.recent_mode,
                 "coverage": self.coverage}
+        if self.state_version >= 2:
+            data.update(scope_kind="folder_current_level" if self.folder else "all_visible_documents",
+                        scope_verified=self.scope_verified, displayed_count=self.displayed_count,
+                        state_version=self.state_version)
+        return data
 
 
 @dataclass(frozen=True)
@@ -49,6 +57,7 @@ class ReadTurn:
     summary: str = field(default="", repr=False)
     references: tuple = field(default=(), repr=False)
     document_query: DocumentQuery | None = field(default=None, repr=False)
+    dialogue_relation: str | None = None
 
     def view(self):
         data = {"topic": self.topic}
@@ -60,6 +69,8 @@ class ReadTurn:
             data["document_count"] = len(self.nodes)
         if self.document_query:
             data["document_query"] = self.document_query.view()
+        if self.dialogue_relation:
+            data["dialogue_relation"] = self.dialogue_relation
         if self.groups and self.topic != "documents":
             data["groups"] = self.groups[:5]
         if self.summary and self.topic != "documents":
@@ -100,12 +111,15 @@ class SessionView:
     # Newest first internally. Drop oldest compacted items, then whole oldest recent turns on tight budgets.
     turns: tuple[tuple[UUID, ReadTurn], ...]
     latest_is_contiguous: bool = True
+    query_focus_index: int | None = None
 
     @property
     def latest_document_query(self):
         if not self.latest_is_contiguous or not self.turns:
             return None
-        return self.turns[0][1].document_query
+        index = self.query_focus_index if self.query_focus_index is not None else 0
+        query = self.turns[index][1].document_query if index < len(self.turns) else None
+        return query if query and query.scope_verified else None
 
     @property
     def document_count(self):
@@ -115,10 +129,15 @@ class SessionView:
 
     @property
     def evidence_key(self):
-        return sha256(json.dumps(
-            [self.latest_is_contiguous, [(str(task), turn.view()) for task, turn in self.turns[:MAX_LOOKBACK]]],
-            sort_keys=True,
-        ).encode()).hexdigest()
+        legacy = (self.query_focus_index in (None, 0)
+                  and all(turn.dialogue_relation is None
+                          and (turn.document_query is None or turn.document_query.state_version == 1)
+                          for _, turn in self.turns[:MAX_LOOKBACK]))
+        data = [self.latest_is_contiguous,
+                [(str(task), turn.view()) for task, turn in self.turns[:MAX_LOOKBACK]]]
+        if not legacy:
+            data.insert(1, self.query_focus_index)
+        return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     def _recent_note(self, history: list[dict]) -> str:
         data = json.dumps(history, separators=(",", ":"), ensure_ascii=False)

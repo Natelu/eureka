@@ -32,6 +32,7 @@ from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
+from eureka.integrations.dingtalk.dws_docs import is_dingtalk_doc_url
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.workplace.entities import Candidate, Resolution
@@ -224,7 +225,8 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
     elif isinstance(result, ConversationReplyOutcome):
         # A conversation reply is not a verified office read or reference.
         template = result.template
-        turn = ReadTurn("conversation", summary=_short_text(result.message))
+        turn = ReadTurn("conversation", summary=_short_text(result.message),
+                        dialogue_relation=result.dialogue_relation)
     elif isinstance(result, OfficeNoticeOutcome) and not isinstance(result, CalendarSceneNotice) \
             and result.ok and result.pending_question is None and result.message:
         template = result.template
@@ -1129,8 +1131,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                   and (t.business_tool == "agent" or
                                        (t.business_tool == CALENDAR_PROPOSE_TOOL and caps.calendar_write_enabled) or
                                        (t.business_tool == TODO_PROPOSE_TOOL and caps.todo_write_enabled)))
-                previous = suspended[0] if suspended else None
-                if card_source and not previous:
+                previous = (next((t for t in suspended if t.call_id == str(card_source)), None)
+                            if card_source and not picker else suspended[0] if suspended else None)
+                if card_source and not previous and not picker:
                     return OfficeNoticeOutcome("所选任务已过期或不可用。", credential_ref,
                                                ok=False, template=PRIVATE_NOTICE), None
                 if card_source and question == RESET_TIME_ANSWER:
@@ -1158,6 +1161,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         suspended = (previous,)
                         question = picker.goal
                         request_ctx = replace(request_ctx, question=question)
+                    elif card_source:
+                        return OfficeNoticeOutcome("请选择有效任务；原任务仍可继续。", credential_ref,
+                                                   ok=False, template=PRIVATE_NOTICE), None
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
                 if not suspended and is_onboarding_greeting(question) and (
@@ -1222,6 +1228,16 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return result, reporter
 
             def run_tool(proposal, *, recent_node_id=None, message_step=None):
+                if (proposal.tool_id == DOC_SEARCH.tool_id and "知识库" in question
+                        and not (proposal.doc_folder and is_dingtalk_doc_url(proposal.doc_folder))):
+                    prior_query = conversation.latest_document_query if conversation else None
+                    suffix = ("我会沿用刚才的关键词，搜索该文件夹当前层级。"
+                              if prior_query and prior_query.keyword else "我可以搜索该文件夹当前层级。")
+                    return ConversationReplyOutcome(
+                        ReplyContent("目前无法核实该知识库的完整检索范围。请提供其中具体文件夹的链接，"
+                                     + suffix, emphasis=True),
+                        credential_ref, template=PRIVATE_NOTICE, dialogue_relation="meta",
+                    ), None
                 require_tool_dispatch(conn, lease, execution, cipher)
                 prior = lookup(proposal.context_ref) if proposal.context_ref else None
                 if proposal.calendar_modify and refers_to_recent_meeting(question) and conversation:
@@ -1374,6 +1390,24 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 except ValueError:
                     raise PlanningFailed("invalid group clarification") from None
                 return ask(initial_question)
+            if previous and not card_source and len(suspended) > 1:
+                matching = [task for task in suspended
+                            if task.asked and task.asked.selection(question)]
+                if len(matching) > 1:
+                    keys = [key for key, task in conversation.task_index().items() if task in matching]
+                    labels = conversation.task_labels()
+                    selector = ask_user_question(candidates=labels).parse_arguments({
+                        "questions": [{"question": "你要把刚才的回答用于哪个任务？",
+                                       "candidate_refs": keys}],
+                    }).user_questions
+                    picker = PendingQuestion.start(question, execution.received_at, lease.task_id, selector,
+                                                   business_tool="task_choice")
+                    return OfficeNoticeOutcome(
+                        selector.render(), credential_ref, template=PRIVATE_NOTICE,
+                        pending_question=replace(picker, task_choices={
+                            key: conversation.task_index()[key].call_id for key in keys
+                        }),
+                    ), None
             decision = None
             if resumed:
                 if not checkpoint:
@@ -1442,7 +1476,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                             return dispatch(draft)
                     decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
                                               pending_question=previous, loop_memory=memory)
-                    if card_source and (decision.reason == "NEW_REQUEST" or decision.reason.startswith("SWITCH ")):
+                    if card_source and (decision.kind == "REPLY" or decision.reason == "NEW_REQUEST"
+                                        or decision.reason.startswith("SWITCH ")):
                         raise PlanningFailed("card selection cannot change the bound goal")
                     if not decision.reason.startswith("SWITCH "):
                         break
@@ -1478,6 +1513,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                            business_tool="task_choice")
                             return OfficeNoticeOutcome(asked.render(), credential_ref, template=PRIVATE_NOTICE,
                                                        pending_question=replace(picker, task_choices=choices)), None
+                    if decision.kind == "REPLY" and decision.reply and not card_source:
+                        return ConversationReplyOutcome(
+                            ReplyContent(decision.reply, emphasis=True), credential_ref,
+                            template=PRIVATE_NOTICE, dialogue_relation=decision.dialogue_relation,
+                        ), None
                     if decision.review:
                         if not claim_pending(conn, lease, execution, cipher, previous):
                             return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
@@ -1534,6 +1574,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         and not (quote or card_source or resumed)):
                     return ConversationReplyOutcome(
                         ReplyContent(decision.reply, emphasis=True), credential_ref, template=PRIVATE_NOTICE,
+                        dialogue_relation=decision.dialogue_relation,
                     ), None
                 proposal = decision.proposal
             if proposal is None:

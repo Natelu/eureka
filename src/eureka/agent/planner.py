@@ -361,17 +361,25 @@ def parse_private_reply(body):
         data = _parse_model_json(content)
     except (ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(data, dict) or set(data) not in ({"reply"}, {"reply", "kind"}):
+    if not isinstance(data, dict) or not {"reply"} <= set(data) or not set(data) <= {"reply", "kind", "relation"}:
         return None
     kind = data.get("kind", "conversation")
     if kind not in ("conversation", "capability", "unsupported"):
+        return None
+    relation = data.get("relation")
+    if relation is not None and relation not in ("social", "meta"):
+        return None
+    if relation == "social" and kind != "conversation":
+        return None
+    if relation == "meta" and kind == "conversation":
         return None
     reply = data["reply"]
     if not isinstance(reply, str) or not reply.strip() or len(reply) > 1000:
         return None
     if any(not char.isprintable() and char != "\n" for char in reply):
         return None
-    return ModelDecision("REPLY", reply=reply.strip(), reason=kind)
+    return ModelDecision("REPLY", reply=reply.strip(), reason=kind,
+                         dialogue_relation=relation or ("meta" if kind in ("capability", "unsupported") else None))
 
 
 def _format_time_note(today: date | None, now: datetime | None) -> str:
@@ -1144,6 +1152,12 @@ class ChatPlanner:
             "For cancellation of this draft only, return exactly CANCEL without tools. "
             "For an unrelated task return exactly NEW_REQUEST without tools."
         )
+        if not pending.interruption:
+            rules += (" If the latest utterance is only a greeting or thanks, return exactly "
+                      '{"reply":"a short natural response","kind":"conversation","relation":"social"}. '
+                      "If it only asks about your capabilities or an unavailable ability, reply with kind "
+                      '"capability" or "unsupported" and relation "meta". Keep the original question pending. '
+                      "If an utterance also answers or changes the original task, continue that task instead.")
         rules += " " + _DRAFT_WORKFLOW
 
         if self.runtime_turns and pending.business_tool == "agent":
@@ -1185,6 +1199,9 @@ class ChatPlanner:
             if proposal is None:
                 raw_control = body["choices"][0]["message"].get("content")
                 control = raw_control.strip() if isinstance(raw_control, str) else raw_control
+                reply = parse_private_reply(body)
+                if reply is not None and reply.dialogue_relation in {"social", "meta"} and not pending.interruption:
+                    return reply
                 if control in [f"SWITCH {key}" for key in alternatives]:
                     return ModelDecision("FINISH", reason=control)
                 if control in ("CANCEL", "NEW_REQUEST"):

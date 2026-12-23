@@ -746,7 +746,7 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
     assert "待办创建" in sender.send_calendar_read_result.call_args.args[1]
 
 
-@pytest.mark.parametrize("case", ["interruption", "choose", "switch"])
+@pytest.mark.parametrize("case", ["interruption", "choose", "switch", "social", "native_picker", "ordinal_picker"])
 def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
 
@@ -754,7 +754,8 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     oauth = _oauth(database, cipher)
     _grant(conn, ACTOR_A, cipher)
     pilot = WritePilot("A", cipher)
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture",
+                          runtime_turns=case in {"native_picker", "social", "ordinal_picker"})
     day = datetime.now(SHANGHAI).date() + timedelta(days=1)
     start = datetime.combine(day, datetime.min.time(), tzinfo=SHANGHAI) + timedelta(hours=14)
     events = CalendarResult("ok", (CalendarEvent("private-event", start, start + timedelta(hours=1), "项目例会"),))
@@ -766,7 +767,10 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
         assert "private-event" not in content + prompt
         if phase == "initial":
             if content == first or content == "无关问题" or case != "interruption":
-                name, args = "ask_user_question", {"questions": [{"question": "请提供时间"}]}
+                question_args = ({"question": "几点合适？", "parameter": "time",
+                                  "options": ["14:00", "15:00"]} if case == "ordinal_picker"
+                                 else {"question": "请提供时间"})
+                name, args = "ask_user_question", {"questions": [question_args]}
             else:
                 name, args = "list_my_calendar_events", {"start_date": str(day), "end_date": str(day)}
         elif phase == "unified_agent_step":
@@ -780,6 +784,9 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
                 return {"choices": [{"finish_reason": "stop", "message": {"content": value}}]}
             if answer == second:
                 return control("NEW_REQUEST")
+            if answer == "你能做什么":
+                return control(json.dumps({"reply": "可以帮你查日程、处理待办。", "kind": "capability",
+                                           "relation": "meta"}, ensure_ascii=False))
             if goal == second:
                 if answer == "取消待办":
                     assert "task_choices" not in data
@@ -796,7 +803,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
                     "summary": "设计评审", "is_all_day": False,
                     "start_at": f"{day}T16:00:00+08:00", "end_at": f"{day}T17:00:00+08:00"}
             else:
-                assert goal == first and answer == "取消刚才那项"
+                assert goal == first and answer == ("第一个" if case == "ordinal_picker" else "取消刚才那项")
                 return control("CANCEL")
         assert name in [tool.name for tool in tools]
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -820,16 +827,49 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     states = conn.execute("SELECT state FROM eureka_secrets.agent_goals ORDER BY state").fetchall()
     other = "COMPLETED" if case == "interruption" else "WAITING_INPUT"
     assert states == [(other,), ("WAITING_INPUT",)]
+    if case == "social":
+        assert "日程" in turn("你能做什么")
+        assert conn.execute("SELECT state FROM eureka_secrets.agent_goals ORDER BY state").fetchall() == states
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.meeting_clarifications WHERE resumed_by IS NOT NULL").fetchone() == (0,)
     if case == "interruption":
         turn("那就明天下午四点", deliver=False)
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (1,)
     else:
-        result = turn("取消刚才那项")
-        if case == "choose":
+        result = turn("第一个" if case == "ordinal_picker" else "取消刚才那项")
+        if case in {"choose", "social", "ordinal_picker"}:
             assert first in result and second in result
             result = turn("B")
+        elif case == "native_picker":
+            from eureka.tasks.batch_selection import parse_stream_form_callback
+            from eureka.tasks.question_card import handle_question_form_callback, question_card_params
+
+            assert first in result and second in result
+            picker_task, = conn.execute("""
+                SELECT c.task_id FROM eureka_secrets.meeting_clarifications c
+                JOIN tasks t USING (tenant_id,installation_id,task_id)
+                JOIN event_inbox e USING (tenant_id,installation_id,event_key)
+                WHERE e.actor_ref='A' AND e.conversation_ref='dm-A'
+                ORDER BY e.received_at DESC LIMIT 1
+            """).fetchone()
+            params = question_card_params(conn, ACTOR_A, picker_task, cipher, questions)
+            assert params is not None
+            fields = json.loads(params["form"])["fields"]
+            selected = fields[0]["options"][1]["value"]
+            callback = parse_stream_form_callback({
+                "userId": "A", "outTrackId": params["question_id"],
+                "content": {"params": {"form": json.dumps({fields[0]["name"]: selected})}},
+            })
+            assert handle_question_form_callback(conn, oauth.binding, callback, questions).status == "submitted"
+            assert handle_question_form_callback(conn, oauth.binding, callback, questions).status == "already_submitted"
+            answer_task = process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                                              calendar_actor="A", calendar_pilot=pilot, todo_pilot=pilot)
+            assert answer_task is not None
+            sender = Mock()
+            sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+            result = sender.send_calendar_read_result.call_args.args[1]
         assert "已取消" in result
-        assert responses[-1] == (first, "取消刚才那项")
+        assert responses[-1] == (first, "第一个" if case == "ordinal_picker" else "取消刚才那项")
         assert "已取消" in turn("取消待办")
         assert responses[-1] == (second, "取消待办")
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
@@ -1749,8 +1789,11 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
         system = kwargs["json"]["messages"][0]["content"]
         assert "Do not introduce yourself or list capabilities again" in system
         assert "transport owns attribution" in system
+        payload = {"reply": text}
+        if utterance.startswith("谢谢"):
+            payload.update(kind="conversation", relation="social")
         return _json_resp({"choices": [{"finish_reason": "stop", "message": {
-            "content": json.dumps({"reply": text}, ensure_ascii=False)}}]})
+            "content": json.dumps(payload, ensure_ascii=False)}}]})
     http = Mock(side_effect=fake_post)
     monkeypatch.setattr("requests.post", http)
     task = receive(conn, InboundEvent("T", "I", "chat-reply", "A", "dm-A", "private", "model_query"),
@@ -1777,6 +1820,8 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
     def second_post(url, **kwargs):
         assert "conversation" in kwargs["json"]["messages"][0]["content"]
         assert text in kwargs["json"]["messages"][0]["content"]
+        if utterance.startswith("谢谢"):
+            assert '"dialogue_relation":"social"' in kwargs["json"]["messages"][0]["content"]
         return _json_resp({"choices": [{"finish_reason": "stop", "message": {
             "content": json.dumps({"reply": "好的。"}, ensure_ascii=False)}}]})
     monkeypatch.setattr("requests.post", second_post)

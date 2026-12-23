@@ -22,6 +22,7 @@ class ModelDecision:
     review: str | None = field(default=None, repr=False)
     reply: str | None = field(default=None, repr=False)
     presentation: str | None = None
+    dialogue_relation: str | None = None
 
     @property
     def tool_id(self):

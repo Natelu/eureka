@@ -136,13 +136,13 @@ def load_pending(conn, lease, execution, cipher, *, source_task=None):
              AND g.expires_at=c.expires_at AND g.state IN ('WAITING_INPUT','INTERRUPTED','ACTIVE')
             WHERE c.credential_ref=%s AND c.expires_at>%s
               AND (c.resumed_by IS NULL OR c.resumed_by=%s)
-              AND (%s::uuid IS NULL OR (c.task_id=%s AND c.resumed_by=%s))
+              AND (%s::uuid IS NULL OR c.task_id=%s OR c.resumed_by IS NULL)
               AND o.template IN (%s,%s) AND o.destination_ref=%s AND o.conversation_kind='private'
               AND o.delivery_status IN ('ACCEPTED','DELIVERED') AND o.accepted_at<%s
             ORDER BY r.seq LIMIT 20
         """, (*principal.scope, chat, execution.received_at, execution.received_at - PENDING_QUESTION_TTL,
               execution.credential_ref,
-              execution.received_at, lease.task_id, source_task, source_task, lease.task_id, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchall()
+              execution.received_at, lease.task_id, source_task, source_task, TEMPLATE, PRIVATE_NOTICE, actor, execution.received_at)).fetchall()
     tasks, picker = [], None
     for task_id, sealed, expires_at, seq, goal_id, objective in rows:
         payload = cipher.open_meeting_clarification(principal, task_id, sealed)
@@ -167,8 +167,10 @@ def load_pending(conn, lease, execution, cipher, *, source_task=None):
         saved["history"] = tuple(saved["history"])
         pending = PendingQuestion(**saved, expires_at=expires_at)
         if pending.task_choices:
-            if seq == 1:
+            if seq == 1 and (source_task is None or str(source_task) == pending.call_id):
                 picker = pending
+            continue
+        if source_task is not None and picker is None and pending.call_id != str(source_task):
             continue
         tasks.append(pending)
         if len(tasks) == MAX_SUSPENDED:

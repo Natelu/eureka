@@ -167,7 +167,16 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
                 raise PlanningFailed("fixed workflow tool or scope changed")
             proposal = dispatch()
         else:
-            proposal = parse(envelope["response"])
+            replay = envelope["response"]
+            if envelope.get("dialogue_relation") in {"social", "meta"}:
+                choice = replay["choices"][0]
+                content = json.loads(choice["message"]["content"])
+                if not isinstance(content, dict) or "reply" not in content:
+                    raise PlanningFailed("invalid dialogue checkpoint")
+                choice["message"]["content"] = json.dumps(
+                    {**content, "relation": envelope["dialogue_relation"]}, ensure_ascii=False,
+                )
+            proposal = parse(replay)
         logger.info("agent_decision_checkpoint", extra=log_fields(
             "agent_decision_checkpoint", step_id=step_no, outcome="replayed",
             tool_id=proposal.tool_id if proposal else None,
@@ -199,8 +208,11 @@ def checkpoint_model_selection(conn, lease, principal, cipher, credential_ref, s
         if not calls and getattr(proposal, "kind", None) == "REPLY" and proposal.reply:
             # Replay the validated text via the encrypted, principal-bound checkpoint.
             envelope["response"]["choices"][0]["message"]["content"] = json.dumps(
-                {"reply": proposal.reply}, ensure_ascii=False,
+                {"reply": proposal.reply, "kind": proposal.reason},
+                ensure_ascii=False,
             )
+            if proposal.dialogue_relation:
+                envelope["dialogue_relation"] = proposal.dialogue_relation
         if not calls and (getattr(proposal, "reason", None) in ("CANCEL", "NEW_REQUEST", "SELECT_MESSAGE_FOR_TODO")
                           or getattr(proposal, "reason", "").startswith(("SWITCH Q", "DONE "))):
             envelope["response"]["choices"][0]["message"]["content"] = proposal.reason

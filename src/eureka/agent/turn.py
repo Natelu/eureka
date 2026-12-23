@@ -1,6 +1,7 @@
 """Private runtime assembly. Scope candidates before binding model-visible variants."""
 from dataclasses import dataclass, replace
 
+from eureka.agent.capabilities import capability_guidance
 from eureka.agent.goal_policy import next_objective, pending_outcomes, prerequisite
 from eureka.agent.skills import turn_guidance
 from eureka.agent.tool_availability import disclose_loop_followup_tools, domain_guidance
@@ -204,4 +205,4 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
     admitted_tools(*tools)
     guidance = turn_guidance(visible, planning=planning, discovery=bool(deferred))
     hints = domain_guidance(writes | (visible & {"contacts", "messages", "docs"}), caps)
-    return Turn(tuple(tools), " ".join(filter(None, (guidance, hints))))
+    return Turn(tuple(tools), " ".join(filter(None, (guidance, hints, capability_guidance(caps, tools)))))
