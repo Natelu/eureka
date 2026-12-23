@@ -16,7 +16,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: console
-          image: crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:97b979cea1851dc996f9570f949a5a408e464b1a6e19958af2a4a831234cff86
+          image: crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:3dbd2e4000c74ea50c2be518e93c846233b0e428b3cd12f4bd0c3c107ce650bd
           command: ["/app/.venv/bin/uvicorn","eureka.ops.oa:create","--factory","--host","0.0.0.0","--port","8080","--no-access-log","--no-proxy-headers"]
           securityContext:
             allowPrivilegeEscalation: false
