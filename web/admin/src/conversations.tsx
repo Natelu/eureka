@@ -1,3 +1,4 @@
+import {AddCase} from './quality';
 import { useEffect, useState } from 'react';
 import Button from 'antd/es/button';
 import Card from 'antd/es/card';
@@ -174,6 +175,8 @@ export function Conversations({issues,hours,refresh,show,filters,change}:{
       {result.items.map(r=><Card key={r.task_id} size="small" className="chat-row">
         <Flex align="center" gap="small" wrap>
           <strong>{userName(r)}</strong><small>{date(r.created_at)} · {r.conversation_kind==='group'?'群聊':'单聊'}</small>
+          {r.historical&&<Tag>历史记录 · 原文可能缺失</Tag>}
+          {filters.session&&<Tag color="blue">按时间排列 · 第 {page*25+result.items.indexOf(r)+1} 条</Tag>}
           <Tag>{origins[r.origin]||'未知来源'}</Tag>
           {['greeting','capability'].includes(r.classification||'')&&<Tag color="green">{classes[r.classification!]}</Tag>}
           {r.reply_type&&<Tag>{replyKinds[r.reply_type]||'回复'}</Tag>}
@@ -190,7 +193,8 @@ export function Conversations({issues,hours,refresh,show,filters,change}:{
           <div className="qa">{r.historical?'早于首条采集记录 · ':''}{r.question?'有提问':r.origin==='message'?'缺提问':'无独立提问'} · {r.reply?'有回复':r.delivery?'有投递记录，缺正文':'未记录回复'}</div>}
         <Flex gap="small" align="center" wrap>
           <small>{r.build?.startsWith('src-')?'执行版本 '+r.build:r.build?'旧上报值 '+r.build+'（未核实）':'执行版本未知'} · 工具 {r.build?r.steps:'—'} · {r.tokens??'—'} Token · {r.elapsed!=null&&r.elapsed>=0?r.elapsed+' ms':'—'}</small>
-          {r.session_key&&<Button size="small" onClick={()=>reset({session:r.session_key!})}>同会话</Button>}
+          {r.session_key&&<Button size="small" onClick={()=>reset({session:r.session_key!})}>查看多轮会话</Button>}
+          <AddCase id={r.task_id}/>
           <Button type="link" onClick={()=>show(r.task_id)}>查看链路与评价 →</Button>
         </Flex>
       </Card>)}
