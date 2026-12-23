@@ -14,6 +14,8 @@
 
 ### 本日记录
 
+- 18:13 · E-009 排查 18:08 真机总结日志命中 `outcome=request_too_large`：Step 1/2 连续 `tool_search` 加载两个文档工具后，默认工具 + 会话历史 + 中文描述经 `ensure_ascii=True` 编码顶穿 `MAX_MODEL_REQUEST_BYTES=32KB`。提交 `b93e5f5` 放宽至 `64KB` 并精简文档总结工具描述为英文，定向单测 75 passed，构建推送 `sha256:4690dbb90fd447a77cdf8836647755ce4d2a8ea775b5aff5bd0baf9c98ef6825` 并完成 `alpha-eureka-dev/alpha-eureka-v2-worker` 滚动发布。
+
 - 18:06 · E-005 从 `f7155d4` / `c14ba22` 迁移消息文字表情「处理中 → 已完成」切换逻辑至 `codex/agent-loop-ops`（`reply.py`、`delivery.py`、`model_query.py`、`test_robot_replies.py`），定向单测 37 passed，提交 `48d7e16`，构建推送 `sha256:dca0efb8a6e8492e72819c50b85e5fdb157ff84f9150b6d0314980f071307264` 并完成 `alpha-eureka-dev/alpha-eureka-v2-worker` 滚动发布。
 
 - 17:56 · E-009 排查真机总结 86.5s 后触发 `summary_fallback` 并回 `profile_unavailable_v1` 根因：长 PDF 触发 Map-Reduce 且总结期间未续租，导致剩余租约 `< 30s` 拒绝后续模型步骤；同时 `doc_summary` 日志未走 `log_fields`。提交 `905f769` 修复续租、将单次直读上限提至 40,000 字（适配 `DeepSeek-V4.1-Flash-1017`）、放宽超时并补齐结构化遥测；定向单测 38 passed，构建推送 `sha256:906b019bf46f74bbc012de1ba36ba51ec8741cb1bd963211648a2255cc1322ed` 并完成 `alpha-eureka-v2-worker` 滚动发布。
