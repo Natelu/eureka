@@ -4,15 +4,27 @@
 
 ### 下次先做
 
-- **合并 `origin/agent-loop`（`88d19b7`）并部署至 Alpha**：已合入对话决策、文档范围续接、标准富文本拟角标/上下文用量（`0065_model_context_usage`）及动态执行表态与动画（`0066_message_activity`），优先保留 `origin/agent-loop` 逻辑并兼容保留 E-009 文档总结与可撤回进度提示及 E-OPS 运维采集。完成定向回归、Alpha 数据库增量表与权限准备后发布至 `alpha-eureka-dev`。
+- **E-005 / E-009（Alpha 真机联合验收）**：已将 `origin/agent-loop@88d19b7` 全部新能力（对话决策/文档范围续接、IM-05 富文本拟角标与上下文用量条、IM-06 动态执行表态四帧动画）合并至 `codex/agent-loop-ops`（`5b96108`，保留 E-009 文档总结与可撤回进度提示、E-OPS 采集）并全量发布至 `kubernetes-admin@kubernetes` / `alpha-eureka-dev` 的 `alpha-eureka-v2-api`、`bot`、`worker`。下一步在钉钉单聊真机验收：
+  1. **IM-06 动态表态**：原问题出现 `收到` → `理解请求/搜索文档/读取文档/整理结果`（3 秒四帧 `◐◓◑◒`）→ `✅ 已回复` / `⏳ 等待补充` / `⏳ 等待确认`；
+  2. **IM-05 富文本拟角标**：机器人回复底部引用块显示 `由 AI 发送` 与请求预算/输入 token 分段条，固定命令（如 `/whoami`）不带用量统计；
+  3. **DP-01~03 / 文档范围续接**：文档检索后致谢不丢上下文、再限定文件夹可继承原词、待决期间独立查人或咨询不串任务；
+  4. **E-009 文档总结 + 进度自动撤回**：触发长 PDF/普通文档总结时先推送可撤回进度消息，阶段更替撤旧发新，完成后撤回全部进度并发送原生 Markdown 总结。
 - E-OPS-005/006 继续沿用 12 月 23 日 Alpha 运维台人工复核清单。
 
 ### 当前状态
 
-- 工作区（`codex/agent-loop-ops`）正在完成 `origin/agent-loop@88d19b7` 合并验证与 Alpha 发布准备，新增单一 Alembic 合并头 `0071_merge_agent_loop_activity`。
+- **Git 分支**：`codex/agent-loop-ops` 已合入 `origin/agent-loop@88d19b7`（提交 `5b96108` 并已推送远端 `origin/codex/agent-loop-ops`），合并迁移头唯一：`0071_merge_agent_loop_activity`。冲突优先保留 `origin/agent-loop` 逻辑（含 `MAX_MODEL_REQUEST_BYTES = 32 KiB`、IM-06 取代旧版固定 `处理中→已完成` 回应、能力说明走 `capabilities.py` 并兼容 `doc_summary_enabled`）。
+- **本地验证**：`alembic heads` 单头 `0071_merge_agent_loop_activity`；`helm lint deploy/helm/eureka` 0 failed；定向单测 `128 passed`（`test_doc_summary.py`、`test_dws_docs.py`、`test_robot_replies.py`、`test_agent_model_metrics.py`、`test_ask_user_question.py`）；隔离 PostgreSQL 集成 `15 passed`（`test_doc_summary_postgres.py`、`test_legacy_memory_migration.py`、`test_message_activity.py`）与 `33 passed`（`test_session_memory.py`）。
+- **Alpha 集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`）**：
+  - 数据库（`postgres-pvc` / `eureka_alpha_dev`）：已通过 `eureka_alpha_owner` 幂等追加 `0065`（`public.tasks.model_context_usage jsonb`）与 `0066`（`public.message_activity` + `message_activity_due` 索引）并向 `eureka_alpha_runtime` 授予 `SELECT, INSERT, UPDATE`（无 `DELETE` 权限），`alembic_version` 保持 `0064_ops_traces` 与既有预建 Ops 表无冲突。
+  - 工作负载：`alpha-eureka-v2-api`、`alpha-eureka-v2-bot`、`alpha-eureka-v2-worker` 全部滚动更新至同一不可变 `linux/amd64` 镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:c5d57a5f7b3164254b76ceda1ec125ec25d4b8deae6c7de1e0e5ce2178ae4695`（`EUREKA_BUILD_SHA=5b96108`），`bot`/`worker` 开启 `EUREKA_AGENT_ACTIVITY_ENABLED=1`（`◐,◓,◑,◒` / `3s`），`worker` 保持 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1` 与 `EUREKA_MODEL_CONTEXT_WINDOW_TOKENS=0`。`alpha-ops-oa`（`5c9c8f81`）与 `eureka-dev` 未改动。
+  - 在线核验：三个业务 Pod 均 `1/1 Running`、0 重启；API `/health/live` 与 `/health/ready` 均 200；容器内核验 `activity_enabled=1`、`frames=('◐','◓','◑','◒')`、`interval=3.0`、`doc_search=True`、`doc_summary=True`、`disable_thinking=1`、`max_req_bytes=32768`、`single_max=40000` 及 `eureka_alpha_runtime` 读写 `message_activity` / `tasks.model_context_usage` 正常。
+  - 回滚：`kubectl --context kubernetes-admin@kubernetes -n alpha-eureka-dev rollout undo deploy/alpha-eureka-v2-api deploy/alpha-eureka-v2-bot deploy/alpha-eureka-v2-worker`（保留新增增量表/列无破坏性影响）。
+- **未验证项**：钉钉单聊真机端到端验收（IM-06 动态表态撤回/重贴节奏、IM-05 拟角标与分段条视觉效果、文档总结进度消息撤回与最终总结输出）。
 
 ### 本日记录
 
+- 10:14 · E-005 / E-009 合并 `origin/agent-loop@88d19b7` 至 `codex/agent-loop-ops`（`5b96108`，优先保留 `agent-loop` 逻辑，新增单一迁移头 `0071_merge_agent_loop_activity`），定向测试合计 176 passed（单测 128 + PG 集成 48）、`helm lint` 通过并推送远端；在 `alpha-eureka-dev` 完成 `0065`/`0066` 幂等建表与 `eureka_alpha_runtime` 授权，构建推送 `sha256:c5d57a5f7b3164254b76ceda1ec125ec25d4b8deae6c7de1e0e5ce2178ae4695` 并滚动更新 `api`/`bot`/`worker`，健康探针与容器内配置核验全部通过，待真机验收。
 - 09:36 · E-009 本地实现文档总结实时进度显示与完成后自动撤回：新增 `RobotReplies.send_private_progress` 与线程安全 `DocSummaryProgressTracker`（阶段更新先发新后撤旧，窗口最多保留 1 条进度；`_process` 与选卡回调 `finally` 统一撤回所有进度消息，避免残留）。定向单测 57 passed，PostgreSQL 端到端集成 2 passed；已本地提交 `bae9077`。
 
 ## 2026-12-23
