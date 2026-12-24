@@ -153,7 +153,14 @@ def doc_search_outcome(result, credential_ref, proposal=None):
 
 def doc_read_outcome(result, credential_ref):
     if result.status == "ok":
-        summary = "已在文档中完成检索" if result.content_keyword else "已读取文档内容"
+        if getattr(result, "summary", None) is not None:
+            summary = "已生成文档总结"
+        elif getattr(result, "summary_failed", False):
+            summary = "已读取文档内容（摘要暂不可用）"
+        elif result.content_keyword:
+            summary = "已在文档中完成检索"
+        else:
+            summary = "已读取文档内容"
     elif result.status == "no_match":
         summary = "未找到匹配文档"
     elif result.status == "partial":

@@ -37,23 +37,32 @@ ALLOWED_ACTIONS = frozenset({
 })
 
 _GREETING_STRIP = re.compile(r"[\s，,。\.！!？\?~～、；;：:]+")
-_ONBOARDING_GREETINGS = frozenset({
+_OPENERS = frozenset({
     "你好", "您好", "嗨", "哈喽", "在吗", "在不在", "hi", "hello", "hey",
+    "欢迎", "/welcome",
+})
+_CAPABILITIES = frozenset({
     "你是谁", "你是做什么的", "你是干什么的", "你是干嘛的",
     "你能干什么", "你可以干什么", "你能做什么", "你可以做什么", "你能帮我做什么", "你能帮我干什么",
     "你有什么功能", "有什么功能", "都有什么功能", "功能介绍", "怎么用", "怎么使用", "如何使用",
-    "介绍一下你自己", "自我介绍", "开始使用", "欢迎", "/welcome",
+    "介绍一下你自己", "自我介绍", "开始使用",
 })
 
 
 def is_onboarding_greeting(text: str | None) -> bool:
     """Return True only for short pure greetings or capability-intro questions (never business requests)."""
+    return onboarding_kind(text) is not None
+
+
+def onboarding_kind(text: str | None) -> str | None:
     if not isinstance(text, str):
-        return False
+        return None
     cleaned = _GREETING_STRIP.sub("", text).casefold()
     if not cleaned or len(cleaned) > 20:
-        return False
-    return cleaned in _ONBOARDING_GREETINGS
+        return None
+    if cleaned in _OPENERS:
+        return "greeting"
+    return "capability" if cleaned in _CAPABILITIES else None
 
 
 def _card_capabilities(sender, actor: str) -> tuple[str, ...]:

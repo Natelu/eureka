@@ -6,6 +6,7 @@ import requests
 
 from eureka.identity.admission import actor_admitted
 from eureka.integrations.dingtalk.presentation import rich_reply
+from eureka.ops import detail
 
 ORIGIN = "https://api.dingtalk.com"
 PROFILE_REPLIES = {
@@ -65,6 +66,7 @@ class RobotReplies:
 
     def send_group_interaction(self, kind, destination, message):
         return self._send_rich(kind, destination, message)
+
     def _text_emotion(self, token, conversation, message, label, action="reply"):
         try:
             response = requests.post(
@@ -261,6 +263,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED", None
+        detail.rendered("form_card", detail.visible_card(card_param_map))
         body = {
             "cardTemplateId": template_id,
             "outTrackId": out_track_id,
@@ -310,6 +313,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED"
+        detail.rendered("form_update", detail.visible_card(card_param_map))
         body = {
             "outTrackId": out_track_id,
             "cardData": {
@@ -338,6 +342,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED", None
+        detail.rendered("confirmation", detail.visible_card(card_data))
         body = {
             "cardTemplateId": "StandardCard",
             "robotCode": self.robot_code,
@@ -375,6 +380,7 @@ class RobotReplies:
         token = self._token()
         if token is None:
             return "FAILED"
+        detail.rendered("confirmation_update", detail.visible_card(card_data))
         body = {
             "cardBizId": card_biz_id,
             "cardData": json.dumps(card_data, ensure_ascii=False),
@@ -424,6 +430,39 @@ class RobotReplies:
             return True
         except (requests.RequestException, ValueError):
             return False
+
+    def send_private_progress(self, employee: str, text: str) -> str | None:
+        """Send a lightweight, recallable 1:1 progress message (never recorded as final reply)."""
+        if not isinstance(employee, str) or not employee.strip() or not isinstance(text, str) or not text.strip():
+            return None
+        token = self._token()
+        if token is None:
+            return None
+        body = {
+            "robotCode": self.robot_code,
+            "userIds": [employee.strip()],
+            "msgKey": "sampleText",
+            "msgParam": json.dumps({"content": text.strip()}, ensure_ascii=False),
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/robot/oToMessages/batchSend",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(2, 4),
+            )
+            if response.status_code != 200:
+                return None
+            data = response.json()
+            if not isinstance(data, dict):
+                return None
+            for field in ("invalidStaffIdList", "filteredStaffIdList", "flowControlledStaffIdList"):
+                values = data.get(field, [])
+                if isinstance(values, list) and employee.strip() in values:
+                    return None
+            receipt = data.get("processQueryKey")
+            return receipt.strip() if isinstance(receipt, str) and receipt.strip() else None
+        except (requests.RequestException, ValueError):
+            return None
 
     def start_ai_card(self, employee, *, out_track_id, template_id, content_key, initial_content,
                       title: str = "Eureka") -> str:
@@ -554,9 +593,10 @@ class RobotReplies:
 
         # Noninteractive replies share one native Markdown transport. The application
         # owns formatting; do not reinterpret provider content as interactive markup.
+        formatted = rich_reply(text, title=title, structured=structured, status=status)
+        detail.rendered("text", formatted["text"])
         body = {"robotCode": self.robot_code, "msgKey": "sampleMarkdown",
-                "msgParam": json.dumps(rich_reply(text, title=title, structured=structured, status=status),
-                                       ensure_ascii=False)}
+                "msgParam": json.dumps(formatted, ensure_ascii=False)}
         if kind == "private":
             path = "/v1.0/robot/oToMessages/batchSend"
             body["userIds"] = [destination]

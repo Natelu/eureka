@@ -1,72 +1,61 @@
 # Eureka 每日开发交接
 
+## 2026-12-24
+
+### 下次先做
+
+- **E-005 / E-009（Alpha 真机联合验收）**：已将 `origin/agent-loop@88d19b7` 全部新能力（对话决策/文档范围续接、IM-05 富文本拟角标与上下文用量条、IM-06 动态执行表态四帧动画）合并至 `codex/agent-loop-ops`（`5b96108`，保留 E-009 文档总结与可撤回进度提示、E-OPS 采集）并全量发布至 `kubernetes-admin@kubernetes` / `alpha-eureka-dev` 的 `alpha-eureka-v2-api`、`bot`、`worker`。下一步在钉钉单聊真机验收：
+  1. **IM-06 动态表态**：原问题出现 `收到` → `理解请求/搜索文档/读取文档/整理结果`（3 秒四帧 `◐◓◑◒`）→ `✅ 已回复` / `⏳ 等待补充` / `⏳ 等待确认`；
+  2. **IM-05 富文本拟角标**：机器人回复底部引用块显示 `由 AI 发送` 与请求预算/输入 token 分段条，固定命令（如 `/whoami`）不带用量统计；
+  3. **DP-01~03 / 文档范围续接**：文档检索后致谢不丢上下文、再限定文件夹可继承原词、待决期间独立查人或咨询不串任务；
+  4. **E-009 文档总结 + 进度自动撤回**：触发长 PDF/普通文档总结时先推送可撤回进度消息，阶段更替撤旧发新，完成后撤回全部进度并发送原生 Markdown 总结。
+- E-OPS-005/006 继续沿用 12 月 23 日 Alpha 运维台人工复核清单。
+
+### 当前状态
+
+- **Git 分支**：`codex/agent-loop-ops` 已合入 `origin/agent-loop@88d19b7`（提交 `5b96108` 并已推送远端 `origin/codex/agent-loop-ops`），合并迁移头唯一：`0071_merge_agent_loop_activity`。冲突优先保留 `origin/agent-loop` 逻辑（含 `MAX_MODEL_REQUEST_BYTES = 32 KiB`、IM-06 取代旧版固定 `处理中→已完成` 回应、能力说明走 `capabilities.py` 并兼容 `doc_summary_enabled`）。
+- **本地验证**：`alembic heads` 单头 `0071_merge_agent_loop_activity`；`helm lint deploy/helm/eureka` 0 failed；定向单测 `128 passed`（`test_doc_summary.py`、`test_dws_docs.py`、`test_robot_replies.py`、`test_agent_model_metrics.py`、`test_ask_user_question.py`）；隔离 PostgreSQL 集成 `15 passed`（`test_doc_summary_postgres.py`、`test_legacy_memory_migration.py`、`test_message_activity.py`）与 `33 passed`（`test_session_memory.py`）。
+- **Alpha 集群部署（`kubernetes-admin@kubernetes` / `alpha-eureka-dev`）**：
+  - 数据库（`postgres-pvc` / `eureka_alpha_dev`）：已通过 `eureka_alpha_owner` 幂等追加 `0065`（`public.tasks.model_context_usage jsonb`）与 `0066`（`public.message_activity` + `message_activity_due` 索引）并向 `eureka_alpha_runtime` 授予 `SELECT, INSERT, UPDATE`（无 `DELETE` 权限），`alembic_version` 保持 `0064_ops_traces` 与既有预建 Ops 表无冲突。
+  - 工作负载：`alpha-eureka-v2-api`、`alpha-eureka-v2-bot`、`alpha-eureka-v2-worker` 全部滚动更新至同一不可变 `linux/amd64` 镜像 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:c5d57a5f7b3164254b76ceda1ec125ec25d4b8deae6c7de1e0e5ce2178ae4695`（`EUREKA_BUILD_SHA=5b96108`），`bot`/`worker` 开启 `EUREKA_AGENT_ACTIVITY_ENABLED=1`（`◐,◓,◑,◒` / `3s`），`worker` 保持 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1` 与 `EUREKA_MODEL_CONTEXT_WINDOW_TOKENS=0`。`alpha-ops-oa`（`5c9c8f81`）与 `eureka-dev` 未改动。
+  - 在线核验：三个业务 Pod 均 `1/1 Running`、0 重启；API `/health/live` 与 `/health/ready` 均 200；容器内核验 `activity_enabled=1`、`frames=('◐','◓','◑','◒')`、`interval=3.0`、`doc_search=True`、`doc_summary=True`、`disable_thinking=1`、`max_req_bytes=32768`、`single_max=40000` 及 `eureka_alpha_runtime` 读写 `message_activity` / `tasks.model_context_usage` 正常。
+  - 回滚：`kubectl --context kubernetes-admin@kubernetes -n alpha-eureka-dev rollout undo deploy/alpha-eureka-v2-api deploy/alpha-eureka-v2-bot deploy/alpha-eureka-v2-worker`（保留新增增量表/列无破坏性影响）。
+- **未验证项**：钉钉单聊真机端到端验收（IM-06 动态表态撤回/重贴节奏、IM-05 拟角标与分段条视觉效果、文档总结进度消息撤回与最终总结输出）。
+
+### 本日记录
+
+- 10:14 · E-005 / E-009 合并 `origin/agent-loop@88d19b7` 至 `codex/agent-loop-ops`（`5b96108`，优先保留 `agent-loop` 逻辑，新增单一迁移头 `0071_merge_agent_loop_activity`），定向测试合计 176 passed（单测 128 + PG 集成 48）、`helm lint` 通过并推送远端；在 `alpha-eureka-dev` 完成 `0065`/`0066` 幂等建表与 `eureka_alpha_runtime` 授权，构建推送 `sha256:c5d57a5f7b3164254b76ceda1ec125ec25d4b8deae6c7de1e0e5ce2178ae4695` 并滚动更新 `api`/`bot`/`worker`，健康探针与容器内配置核验全部通过，待真机验收。
+- 09:36 · E-009 本地实现文档总结实时进度显示与完成后自动撤回：新增 `RobotReplies.send_private_progress` 与线程安全 `DocSummaryProgressTracker`（阶段更新先发新后撤旧，窗口最多保留 1 条进度；`_process` 与选卡回调 `finally` 统一撤回所有进度消息，避免残留）。定向单测 57 passed，PostgreSQL 端到端集成 2 passed；已本地提交 `bae9077`。
+
 ## 2026-12-23
 
 ### 下次先做
 
-- **IM-06 动态执行表态** 已按用户确定的四帧加载标识（◐/◓/◑/◒）完成本地实现，独立 message_activity 状态投影和 Worker 后台刷新。0066 新表迁移先执行再启用，默认关闭、eureka-dev 配置启用。发布前待用户授权；真机验证原消息「收到→执行阶段→已回复」、动画频率、待补充/取消止转、不串角标；不发额外进度卡。
-
-- **IM-05 富文本拟角标** 用户 20:20 确认保留普通富文本，以样式模拟角标。当前候选在正文后用引用块、小号视觉层级（仅引用/斜体，不承诺 HTML 字号）与 10 段图形字符展示实际用量；无新迁移或权限。关联回归 143 passed / 2 skipped；待授权发布后确认 PC / 移动端引用样式和进度条，非原生气泡外角标。
-
-- **IM-05 修正** 20:18 用户明确角标须附机器人发出的消息，不贴用户原问题。普通 sampleMarkdown 及机器人单聊发送接口未提供自定义角标/图形进度组件；官方 text emotion 不支持机器人出站消息。本轮原消息角标候选已撤销（无提交、无部署），rev53 保持不变。若接受同一条无按钮只读卡片，验证结构化辅助区与真实进度组件；若坚持普通气泡外原生角标，须钉钉确认公开能力。禁止改为个人身份代发。
-
-- **IM-05 标准富文本 AI 标签及上下文用量** 本地实现与回归通过。迁移 0065 新增任务数字峰值字段；发布前须确认候选和真实 provider 窗口上限（未知保持 0），先迁移、再滚动服务，验收桌面/移动端普通消息尾注、长上下文超预算、无用量的固定消息。未授权再次发布。
-
-- **REL-01 / DP 真机验收** rev52 已部署（6000133）；原周报→致谢→知识库限定与独立请求路由通过，长会话 resume_question / resume_interrupted 仍超预算，显式选人及 DP-03 未通过验收。先按[rev52 证据](evidence/E-005/live-2026-12-23-r52.md)统一恢复轮预算、关系/工具选择边界，再复验；知识库整库与部门总监数据源独立准入。
-
-- **C09 / MEM-04 / CHAT-01 / IM-04** 本地候选完成；发布前先确认新旧 Worker 消费隔离及待处理密文/检查点回滚边界。发布后按 [revision 50 验收条件](WBS.md#rev50-review) 验证普通闲聊、身份及能力答复、周报搜索后限定知识库、标题链接和选择卡，实际总监无权威数据时明确不可核实。
-- **CONTACT-DETAIL** 本轮不新增组织权威接口；本人部门负责人和总监须单独验证数据源、身份和委托，不能用直属主管推断。真实数据 benchmark 沿用用户暂缓决定。
-- 12 月 22 日其余待验项沿用，先核对 revision 50 覆盖，尤其 IM-02、CAL-ATTENDEE-02、MSG-01。
+- **IM-06 动态执行表态** 已按用户确定的四帧加载标识（◐/◓/◑/◒）完成本地实现，独立 message_activity 状态投影和 Worker 后台刷新。0066 新表迁移先执行再启用，默认关闭、eureka-dev 配置启用。
+- **IM-05 富文本拟角标** 保留普通富文本，正文后用引用块、小号视觉层级与 10 段图形字符展示实际用量（迁移 0065 新增任务数字峰值字段）。
+- **E-009（文档总结第一步：档位 1 + 档位 3）**：已在 `alpha-eureka-dev` 的 `alpha-eureka-v2-worker` 验证发布（`b93e5f5` / `sha256:4690dbb9...`），下一步随本次合入版本一并真机验收文档总结与进度提示撤回。
+- **REL-01 / DP / C09 / MEM-04 / CHAT-01 / IM-04 / CONTACT-DETAIL** 沿用 `origin/agent-loop` 12 月 23 日验收条件。
+- E-OPS-005/006 沿用 Alpha 运维台真人复核清单。
 
 ### 当前状态
 
-- 20:40 · IM-06 本地候选：可信 Stream 私聊原问题绑定、Runtime 语义事件、三秒四帧可配置动画、后台互斥认领、失败不阻断任务、待决/终态止转。迁移 0066 添加独立表及运行账号表权限；全量 1220 passed / 51 skipped / 0 failed、收尾 17 passed、Helm lint 通过。未发布。
-
-- 20:22 · IM-05 本地仅修改渲染：保留 sampleMarkdown，署名置于引用辅助区，已知模型窗口才给 Context 比例，否则请求预算条明确标识；数值超 100% 不截断，固定命令无统计只署名。定向 17 passed，关联回归 143 passed / 2 skipped；未发布，rev53 仍运行。
-
-- 20:06–20:10 · rev53 已发布（c1bd6fc），迁移字段、服务及 smoke 通过。真实问候与周报统计匹配，/whoami 无继承统计；用户截图指出署名仍是正文追加，不接受此 UI，要求独立标签与进度条。见[rev53 真机记录](evidence/E-005/live-2026-12-23-r53.md)。下一步核对只读卡片形态/真实模型上限，待用户确认对原非交互富文本规则的取舍。
-
-- 19:58 · IM-05 标准富文本使用纯文本尾注“由 AI 发送”；任务用量采集覆盖实际模型输入/输出 token 及 32 KiB 请求预算，检查点与 Outbox 按原任务绑定；未知 provider 窗口不猜测。全量 1197 passed / 51 skipped / 0 failed、Helm lint 通过，最终配置变化定向 12 passed。仅本地候选，rev52 不变，PC/移动端未验收。
-
-- 19:00–19:10 · 用户授权发布 rev52，三组件同摘要且 smoke 通过。DP-01 典型三轮、DP-02 独立查人和旧澄清回显通过；长会话恢复预算仍失败，选择卡、多任务同序号、移动端与回退尚未完成。见[rev52 脱敏真机记录](evidence/E-005/live-2026-12-23-r52.md)。无真实业务写入；未再次发布。
-
-- 18:21–18:31 · 本人完成委托授权，rev51 身份自动续跑、文档部分结果富文本、待决期间能力咨询与范围保留、部门总监限制、同名选择卡一次提交通过。致谢因请求超预算失败，后续查库丢词；独立查人混入原知识库任务，已取消测试待决。按[脱敏验收记录](evidence/E-005/live-2026-12-23-r51.md)修订本地代码；新候选未部署，DP-01/02/03 等仍未完成。
-
-- 本地代码已提交为 `agent-loop@70f0d6e`，工作区在交接前干净。DP-01a/b、DP-02、DP-03、TS-01、CAP-01 全量 `1192 passed / 51 skipped / 0 failed`，含临时 PostgreSQL。旧会话兼容与新元数据顶层存放已实现。发布前仍需核对在途任务和回退边界。尚未构建、推送、部署或真机验收。详情见[开发计划](WBS.md#dialogue-plan)。
-
-- REL-01 只读预检显示 eureka-dev/eureka-v2 仍是 revision 50，同一旧镜像摘要用于 API、Bot、Worker，Worker 2 个就绪副本。`make lint` 通过，尚未执行镜像构建、服务端预演、发布或客户端联调。
-
-- 前一批本地候选覆盖初始回复协议、文档查询条件续接、受控 Markdown 和签名偏好选择，当时锁定依赖全量 1177 passed / 51 skipped。本次 `70f0d6e` 已在其上完成对话关系改造。真实 benchmark 暂缓，revision 50 模型原文未知。
-
-- 早先在 `agent-loop@5cfb23a` 对 revision 50 做只读核对，三个 Deployment 镜像摘要前缀一致（5840d7b8a1da），未核实镜像对应提交。用户截图与时段日志可相互印证，未读取模型原文。合成探针当时复现四项偏差，现以本次全量回归和待做的真机验收为准。
+- 20:40（`origin/agent-loop`）· IM-06 动态表态与动画完成本地开发（全量 1220 passed / 51 skipped，收尾 17 passed，Helm lint 通过），IM-05 富文本拟角标与用量采集、DP-01~03 / TS-01 / CAP-01 对话决策与文档范围续接均已合入 `codex/agent-loop-ops`。
+- 18:13（`codex/agent-loop-ops`）· E-009 文档总结第一步已提交推送 `5af005a`，`alpha-eureka-dev/alpha-eureka-v2-worker` 运行 `sha256:4690dbb9...`，`alpha-ops-oa` 运行 `5c9c8f81`。见 [WBS](WBS.md)。
 
 ### 本日记录
 
-- 20:40 · IM-06 动态表态与动画完成本地开发，全量 1220 passed / 51 skipped，收尾 17 passed；真实钉钉撤回/重贴、移动端与多任务待验。
-
-- 20:22 · IM-05 富文本拟角标分隔及分段条本地候选通过 143+2 关联回归（含定向 17），无新增迁移、权限与消息渠道；真机待发布。
-
-- 19:58 · IM-05 本地测试：标准消息署名与模型任务峰值，迁移 0065，模型窗口参数默认未知；覆盖真实返回统计、超限、跨任务、Worker 重启和独立 Outbox 发送；全量 1197 passed / 51 skipped，收尾定向 12 passed，lint 通过；未发布。
-
-- 18:31 · DP-01/02/IM-04 rev51 真机：身份、部分文档、能力边界、选人卡通过；致谢预算和独立请求串接失败，完成本地修订，定向 60 项及待决隔离 6 项通过，最终全量 1194 passed / 51 skipped，Helm lint 通过；真机复验待授权发布。
-
-- 18:18 · REL-01 / DP 续接真实端验收：rev51 运行状态确认，单聊收件/授权提示可见；授权待用户完成。暂停模型与业务真机用例，不将部署成功计为对话验收。
-
-- 17:17 · REL-01 本地提交 `70f0d6e` 后工作区干净。只读核对 eureka-dev revision 50 与三个 Deployment 镜像，Helm lint 通过。未发布，发布与客户端验收仍待续。
-
-- 17:14 · DP-01 至 CAP-01 最终全量 1192 passed / 51 skipped / 0 failed。新增知识库范围受限后保留原词、同序号自动消歧及旧版载荷兼容用例。工作区未提交、未部署，REL-01 真机与回退演练待续。
-
-- 17:06 · DP-01 至 CAP-01 完成首批本地代码与针对性回归。致谢后的文档范围续接、待决期间能力咨询、多任务签名选择卡和旧检查点证据键已覆盖。30 项针对性回归通过，整批回归待跑，未修改数据库或部署。
-
-- 16:44 · DP-01 / TS-01 / CAP-01 完成代码对照和开发拆分。现有 test_scope_refinement_is_bound_to_latest_delivered_query_and_keeps_filters 单测 1 passed，内存探针复现插话后工具失去条件绑定。未修改业务代码、数据库，未部署或真机联调。
-
-- 16:35 · CHAT-01 / MEM-04 / IM-04 本地候选最终全量 1177 passed / 51 skipped / 0 failed；新增缺陷合成定向 12 passed，旧兼容/覆盖提示修复定向 4 passed。未发布，未联调真实钉钉。
-
-- 16:07 · CHAT-01 / MEM-04 评估对话策略、类型化任务上下文与能力描述。建议在统一决策中区分对话关系与下一步动作，按需校验只改范围的查询，复用 ToolSpec 与请求准入生成能力说明。仅供讨论，未定版。
-
-- 11:51 · C09 / MEM-04 核对 session_memory、goal_controller 和迁移 0056/0057。讨论模型生成完整查询、运行时校验范围与权限的方案，未改业务代码或数据库。
-
-- 11:01 · C09 / MEM-04 / CHAT-01 / CONTACT-DETAIL / IM-04 对照用户截图、测试环境日志和本地源码完成分析。09:53 文档部分结果后下一轮直接澄清，多个无工具决策交付帮助卡，具体模型输出未知。
+- 20:40（`origin/agent-loop`）· IM-06 动态表态与动画完成本地开发，全量 1220 passed / 51 skipped，收尾 17 passed；真实钉钉撤回/重贴、移动端与多任务待验。
+- 20:22（`origin/agent-loop`）· IM-05 富文本拟角标分隔及分段条本地候选通过 143+2 关联回归（含定向 17），无新增迁移、权限与消息渠道。
+- 19:58（`origin/agent-loop`）· IM-05 标准消息署名与模型任务峰值，迁移 0065，全量 1197 passed / 51 skipped。
+- 18:31（`origin/agent-loop`）· DP-01/02/IM-04 rev51 真机修订，动态披露与待决路由优先级调整，全量 1194 passed / 51 skipped。
+- 18:13 · E-009 提交 `b93e5f5` 精简文档总结工具描述并部署至 `alpha-eureka-dev/alpha-eureka-v2-worker`（`sha256:4690dbb9...`）。
+- 18:06 · E-005 提交 `48d7e16` 迁移旧版「处理中 → 已完成」回应（现由 `origin/agent-loop` 的 IM-06 动态执行表态取代）。
+- 17:56 · E-009 提交 `905f769` 修复长文档总结续租、提升单次直读上限至 40,000 字并补齐 `log_fields` 结构化遥测。
+- 17:45 · E-009 提交 `0f0c89a` 实现文档总结第一步并滚动更新 `alpha-eureka-v2-worker`。
+- 16:29 · E-OPS-005/006 只读核对 Alpha，7 天及 30 天异常筛选分别 64 和 140 条，问题中心均 0 条。
+- 15:49 · E-OPS-005 修复多轮入口沿用问题筛选导致上下文缺失，更新 Alpha 运维台静态资源。
+- 15:33 · E-OPS-005/006 在 Alpha 发布采集质量与评测中心。
+- 10:24 · E-OPS-001 解决采集和 Markdown、群聊署名、问候路由冲突，汇合两条迁移历史。
 
 ## 2026-12-22
 

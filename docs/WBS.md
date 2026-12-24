@@ -1,5 +1,26 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-23 · E-OPS-005 · Alpha 多轮时间线发布 DONE，真人复核 IN_PROGRESS
+
+- 0d4c8d5 修改 web/admin/src/conversations.tsx、conversations.css 及 scripts/ops_thread_check.cjs。独立打开近 30 天同会话时间线，定位当前轮，按页审计预览，关闭后保留原筛选。
+- npm run build 和 Chrome 合成检查通过，覆盖 80 轮定位、前后翻页、窄屏、权限拒绝、重试、两分钟隐藏和详情。未用真人身份读取正文。
+- deploy/alpha-ops-oa.yaml 固定 5c9c8f81。kubectl rollout status 通过，公网入口及脚本 200，脚本与构建一致，匿名查询 401。API、Bot、Worker UID 未变且重启数为零。未修改数据库、网关和真实环境。回滚可恢复 bb45318 的运维镜像 3dbd2e40。
+
+## 2026-12-23 · E-OPS-005/006 · Alpha 运维发布 DONE，实机与离线模型验收 IN_PROGRESS
+
+- 876a334 新增运维质量汇总、多轮会话时间排序、加密案例、七维评分与安全阻断、版本对比和固定 200 项回归。2a99638 增加报告导入、裁判与覆盖率测试和说明。变更范围为 src/eureka/ops、web/admin、migrations/versions/0070_ops_benchmark.py、deploy、scripts、tests 和 [运维手册](ops-admin.md)。工作分支 codex/agent-loop-ops。
+- 本机全量 pytest 初次收集错误和强制 UTF-8 引起的 pgserver 初始化失败已修正。默认编码 python -m pytest -q --tb=short --basetemp=.venv/alpha56-release 得 1155 passed / 72 skipped。另跑 test_ops_judge、test_ops_oa、test_ops_eval 共 19 passed。npm run build 通过，有大包警告。Chrome 合成页面验证质量、入库表单、版本与回归明细。ops_workplace.py 82590c5 876a334 两侧均 200/200，基线契约一致。离线裁判模拟与无服务拒绝通过，真实模型未启用。
+- kubernetes-admin@kubernetes / alpha-eureka-dev，postgres Service 指向 postgres-pvc，PVC alpha-eureka-dev-postgres 已绑定。ops_alpha_benchmark.py 先回滚预演、再 --apply 提交，仅预建运维三表与受限权限、导入一份报告和运行版本。业务迁移头仍为 0064_ops_traces。仅更新 alpha-ops-oa，docker push 与 kubectl rollout status 成功，摘要见 deploy/alpha-ops-oa.yaml。API、Bot、Worker UID 不变，重启数均 0。回退仅恢复独立 console 镜像 sha256:97b979cea1851dc996f9570f949a5a408e464b1a6e19958af2a4a831234cff86，保留新增运维表。
+- 登录页面 200，未登录访问质量、评测、回归、总览均 401。两种数据库角色的实际权限隔离通过。近 30 天只读汇总 634 条，588 条早于首条采集。真实业务样本不写入测试库。未发送真实钉钉消息，白名单真人复核、端到端评分、历史缺失内容和逐步工具回放仍有限制。
+
+## 2026-12-23 · E-OPS-001 · 运维平台选择性合并（本地 DONE）
+
+在 `codex/agent-loop-ops` 上基于 `origin/agent-loop@5cfb23a` 集成运维采集、权限、复核、回归、版本与诊断。改动位于 src/eureka/ops、任务与投递采集点、web/admin、migrations、deploy、scripts 和 tests。保留目标分支业务，排除 f7155d4、92f1ede、c14ba22。见 [决策记录](adr/DECISIONS.md)。提交可用 `git log -1 --grep=E-OPS-001` 定位。
+
+- 本地 `python -m pytest -q` 定向首轮 40 passed，覆盖 test_legacy_memory_migration、test_merge_scope 单头、test_ops_admin、test_ops_oa、test_onboarding_cards、test_robot_replies 和 test_unified_agent_loop_postgres 的未读消息组合流程。新增 Markdown 正文校验通过。扩测 0068 路径曾有一次失败列表响应缺少 items，补充 HTTP 状态断言后未复现，原因未确认。两条升级路径的 test_business_trace_and_audited_evidence 及 test_inbox_postgres 的并发投递、帮助回放复跑共 4 passed。
+- `alembic heads` 仅 0069_merge_ops_heads。临时 PostgreSQL 从 0064_legacy_clear_history、0068_ops_outcomes 升级并回退至 0062，通过。仅在临时库做降级验证。前端 `npm run build --prefix web/admin` 通过，有大包提示。`helm lint deploy/helm/eureka` 通过，未提供真实镜像参数。
+- 未推送、部署或修改集群数据库，无本次真机验收。放弃集成可切回原分支。发布前需复核真实企业 OA 配置、失败查询稳定性和回调隔离，保留原镜像与数据库备份。
+
 <a id="dialogue-plan"></a>
 ## 2026-12-23 · 对话决策优先的开发计划 · 开发中
 
@@ -110,6 +131,25 @@
 - **本地修复，待人工复验**。单一文档搜索目标有可见候选时，复用现有部分结果回复直接交付，保留已查到的文档与覆盖范围提示。该信号不作为完整证据。使用隔离 PostgreSQL 复现三页 30 条仍有下一页，验证 AI 卡片和 Outbox 备用交付，定向 114 passed / 3 skipped，全量 1090 passed / 51 skipped。
 
 ## E-OPS-001 · 运维台和回归库 · IN_PROGRESS
+
+- Alpha 分类统计与分步诊断已发布。35 项定向测试通过。线上复核 9 条历史问候均已排除，截图案例归类为正常问候。实际能力咨询、不同异常分支的真人验收待补。部署、回滚和未验证范围见 [统计分类验收](evidence/E-OPS-001/alpha-outcomes.md)。提交可通过 git log --grep="classify onboarding" 定位。
+
+- Alpha 失败诊断已发布，线上 OA 真人页面待验。通过 migrations/versions/0067_ops_failure_facts.py 和 deploy/ops-review-grants.sql 预建只读视图，不变更业务迁移版本。ops/admin.py、reviews.py 和 web/admin/src 下的 diagnosis、main、types、conversations 展示失败码、投递结果和原问题入口。pytest tests/test_ops_oa.py tests/test_ops_admin.py 共 10 项通过。前端构建和 Chrome 模拟失败链路跳转通过。只读复核用户样例为 Unsupported，帮助卡已送达，无法确认历史具体分支。
+- kubernetes-admin@kubernetes / alpha-eureka-dev 仅滚动更新 alpha-ops-oa，镜像摘要 afca4af60c98，rollout 成功。首页首次检查超时，复测和新版脚本 200，匿名总览和链路 401。业务 Pod 未变。回退可核对部署后使用 rollout undo deployment/alpha-ops-oa 恢复 031f16a8d28c，保留视图。提交见 git log --grep="explain failures"。
+
+- Alpha 采集归属与执行版本修复已发布。复算 609 条任务，589 条早于首条采集请求，9 条为采集期回调或续办，11 条为采集期用户消息，其中 4 条有提问与回复，另 7 条有写入子任务投递记录。发布后首次抽样 2 条真实消息问答均有记录，含 1 条确认卡。见 [采集与版本验收](evidence/E-OPS-001/alpha-turns.md)。更多写入终态、回调组合待验。
+
+- 阶段三、四已部署 Alpha，真实钉钉侧栏人工验收待完成。见 [对话中心与问题中心验证记录](evidence/E-OPS-001/alpha-reviews.md)。本次只发布独立运维服务，保留现有回调与业务部署。采集存在缺口，缺少正文时不推断结果。提交可用 git log --grep="Alpha conversation review" 定位。
+
+- Alpha 用户姓名展示（IN_PROGRESS，待钉钉页面确认）。ops/collector、oa、admin、web/admin、deploy/alpha-ops-oa.yaml 和 tests/test_ops_oa.py 已更新。仅 OA 白名单成员参与姓名匹配，目录失败回退短编号。pytest tests/test_ops_oa.py tests/test_ops_admin.py 共 8 项通过，npm run build 通过。kubernetes-admin@kubernetes / alpha-eureka-dev 仅更新 alpha-ops-oa，镜像摘要 7a1e841b692e，rollout 成功。Pod 内只读验证匹配 1/1，公网匿名请求用户接口返回 401。无迁移，回滚用 kubectl rollout undo deployment/alpha-ops-oa 在同一命名空间恢复上一版本。提交见 git log --grep="show roster names"。
+
+- Alpha OA 独立入口已发布，真人免登待确认。见 [运维说明](ops-admin.md)。独立镜像摘要 166641ba06ed，部署文件 deploy/alpha-ops-oa.yaml。未更新业务镜像、库和原回调。白名单使用安装 Secret 中原有三人名单，允许同等审阅并记录身份假名。
+- pytest -q tests/test_ops_oa.py tests/test_ops_admin.py 7 通过，npm run build 通过。Nginx 独立配置 nginx -t、服务端预检、挂载比对与热加载通过。变更前后两条 Alpha 精确回调无参数 GET 均为 400 / 404，不等同于真实卡片或授权执行。公网 8443 首页和脚本 200，五个匿名数据接口 401，无 Basic 挑战，错误来源 403。初版钉钉侧边栏取码失败，已增加兼容调用和独立网页登录，Chrome 实测跳转到钉钉登录页，未代用户确认。回滚先运行 scripts/ops_edge.py rollback 撤回独立入口，不重启业务 Pod。
+
+- 2026-12-22 Alpha 阶段一已部署，阶段二采集已启用，真实对话验收待完成。应用 9fc6df1，Helm revision 84。脱敏证据、部署变化和回滚说明见 [Alpha 验证](evidence/E-OPS-001/alpha-84.md)。不代表生产准入或正式 Benchmark 已完成。
+
+- 阶段一、二在当前合并分支实现。0063/0064 仅新增运维对象。业务视图复用任务和投递状态，独立采集会话输入、工具、观察与回复，审阅单独授权。详见 docs/ops-admin.md。Alpha 限本次批准的安装。未迁移 eureka-dev。
+- 定向 pytest 20 通过（含 PostgreSQL、权限、有效期、单群聊、多工具开关和满队列）。前端生产构建通过。额外旧用例 test_e005_three_way_calendar_todo_comparison 在本分支和独立 3811b4c 上均因 conditional_todo.read_calendar_range 已移除而失败。没有把合成测试视作钉钉客户端验收。
 
 - 隔离分支：`codex/eureka-ops-admin`，基于 `714af9e`；React/Vite 界面、同源只读接口、独立统计 schema 和二元评测 CLI。默认关闭；部署/回滚和统计口径见 [运维说明](ops-admin.md)。
 - 本地：npm 生产构建、Chromium + FastAPI + 合成 PostgreSQL 数据冒烟、Helm lint 和开关渲染通过。回归选集 275 通过，另有 47 项失败与原基线失败项完全相同；没有把选集报告为全绿。

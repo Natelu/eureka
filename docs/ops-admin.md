@@ -1,5 +1,60 @@
 # Eureka 运维台与回归库（alpha）
 
+## 采集质量和评测中心
+
+在 Alpha 的采集质量页，历史是第一次采集请求受理时间以前的任务。页内时间筛选只影响任务与阶段耗时。采集健康显示最近 2 分钟有心跳的采集器数，丢弃数是 24 小时内活跃实例的进程累计值。记录内容受脱敏规则和保留期限制，部分历史数据没有原文。没有可信版本的记录标记为未知。发布信息由导入工具获取当时运行的 Worker 镜像、启动时间、模型配置与提示词模块的内容指纹。指纹不包含用户上下文，镜像分层更新的版本会标注 incremental。
+
+对话中心的「查看多轮会话」按同一个人、同一聊天的会话指纹和时间排列。它可能包含不同任务，不能据此推定后续操作属于哪一条请求。阶段耗时来自事件与工具记录，首轮模型前包含预处理，发送耗时不含用户阅读等待。按记录的工具调用估算完整性，过滤后的输入和输出不计入完整记录。现有姓名展示只为名单内的本企业用户解析姓名，未授权、无法匹配或历史缺失时回退匿名编号。
+
+### 固定业务回归
+
+在干净工作区使用受信任的基线和候选完整提交，运行以下命令。被测代码仅使用临时目录中的 git archive，基线 tests 和配置对两侧相同。清除业务环境变量并限制 Python 网络连接，不允许把不可信代码当作测试源。执行器不是系统级沙箱。代码测试只表示合成条件下的契约通过率。
+
+```powershell
+.venv/Scripts/python.exe scripts/ops_workplace.py 82590c5 876a334 .venv/alpha56-pair.json
+.venv/Scripts/python.exe scripts/ops_alpha_benchmark.py .venv/alpha56-pair.json
+```
+
+第二条命令在指定 Alpha 库执行事务演练并回滚。审核报告、集群、应用版本与授权后加 `--apply` 可将本机生成的报告及 Worker 信息写入运维区。仅接受受信任来源，保留同一 run_id 可防止重复导入。Alpha 沿用 0064_ops_traces 业务版本，预建 0070 对象，之后正式升级时 CREATE TABLE IF NOT EXISTS 兼容。其他环境用正常迁移并应用 deploy/ops-benchmark-grants.sql。回退时仅恢复独立运维镜像，保留新增表和证据。
+
+### 脱敏案例和七维评测
+
+1. 在对话中心选择「加入评测集」，将问题、上下文与模拟环境改写为合成数据。禁止复制原文、真实身份、凭据或私有链接。预期工具按顺序用英文逗号分隔，预期参数填一个 JSON 数组，每步对应一项。不调用工具时填「无」与空数组。案例按来源任务唯一保存，内容加密，读取需审计。案例是人工整理的长期测试资产，不自动拷贝原会话。
+2. 在隔离环境用相同输入独立运行两个版本，保留模拟的工具结果和安全断言。评测中心可以人工录入七维分，也可以在有本地评审模型时运行 `python -m scripts.ops_judge sample.json --model MODEL --target SHA`（项目 src 在 PYTHONPATH 内），将输出 JSON 导入并复核。仅支持本机回环接口，不使用机器人模型凭据。不可把线上工具接入回放。示例输入见 scripts/ops_eval_cases/judge-example.json。
+3. 规则检查工具顺序、参数、步数和安全证据。本地模型评估完成度、准确性、多轮及体验。人工与各 AI 裁判版本单独排名，手工导入需自行核对被测版本和评分来源，不作为自动上线授权。同案例、版本、裁判只接受一份成绩。七项分值 0 到 5，权重依次为完成 30、准确 25、工具 15、参数 10、上下文 10、体验 5、效率 5。越权、未经确认写入或虚假成功直接零分并阻断。比较使用两侧共同案例，排行榜使用所有参评版本的交集。没有合格样本显示无分。
+4. 回归页可按退化、改进或无有效分筛选，查看各侧断言与耗时。七维案例可分维度查看差距。离线测试不保留工具原文，线上采集链可通过案例来源回看。
+
+对话中心可按记录来源查看采集期用户消息、回调及续办、历史记录。首条留存请求的业务受理时间用作分界，历史中可能含重放后留下的片段。有问有答表示两类记录均存在，含确认卡和表单，不能据此判定任务完成或正文未过期。执行版本 src- 前缀对应启动时实际 Python 源码指纹，不是 Git 提交号。部署时应同时核对镜像摘要，见 [采集验收](evidence/E-OPS-001/alpha-turns.md)。
+
+## 对话中心和问题中心
+
+从用户页点击姓名可按用户查找，或进入对话中心按时间、工具、上报版本和任务状态筛选。同会话展示相同用户与聊天范围内的记录。正文预览和问答关键词搜索仅对当前批次生效，每批 25 条，翻页继续核对。覆盖统计按关键词匹配前的筛选范围计算。最后提交的回复可能是卡片或中间回复，不能替代客户端投递证据。
+
+打开链路后点击查看正文，可展开工具参数和结果。点击查看或编辑评价，按需要填写完成度、准确性、体验、工具、参数和效率，选择问题分类并配套设置处理状态，保存后在问题中心按请求受理时间筛选。收藏独立于问题状态。评价编辑和正文展示两分钟后收起，备注请及时保存。备注禁止填写用户原文、凭证和链接。记录按任务追加，旧修订保留供追溯。当前没有自动清理评价历史的任务，上线范围扩大前应确定保留期限。
+
+部署见 [Alpha 记录](evidence/E-OPS-001/alpha-reviews.md)。正常新安装升级到 0068 后需执行 deploy/ops-review-grants.sql。早期 scripts/ops_alpha.py 固定目标为旧 postgres 实例，不用于当前 PVC 实例。
+
+总览的最近异常可查看业务结果和最新投递状态。点击查看链路，再从详情顶部进入原问题和回复。对话中心的处理分类支持正常问候、能力咨询、业务执行失败、系统异常和原因待确认。已确认的正常引导不计失败，历史 Unsupported 无法确认时仍单列。多次回执查询不等于多次发送。处理分类与人工问题分类独立。详见 [统计分类验收](evidence/E-OPS-001/alpha-outcomes.md)。
+
+## Alpha 公网运维入口
+
+在钉钉打开 https://eurekab.top:8443/alpha/admin/ 。工作台微应用优先使用 requestAuthCode，兼容旧版 runtime.permission.requestAuthCode。侧边栏取码失败时可以用钉钉网页登录。网页登录只申请 openid 和 corpid，在独立运维路径接收授权结果，不改动机器人回调。若钉钉提示未登记重定向地址，需在开放平台对应应用中追加独立运维登录返回地址，保留所有业务回调。运行环境必须匹配已部署的 HTTPS 来源和端口。
+
+独立 alpha-ops-oa 使用当前安装的 EUREKA_PRIVATE_MEMBERS。每次访问都检查挂载文件，变更按 Kubernetes Secret 卷投影周期生效。应用没有默认全员模式。所有名单成员都能查看运维数据和审计查看正文，不授予业务操作权限。会话最长两小时，保存在单实例内存中，重启后重新登录。运维公网服务不接收 Basic、旧审阅口令和浏览器传入的用户身份。下节的回环访问说明仅适用于旧内部接口。
+
+部署清单见 deploy/alpha-ops-oa.yaml。独立进程启动 eureka.ops.oa:create，前端使用 npm ci 和 npm run build，固定版本 dingtalk-jsapi 随应用打包。scripts/ops_edge.py check、apply 和 rollback 分别对初次接入执行校验、部署和撤回，仅对 eureka-dev 共享边缘网关增加运维前缀及登录限流。已挂载路由时无需再次 apply。只升级运维服务时无需重启网关、业务 API、Bot、Worker 或数据库。
+
+## 现行 Alpha 增补（优先于下列最初统计方案）
+
+在仓库根目录运行 `./scripts/ops_access.ps1 open`，访问 http://127.0.0.1:18081/admin/ 。账号 `eureka-ops`。另开 PowerShell 运行 `./scripts/ops_access.ps1 password` 复制登录密码，进入请求详情后用 `./scripts/ops_access.ps1 review` 复制个人审阅凭据。仅授权操作者在可信终端使用，粘贴后清理剪贴板，不在聊天里发送。当前只配置了一位审阅人，新增人员需要独立凭据和授权。转发中断后可重新运行 open。
+
+- 安装范围为 alpha-eureka-dev / eureka_alpha_dev。沿用现有 PostgreSQL，未绑定 PVC，Pod 重建有丢失风险。不要在此执行数据库重建。eureka-dev 使用不同的 0054 迁移线，禁止直接套用。
+- 新环境按 0062 → 0063 → 0064 升级。scripts/ops_alpha.py provision 只供 Alpha 首次部署前运行一次，生成独立随机凭据并写入 Kubernetes Secret。迁移后运行 grant 只授予 ops 对象权限。禁止重跑 provision 覆盖密钥。已启用时复用已有 Secret。停用可关 opsAdmin.detailEnabled、captureEnabled、enabled 并清空 reviewSecretName。回滚应用保留新增表。
+- 业务统计使用 traces、backlog、deliveries、writes 限列视图。只含 model_query、group_interaction 的请求列表按 task_id 关联，运行事件保留原 trace_id。没有明细的旧请求不补写正文。卡片和普通投递分开。过滤、超限、掉队、进程退出可能导致缺项，不据此判定质量或成功。
+- EUREKA_OPS_DETAIL_ENABLED=1 时，只有额外明确设置 EUREKA_OPS_DETAIL_SCOPE=installation 才包含该安装全部模型单聊和群交互。否则只接受 EUREKA_OPS_TEST_ACTORS JSON 数组中的个人单聊。仅采集机器人收到的业务请求，不采集普通群历史流、授权指令、Token 或内部推理。工具记录包含模型提议、执行器结果、已接入的 DWS MCP 调用和检查点。提交的回复与实际客户端显示分别核验。仅保存表单展示字段，排除回调和链接。每条最多 32 KiB，详细队列最多 128 条，正文 AES-GCM 独立 32 字节密钥，绑定安装、任务、步骤。审阅凭据使用个人标识加随机高熵密钥，服务端保存 SHA-256 摘要。授权审阅事先写审计，两分钟后页面隐藏明细。仅回环转发或受保护内网 HTTPS。
+- 正文 30 天后禁止访问。明细线程每 15 分钟调用仅能清理过期运维数据的函数，每表每次最多 500 条，事件及步骤保留 90 天。停用或高流量时检查积压。该函数不处理业务表、审计与评测结果。
+- 本地定向测试用 pytest -q tests/test_ops_admin.py tests/test_ai_card_stream.py tests/test_group_interaction_postgres.py::test_group_handoff_is_private_atomic_and_bound tests/test_unified_agent_loop_postgres.py::test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal tests/test_unified_agent_loop_postgres.py::test_progress_recovery_closes_once_and_falls_back_to_outbox。
+
 ## 部署边界
 
 - 同仓构建：React / TypeScript / Vite / Ant Design，静态产物由 FastAPI 的 `/admin/` 提供。Node 仅在 Docker 前端构建阶段运行。无新增业务入口。

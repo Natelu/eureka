@@ -1,3 +1,4 @@
+import {Quality,Benchmark,GroupsTable} from './quality';
 import React, { Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import Alert from 'antd/es/alert';
@@ -20,10 +21,13 @@ import Typography from 'antd/es/typography';
 import type { TableColumnsType, TableProps } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import 'antd/dist/reset.css';
-import { api, useRead } from './api';
+import { api, useRead, root, oa } from './api';
 import type { Load } from './api';
 import type { EvalCase, EvalDetail, EvalRun, EvalSide, EventRow, Overview, Page, ToolRow, Trace, UserRow } from './types';
 import './styles.css';
+import './conversations.css';
+import { Diagnosis, reason, receipt, classes, type Failure } from './diagnosis';
+import { Conversations, ReviewBox, type Filters } from './conversations';
 
 const { Title, Text, Paragraph } = Typography;
 // Keep row generics when wrapping the table with React.lazy.
@@ -50,8 +54,12 @@ const safeId = (x: string | null | undefined): x is string => Boolean(x && uuid.
 
 const screens = {
   overview: { label: '总览', description: '区分请求、模型用量和采集缺口。' },
+  requests: { label: '对话中心', description: '按用户和会话追踪提问、工具调用、回复与投递。' },
+  issues: { label: '问题中心', description: '按请求受理时间筛选团队标记的问题，进入详情更新处理进度。' },
   tools: { label: '工具', description: '工具执行次数与写入结果分开。已核实写入只计入提交后确认的结果，不计尝试或确认卡。' },
-  users: { label: '用户', description: '使用内部用户标识归属用量，不展示聊天正文。' },
+  users: { label: '用户', description: '按用户统计用量。未匹配到钉钉姓名时显示用户编号。' },
+  quality: { label: '采集质量',description:'检查记录覆盖率、阶段耗时和发布信息。' },
+  benchmark: { label: '评测中心',description:'从对话中心建立脱敏案例，按相同标准对比版本。' },
   evaluation: { label: '回归', description: '按套件查看基线与候选版本的结果。测试由独立 Runner 执行。' },
 } as const;
 type Screen = keyof typeof screens;
@@ -70,10 +78,12 @@ function readRoute(): Route {
 }
 
 const kindLabel: Record<string, string> = {
+  diagnostic: '处理分支',
   request: '请求', decision: '决策', tool: '工具', model: '模型',
   delivery: '投递', business: '业务结果', result: '任务结果', health: '采集状态',
 };
 const states: Record<string, string> = {
+  delivered: '已送达', submitted: '已提交', unsupported: '未支持', unavailable: '暂不可用',
   success: '成功', succeeded: '成功', ok: '成功', failed: '失败', error: '错误',
   timeout: '超时', pending: '等待', cancelled: '已取消', committed: '已提交',
   unknown: '未知', expired: '已过期', sent: '已发送', started: '开始',
@@ -103,7 +113,7 @@ function LoadPanel<T>({ value, reload, children }: {
       title={auth ? '没有查看权限' : value.code === 404 ? '未找到记录' : '暂时无法加载数据'}
       description={value.code === 401 ? '请在运维入口登录后重试。' : value.code === 403 ? '当前账号没有此资源的管理员权限。' : '请重试，或检查运维 API 是否可用。'}
       type={auth ? 'warning' : 'error'} showIcon
-      action={value.code === 401 ? <Button href="/admin/">管理员登录</Button> : <Button onClick={reload}>重试</Button>}
+      action={value.code === 401 ? <Button href={root}>重新登录</Button> : <Button onClick={reload}>重试</Button>}
     />;
   }
   if (value.status === 'ready') return children(value.data);
@@ -119,7 +129,17 @@ function OverviewView({ hours, refresh, reload, showTrace }: {
 }) {
   const value = useRead<Overview>(api('overview', new URLSearchParams({ hours: String(hours) })), refresh);
   return <LoadPanel value={value} reload={reload}>{(d) => <Space orientation="vertical" className="full" size="large">
-    {!d.last_event_at && <Alert title="这个时间范围没有已采集的记录" description="报表不回填尚未采集的数据。" type="info" showIcon />}
+    <Card title="业务库 · 单聊与群聊" size="small">
+      <Row gutter={[12,12]}>
+        {Object.entries({greeting:'正常问候',capability:'能力咨询',business_failed:'业务执行失败',system_failed:'系统异常',
+          unresolved:'原因待确认',received:'已受理请求',groups:'其中群聊',failed:'失败及结果未知',cards:'已接受的结果卡',
+          outbox:'出站记录',accepted:'有接受时间',verified:'已回查写入',jobs:'当前队列（含执行中）'}).map(([k,title]) =>
+            <Metric key={k} title={title} value={fmt(d.business[k])} />)}
+      </Row>
+      <Text type="secondary">按请求受理时间统计。正常问候与能力咨询不计失败。无明确原因的失败和未知结果单列，消息投递单独核对。</Text>
+    </Card>
+    <Title level={4}>采集器 · 仅含启用后的事件</Title>
+    {!d.last_event_at && <Alert title="当前窗口内暂时没有采集事件" type="info" showIcon />}
     <Row gutter={[12, 12]}>
       <Metric title="请求数" value={fmt(d.requests)} />
       <Metric title="活跃用户" value={fmt(d.active_users)} />
@@ -146,7 +166,7 @@ function OverviewView({ hours, refresh, reload, showTrace }: {
         columns={[
           { title: '时间（北京时间）', dataIndex: 'created_at', render: time },
           { title: '阶段', dataIndex: 'kind', render: (s: string) => onlyOwn(kindLabel, s) },
-          { title: '事件', dataIndex: 'name' },
+          { title: '异常说明', render: (_,r) => r.failure ? <>{reason(r.failure)}<br/><Text type="secondary">{receipt(r.failure)}</Text></> : r.name },
           { title: '结果', dataIndex: 'outcome', render: (s: string) => <Status value={s} /> },
           {
             title: '排查', key: 'trace',
@@ -194,8 +214,9 @@ const toolsCols: TableColumnsType<ToolRow> = [
   { title: '耗时 P95', dataIndex: 'p95_ms', align: 'right', render: ms },
   { title: '已核实写入', dataIndex: 'verified_writes', align: 'right', render: fmt },
 ];
-const usersCols: TableColumnsType<UserRow> = [
-  { title: '内部用户标识', dataIndex: 'user_key', render: (s: string) => <Text code>{s}</Text> },
+const usersCols = (open:(key:string)=>void): TableColumnsType<UserRow> => [
+  { title: '用户姓名', dataIndex: 'user_key', render: (key: string, row: UserRow) =>
+    <Button type="link" disabled={!oa} onClick={()=>open(key)}>{row.display_name || '用户'} <Text type="secondary">#{key.slice(0, 6)}</Text></Button> },
   { title: '请求数', dataIndex: 'requests', align: 'right', render: fmt },
   { title: '失败请求', dataIndex: 'failed_requests', align: 'right', render: fmt },
   { title: '已知输入 token', dataIndex: 'input_tokens', align: 'right', render: fmt },
@@ -219,7 +240,7 @@ function EventList({ events, empty }: { events: EventRow[]; empty: string }) {
   if (!events.length) return <Empty description={empty} />;
   return <ol className="timeline">{events.map((event, i) => <li key={event.event_id ?? i}>
     <Flex wrap align="center" gap="small">
-      <Text strong>{event.name}</Text><Tag>{onlyOwn(kindLabel, event.kind)}</Tag>
+      <Text strong>{event.name==='help_v1'?(event.details?.event_type==='reply_receipt_checked'?'查询帮助卡回执':'发送帮助卡'):event.name==='ops_request'?'收到请求':event.name==='ops_task_result'?'任务结束':event.name}</Text><Tag>{onlyOwn(kindLabel, event.kind)}</Tag>
       {event.details?.transaction_staged === true ? <Tag color="warning">待核实 · 事务内记录</Tag> :
         event.details?.event_type === 'ops_write_verified' ? <Tag color="success">已回查</Tag> :
         <Status value={event.outcome} />}
@@ -228,21 +249,121 @@ function EventList({ events, empty }: { events: EventRow[]; empty: string }) {
       <Text type="secondary">{time(event.created_at)}</Text>
       {event.duration_ms != null && <Text type="secondary">{ms(event.duration_ms)}</Text>}
     </Flex>
-    {event.details && <div className="timeline-details">
+    {event.details && <details className="timeline-details"><summary>技术字段</summary>
       {Object.entries(event.details)
         .filter(([key, value]) => Object.hasOwn(detailLabels, key) && miniValue(value) != null)
         .map(([key, value]) => <Tag key={key}>{detailLabels[key]}：{miniValue(value)}</Tag>)}
-    </div>}
+    </details>}
   </li>)}</ol>;
+}
+
+type RequestRow = { task_id:string; created_at:string; status:string; conversation_kind:string;
+  build?:string; steps:number; question:boolean; reply:boolean; limited:boolean; card_accepted:boolean;
+  delivery?:string; session_key?:string };
+type Span = EventRow & { span_id:string; step_no?:number; limited:boolean; build:string };
+type RequestInfo = RequestRow & { spans:Span[]; events:EventRow[]; review:boolean; truncated:boolean; failure?:Failure; classification?:string };
+const requestCols = (show:(id:string)=>void):TableColumnsType<RequestRow> => [
+  { title:'受理时间 · 北京', dataIndex:'created_at', render:time },
+  { title:'会话', render:(_,r)=> <>{r.conversation_kind === 'group'?'群聊':'单聊'} <Text type="secondary">{r.session_key?.slice(0,8)}</Text></> },
+  { title:'任务', render:(_,r)=><Status value={r.status.toLowerCase()} /> },
+  { title:'投递', render:(_,r)=>r.card_accepted?'结果卡已接受':r.delivery || '—' },
+  { title:'版本', render:(_,r)=>r.build?.slice(0,10) || '—' },
+  { title:'工具步骤', render:(_,r)=>r.build ? r.steps : '—' },
+  { title:'明细', render:(_,r)=>!r.build?'无采集':r.limited?'已过滤或截断':r.question && r.reply?'有问答':'部分记录' },
+  { title:'操作', render:(_,r)=><Button type="link" onClick={()=>show(r.task_id)}>查看请求</Button> }
+];
+
+function Evidence({d}:{d:RequestInfo}) {
+  const [contents,setContents] = useState<Record<string,unknown>>();
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState(false);
+  useEffect(()=>{
+    if (!contents) return;
+    const timer = setTimeout(()=>setContents(undefined),120000);
+    return ()=>clearTimeout(timer);
+  },[contents]);
+  async function reveal(form:React.FormEvent<HTMLFormElement>) {
+    form.preventDefault();
+    const token = String(new FormData(form.currentTarget).get('review'));
+    form.currentTarget.reset();
+    setError(''); setBusy(true);
+    try {
+      const res = await fetch(api('requests/'+d.task_id+'/content'),{method:'POST',cache:'no-store',
+        credentials:'same-origin',redirect:'error',headers:oa?{'X-Ops-Action':'review'}:{'X-Ops-Review':token}});
+      if (res.ok) setContents(await res.json());
+      else setError(res.status===403?'凭据无效或无查看权限':res.status===404?'内容已过期或未留存':'暂时无法查看');
+    } catch {setError('暂时无法查看')} finally {setBusy(false)}
+  }
+  const labels:Record<string,string> = {question:'用户提问',reply:'回复内容',proposal:'模型提出的参数',tool:'工具输入与结果',observation:'观察记录',mcp:'MCP 参数与返回',arguments:'实际查询条件'};
+  const timings=(items:EventRow[])=>{
+    const samples=items.flatMap(x=>x.duration_ms==null?[]:[x.duration_ms]);
+    return samples.length?ms(samples.reduce((a,b)=>a+b,0)):'—';
+  };
+  const model=d.events.filter(x=>x.kind==='model');
+  const first=model.find(x=>x.duration_ms!=null);
+  const before=first?Date.parse(first.created_at)-Number(first.duration_ms)-Date.parse(d.created_at):-1;
+  return <Card title="执行时间线 · 回复按提交记录展示" size="small">
+    <Flex wrap gap="small" style={{marginBottom:14}}>
+      <Tag>首轮模型前（含排队） {before>=0?ms(before):'—'}</Tag>
+      <Tag>模型 {timings(model)}</Tag>
+      <Tag>工具 {timings(d.spans.filter(x=>x.kind==='tool'))}</Tag>
+      <Tag>发送 {timings(d.events.filter(x=>x.kind==='delivery'&&x.details?.event_type==='reply_send_finished'))}</Tag>
+      {d.truncated&&<Tag color="orange">仅统计已加载部分</Tag>}
+    </Flex>
+    {!d.spans.length ? <Empty description="没有详细采集记录，历史正文不会回填" /> :
+      <>{contents ? <Button onClick={()=>setContents(undefined)}>隐藏正文</Button> : d.review &&
+        <form onSubmit={reveal} autoComplete="off"><Flex gap="small" wrap align="center">
+          {!oa && <input type="password" name="review" required autoComplete="off" placeholder="个人审阅凭据" aria-label="个人审阅凭据"/>}
+          <Button loading={busy} htmlType="submit">查看正文</Button>
+          <Text type="secondary">访问会被审计，正文两分钟后隐藏</Text>
+        </Flex></form>}
+        {error && <Alert type="error" title={error}/>}
+        <div style={{margin:'20px 0 0 6px'}}>
+        {[...d.spans,...d.events.filter(e=>e.kind==='model'||e.kind==='delivery').map(e=>({...e,
+          span_id:e.event_id!,limited:false,build:'',step_no:undefined}))].sort((a,b)=>a.created_at.localeCompare(b.created_at))
+          .map(s=><div key={s.span_id} className="execution">
+          <Flex gap="small" wrap align="center">
+            <Text type="secondary">{time(s.created_at)}</Text>
+            <Text strong>{labels[s.kind] || kindLabel[s.kind] || s.kind}</Text>
+            {s.step_no != null && <Tag>步骤 {s.step_no}</Tag>}
+            <Text code>{s.name}</Text><Status value={s.outcome.toLowerCase()}/>
+            {s.duration_ms != null && <Text>{ms(s.duration_ms)}</Text>}
+            {s.limited && <Tag color="warning">过滤或截断</Tag>}
+          </Flex>
+          {contents && s.build && <details open={['question','reply'].includes(s.kind)}>
+            <summary>{['tool','mcp'].includes(s.kind)?'展开参数与返回结果':'正文'}</summary>
+            <pre>{Object.hasOwn(contents,s.span_id) ? (typeof contents[s.span_id]==='string' ?
+              String(contents[s.span_id]) : JSON.stringify(contents[s.span_id],null,2)) : '已过期或不可用'}</pre>
+          </details>}
+        </div>)}</div></>}
+  </Card>;
+}
+
+function RequestView({id,refresh,reload}:{id:string;refresh:number;reload:()=>void}) {
+  const value=useRead<RequestInfo>(api('requests/'+id),refresh);
+  return <LoadPanel value={value} reload={reload}>{d=><Space orientation="vertical" size="large" className="full">
+    <Flex gap="small" wrap><Text code copyable>{id}</Text><Status value={d.status.toLowerCase()} />
+      {classes[d.classification||'']&&<Tag>{classes[d.classification!]}</Tag>}</Flex>
+    {d.truncated && <Alert type="warning" title="仅显示前 100 条明细和前 200 条事件"/>}
+    <Diagnosis failure={d.failure} events={d.events}/>
+    <Evidence key={id} d={d}/>
+    {oa&&<ReviewBox key={'review-'+id} id={id}/>}
+    <Card title="运行事件 · 提交发送不代表客户端已收到" size="small"><EventList events={d.events} empty="没有运行事件"/></Card>
+  </Space>}</LoadPanel>
 }
 
 function TraceView({ id, refresh, reload }: { id: string; refresh: number; reload: () => void }) {
   const value = useRead<Trace>(api(`traces/${id}`), refresh);
   return <LoadPanel value={value} reload={reload}>{(d) => <Space orientation="vertical" size="large" className="full">
+    <Diagnosis failure={d.events.find(e=>e.failure)?.failure} events={d.events}/>
+    {d.events.some(e=>['greeting','capability'].includes(e.classification||''))&&
+      <Tag color="green">{classes[d.events.find(e=>['greeting','capability'].includes(e.classification||''))!.classification!]} · 不计入失败</Tag>}
+    {oa&&Array.from(new Set(d.events.flatMap(e=>e.failure?[e.failure.task_id]:[]))).filter(safeId).map(id=>
+      <Button key={id} type="primary" href={root+'?view=requests&trace='+id}>查看原问题、回复和执行明细</Button>)}
     <Text code copyable>{d.trace_id}</Text>
     {d.truncated && <Alert title="链路超过显示上限" description="这里只展示前 200 条事件。未显示的终态不能判定为失败或成功。" type="warning" showIcon />}
     <Card title="QA · 请求与可见交付" size="small">
-      <Paragraph type="secondary">仅展示交互类型及投递状态；不保存或展示聊天原文。</Paragraph>
+      <Paragraph type="secondary">回执只反映消息投递状态。多次查询回执不代表重复发消息。</Paragraph>
       <EventList events={d.events.filter(e => e.kind === 'request' || e.kind === 'delivery')} empty="没有请求或投递记录" />
     </Card>
     <Card title="Process · 决策与工具链" size="small">
@@ -296,6 +417,7 @@ function EvalView({ id, refresh, reload }: { id: string; refresh: number; reload
       { key: 'verifier', label: '裁判版本 / 环境', children: `${compact(d.summary.verifier_version)} / ${compact(d.summary.profile)}` },
     ]} />
     {d.summary.release_eligible === false && <Alert title="未满足本套件的发布条件" description="查看退化、无有效分、不稳定或关键用例失败的记录。" type="warning" showIcon />}
+    <GroupsTable groups={d.summary.groups}/>
     <Card title="逐条结果" size="small">
       <Table<EvalCase>
         size="small" dataSource={d.cases} scroll={{ x: 660 }}
@@ -307,7 +429,7 @@ function EvalView({ id, refresh, reload }: { id: string; refresh: number; reload
           <Col xs={24} md={12}><Attempts title="候选断言" side={row.candidate} /></Col>
         </Row> }}
         columns={[
-          { title: '用例', render: (_, row) => <Space wrap>{row.title || row.id}{row.critical && <Tag color="gold">关键</Tag>}</Space> },
+          { title: '用例', filters:[{text:'只看退化',value:'regressed'},{text:'无有效分',value:'invalid'},{text:'改进',value:'improved'}],onFilter:(v,r)=>r.delta===v, render: (_, row) => <Space wrap>{row.title || row.id}{row.critical && <Tag color="gold">关键</Tag>}</Space> },
           { title: '基线', render: (_, row) => grade(row.baseline) },
           { title: '候选', render: (_, row) => grade(row.candidate) },
           { title: '变化', render: (_, row) => <Delta value={row.delta} /> },
@@ -318,6 +440,7 @@ function EvalView({ id, refresh, reload }: { id: string; refresh: number; reload
 }
 
 function App() {
+  const [filters,setFilters]=useState<Filters>({});
   const [route, setRoute] = useState<Route>(readRoute);
   const [hours, setHours] = useState(24);
   const [evalHours, setEvalHours] = useState(168);
@@ -333,7 +456,7 @@ function App() {
     if (next.screen !== 'overview') params.set('view', next.screen);
     if (next.trace) params.set('trace', next.trace);
     if (next.run) params.set('run', next.run);
-    history.pushState(null, '', `/admin/${params.size ? `?${params}` : ''}`);
+    history.pushState(null, '', `${root}${params.size ? `?${params}` : ''}`);
     setRoute(next);
   };
   const trace = route.trace;
@@ -352,13 +475,13 @@ function App() {
   return <Layout className="shell">
     <Layout.Header className="topbar">
       <div className="brand"><span className="brand-icon" aria-hidden="true">E</span> Eureka <span className="brand-sub">运维台</span></div>
-      <Tag className="header-tag">只读</Tag>
+      {oa ? <Button onClick={async()=>{const r=await fetch(root+'logout',{method:'POST',headers:{'X-Ops-Action':'logout'}});if(r.ok)location.replace(root+'?signedout=1')}}>退出登录</Button> : <Tag className="header-tag">只读</Tag>}
     </Layout.Header>
     <Layout.Content>
       <div className="body">
         <nav aria-label="运维导航">
-          <Menu mode="horizontal" selectedKeys={[route.screen]} items={Object.entries(screens).map(([key, info]) => ({ key, label: info.label }))}
-            onClick={({ key }) => go({ screen: key as Screen, trace: null, run: null })} />
+          <Menu mode="horizontal" selectedKeys={[route.screen]} items={Object.entries(screens).filter(([key])=>oa||!['issues','quality','benchmark'].includes(key)).map(([key, info]) => ({ key, label: info.label }))}
+            onClick={({ key }) => {setFilters({});go({ screen: key as Screen, trace: null, run: null })}} />
         </nav>
         <section className="heading">
           <div>
@@ -367,7 +490,7 @@ function App() {
             <Text type="secondary">{trace ? '查看已记录事件及结果证据' : run ? '对同一用例比较两版分数' : screens[route.screen].description}</Text>
           </div>
           <Flex wrap gap="small">
-            {!trace && !run && <Segmented
+            {!trace && !run && route.screen!=='benchmark' && <Segmented
               aria-label="时间范围" value={route.screen === 'evaluation' ? evalHours : hours}
               onChange={route.screen === 'evaluation' ? setEvalHours : setHours}
               options={[{ label: '24 小时', value: 24 }, { label: '7 天', value: 168 }, { label: '30 天', value: 720 }]}
@@ -375,11 +498,17 @@ function App() {
             <Button onClick={reload}>刷新</Button>
           </Flex>
         </section>
-        <Suspense fallback={loading}>{trace ? <TraceView id={trace} refresh={refresh} reload={reload} /> :
+        <Suspense fallback={loading}>{trace && (route.screen==='requests'||route.screen==='issues') ? <RequestView id={trace} refresh={refresh} reload={reload}/> :
+          trace ? <TraceView id={trace} refresh={refresh} reload={reload} /> :
+          oa && (route.screen==='requests'||route.screen==='issues') ? <Conversations key={route.screen+hours}
+            issues={route.screen==='issues'} hours={hours} refresh={refresh} filters={filters} change={setFilters} show={showTrace}/> :
+          route.screen==='requests' ? <ListView<RequestRow> key={'requests-'+hours} path="requests" hours={hours} refresh={refresh} reload={reload} columns={requestCols(showTrace)} rowKey={r=>r.task_id}/> :
           run ? <EvalView id={run} refresh={refresh} reload={reload} /> :
+          oa && route.screen==='quality' ? <Quality hours={hours} refresh={refresh}/> :
+          oa && route.screen==='benchmark' ? <Benchmark refresh={refresh} show={id=>go({screen:'requests',trace:id,run:null})}/> :
           route.screen === 'overview' ? <OverviewView hours={hours} refresh={refresh} reload={reload} showTrace={showTrace} /> :
           route.screen === 'tools' ? <ListView<ToolRow> key={`tools-${hours}`} path="tools" hours={hours} refresh={refresh} reload={reload} columns={toolsCols} rowKey={r => r.name} /> :
-          route.screen === 'users' ? <ListView<UserRow> key={`users-${hours}`} path="users" hours={hours} refresh={refresh} reload={reload} columns={usersCols} rowKey={r => r.user_key} /> :
+          route.screen === 'users' ? <ListView<UserRow> key={`users-${hours}`} path="users" hours={hours} refresh={refresh} reload={reload} columns={usersCols(user=>{setFilters({user});go({screen:'requests',trace:null,run:null})})} rowKey={r => r.user_key} /> :
           <ListView<EvalRun> key={`eval-${evalHours}`} path="eval/runs" hours={evalHours} refresh={refresh} reload={reload} columns={evalCols} rowKey={r => r.run_id} />}</Suspense>
       </div>
     </Layout.Content>

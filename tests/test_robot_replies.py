@@ -14,11 +14,14 @@ def response(status, data):
 @pytest.mark.parametrize("kind,field,value", [
     ("private", "userIds", ["test"]), ("group", "openConversationId", "test")])
 def test_recipient_and_receipt(kind, field, value):
-    with patch("requests.post", side_effect=[
+    with patch("eureka.ops.detail.rendered") as captured, patch("requests.post", side_effect=[
         response(200, {"accessToken": "synthetic"}), response(200, {"processQueryKey": "receipt"})
     ]) as post:
         assert RobotReplies("app", "synthetic", "bot").send_help(kind, "test") == ("ACCEPTED", "receipt")
     assert post.call_args.kwargs["json"][field] == value
+    payload = post.call_args.kwargs["json"]
+    assert payload["msgKey"] == "sampleMarkdown"
+    captured.assert_called_once_with("text", json.loads(payload["msgParam"])["text"])
     assert not post.call_args.kwargs["allow_redirects"]
 
 
@@ -123,6 +126,35 @@ def test_rich_reply_treats_external_markup_as_literal():
     assert r"\!\[图\]\(" in body
     assert r"\<font" in body
     assert "✅ 已回查确认" not in body
+
+
+def test_send_private_progress_and_recall_uses_oto_batch_apis(monkeypatch):
+    from unittest.mock import Mock
+    from eureka.integrations.dingtalk.reply import RobotReplies
+
+    calls = []
+
+    def fake_post(url, *, headers=None, json=None, allow_redirects=False, timeout=None):
+        calls.append((url, json))
+        if url.endswith("/oauth2/accessToken"):
+            return Mock(status_code=200, json=Mock(return_value={"accessToken": "tok"}))
+        if url.endswith("/v1.0/robot/oToMessages/batchSend"):
+            return Mock(status_code=200, json=Mock(return_value={"processQueryKey": "pq-prog-1"}))
+        if url.endswith("/v1.0/robot/otoMessages/batchRecall"):
+            return Mock(status_code=200, json=Mock(return_value={"successResult": ["pq-prog-1"]}))
+        raise AssertionError(f"unexpected url: {url}")
+
+    monkeypatch.setattr("eureka.integrations.dingtalk.reply.requests.post", fake_post)
+    sender = RobotReplies("cid", "csec", "bot")
+    key = sender.send_private_progress("A", "⏳ 正在读取文档…")
+    assert key == "pq-prog-1"
+    assert sender.recall_private_messages([key]) is True
+
+    send_body = next(j for u, j in calls if u.endswith("/oToMessages/batchSend"))
+    assert send_body["msgKey"] == "sampleText"
+    assert send_body["userIds"] == ["A"]
+    recall_body = next(j for u, j in calls if u.endswith("/otoMessages/batchRecall"))
+    assert recall_body["processQueryKeys"] == ["pq-prog-1"]
 
 
 def test_rich_response_contract_survives_encrypted_outbox_encoding():

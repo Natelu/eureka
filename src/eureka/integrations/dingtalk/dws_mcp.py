@@ -87,6 +87,7 @@ class DwsMcpSettings:
     group_search_enabled: bool = False
     group_messages_enabled: bool = False
     doc_search_enabled: bool = False
+    doc_summary_enabled: bool = False
     group_summary_model_enabled: bool = False
     composed_read_enabled: bool = False
     evidence_comparison_enabled: bool = False
@@ -116,6 +117,7 @@ class DwsMcpSettings:
             group_search_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_SEARCH_ENABLED") == "1",
             group_messages_enabled=os.getenv("EUREKA_DWS_MCP_GROUP_MESSAGES_ENABLED") == "1",
             doc_search_enabled=os.getenv("EUREKA_DWS_MCP_DOC_SEARCH_ENABLED") == "1",
+            doc_summary_enabled=os.getenv("EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED") == "1",
             group_summary_model_enabled=os.getenv("EUREKA_GROUP_SUMMARY_MODEL_ENABLED") == "1",
             composed_read_enabled=composed,
             composed_group_ref=group_ref,
@@ -172,6 +174,9 @@ class DwsMcpSettings:
 
     def allows_doc_search(self, principal: Principal) -> bool:
         return self.doc_search_enabled and self.allows(principal)
+
+    def allows_doc_summary(self, principal: Principal) -> bool:
+        return self.doc_search_enabled and self.doc_summary_enabled and self.allows(principal)
 
 
 def _error_code(obj: dict) -> str | None:
@@ -325,6 +330,11 @@ class DwsMcpClient:
     def call_tool(self, server_key: str, tool_name: str, arguments: dict, access_token: str,
                   *, request_id: int = 1) -> tuple[str, list[dict] | None]:
         """Invoke a statically registered MCP tool over JSON-RPC 2.0 with bounded parsing."""
+        from eureka.ops.detail import mcp_call
+        return mcp_call(tool_name, arguments, lambda: self._call_tool(
+            server_key, tool_name, arguments, access_token, request_id=request_id))
+
+    def _call_tool(self, server_key, tool_name, arguments, access_token, *, request_id):
         endpoint = self.settings.server_url(server_key)
         if endpoint is None or not isinstance(tool_name, str) or not tool_name.strip():
             return "denied", None

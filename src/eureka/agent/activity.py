@@ -59,6 +59,9 @@ def report_step_label(label):
         ("查询未读会话", "messages"), ("在文档中检索", "document"), ("在", "messages"),
         ("搜索可见文档", "docs"), ("搜索文档", "docs"), ("检索文档", "docs"),
         ("核对文件夹", "docs"), ("列出文件夹", "docs"), ("查询最近", "docs"),
+        ("正在定位文档", "docs"), ("正在读取并解析", "document"),
+        ("已读取", "document"), ("正在分 ", "document"),
+        ("已完成全部章节", "organize"), ("总结已生成", "organize"),
         ("读取文档", "document"), ("核验", "verify"),
     ):
         if label.startswith(prefix):

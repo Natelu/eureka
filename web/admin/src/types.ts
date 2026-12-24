@@ -5,6 +5,9 @@ export interface Page<T> {
 }
 
 export interface EventRow {
+  classification?: string;
+  task_id?: string;
+  failure?: import('./diagnosis').Failure;
   event_id?: string;
   parent_event_id?: string | null;
   trace_id?: string;
@@ -17,6 +20,7 @@ export interface EventRow {
 }
 
 export interface Overview {
+  business: Record<string, number>;
   requests: number;
   active_users: number;
   failed_requests: number;
@@ -42,6 +46,7 @@ export interface ToolRow {
 
 export interface UserRow {
   user_key: string;
+  display_name?: string;
   requests: number;
   failed_requests: number;
   input_tokens: number | null;

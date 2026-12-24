@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from eureka.identity.admission import Admission, actor_admitted
+from eureka.ops import detail
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -91,6 +92,7 @@ class ToolCapabilities:
     doc_search_enabled: bool
     meeting_invite_enabled: bool
     form_card_enabled: bool
+    doc_summary_enabled: bool = False
 
     @classmethod
     def for_request(cls, principal: Principal, oauth: OAuthSettings | None, *,
@@ -116,6 +118,7 @@ class ToolCapabilities:
             group_search_enabled=dws_access and dws_mcp.allows_group_search(principal),
             group_messages_enabled=dws_access and dws_mcp.allows_group_messages(principal),
             doc_search_enabled=dws_access and dws_mcp.allows_doc_search(principal),
+            doc_summary_enabled=dws_access and dws_mcp.allows_doc_summary(principal),
             meeting_invite_enabled=calendar_write and dws_access,
             form_card_enabled=form_card_enabled,
         )
@@ -131,6 +134,7 @@ class ToolCapabilities:
             "group_search_enabled": self.group_search_enabled,
             "group_messages_enabled": self.group_messages_enabled,
             "doc_search_enabled": self.doc_search_enabled,
+            "doc_summary_enabled": self.doc_summary_enabled,
             "meeting_invite_enabled": self.meeting_invite_enabled,
             "form_card_enabled": self.form_card_enabled,
         }
@@ -155,6 +159,8 @@ class ToolContext:
     recent_node_id: str | None = None
     selected_staff: dict = field(default_factory=dict, repr=False)
     received_at: datetime | None = None
+    doc_summarizer: object | None = field(default=None, repr=False)
+    doc_progress: object | None = field(default=None, repr=False)
 
 
 from eureka.tasks.agent_outcomes import BatchHandoff, WriteDomain, WriteHandoff
@@ -430,14 +436,37 @@ def _exec_doc_read(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
         return profile_outcome("PermissionDenied"), None
     if proposal.recent_doc_position is not None and not ctx.recent_node_id:
         return profile_outcome("PermissionDenied"), None
+    want_summary = (
+        bool(proposal.doc_summarize)
+        and not proposal.doc_content_keyword
+        and bool(getattr(ctx.caps, "doc_summary_enabled", False))
+        and ctx.doc_summarizer is not None
+    )
+    def report_doc_progress(msg: str) -> None:
+        ctx.stream.start_step(msg)
+        if ctx.doc_progress is not None:
+            # Force milestone updates so users see every phase transition cleanly.
+            is_milestone = any(tag in msg for tag in ("正在读取", "已读取", "综合生成", "整理并发送"))
+            ctx.doc_progress.update(msg, force=is_milestone)
+
     if proposal.doc_content_keyword:
         ctx.stream.start_step(f"在文档中检索：「{proposal.doc_content_keyword}」")
+    elif want_summary:
+        label = (
+            f"正在定位文档并准备总结（关注点：{proposal.doc_summary_focus}）…"
+            if proposal.doc_summary_focus else "正在定位文档并准备总结…"
+        )
+        report_doc_progress(label)
     else:
         ctx.stream.start_step("读取文档内容")
     outcome = read_my_doc_by_query(
         ctx.conn, ctx.oauth, ctx.lease, proposal.doc_query,
         **({"node_id": ctx.recent_node_id} if ctx.recent_node_id else {}),
         content_keyword=proposal.doc_content_keyword,
+        summarize=want_summary,
+        summary_focus=proposal.doc_summary_focus if want_summary else None,
+        summarizer=ctx.doc_summarizer if want_summary else None,
+        on_progress=report_doc_progress if want_summary else None,
         dws_mcp=ctx.dws_mcp, credential_ref=ctx.credential_ref,
     )
     return doc_read_outcome(outcome, ctx.credential_ref), ctx.stream
@@ -476,4 +505,4 @@ def execute_tool(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
     executor = TOOL_EXECUTORS.get(proposal.tool_id)
     if executor is None:
         return profile_outcome("Unsupported"), None
-    return executor(ctx, proposal)
+    return detail.observe(detail.for_job(getattr(ctx, "lease", None)), proposal, lambda: executor(ctx, proposal))

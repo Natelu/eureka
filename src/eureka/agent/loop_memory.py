@@ -148,7 +148,10 @@ class LoopMemory:
                 tool = ask_user_question(candidates=labels, allow_preference_options=True)
             elif self.docs and tool.tool_id == DOC_READ_TOOL:
                 positions = [int(k[1:]) for k in self.documents()]
-                tool = with_recent_documents(len(positions), positions=positions)
+                summarize_enabled = "summarize" in tool.parameters.get("properties", {})
+                tool = with_recent_documents(
+                    len(positions), positions=positions, summarize_enabled=summarize_enabled,
+                )
             bound.append(tool)
         return bound
 

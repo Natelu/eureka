@@ -161,7 +161,7 @@ MAX_DOC_CARD_SELECTIONS = 3
 
 
 def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mcp=None,
-                             doc_cipher=None, sender=None):
+                             doc_cipher=None, doc_summarizer=None, sender=None):
     """Run one confirmed batch selection job (calendar, meeting attendees, todos, or doc_read)."""
     from eureka.tasks.doc_read_reply import format_doc_read_reply
     from eureka.tools.gateway_documents import parse_doc_selection_payload, read_my_doc_by_query
@@ -200,30 +200,60 @@ def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mc
             sections: list[str] = []
             titles: list[str] = []
             any_ok = False
+            any_summarized = False
             for idx, item in enumerate(chosen, start=1):
                 try:
                     spec_data = parse_doc_selection_payload(item.request_json)
                 except ValueError:
                     sections.append(f"无法读取「{item.label}」：文档参数无效。")
                     continue
-                if on_step is not None and len(chosen) > 1:
-                    on_step(f"读取第 {idx}/{len(chosen)} 篇文档：{spec_data['name']}")
-                outcome = read_my_doc_by_query(
-                    db_conn, oauth, lease, spec_data["query"],
-                    node_id=spec_data["node_id"],
-                    content_keyword=spec_data["content_keyword"] or None,
-                    dws_mcp=dws_mcp, credential_ref=credential_ref,
+                want_summary = (
+                    bool(spec_data.get("summarize"))
+                    and not spec_data["content_keyword"]
+                    and dws_mcp.allows_doc_summary(principal)
+                    and doc_summarizer is not None
                 )
+                if on_step is not None and len(chosen) > 1:
+                    verb = "总结" if want_summary else "读取"
+                    on_step(f"{verb}第 {idx}/{len(chosen)} 篇文档：{spec_data['name']}")
+                card_progress = None
+                if (want_summary and sender is not None
+                        and callable(getattr(sender, "send_private_progress", None))
+                        and callable(getattr(sender, "recall_private_messages", None))):
+                    from eureka.agent.doc_summary import DocSummaryProgressTracker
+                    card_progress = DocSummaryProgressTracker(sender, principal.actor)
+                try:
+                    outcome = read_my_doc_by_query(
+                        db_conn, oauth, lease, spec_data["query"],
+                        node_id=spec_data["node_id"],
+                        content_keyword=spec_data["content_keyword"] or None,
+                        summarize=want_summary,
+                        summary_focus=spec_data.get("summary_focus") or None,
+                        summarizer=doc_summarizer if want_summary else None,
+                        on_progress=(
+                            (lambda msg: card_progress.update(
+                                msg, force=any(t in msg for t in ("正在读取", "已读取", "综合生成", "整理并发送")),
+                            ))
+                            if card_progress is not None else None
+                        ),
+                        dws_mcp=dws_mcp, credential_ref=credential_ref,
+                    )
+                finally:
+                    if card_progress is not None:
+                        card_progress.recall_all()
                 authorized = outcome.status not in ("denied", "unavailable")
                 if authorized:
                     any_ok = True
+                if want_summary and getattr(outcome, "summary", None) is not None:
+                    any_summarized = True
                 sections.append(format_doc_read_reply(outcome, authorized=authorized))
                 titles.append(outcome.doc.name if outcome.doc is not None else spec_data["name"])
             if len(selected_items) > MAX_DOC_CARD_SELECTIONS:
                 sections.append(f"（单次最多同时读取 {MAX_DOC_CARD_SELECTIONS} 篇文档，已按勾选顺序读取前 {MAX_DOC_CARD_SELECTIONS} 篇。）")
             body = "\n\n────────────\n\n".join(sections) if sections else "未能读取所选文档，请稍后重试。"
             if len(titles) == 1:
-                card_summary = f"已选定「{titles[0]}」，正文已发送至下方。" if any_ok else f"未能读取「{titles[0]}」，详情见下方提示。"
+                result_noun = "总结" if any_summarized else "正文"
+                card_summary = f"已选定「{titles[0]}」，{result_noun}已发送至下方。" if any_ok else f"未能读取「{titles[0]}」，详情见下方提示。"
             else:
                 card_summary = (
                     f"已选定 {len(chosen)} 篇文档，结果已发送至下方。"

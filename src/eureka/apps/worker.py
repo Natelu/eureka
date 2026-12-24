@@ -8,6 +8,7 @@ import psycopg
 
 from eureka.identity.admission import INSTALLATION
 from eureka.agent.planner import ChatPlanner
+from eureka.agent.doc_summary import DocumentSummarizer
 from eureka.agent.group_summary import GroupSummarizer
 from eureka.agent.telemetry import configure_runtime_logging, log_fields
 from eureka.ops.collector import start_from_env
@@ -62,6 +63,11 @@ def main():
     question_cipher = CredentialCipher(os.environ["EUREKA_MODEL_QUESTION_KEY"]) if planner else None
     group_enabled = question_cipher is not None and os.getenv("EUREKA_GROUP_INTERACTION_ENABLED") == "1"
     group_summarizer = GroupSummarizer.from_env() if group_enabled else None
+    doc_summarizer = (
+        DocumentSummarizer.from_planner(planner)
+        if planner is not None and dws_mcp is not None and dws_mcp.doc_search_enabled and dws_mcp.doc_summary_enabled
+        else None
+    )
     public_groups = parse_public_groups(os.getenv("EUREKA_GROUP_PUBLIC_CONVERSATIONS")) if group_enabled else ()
     calendar_read_actor = (
         INSTALLATION
@@ -149,6 +155,7 @@ def main():
                     ) and run_calendar_batch_pilot(
                         conn, oauth, calendar_pilot, todo_pilot=todo_pilot, dws_mcp=dws_mcp,
                         doc_cipher=question_cipher if doc_search_actors else None,
+                        doc_summarizer=doc_summarizer,
                         sender=sender if form_card_enabled else None,
                     )
                     todo_task = todo_pilot and run_todo_pilot(conn, oauth, todo_pilot, dws_mcp=dws_mcp)

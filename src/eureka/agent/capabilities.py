@@ -35,7 +35,11 @@ def admitted_capabilities(flags):
 
 
 def capability_summary(flags):
-    return "；".join(spec.summary for spec in admitted_capabilities(flags)) or "无"
+    doc_summary = getattr(flags, "doc_summary_enabled", False)
+    return "；".join(
+        "搜索、读取及总结可访问文档" if spec.key == "documents" and doc_summary else spec.summary
+        for spec in admitted_capabilities(flags)
+    ) or "无"
 
 
 def capability_guidance(flags, tools):

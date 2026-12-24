@@ -1,0 +1,16 @@
+.ops-panel{display:grid;gap:14px;min-width:0;color:#1c2d4c}
+.ops-panel article,.ops-panel form{padding:20px;background:white;border:1px solid #e0e6f0;border-radius:14px;overflow:auto;min-width:0}
+.ops-panel h3{margin:0 0 14px;font-size:17px}
+.ops-panel p,.ops-panel small{color:#52627a;line-height:1.7;overflow-wrap:anywhere}
+.ops-panel .bad{color:#b33228}.ops-panel .good{color:#14755a}
+.ops-panel table{width:100%;white-space:nowrap;text-align:left;border-collapse:collapse;margin-bottom:12px}
+.ops-panel th,.ops-panel td,.case-row{border-bottom:1px solid #eef1f5;padding:12px 10px}
+.ops-panel th{background:#f5f7fb}.ops-panel summary{cursor:pointer;padding:10px 0}
+.ops-panel details,.ops-panel code{overflow-wrap:anywhere}
+.qgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(146px,1fr));gap:12px;margin:14px 0}
+.qm{display:grid;padding:16px;background:#f4f7ff;border-radius:10px;gap:6px}
+.qm strong{font-size:24px}.qm progress{accent-color:#3452d6;width:100%;height:8px}
+.ops-panel label{display:inline-grid;gap:6px;margin:6px;max-width:96%;vertical-align:middle}
+.ops-panel button,.ops-panel select,.ops-panel input,.ops-panel textarea{font:inherit;border:1px solid #ccd6e8;border-radius:8px;padding:7px;background:#fff;max-width:100%;min-width:0}
+.ops-panel button{cursor:pointer;color:#2447c4;justify-self:start;margin:4px}
+.ops-panel button:hover{background:#eef3ff}.ops-panel textarea{min-height:68px;width:280px}

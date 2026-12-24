@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hmac
+import hashlib
+from pathlib import Path
 import os
 from queue import Empty, Full, Queue
 import re
@@ -11,6 +13,13 @@ from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 import psycopg
 from psycopg.types.json import Jsonb
+
+from eureka.ops import detail
+
+
+def usage_key(secret, tenant, installation, actor):
+    identity = "\0".join((tenant, installation, actor)).encode()
+    return hmac.digest(secret, identity, "sha256").hex()[:32]
 
 
 EVENTS = {
@@ -26,6 +35,7 @@ EVENTS = {
     "ops_write_verified": ("business", "tool_id"),
     "ops_request": ("request", None),
     "ops_task_result": ("result", None),
+    "ops_diagnosis": ("diagnostic", "stage"),
 }
 _CODE = re.compile(r"[A-Za-z0-9_.:-]{1,72}\Z")
 _ACTIVE = None
@@ -68,8 +78,7 @@ class Collector:
             kind = "decision"
         user = None
         if actor:
-            identity = ("\0".join((self.tenant, self.installation, actor))).encode()
-            user = hmac.digest(self.secret, identity, "sha256").hex()[:32]
+            user = usage_key(self.secret, self.tenant, self.installation, actor)
         event_id = uuid5(NAMESPACE_OID, f"eureka-ops:request:{task}") if kind == "request" else uuid4()
         details = {"event_type": event_type, "schema_version": 1}
         raw_run = payload.get("run_id")
@@ -77,6 +86,9 @@ class Collector:
             details["worker_run_id"] = str(UUID(str(raw_run)))
         if self.build != "unknown":
             details["build"] = self.build
+        image = os.getenv("EUREKA_BUILD_SHA", "")
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+            details["configured_image"] = image
         for field in ("step_id", "attempt_count"):
             value = number(payload.get(field), 100000)
             if value is not None:
@@ -139,6 +151,22 @@ class Collector:
                 next_flush = monotonic() + (0.5 if batch else 5.)
 
 
+def runtime_build(root=None):
+    """Stable code identity even when a rollout changes only the image, not Helm values."""
+    folder = root or Path(__file__).resolve().parents[1]
+    try:
+        digest = hashlib.sha256()
+        files = sorted(folder.rglob("*.py"))
+        if not files:
+            return "unknown"
+        for path in files:
+            digest.update(path.relative_to(folder).as_posix().encode() + b"\0")
+            digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+        return "src-" + digest.hexdigest()[:16]
+    except OSError:
+        return "unknown"
+
+
 def start_from_env(tenant, installation):
     global _ACTIVE
     if os.getenv("EUREKA_OPS_CAPTURE_ENABLED") != "1" or _ACTIVE is not None:
@@ -147,13 +175,15 @@ def start_from_env(tenant, installation):
     key = os.getenv("EUREKA_OPS_IDENTITY_KEY", "")
     if not dsn or len(key.encode()) < 32:
         return
-    sink = Collector(dsn, tenant, installation, key.encode(), os.getenv("EUREKA_BUILD_SHA", "unknown"))
+    sink = Collector(dsn, tenant, installation, key.encode(), runtime_build())
     sink.thread.start()
     _ACTIVE = sink
+    detail.start(tenant, installation, dsn, sink.build)
 
 
 def stop_collector():
     global _ACTIVE
+    detail.stop()
     if _ACTIVE is not None:
         _ACTIVE.stop.set()
         _ACTIVE = None
@@ -167,6 +197,27 @@ def emit(payload, actor=None):
         sink.record(payload, actor)
     except (KeyError, ValueError, TypeError, AttributeError):
         sink.dropped += 1
+
+
+def diagnose(lease, stage, reason):
+    """Fixed codes only. Never capture exception strings, prompts or tool responses here."""
+    if (_ACTIVE is None or not isinstance(reason,str)
+            or (lease.tenant,lease.installation)!=(_ACTIVE.tenant,_ACTIVE.installation)):
+        return
+    if reason not in {
+        "selection_open", "selection_expired", "source_unverified", "context_missing", "turn_limit",
+        "resume_expired", "reschedule_expired", "already_handled",
+        "greeting", "capability", "no_proposal", "permission_denied", "credential_revoked",
+        "invalid_input", "past_meeting", "planning_failed", "group_not_found",
+        "invalid_proposal", "incomplete_goal", "goal_conflict", "rate_limited", "access_denied",
+        "provider_error", "unexpected_status", "response_too_large", "response_deadline_exceeded",
+        "timeout", "transport_error", "invalid_response", "invalid_json", "model_failure", "context_reset",
+    }:
+        if stage != "model":
+            return
+        reason = "model_failure"
+    emit({"event":"ops_diagnosis", "task_id":lease.task_id, "trace_id":lease.trace_id,
+          "stage":stage, "outcome":reason}, lease.actor)
 
 
 def task_event(lease, event, outcome=None):

@@ -34,7 +34,7 @@ from eureka.tools.calendar_tools import (
     CALENDAR_UPDATE_TOOL,
     quoted_calendar_tool,
 )
-from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH, with_recent_documents
+from eureka.tools.doc_tools import DOC_READ, DOC_SEARCH, doc_read_tool, with_recent_documents
 from eureka.tools.video_meetings import VIDEO_JOIN, VIDEO_LIST
 from eureka.tools.group_tools import (
     BOUND_GROUP_DETAIL,
@@ -148,6 +148,7 @@ def disclose_private_tools(
     group_search_enabled: bool = False,
     group_messages_enabled: bool = False,
     doc_search_enabled: bool = False,
+    doc_summary_enabled: bool = False,
     form_card_enabled: bool = False,
     conditional_calendar: bool = False,
     calendar_context_dates=None,
@@ -176,9 +177,9 @@ def disclose_private_tools(
         tools.extend((MESSAGE_SEARCH, CHAT_INBOX))
     if doc_search_enabled:
         doc_read = (
-            with_recent_documents(session.document_count)
+            with_recent_documents(session.document_count, summarize_enabled=doc_summary_enabled)
             if session and getattr(session, "document_count", 0)
-            else DOC_READ
+            else doc_read_tool(summarize_enabled=doc_summary_enabled)
         )
         tools.extend((DOC_SEARCH, doc_read))
     if calendar_enabled:
@@ -241,7 +242,10 @@ def domain_guidance(domains, caps) -> str:
             "use search_group_messages directly for keyword/topic search (requires non-empty keyword)."
         )
     if "docs" in active:
-        parts.append("Use search_my_docs to find/list docs; use read_my_doc_content directly for a doc title, URL, or in-doc keyword.")
+        doc_hint = "Use search_my_docs to find/list docs; use read_my_doc_content directly for a doc title, URL, or in-doc keyword."
+        if getattr(caps, "doc_summary_enabled", False):
+            doc_hint += " Set summarize=true (and optional focus) when the user asks to summarize a document."
+        parts.append(doc_hint)
     if "write_progress" in active:
         parts.append("Call read_write_progress ONLY for explicit status/progress inquiries on a submitted write or confirmation card.")
     return " ".join(parts)
@@ -300,8 +304,13 @@ def disclose_loop_followup_tools(
         if contact_detail_enabled:
             add(CONTACT_DETAIL)
     if domain_open("docs") and caps.doc_search_enabled:
+        doc_summary = bool(getattr(caps, "doc_summary_enabled", False))
         add(DOC_SEARCH)
-        add(with_recent_documents(verified_doc_count) if verified_doc_count > 0 else DOC_READ)
+        add(
+            with_recent_documents(verified_doc_count, summarize_enabled=doc_summary)
+            if verified_doc_count > 0
+            else doc_read_tool(summarize_enabled=doc_summary)
+        )
     if domain_open("calendar") and caps.calendar_enabled:
         add(CALENDAR_RANGE)
         add(VIDEO_LIST)

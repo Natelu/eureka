@@ -36,6 +36,9 @@ def _sender(**overrides):
 
 
 def test_onboarding_greeting_matches_only_pure_openers():
+    assert oc.onboarding_kind("您好！") == "greeting"
+    assert oc.onboarding_kind("你能帮我做什么？") == "capability"
+    assert oc.onboarding_kind("你好，帮我查日程") is None
     for text in ("你好", "您好！", "你能干什么？", "你可以做什么", "怎么用", "Hi!", "hello", "介绍一下你自己", "开始使用"):
         assert oc.is_onboarding_greeting(text) is True
     for business in ("你好，帮我查一下今天的日程", "我今天有什么日程？", "查一下明天的待办", "帮我找周报文档", ""):

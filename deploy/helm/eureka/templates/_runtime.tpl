@@ -79,6 +79,10 @@
 {{- if .Values.dwsMcp.docSearchEnabled }}
 - name: EUREKA_DWS_MCP_DOC_SEARCH_ENABLED
   value: "1"
+{{- if .Values.dwsMcp.docSummaryEnabled }}
+- name: EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED
+  value: "1"
+{{- end }}
 {{- end }}
 {{- range $key := list "EUREKA_DWS_MCP_ADMISSION_URL" "EUREKA_DWS_MCP_CONTACT_URL" "EUREKA_DWS_MCP_TODO_URL" "EUREKA_DWS_MCP_CALENDAR_URL" "EUREKA_DWS_MCP_DOC_URL" "EUREKA_COMPOSED_GROUP_REF" }}
 - name: {{ $key }}
@@ -91,6 +95,17 @@
 {{- end -}}
 
 {{- define "eureka.opsCaptureEnv" -}}
+{{- if .Values.opsAdmin.detailEnabled }}
+- name: EUREKA_OPS_DETAIL_ENABLED
+  value: "1"
+{{- range $key := list "EUREKA_OPS_DETAIL_SCOPE" "EUREKA_OPS_PAYLOAD_KEY" }}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ required "missing collector secret" $.Values.opsAdmin.collectorSecretName | quote }}
+      key: {{ $key }}
+{{- end }}
+{{- end }}
 - name: EUREKA_OPS_CAPTURE_ENABLED
   value: "1"
 {{- range $key := list "EUREKA_OPS_WRITE_DSN" "EUREKA_OPS_IDENTITY_KEY" }}
@@ -100,7 +115,7 @@
       name: {{ required "opsAdmin.collectorSecretName is required for capture" $.Values.opsAdmin.collectorSecretName | quote }}
       key: {{ $key }}
 {{- end }}
-{{- with .Values.opsAdmin.buildSha }}
+{{- with .Values.image.digest }}
 - name: EUREKA_BUILD_SHA
   value: {{ . | quote }}
 {{- end }}

@@ -5,8 +5,10 @@ export type Load<T> =
   | { status: 'error'; code: number }
   | { status: 'ready'; data: T };
 
+export const oa = ['/alpha/admin/','/ops/admin/'].includes(location.pathname);
+export const root = oa ? location.pathname : '/admin/';
 export const api = (path: string, params?: URLSearchParams) =>
-  `/admin/api/${path}${params ? `?${params.toString()}` : ''}`;
+  `${root}api/${path}${params ? `?${params.toString()}` : ''}`;
 
 export function useRead<T>(url: string | null, revision: number): Load<T> {
   const [state, setState] = useState<{ url: string; revision: number; value: Load<T> }>();

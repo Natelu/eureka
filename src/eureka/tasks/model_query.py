@@ -29,7 +29,8 @@ from eureka.agent.telemetry import log_fields, task_log_context
 from eureka.agent.context_usage import capture_context_usage
 from eureka.tasks.context_usage import persist_context_usage
 from eureka.tasks.message_activity import runtime_activity
-from eureka.ops.collector import task_event
+from eureka.ops import detail
+from eureka.ops.collector import task_event, diagnose
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
 from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
@@ -46,7 +47,7 @@ from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, stage_c
 from eureka.tasks.contact_read_reply import stage_lookup_reply
 from eureka.tasks.leases import discard_model_question, has_earlier_reply
 from eureka.tasks.model_read_outcomes import ReadOutcome
-from eureka.tasks.onboarding_cards import is_onboarding_greeting
+from eureka.tasks.onboarding_cards import onboarding_kind
 from eureka.tasks.model_tool_executors import ToolCapabilities, ToolContext, execute_tool
 from eureka.tasks.profile_check import finish_profile_reply, record_profile_check
 from eureka.tasks.quoted_write import decode_question, decode_request_question
@@ -339,7 +340,10 @@ def _is_undispatched_onboarding_greeting(conn, lease, principal, question_cipher
         question, quoted = decode_question(packed)
     except (PermissionError, ValueError):
         return False
-    return quoted is None and is_onboarding_greeting(question)
+    kind = onboarding_kind(question) if quoted is None else None
+    if kind:
+        diagnose(lease, "routing", kind)
+    return kind is not None
 
 
 def _handoff_write_proposal(conn, lease, principal, handoff, cipher):
@@ -477,6 +481,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if result.render_card_body is not None:
             body = result.render_card_body(authorized)
         completed = authorized and result.status != "group_not_found"
+        if not completed:
+            diagnose(lease, "result_check", "group_not_found" if authorized else "credential_revoked")
         if not _dispatch_final_card(conn, lease, stream, summary, body, failed=not completed):
             return False
         with conn.transaction():
@@ -491,6 +497,8 @@ def _deliver_read_via_ai_card(conn, lease, principal, cipher, result, stream: AI
         if isinstance(result, CalendarSceneNotice):
             body = literal_calendar_card_text(body)
         ok = result.ok and current
+        if not current:
+            diagnose(lease, "result_check", "credential_revoked")
         card_title = "查询未完成" if not ok else ("等待补充" if result.pending_question else "已完成查询")
         if not _dispatch_final_card(conn, lease, stream, card_title, body, failed=not ok):
             return False
@@ -660,8 +668,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             # Keep the final reply behind an earlier pending text instead of overtaking it via a card.
             ai_card_sender = None
         dispatched, checkpoint_paused, previous_progress = conn.execute("""
-            SELECT read_card_dispatched, checkpoint_paused, ai_progress_reserved
-            FROM tasks WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
+            SELECT read_card_dispatched, checkpoint_paused, ai_progress_reserved FROM tasks
+            WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
         """, lease.key).fetchone()
         if dispatched:
             _finish_task_without_outbox(conn, lease, None, status="UNKNOWN", command=command)
@@ -672,6 +680,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         template_id=ai_card_template_id, content_key=ai_card_content_key,
         before_step=lambda *, first: _reserve_progress_step(conn, lease, first=first),
     )
+
+    progress.trace_target = detail.for_job(lease)
 
     def close_pending(*, handling_error=False):
         if cleanup_sender is None:
@@ -685,6 +695,12 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             # A replacement worker or the cancellation outbox owns the card.
             logging.getLogger(__name__).info("Progress cleanup skipped after lease loss")
 
+    doc_progress = None
+    if (command == "model_query" and lease.kind == "private" and cleanup_sender is not None
+            and callable(getattr(cleanup_sender, "send_private_progress", None))
+            and callable(getattr(cleanup_sender, "recall_private_messages", None))):
+        from eureka.agent.doc_summary import DocSummaryProgressTracker
+        doc_progress = DocSummaryProgressTracker(cleanup_sender, lease.actor)
     try:
         if previous_progress and not checkpoint_paused:
             close_pending()
@@ -694,6 +710,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                 form_card_enabled=form_card_enabled, stream=progress, card_sender=cleanup_sender,
+                doc_progress=doc_progress,
             )
         if command == "model_query" and usage.snapshot() is not None:
             # Numeric metadata belongs to this exact leased task, not the user session.
@@ -743,6 +760,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             if isinstance(result, (WriteHandoff, BatchHandoff)) and not memory_clear.handoff_context_current(
                 conn, lease.key,
             ):
+                diagnose(lease, "handoff", "context_reset")
                 result = OfficeNoticeOutcome(
                     "原任务的短期上下文已重置，未生成新的确认卡。此前已发出的业务确认卡和已执行的操作不受影响。",
                     result.credential_ref, ok=False, template=PRIVATE_NOTICE,
@@ -761,11 +779,13 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 except MeetingSelectionAlreadyOpen:
                     blocked_by_open_card = True
                 if blocked_by_open_card:
+                    diagnose(lease, "handoff", "selection_open")
                     result = OfficeNoticeOutcome(
                         "当前私聊已有一张待选人的会议卡，请先在原卡选人或取消。这次没有另开一张。",
                         result.credential_ref, ok=False, template=PRIVATE_NOTICE,
                     )
                 elif result.replaces is not None:
+                    diagnose(lease, "handoff", "selection_expired")
                     result = OfficeNoticeOutcome(
                         "这张选人卡已被提交、替换或失效，本次未修改。请查看最新卡片。",
                         result.credential_ref, ok=False, template=PRIVATE_NOTICE,
@@ -915,6 +935,9 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             except Exception as cleanup_error:
                 logging.getLogger(__name__).warning("Progress cleanup deferred (%s)", type(cleanup_error).__name__)
         raise
+    finally:
+        if doc_progress is not None:
+            doc_progress.recall_all()
     return lease.task_id
 
 
@@ -998,6 +1021,7 @@ def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
             if outcome.status == "ok" and outcome.group_ref == ref and len(hits) == 1:
                 payload = draft_message_todo(replace(outcome, hits=hits), subject=subject, due_time=due_time)
     if not payload:
+        diagnose(lease, "validation", "source_unverified")
         return OfficeNoticeOutcome("未能核实上一条消息，请重新搜索。", execution.credential_ref,
                                    ok=False, template=PRIVATE_NOTICE), None
     if assignment_ctx is not None:
@@ -1012,7 +1036,7 @@ def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
           calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
-          form_card_enabled=False, stream=None, card_sender=None):
+          form_card_enabled=False, stream=None, card_sender=None, doc_progress=None):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         try:
@@ -1144,6 +1168,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 previous = (next((t for t in suspended if t.call_id == str(card_source)), None)
                             if card_source and not picker else suspended[0] if suspended else None)
                 if card_source and not previous and not picker:
+                    diagnose(lease, "resume", "resume_expired")
                     return OfficeNoticeOutcome("所选任务已过期或不可用。", credential_ref,
                                                ok=False, template=PRIVATE_NOTICE), None
                 if card_source and question == RESET_TIME_ANSWER:
@@ -1153,6 +1178,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                             or not previous.asked or len(previous.asked.questions) != 1
                             or previous.asked.questions[0].get("parameter") != "reschedule_time"
                             or not claim_pending(conn, lease, execution, cipher, previous)):
+                        diagnose(lease, "resume", "reschedule_expired")
                         return OfficeNoticeOutcome("换时间请求已失效。", credential_ref,
                                                    ok=False, template=PRIVATE_NOTICE), None
                     return OfficeNoticeOutcome(
@@ -1165,6 +1191,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         selected = picker.task_choices.get(choice[0]["ref"])
                         previous = next((t for t in suspended if t.call_id == selected), None)
                         if not previous:
+                            diagnose(lease, "resume", "resume_expired")
                             return OfficeNoticeOutcome("所选任务已过期或不可用。", credential_ref,
                                                        ok=False, template=PRIVATE_NOTICE), None
                         # Replay the ambiguous utterance, never reinterpret a task letter as an answer.
@@ -1176,7 +1203,10 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                    ok=False, template=PRIVATE_NOTICE), None
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
-                if not suspended and is_onboarding_greeting(question) and (
+                opening = onboarding_kind(question) if not suspended else None
+                if opening:
+                    diagnose(lease, "routing", opening)
+                if opening and (
                     not getattr(planner, "runtime_turns", False)
                     or question.strip().casefold() == "/welcome"
                 ):
@@ -1206,10 +1236,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return resolve_reference(conn, lease, execution, cipher, caps, conversation, key)
 
             def tool_context():
+                doc_summarizer = None
+                if caps.doc_summary_enabled and hasattr(planner, "_url") and hasattr(planner, "_model") and hasattr(planner, "_key"):
+                    from eureka.agent.doc_summary import DocumentSummarizer
+                    doc_summarizer = DocumentSummarizer.from_planner(planner)
                 return ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                    calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
                                    previous.source_group if previous else request_ctx.source_group_id, question_cipher,
-                                   received_at=execution.received_at)
+                                   received_at=execution.received_at, doc_summarizer=doc_summarizer,
+                                   doc_progress=doc_progress)
 
             def dispatch(proposal, *, recent_node_id=None, message_step=None, participant_resume=None):
                 if participant_resume is not None:
@@ -1302,6 +1337,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if proposal.previous_calendar:
                     context = read_calendar_context(conn, lease, principal, credential_ref, cipher)
                     if not context or not caps.calendar_write_enabled or not proposal.calendar_modify:
+                        diagnose(lease, "validation", "context_missing")
                         return OfficeNoticeOutcome("找不到可引用的上一条日历结果。", credential_ref, ok=False), None
                     start, end = context["dates"]
                     proposal = replace(proposal, calendar_modify={
@@ -1370,6 +1406,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 if interruption:
                     pending = replace(pending, interruption=interruption)
                 if len(pending.history) >= 8 or len(pending.encode().encode()) > 18000:
+                    diagnose(lease, "resume", "turn_limit")
                     return OfficeNoticeOutcome("本次请求已达到对话上限，请重新发起。", credential_ref,
                                                ok=False, template=PRIVATE_NOTICE), None
                 return OfficeNoticeOutcome(notice or asked.render(), credential_ref, ok=not interruption,
@@ -1595,6 +1632,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                     ), None
                 proposal = decision.proposal
             if proposal is None:
+                diagnose(lease, "planning", "no_proposal")
                 if getattr(planner, "runtime_turns", False):
                     logging.getLogger(__name__).info("private_decision_unresolved", extra=log_fields(
                         "private_decision_unresolved", outcome="no_action",
@@ -1622,11 +1660,14 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return dispatch(proposal)
             stream.start_step("核验个人授权状态")
         except DelegationChanged:
+            diagnose(lease, "authorization", "credential_revoked")
             return ReadResult(ProfileCheck("CredentialRevoked")), stream
         except PermissionError:
+            diagnose(lease, "authorization", "permission_denied")
             return ReadResult(ProfileCheck("PermissionDenied")), None
         except (ModelCallFailed, InvalidToolProposal) as exc:
             if previous and not claim_pending(conn, lease, execution, cipher, previous):
+                diagnose(lease, "resume", "already_handled")
                 return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
                                            ok=False, template=PRIVATE_NOTICE), None
             fallback_phase = "resume_interrupted" if previous and previous.interruption else (
@@ -1634,6 +1675,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
             )
             phase = getattr(exc, "phase", fallback_phase)
             reason = getattr(exc, "outcome", "invalid_proposal")
+            diagnose(lease, "model" if isinstance(exc, ModelCallFailed) else "planning", reason)
             notice = interruption_notice(
                 reason, saved_results=saved_reply(memory), verified_writes=len(memory.write_keys),
             )
@@ -1642,6 +1684,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 interruption["feedback"] = feedback
             return pause(interruption=interruption, notice=notice)
         except PastMeetingTimeError:
+            diagnose(lease, "validation", "past_meeting")
             if previous is not None and claim_pending(conn, lease, execution, cipher, previous):
                 current_hm = execution.received_at.astimezone(CALENDAR_ZONE).strftime("%H:%M")
                 notice = (
@@ -1652,6 +1695,7 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                            pending_question=replace(previous, call_id=str(lease.task_id))), None
             return ReadResult(ProfileCheck("Transient")), None
         except PlanningFailed as exc:
+            diagnose(lease, "planning", "planning_failed")
             if previous is not None and claim_pending(conn, lease, execution, cipher, previous):
                 msg = str(exc)
                 detail = msg if msg and len(msg) <= 64 and all(ch.isascii() and ch.isprintable() for ch in msg) else None

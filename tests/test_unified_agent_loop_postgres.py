@@ -293,7 +293,8 @@ def _mcp_resp(req_id, inner):
     })
 
 
-def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, database, monkeypatch):
+@pytest.mark.parametrize("capture", ["off", "on", "blocked"])
+def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, database, monkeypatch, capture):
     """Verify two previously unsupported combinations work seamlessly through ONE unified loop:
     1) list_unread_chats -> read_group_messages(summarize=True) -> FINISH (summarized reply)
     2) list_unread_chats -> read_group_messages -> propose_my_todo (PROPOSE_WRITE -> confirmation handoff, ZERO auto-write)
@@ -428,6 +429,14 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
     monkeypatch.setattr("requests.get", fake_get)
     monkeypatch.setattr("requests.post", fake_post)
 
+    from eureka.ops import detail
+    sink = detail.Sink(("T","I"), {"*"}, b"x"*32, database, "synthetic")
+    if capture != "off":
+        monkeypatch.setattr(detail, "_sink", sink)
+    if capture == "blocked":
+        for _ in range(sink.queue.maxsize):
+            sink.queue.put_nowait(None)
+
     # Case 1: 查询未读 -> 总结未读群消息 (ZERO C06 calls because unread list already verified cid-unread-1!)
     task1 = receive(conn, InboundEvent("T", "I", "loop-unread-summary", "A", "dm-A", "private", "model_query"),
                     question="查一下我未读群的消息并帮我总结", cipher=question_cipher)
@@ -444,6 +453,15 @@ def test_unified_loop_unread_to_group_summary_and_unread_to_todo_proposal(conn, 
     assert deliver_one(conn, "T", "I", sender, oauth=oauth, group_messages_actors={"A"})
     body = sender.send_group_read_result.call_args.args[1]
     assert "提交鉴权文档" in body and "讨论结论" in body
+    if capture == "on":
+        batch = [sink.queue.get_nowait() for _ in range(sink.queue.qsize())]
+        assert all(key[2] == task1 for key, _, _ in batch)
+        kinds = [meta[0] for _, meta, _ in batch]
+        assert kinds.count("tool") >= 2 and "question" in kinds and "proposal" in kinds
+        assert "observation" in kinds and "mcp" in kinds
+        sink.write(batch)
+    if capture == "blocked":
+        assert sink.dropped >= 3
 
     mode["case"] = "recall"
     model_turns.clear()

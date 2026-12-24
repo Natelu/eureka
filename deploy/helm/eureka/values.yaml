@@ -61,6 +61,8 @@ dwsMcp:
   groupMessagesEnabled: false
   # DWS Doc MCP uses the built-in Doc route. Override via EUREKA_DWS_MCP_DOC_URL in the DWS Secret.
   docSearchEnabled: false
+  # Enable after the configured model is approved to summarize verified personal document content.
+  docSummaryEnabled: false
   # Enable after the configured model is approved to process bounded group-message excerpts.
   groupSummaryModelEnabled: false
   composedReadEnabled: false
@@ -89,9 +91,11 @@ edgeNginx:
   tlsHostPath: /opt/eureka/nginx/tls
 
 opsAdmin:
+  detailEnabled: false
+  reviewSecretName: ""
   # Alpha: expose only via an approved private HTTPS route. Never publish through the bot ingress.
   enabled: false
   captureEnabled: false
   adminSecretName: ""
   collectorSecretName: ""
-  buildSha: ""
+  # Collection uses the runtime source fingerprint and image.digest.

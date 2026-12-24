@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "antd": "^6.7.4",
+    "dingtalk-jsapi": "3.2.9",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },

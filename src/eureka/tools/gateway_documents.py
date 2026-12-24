@@ -40,7 +40,7 @@ from eureka.integrations.dingtalk.dws_docs import (
 from eureka.integrations.dingtalk.dws_mcp import DwsMcpClient
 from eureka.integrations.dingtalk.oauth import AuthorizationUnavailable
 from eureka.tasks.batch_selection import MAX_BATCH_ITEMS, BatchOption, BatchSelectionSpec
-from eureka.tasks.leases import _require_owner, profile_subject
+from eureka.tasks.leases import _require_owner, profile_subject, renew
 from eureka.tools.gateway_delegated import resolve_active_delegated_token
 
 DOC_SEARCH_TOOL = "workplace.docs.search"
@@ -101,6 +101,10 @@ class DocReadOutcome:
     search_incomplete: bool = False
     search_truncated: bool = False
     failure_stage: str = ""
+    summarize: bool = False
+    summary_focus: str = field(default="", repr=False)
+    summary: object | None = field(default=None, repr=False)
+    summary_failed: bool = False
 
 
 def _unwrap_doc_title(title: str) -> str:
@@ -217,18 +221,23 @@ def build_doc_selection_spec(outcome: DocReadOutcome) -> BatchSelectionSpec:
         raise ValueError("doc selection spec requires clarify candidates")
     query = (outcome.query or "").strip()
     content_kw = (outcome.content_keyword or "").strip()
+    want_summary = bool(getattr(outcome, "summarize", False))
+    summary_focus = (getattr(outcome, "summary_focus", "") or "").strip()
     if content_kw:
         short_kw = content_kw if len(content_kw) <= 16 else content_kw[:15] + "…"
         title = f"选择要检索「{short_kw}」的文档"
+    elif want_summary:
+        title = "选择要总结的文档"
     else:
         title = "选择要读取的文档"
 
+    action_verb = "总结" if want_summary else "读取"
     if outcome.clarify_reason == "multiple_titles":
         desc = f"找到多篇标题与「{query}」相同的可见文档，请勾选目标文档并提交。"
     elif outcome.clarify_reason == "body_only_fallback":
-        desc = f"找到与「{query}」相关的候选文档，请勾选要读取的文档并提交。"
+        desc = f"找到与「{query}」相关的候选文档，请勾选要{action_verb}的文档并提交。"
     else:
-        desc = f"找到与「{query}」标题相近的可见文档，请勾选要读取的文档并提交。"
+        desc = f"找到与「{query}」标题相近的可见文档，请勾选要{action_verb}的文档并提交。"
     if outcome.search_incomplete:
         desc += "（目前仅查看了部分搜索结果。）"
     shown = outcome.candidates[:MAX_BATCH_ITEMS]
@@ -244,12 +253,17 @@ def build_doc_selection_spec(outcome: DocReadOutcome) -> BatchSelectionSpec:
         if label_counts[base_label] > 1:
             seen_labels[base_label] += 1
             label = f"{base_label} #{seen_labels[base_label]}"
-        payload = json.dumps({
+        option_data = {
             "node_id": item.node_id,
             "query": query or item.name,
             "name": item.name,
             "content_keyword": content_kw,
-        }, ensure_ascii=False, separators=(",", ":"))
+        }
+        if want_summary:
+            option_data["summarize"] = True
+            if summary_focus:
+                option_data["summary_focus"] = summary_focus
+        payload = json.dumps(option_data, ensure_ascii=False, separators=(",", ":"))
         options.append(BatchOption(index=f"opt_{idx}", label=label, request_json=payload))
 
     return BatchSelectionSpec(
@@ -262,7 +276,7 @@ def build_doc_selection_spec(outcome: DocReadOutcome) -> BatchSelectionSpec:
     )
 
 
-def parse_doc_selection_payload(raw: str) -> dict[str, str]:
+def parse_doc_selection_payload(raw: str) -> dict[str, object]:
     """Validate an encrypted doc_read option payload before reading via Tool Gateway."""
     data = json.loads(raw)
     if not isinstance(data, dict):
@@ -273,18 +287,29 @@ def parse_doc_selection_payload(raw: str) -> dict[str, str]:
     query = data.get("query")
     name = data.get("name")
     content_keyword = data.get("content_keyword") or ""
+    summarize = data.get("summarize", False)
+    summary_focus = data.get("summary_focus") or ""
     if not isinstance(query, str) or not query.strip():
         raise ValueError("invalid doc selection query")
     if name is not None and not isinstance(name, str):
         raise ValueError("invalid doc selection name")
     if not isinstance(content_keyword, str):
         raise ValueError("invalid doc selection content_keyword")
-    return {
+    if type(summarize) is not bool:
+        raise ValueError("invalid doc selection summarize flag")
+    if not isinstance(summary_focus, str) or len(summary_focus.strip()) > 120:
+        raise ValueError("invalid doc selection summary_focus")
+    result: dict[str, object] = {
         "node_id": node_id,
         "query": query.strip(),
         "name": (name or query).strip(),
         "content_keyword": content_keyword.strip(),
     }
+    if summarize:
+        result["summarize"] = True
+        if summary_focus.strip():
+            result["summary_focus"] = summary_focus.strip()
+    return result
 
 
 def search_my_docs(
@@ -497,11 +522,15 @@ def read_my_doc_by_query(
     *,
     node_id: str | None = None,
     content_keyword: str | None = None,
+    summarize: bool = False,
+    summary_focus: str | None = None,
+    summarizer=None,
+    on_progress=None,
     dws_mcp,
     credential_ref,
     max_chars: int = MAX_DOC_CONTENT_CHARS,
 ) -> DocReadOutcome:
-    """Locate one doc by title/keyword, direct DingTalk URL, or explicit node_id and read its content."""
+    """Locate one doc by title/keyword, direct DingTalk URL, or explicit node_id and read/summarize its content."""
     cleaned = _unwrap_doc_title(query.strip()) if isinstance(query, str) else ""
     direct_node_id = _valid_node_id(node_id) if node_id is not None else None
     if node_id is not None and direct_node_id is None:
@@ -514,6 +543,13 @@ def read_my_doc_by_query(
     cleaned_ckw = content_keyword.strip() if isinstance(content_keyword, str) and content_keyword.strip() else ""
     if cleaned_ckw and (len(cleaned_ckw) > MAX_DOC_KEYWORD or not all(ch.isprintable() for ch in cleaned_ckw)):
         raise ValueError("invalid document content_keyword")
+    cleaned_focus = (
+        " ".join(summary_focus.strip().split())
+        if isinstance(summary_focus, str) and summary_focus.strip() else ""
+    )
+    if cleaned_focus and (len(cleaned_focus) > 120 or not all(ch.isprintable() for ch in cleaned_focus)):
+        raise ValueError("invalid document summary_focus")
+    want_summary = bool(summarize) and not cleaned_ckw
 
     with conn.transaction():
         principal = Principal(
@@ -521,7 +557,11 @@ def read_my_doc_by_query(
             _doc_read_subject(conn, lease, allow_doc_batch=(direct_node_id is not None)),
         )
     if oauth is None or dws_mcp is None or not dws_mcp.allows_doc_search(principal):
-        return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)
+        return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw,
+                              summarize=want_summary, summary_focus=cleaned_focus)
+    if want_summary and not dws_mcp.allows_doc_summary(principal):
+        want_summary = False
+        cleaned_focus = ""
     try:
         ref, token = resolve_active_delegated_token(conn, oauth, principal)
     except PermissionError:
@@ -601,6 +641,7 @@ def read_my_doc_by_query(
                         return DocReadOutcome(
                             "clarify", cleaned, candidates=fb_matches, content_keyword=cleaned_ckw,
                             clarify_reason=fb_reason, search_incomplete=(fb_res.status == "partial"),
+                            summarize=want_summary, summary_focus=cleaned_focus,
                         )
             # 0-hit fallback 2: inspect recently visited docs for close title matches only.
             recent_res = list_recent_docs_dws_mcp(
@@ -626,6 +667,7 @@ def read_my_doc_by_query(
                         return DocReadOutcome(
                             "clarify", cleaned, candidates=rec_matches, content_keyword=cleaned_ckw,
                             clarify_reason=rec_reason, search_incomplete=False,
+                            summarize=want_summary, summary_focus=cleaned_focus,
                         )
             return DocReadOutcome("no_match", cleaned, content_keyword=cleaned_ckw)
 
@@ -636,6 +678,7 @@ def read_my_doc_by_query(
             return DocReadOutcome(
                 "clarify", cleaned, candidates=_rank_titles([(1.0, item) for item in exact]),
                 content_keyword=cleaned_ckw, clarify_reason="multiple_titles", search_incomplete=incomplete,
+                summarize=want_summary, summary_focus=cleaned_focus,
             )
         else:
             reason, matches = _weak_title_candidates(title_query, candidates)
@@ -645,6 +688,7 @@ def read_my_doc_by_query(
                 return DocReadOutcome(
                     "clarify", cleaned, candidates=matches, content_keyword=cleaned_ckw,
                     clarify_reason=reason, search_incomplete=incomplete,
+                    summarize=want_summary, summary_focus=cleaned_focus,
                 )
 
         if not target.is_readable_markdown:
@@ -652,7 +696,16 @@ def read_my_doc_by_query(
         target_ref = target.node_id
         known_doc = target
 
-    fetch_budget = max(max_chars, MAX_SEARCHABLE_TEXT_CHARS) if cleaned_ckw else max_chars
+    summary_input_budget = max_chars
+    if want_summary and summarizer is not None:
+        from eureka.agent.doc_summary import MAX_DOC_SUMMARY_INPUT_CHARS
+        summary_input_budget = max(max_chars, MAX_DOC_SUMMARY_INPUT_CHARS)
+        if on_progress is not None:
+            if cleaned_focus:
+                on_progress(f"正在读取并解析文档内容（关注点：{cleaned_focus}）…")
+            else:
+                on_progress("正在读取并解析文档内容…")
+    fetch_budget = max(max_chars, MAX_SEARCHABLE_TEXT_CHARS) if cleaned_ckw else summary_input_budget
     body = read_doc_content_dws_mcp(
         principal=principal,
         settings=dws_mcp,
@@ -665,7 +718,8 @@ def read_my_doc_by_query(
         known_doc=known_doc,
     )
     if not current() or body.status == "denied":
-        return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw)
+        return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw,
+                              summarize=want_summary, summary_focus=cleaned_focus)
 
     resolved_doc = (
         DwsDocItem(
@@ -697,6 +751,49 @@ def read_my_doc_by_query(
             if cleaned_ckw else ()
         )
         bounded_content = body.content[:max_chars].rstrip() if len(body.content) > max_chars else body.content
+        summary_result = None
+        summary_failed = False
+        if want_summary and summarizer is not None and body.content.strip():
+            from eureka.agent.doc_summary import DocumentSummaryDenied, DocumentSummaryFailed
+
+            doc_title = resolved_doc.name if resolved_doc is not None else cleaned
+            doc_type = resolved_doc.type_label if resolved_doc is not None else "文档"
+
+            def renew_lease():
+                if not hasattr(lease, "token"):
+                    return
+                try:
+                    with conn.transaction():
+                        renew(conn, lease, seconds=120)
+                except PermissionError:
+                    raise DocumentSummaryDenied("job lease expired") from None
+
+            try:
+                summary_result = summarizer.summarize(
+                    title=doc_title,
+                    doc_type=doc_type,
+                    content=body.content,
+                    focus=cleaned_focus,
+                    truncated_by_source=body.truncated,
+                    pdf_pages=body.pdf_pages,
+                    office_sections=body.office_sections,
+                    grant_is_current=current,
+                    on_progress=on_progress,
+                    on_heartbeat=renew_lease,
+                )
+            except DocumentSummaryDenied:
+                return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw,
+                                      summarize=want_summary, summary_focus=cleaned_focus)
+            except DocumentSummaryFailed:
+                summary_failed = True
+                try:
+                    renew_lease()
+                except DocumentSummaryDenied:
+                    return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw,
+                                          summarize=want_summary, summary_focus=cleaned_focus)
+            if not current():
+                return DocReadOutcome("denied", cleaned, content_keyword=cleaned_ckw,
+                                      summarize=want_summary, summary_focus=cleaned_focus)
         return DocReadOutcome(
             "ok",
             cleaned,
@@ -706,9 +803,13 @@ def read_my_doc_by_query(
             content_keyword=cleaned_ckw,
             keyword_matches=kw_matches,
             search_truncated=bool(cleaned_ckw) and body.truncated,
+            summarize=want_summary,
+            summary_focus=cleaned_focus,
+            summary=summary_result,
+            summary_failed=summary_failed,
         )
     return DocReadOutcome(body.status, cleaned, doc=resolved_doc, content_keyword=cleaned_ckw,
-                          failure_stage=body.failure_stage)
+                          failure_stage=body.failure_stage, summarize=want_summary, summary_focus=cleaned_focus)
 
 
 def list_my_doc_nodes(

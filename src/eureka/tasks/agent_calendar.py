@@ -66,6 +66,9 @@ def _read_calendar(conn, lease, execution, proposal, *, oauth, reader, stream, q
 
     def observe():
         started = monotonic()
+        from eureka.ops import detail
+        detail.record(detail.for_job(lease), "arguments", "calendar_range",
+                      {"start": start, "end": end, "video_only": video_only}, step=step_no)
         if today_only:
             result = read_today_calendar(conn, oauth, lease, pilot_actor=reader, day=start, expected_ref=ref)
         else:

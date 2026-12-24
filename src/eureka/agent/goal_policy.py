@@ -58,6 +58,9 @@ def read_identity(action, today):
         data.pop("presentation")
         if action.tool_id != CONTACT_DETAIL_TOOL:
             data.pop("contact_detail_fields")
+        if action.tool_id != DOC_READ_TOOL:
+            data.pop("doc_summarize")
+            data.pop("doc_summary_focus")
         data.pop("discovered_tool")
         data.pop("todo_display_limit")
         data.pop("todo_titles_only")
