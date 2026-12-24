@@ -6,35 +6,6 @@ from eureka.ops import oa
 from eureka.ops.admin import Settings, mount_ops_admin
 
 
-def test_roster_usage_names(tmp_path, monkeypatch):
-    members = tmp_path / "members"
-    members.write_text('["A","B","C"]')
-    login = oa.Login(members, "T", "app", b"audit")
-    monkeypatch.setenv("EUREKA_OPS_IDENTITY_KEY", "k"*32)
-    monkeypatch.setenv("DINGTALK_CLIENT_SECRET", "test")
-    monkeypatch.setattr(oa, "_directory_token", lambda *_: "test")
-    calls = []
-
-    def lookup(*args, json, **kwargs):
-        calls.append(json["userid"])
-        if json["userid"] == "C":
-            raise oa.AuthorizationUnavailable("offline")
-        return {"errcode": 0, "result": {"userid": "A", "name": "测试甲"}}
-
-    monkeypatch.setattr(oa, "_object_request", lookup)
-    keys = [oa.usage_key(b"k"*32, "T", "I", a) for a in "ABCD"]
-    for _ in range(2):
-        rows = [{"user_key": key} for key in keys]
-        login.label_users(rows, "I")
-        assert [r.get("display_name") for r in rows] == ["测试甲", None, None, None]
-    rows = [{"user_key": keys[0]}]
-    login.label_users(rows, "other")
-    members.write_text('["B"]')
-    login.label_users(rows, "I")
-    assert "display_name" not in rows[0]
-    assert calls == list("ABC")
-
-
 def test_oa_only_session_and_revocation(tmp_path, monkeypatch):
     members = tmp_path / "members"
     members.write_text('["A","B","C"]')
@@ -145,37 +116,3 @@ def test_cross_company_login(tmp_path, monkeypatch):
         assert c.get(p+"login",params=params).status_code == 303
         assert c.get(p).text == "index"
         assert c.get(p+"login",params=params).status_code == 403
-
-
-def test_usage_names_never_expand_login_or_accept_unverified_keys(tmp_path, monkeypatch):
-    members = tmp_path / "members"
-    members.write_text('["admin"]')
-    login = oa.Login(members, "T", "app", b"audit", bridge=object())
-    monkeypatch.setenv("EUREKA_OPS_IDENTITY_KEY", "k"*32)
-    monkeypatch.setenv("DINGTALK_CLIENT_SECRET", "test")
-    monkeypatch.setattr(oa, "_directory_token", lambda *_: "test")
-    employee, wrong, missing = [oa.usage_key(b"k"*32, "T", "I", a) for a in "ABC"]
-    monkeypatch.setattr(login, "_usage_actors", lambda *_: [(employee, "A"), (wrong, "X")])
-    calls = []
-
-    def lookup(*args, json, **kwargs):
-        calls.append(json["userid"])
-        return {"errcode": 0, "result": {"userid": "A", "name": "Example"}}
-
-    monkeypatch.setattr(oa, "_object_request", lookup)
-    for installation in ("I", "I", "other"):
-        rows = [{"user_key": key} for key in (employee, wrong, missing, None)]
-        login.label_users(rows, installation)
-        assert rows[0].get("display_name") == ("Example" if installation == "I" else None)
-        assert all(set(row) == {"user_key"} for row in rows[1:])
-        assert set(rows[0]) <= {"user_key", "display_name"}
-    assert calls == ["A"]
-    assert login.allowed("admin") and not login.allowed("A")
-
-    def unavailable(*args):
-        raise oa.psycopg.OperationalError()
-
-    monkeypatch.setattr(login, "_usage_actors", unavailable)
-    rows = [{"user_key": employee}]
-    login.label_users(rows, "I")
-    assert rows == [{"user_key": employee}]

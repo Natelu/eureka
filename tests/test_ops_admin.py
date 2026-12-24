@@ -401,21 +401,11 @@ def test_stalled_detail_capture_never_retries_tool(monkeypatch):
     assert detail.encode({"url":"https://invalid.example","secret":"x","body":"a"*9000})[1]
 
 
-def test_usage_actor_view_names_without_login_grant(database, tmp_path, monkeypatch):
+def test_usage_actor_view_keeps_full_key_mapping(database, tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from eureka.ops import oa
     from eureka.tasks.inbox import InboundEvent, receive
 
-    members = tmp_path / "members"
-    members.write_text('["admin"]')
-    monkeypatch.setenv("EUREKA_OPS_REVIEW_DSN", database)
-    monkeypatch.setenv("EUREKA_OPS_IDENTITY_KEY", "k"*32)
-    monkeypatch.setenv("DINGTALK_CLIENT_SECRET", "test")
-    monkeypatch.setattr(oa, "_directory_token", lambda *_: "test")
-    monkeypatch.setattr(oa, "_object_request", lambda *a, **kw: {
-        "errcode": 0, "result": {"userid": kw["json"]["userid"], "name": "Example"}})
-    login = oa.Login(members, "T", "app", b"audit", bridge=object())
-    key = oa.usage_key(b"k"*32, "T", "I", "staff")
+    key = collector.usage_key(b"k"*32, "T", "I", "staff")
     with psycopg.connect(database, autocommit=True) as db:
         db.execute("INSERT INTO installations (tenant_id,installation_id,active) VALUES ('T','I',true)")
         event = InboundEvent("T","I","msg","staff","chat","private","model_query")
@@ -426,9 +416,27 @@ def test_usage_actor_view_names_without_login_grant(database, tmp_path, monkeypa
                 (tenant_id,installation_id,event_id,trace_id,task_id,user_key,kind,name,outcome,created_at)
                 VALUES ('T','I',%s,%s,%s,%s,'request','ops_request','accepted',now())""",
                 (uuid4(), uuid4(), task, key))
-    assert login._usage_actors("other", [key]) == []
-    assert login._usage_actors("I", [key]) == [(key, "staff")]
-    rows = [{"user_key": key}]
-    login.label_users(rows, "I")
-    assert rows == [{"user_key": key, "display_name": "Example"}]
-    assert not login.allowed("staff")
+        query = "SELECT user_key,actor_ref FROM eureka_ops.usage_actors WHERE tenant_id=%s AND installation_id=%s AND user_key=%s"
+        assert db.execute(query, ("T","other",key)).fetchall() == []
+        assert db.execute(query, ("T","I",key)).fetchall() == [(key,"staff")]
+        assert not db.execute(query, ("T","I",key[:6])).fetchall()
+    from eureka.ops import oa
+    roster = tmp_path / "members"
+    roster.write_text('["staff"]')
+    monkeypatch.setattr(oa, "exchange", lambda _: "staff")
+    monkeypatch.setenv("EUREKA_OPS_IDENTITY_KEY", "k"*32)
+    monkeypatch.setenv("EUREKA_OPS_PAYLOAD_KEY", "ab"*32)
+    monkeypatch.setenv("EUREKA_OPS_REVIEW_DSN", database)
+    monkeypatch.setattr(oa, "_directory_token", lambda *_: pytest.fail("unexpected directory lookup"))
+    app = FastAPI()
+    mount_ops_admin(app, Settings("T","I",database,"","",tmp_path), oa=oa.Login(roster, "T", "app", b"audit"))
+    with TestClient(app, base_url=oa.ORIGIN) as client:
+        base = "/alpha/admin/"
+        assert client.post(base+"login", json={"code":"valid"},
+                           headers={"Origin":oa.ORIGIN,"X-Ops-Action":"login"}).status_code == 204
+        for response in (client.get(base+"api/users"),
+                         client.post(base+"api/conversations", json={},
+                                     headers={"Origin":oa.ORIGIN,"X-Ops-Action":"review"})):
+            assert response.status_code == 200
+            assert response.json()["items"][0]["user_key"] == key
+            assert "display_name" not in response.text and "staff" not in response.text

@@ -57,7 +57,7 @@ const screens = {
   requests: { label: '对话中心', description: '按用户和会话追踪提问、工具调用、回复与投递。' },
   issues: { label: '问题中心', description: '按请求受理时间筛选团队标记的问题，进入详情更新处理进度。' },
   tools: { label: '工具', description: '工具执行次数与写入结果分开。已核实写入只计入提交后确认的结果，不计尝试或确认卡。' },
-  users: { label: '用户', description: '按用户统计用量。未匹配到钉钉姓名时显示用户编号。' },
+  users: { label: '用户', description: '按用户编号统计用量。点击编号查看对话，悬停查看完整编号。' },
   quality: { label: '采集质量',description:'检查记录覆盖率、阶段耗时和发布信息。' },
   benchmark: { label: '评测中心',description:'从对话中心建立脱敏案例，按相同标准对比版本。' },
   evaluation: { label: '回归', description: '按套件查看基线与候选版本的结果。测试由独立 Runner 执行。' },
@@ -215,8 +215,8 @@ const toolsCols: TableColumnsType<ToolRow> = [
   { title: '已核实写入', dataIndex: 'verified_writes', align: 'right', render: fmt },
 ];
 const usersCols = (open:(key:string)=>void): TableColumnsType<UserRow> => [
-  { title: '用户姓名', dataIndex: 'user_key', render: (key: string, row: UserRow) =>
-    <Button type="link" disabled={!oa} onClick={()=>open(key)}>{row.display_name || '用户'} <Text type="secondary">#{key.slice(0, 6)}</Text></Button> },
+  { title: '用户编号', dataIndex: 'user_key', render: (key: string) =>
+    <Button type="link" disabled={!oa} title={key} onClick={()=>open(key)}>用户 <Text type="secondary">#{key.slice(0, 6)}</Text></Button> },
   { title: '请求数', dataIndex: 'requests', align: 'right', render: fmt },
   { title: '失败请求', dataIndex: 'failed_requests', align: 'right', render: fmt },
   { title: '已知输入 token', dataIndex: 'input_tokens', align: 'right', render: fmt },

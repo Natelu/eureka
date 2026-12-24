@@ -15,8 +15,8 @@ const quality = ['未评','正确','错误','不适用'];
 const stars = ['未评','1','2','3','4','5'];
 const date = (s:string)=>new Date(s).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
 const options = (values:string[])=>values.map(v=><option key={v}>{v}</option>);
-const userName = (r:{display_name?:string; user_key?:string})=>r.user_key ?
-  (r.display_name || '用户')+' #'+r.user_key.slice(0,6) : '用户未知';
+const userName = (r:{ user_key?:string})=>r.user_key ?
+  '用户 #'+r.user_key.slice(0,6) : '用户未知';
 
 async function post<T>(path:string, body?:unknown, signal?:AbortSignal):Promise<T>{
   const res=await fetch(api(path),{method:'POST',cache:'no-store',credentials:'same-origin',
@@ -94,7 +94,7 @@ const origins:Record<string,string>={message:'用户消息',reschedule:'改时�
 const replyKinds:Record<string,string>={ai_card:'AI 卡片',confirmation:'确认卡',confirmation_update:'确认卡更新',form_card:'表单卡',form_update:'表单更新',text:'文本'};
 type Row={task_id:string;created_at:string;status:string;conversation_kind:string;card_accepted:boolean;
   origin:string;historical:boolean;write_child:boolean;reply_type?:string;failure?:Failure;classification?:string;
-  user_key?:string;display_name?:string;session_key?:string;question:boolean;reply:boolean;limited:boolean;
+  user_key?:string;session_key?:string;question:boolean;reply:boolean;limited:boolean;
   build?:string;delivery?:string;steps:number;tokens?:number;elapsed?:number;rating?:Rating;
   question_text?:string;reply_text?:string};
 type Results={items:Row[];counts:Record<string,number>;more:boolean};
@@ -172,7 +172,7 @@ function Thread({anchor,close,show}:{anchor:Row;close:()=>void;show:(id:string)=
       <header>
         <Button onClick={close} style={{float:'right'}}>关闭</Button>
         <h2 id="thread-title">多轮会话</h2>
-        <strong>{userName(anchor)}</strong> · {anchor.conversation_kind==='group'?'群聊':'单聊'} · 近 30 天
+        <strong title={anchor.user_key}>{userName(anchor)}</strong> · {anchor.conversation_kind==='group'?'群聊':'单聊'} · 近 30 天
         <p>按时间显示同一用户在此聊天中的记录，可能包含不同任务。问答预览会被审计，2 分钟后隐藏。</p>
       </header>
       <div className="thread-stream" ref={stream}>
@@ -250,7 +250,7 @@ export function Conversations({issues,hours,refresh,show,filters,change}:{
         <div className="ops-fields">
           <label>用户<select name="user" defaultValue={filters.user||''} key={people.length}>
             <option value="">全部用户</option>
-            {filters.user&&!people.some(p=>p.user_key===filters.user)&&<option value={filters.user}>#{filters.user.slice(0,6)}</option>}
+            {filters.user&&!people.some(p=>p.user_key===filters.user)&&<option value={filters.user}>用户 #{filters.user.slice(0,6)}</option>}
             {people.map(p=><option key={p.user_key} value={p.user_key}>{userName(p)}</option>)}
           </select></label>
           <label>处理分类<select name="classification" defaultValue={filters.classification}>
@@ -286,7 +286,7 @@ export function Conversations({issues,hours,refresh,show,filters,change}:{
       {!result.items.length&&<Card>{keyword?'本批无匹配，请继续查找下一批。':'暂无符合条件的请求'}</Card>}
       {result.items.map(r=><Card key={r.task_id} size="small" className="chat-row">
         <Flex align="center" gap="small" wrap>
-          <strong>{userName(r)}</strong><small>{date(r.created_at)} · {r.conversation_kind==='group'?'群聊':'单聊'}</small>
+          <strong title={r.user_key}>{userName(r)}</strong><small>{date(r.created_at)} · {r.conversation_kind==='group'?'群聊':'单聊'}</small>
           {r.historical&&<Tag>历史记录 · 原文可能缺失</Tag>}
           <Tag>{origins[r.origin]||'未知来源'}</Tag>
           {['greeting','capability'].includes(r.classification||'')&&<Tag color="green">{classes[r.classification!]}</Tag>}

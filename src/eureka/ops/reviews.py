@@ -214,7 +214,6 @@ def mount(router, scope, oa, connection, guard, dsn, key, headers):
                         by_id[task]["matched"] = True
             if keyword:
                 items = [item for item in items if item.get("matched")]
-        oa.label_users(items, scope[1])
         counts = {k: rows[0][k] if rows else 0 for k in
                    ("total","questions","replies","pairs","limited_count","with_tools",
                     "history_count","followups","messages","message_pairs")}

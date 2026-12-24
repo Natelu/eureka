@@ -10,7 +10,8 @@ const fs=require('node:fs'),path=require('node:path'),assert=require('node:asser
  const errors=[],calls=[];
  page.on('pageerror',e=>errors.push(e.stack));
  const root='https://test.invalid/alpha/admin/';
- const row=i=>({task_id:'11111111-1111-4111-8111-'+String(i).padStart(12,'0'),
+ const identity={user_key:'abcdef'+'1'.repeat(26),display_name:'SyntheticName'};
+ const row=i=>({...identity,task_id:'11111111-1111-4111-8111-'+String(i).padStart(12,'0'),
     session_key:'a'.repeat(32),status:'SUCCEEDED',conversation_kind:'private',origin:'message',
     question:true,reply:true,steps:2,build:'src-1234567890abcdef',created_at:new Date(Date.UTC(2026,11,23,1,i)).toISOString()});
  let rows=Array.from({length:80},(_,i)=>row(i)),selected=43,deny=false;
@@ -23,6 +24,7 @@ const fs=require('node:fs'),path=require('node:path'),assert=require('node:asser
      return fs.existsSync(f)?r.fulfill({path:f}):r.abort();
    }
    if(p==='api/requests/'+row(selected).task_id)return r.fulfill({json:{...row(selected),events:[],spans:[],review:false}});
+   if(p.startsWith('api/users'))return r.fulfill({json:{items:[{...identity,requests:1,failed_requests:0}],limit:30,offset:0}});
    if(p!=='api/conversations')return r.fulfill({json:{items:[]}});
    const q=r.request().postDataJSON();
    calls.push(q);
@@ -35,9 +37,15 @@ const fs=require('node:fs'),path=require('node:path'),assert=require('node:asser
  const button=name=>page.getByRole('button',{name:new RegExp('^'+Array.from(name).join('\\s*')+'$')});
  const open=()=>button('查看多轮会话').click();
  const current=page.locator('dialog article[aria-current=true]');
+ await page.goto(root+'?view=users');
+ await page.locator('button[title="'+identity.user_key+'"]').waitFor();
+ assert.match(await page.locator('body').innerText(),/用户\s*#abcdef/);
+ assert(!(await page.content()).includes(identity.display_name));
  await page.goto(root+'?view=issues');
  await open();
  await current.waitFor();
+ assert.match(await page.locator('dialog').innerText(),/用户 #abcdef/);
+ assert(!(await page.content()).includes(identity.display_name));
  assert.match(await current.innerText(),/问题 43/);
  assert.match(await current.innerText(),/回答 43/);
  assert(await current.evaluate(e=>e.getBoundingClientRect().top>0&&e.getBoundingClientRect().top<500));
