@@ -1,5 +1,11 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-24 · E-OPS-005 · 真实工具中心发布 DONE，真人复核 IN_PROGRESS
+
+- 476ccac 修改 src/eureka/ops/admin.py、tool_stats.py、web/admin/src、定向测试与 Chrome 脚本。Agent 事件和步骤明细配对，接口与已核实写入独立统计，见运维手册。
+- pytest 定向 7 passed，tsc、Vite（大包警告）、ops_tools_check.cjs 通过。按要求未跑全量。近 7 天 Agent 4 次、MCP 5 次、核实写入 1 次，人员搜索 1/1。仅一版真实数据，版本比较用合成数据。
+- kubernetes-admin@kubernetes / eureka-dev 只替换 eureka-ops-oa 镜像，kubectl rollout status 通过，回退摘要 d19a2d59 见 3ac587c。公网脚本匹配，匿名接口 401，API 健康 200，业务和网关配置不变，采集 6 路丢弃 0。未发真实消息，未做真人 OA 登录。
+
 ## 2026-12-24 · E-OPS-005 · 编号版发布 DONE，真人复核 IN_PROGRESS
 
 - 按最新要求撤销姓名展示，a36f4d6 已构建但未上线。cd08491 调整 src/eureka/ops、web/admin/src、测试与手册。0072 只读视图预建，正式 Alembic 版本仍为 0071，入口角色无映射查询权。两人编号可区分。仅滚动 eureka-dev/eureka-ops-oa，镜像见 scripts/ops_dev_console.py。回退 c5d57a5f 会恢复名单姓名逻辑。

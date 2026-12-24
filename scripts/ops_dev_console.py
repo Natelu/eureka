@@ -5,7 +5,7 @@ from alembic.script import ScriptDirectory
 from scripts import ops_dev as dev
 
 BASE = "0066_message_activity"
-CONSOLE_IMAGE = "crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:d19a2d590b9283cebfcbc65cb61047e75f7e9c06b52edc4f9430a991bf0e390b"
+CONSOLE_IMAGE = "crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:5226e7da00c81072ae0db5754c5327536e92466a3a2a62afd4858e139a4439aa"
 IMAGE = "crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:c5d57a5f7b3164254b76ceda1ec125ec25d4b8deae6c7de1e0e5ce2178ae4695"
 
 
