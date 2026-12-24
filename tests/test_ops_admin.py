@@ -399,3 +399,36 @@ def test_stalled_detail_capture_never_retries_tool(monkeypatch):
         detail.observe(binding, ToolProposal("example"), fail)
     assert calls == [1] and sink.dropped == 1
     assert detail.encode({"url":"https://invalid.example","secret":"x","body":"a"*9000})[1]
+
+
+def test_usage_actor_view_names_without_login_grant(database, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from eureka.ops import oa
+    from eureka.tasks.inbox import InboundEvent, receive
+
+    members = tmp_path / "members"
+    members.write_text('["admin"]')
+    monkeypatch.setenv("EUREKA_OPS_REVIEW_DSN", database)
+    monkeypatch.setenv("EUREKA_OPS_IDENTITY_KEY", "k"*32)
+    monkeypatch.setenv("DINGTALK_CLIENT_SECRET", "test")
+    monkeypatch.setattr(oa, "_directory_token", lambda *_: "test")
+    monkeypatch.setattr(oa, "_object_request", lambda *a, **kw: {
+        "errcode": 0, "result": {"userid": kw["json"]["userid"], "name": "Example"}})
+    login = oa.Login(members, "T", "app", b"audit", bridge=object())
+    key = oa.usage_key(b"k"*32, "T", "I", "staff")
+    with psycopg.connect(database, autocommit=True) as db:
+        db.execute("INSERT INTO installations (tenant_id,installation_id,active) VALUES ('T','I',true)")
+        event = InboundEvent("T","I","msg","staff","chat","private","model_query")
+        task = receive(db, event, question="synthetic",
+                       cipher=SimpleNamespace(seal_question=lambda *_: b"fake"))
+        for _ in range(2):
+            db.execute("""INSERT INTO eureka_ops.events
+                (tenant_id,installation_id,event_id,trace_id,task_id,user_key,kind,name,outcome,created_at)
+                VALUES ('T','I',%s,%s,%s,%s,'request','ops_request','accepted',now())""",
+                (uuid4(), uuid4(), task, key))
+    assert login._usage_actors("other", [key]) == []
+    assert login._usage_actors("I", [key]) == [(key, "staff")]
+    rows = [{"user_key": key}]
+    login.label_users(rows, "I")
+    assert rows == [{"user_key": key, "display_name": "Example"}]
+    assert not login.allowed("staff")

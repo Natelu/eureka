@@ -1,4 +1,6 @@
 """Single-process DingTalk H5 console. Independent from business callbacks."""
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import hmac
 import json
 import os
@@ -8,6 +10,7 @@ from threading import Lock, BoundedSemaphore
 from time import monotonic
 from urllib.parse import urlencode, quote
 
+import psycopg
 import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, RedirectResponse
@@ -130,6 +133,8 @@ class Login:
         self.slots = BoundedSemaphore(3)
         self.names = {}
         self.name_lock = Lock()
+        self.resolving = set()
+        self.directory = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ops-directory")
 
     def roster(self):
         try:
@@ -145,34 +150,72 @@ class Login:
     def allowed(self, actor):
         return isinstance(actor, str) and actor in self.roster()
 
+    def _usage_actors(self, installation, keys):
+        with psycopg.connect(os.environ["EUREKA_OPS_REVIEW_DSN"], connect_timeout=2,
+                             options="-c default_transaction_read_only=on -c statement_timeout=1000 -c lock_timeout=200") as db:
+            return db.execute("""
+                SELECT user_key,actor_ref FROM eureka_ops.usage_actors
+                WHERE tenant_id=%s AND installation_id=%s AND user_key=ANY(%s)
+            """, (self.tenant, installation, list(keys))).fetchall()
+
+    def _resolve_names(self, entries):
+        token = None
+        try:
+            for key, actor in entries.items():
+                name = None
+                try:
+                    token = token or _directory_token(self.client, os.environ["DINGTALK_CLIENT_SECRET"])
+                    data = _object_request(requests.post, USER_GET_URL,
+                                           params={"access_token": token}, json={"userid": actor})
+                    profile = data.get("result")
+                    if (data.get("errcode") == 0 and isinstance(profile, dict)
+                            and profile.get("userid") == actor):
+                        name = _required_string(profile, "name").strip() or None
+                except (AuthorizationRejected, AuthorizationUnavailable):
+                    # Skip the rest of the batch if the application token is unavailable.
+                    if not token:
+                        break
+                with self.name_lock:
+                    self.names[key] = (monotonic() + (900 if name else 60), name)
+        finally:
+            with self.name_lock:
+                for key in entries:
+                    self.names.setdefault(key, (monotonic() + 60, None))
+                self.resolving.difference_update(entries)
+
     def label_users(self, items, installation):
         secret = os.getenv("EUREKA_OPS_IDENTITY_KEY", "").encode()
-        if len(secret) < 32 or not items:
+        keys = {row.get("user_key") for row in items} - {None, ""}
+        if len(secret) < 32 or not keys:
             return
         actors = {usage_key(secret, self.tenant, installation, a): a for a in self.roster()}
-        token = None
-        # Never hold a database connection or the login lock during directory calls.
+        if self.bridge and keys - actors.keys():
+            try:
+                for key, actor in self._usage_actors(installation, keys - actors.keys()):
+                    if key in keys and usage_key(secret, self.tenant, installation, actor) == key:
+                        actors[key] = actor
+            except psycopg.Error as exc:
+                logging.getLogger(__name__).warning("ops_usage_lookup_failed type=%s", type(exc).__name__)
+        # Never hold a database connection or login lock across directory calls.
+        with self.name_lock:
+            now = monotonic()
+            self.names = {k: v for k, v in self.names.items() if v[0] > now}
+            pending = {k: a for k, a in actors.items()
+                       if k in keys and k not in self.names and k not in self.resolving}
+            if len(self.resolving) + len(pending) > 300:
+                pending = {}
+            self.resolving.update(pending)
+        if pending:
+            future = self.directory.submit(self._resolve_names, pending)
+            try:
+                future.result(timeout=3)
+            except TimeoutError:
+                # A later refresh can use the completed lookups.
+                pass
         with self.name_lock:
             for item in items:
-                key = item["user_key"]
-                if key not in actors:
-                    continue
-                expiry, name = self.names.get(key, (0, None))
-                if expiry <= monotonic():
-                    name = None
-                    try:
-                        token = token or _directory_token(self.client, os.environ["DINGTALK_CLIENT_SECRET"])
-                        data = _object_request(requests.post, USER_GET_URL,
-                                               params={"access_token": token}, json={"userid": actors[key]})
-                        profile = data.get("result")
-                        if (data.get("errcode") == 0 and isinstance(profile, dict)
-                                and profile.get("userid") == actors[key]):
-                            name = _required_string(profile, "name").strip() or None
-                    except (AuthorizationRejected, AuthorizationUnavailable):
-                        # Fail closed for names while keeping anonymous usage available.
-                        pass
-                    self.names[key] = (monotonic() + (900 if name else 60), name)
-                if name:
+                key = item.get("user_key")
+                if key in actors and (name := self.names.get(key, (0, None))[1]):
                     item["display_name"] = name
 
     def current(self, request):

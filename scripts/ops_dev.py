@@ -94,7 +94,8 @@ def roles(expected=HEAD, benchmark=False):
       GRANT INSERT ON eureka_ops.access_audit TO eureka_ops_review;
       GRANT EXECUTE ON FUNCTION eureka_ops.purge_expired() TO eureka_ops_write;
     """+Path("deploy/ops-review-grants.sql").read_text("utf8")+
-        (Path("deploy/ops-benchmark-grants.sql").read_text("utf8") if benchmark else "")+"COMMIT;")
+        (Path("deploy/ops-benchmark-grants.sql").read_text("utf8") if benchmark else "")+
+        ("GRANT SELECT ON eureka_ops.usage_actors TO eureka_ops_review;" if benchmark else "")+"COMMIT;")
     print("Scoped roles ready")
 
 

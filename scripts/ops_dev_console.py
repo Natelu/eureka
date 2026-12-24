@@ -29,6 +29,7 @@ def projection():
         migration("0066_ops_turns").DDL,
         migration("0067_ops_failure_facts").DDL,
         outcomes, output.getvalue(), migration("0070_ops_benchmark").DDL,
+        migration("0072_ops_usage_actors").DDL + ";",
         f"COMMENT ON TABLE eureka_ops.spans IS '{initial.PREINSTALLED}';"
     ])
 
