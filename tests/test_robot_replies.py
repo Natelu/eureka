@@ -226,3 +226,27 @@ def test_unknown_model_window_does_not_invent_ratio():
 def test_visual_context_bar_preserves_limit_semantics(usage, expected):
     from eureka.agent.context_usage import context_usage_visual_label
     assert context_usage_visual_label(usage) == expected
+
+
+def test_summary_markdown_reply_renders_headings_lists_bold_and_blocks_html():
+    from eureka.integrations.dingtalk.presentation import rich_reply
+    from eureka.tasks.reply_content import ReplyContent, encode_reply_content, decode_reply_content
+
+    url = "https://alidocs.dingtalk.com/i/nodes/fixture123"
+    raw = (
+        f"文档总结「周报」 · [打开原文档]({url})\n\n"
+        "### 核心结论\n"
+        "- **进展**：已完成接入\n"
+        "- **风险**：<script>alert(1)</script> [钓鱼](https://evil.invalid/x) ![图](https://evil.invalid/i)\n"
+        "> 仅基于前段内容"
+    )
+    payload = ReplyContent(raw, emphasis=True, links=(("打开原文档", url),), markdown=True)
+    decoded = decode_reply_content(encode_reply_content(payload))
+    assert decoded.markdown is True
+    rendered = rich_reply(decoded, structured=True)["text"]
+    assert f"**文档总结「周报」 · [打开原文档]({url})**" in rendered
+    assert "### 核心结论" in rendered
+    assert "- **进展**：已完成接入\n- **风险**：" in rendered
+    assert r"\<script\>alert\(1\)\</script\>" in rendered
+    assert r"\[钓鱼\]" in rendered and r"\!\[图\]" in rendered
+    assert "> 仅基于前段内容" in rendered

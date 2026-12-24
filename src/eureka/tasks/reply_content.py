@@ -26,9 +26,10 @@ def safe_document_link(url):
 
 class ReplyContent(str):
     """Compatibility with legacy text callers; formatting is explicit metadata."""
-    def __new__(cls, text, *, emphasis=False, links=()):
+    def __new__(cls, text, *, emphasis=False, links=(), markdown=False):
         obj = super().__new__(cls, text)
         obj.emphasis = emphasis is True
+        obj.markdown = markdown is True
         obj.links = tuple((label, url) for label, url in links
                           if isinstance(label, str) and 1 <= len(label) <= 254
                           and label.isprintable() and "[" not in label and "]" not in label
@@ -39,10 +40,13 @@ class ReplyContent(str):
 def encode_reply_content(text):
     if not isinstance(text, ReplyContent) and not text.startswith(_PREFIX):
         return text
-    return _PREFIX + json.dumps({
+    payload = {
         "text": str(text), "emphasis": getattr(text, "emphasis", False),
         "links": getattr(text, "links", ()),
-    }, ensure_ascii=False)
+    }
+    if getattr(text, "markdown", False):
+        payload["markdown"] = True
+    return _PREFIX + json.dumps(payload, ensure_ascii=False)
 
 
 def decode_reply_content(payload):
@@ -50,11 +54,16 @@ def decode_reply_content(payload):
         return payload
     try:
         data = json.loads(payload.removeprefix(_PREFIX))
-        if set(data) != {"text", "emphasis", "links"} or not isinstance(data["text"], str):
+        if set(data) not in ({"text", "emphasis", "links"}, {"text", "emphasis", "links", "markdown"}):
+            raise ValueError
+        if not isinstance(data["text"], str):
             raise ValueError
         if type(data["emphasis"]) is not bool or not isinstance(data["links"], list):
             raise ValueError
-        return ReplyContent(data["text"], emphasis=data["emphasis"], links=data["links"])
+        markdown = data.get("markdown", False)
+        if type(markdown) is not bool:
+            raise ValueError
+        return ReplyContent(data["text"], emphasis=data["emphasis"], links=data["links"], markdown=markdown)
     except (TypeError, ValueError, KeyError):
         # Do not show a private serialization envelope or its metadata.
         return "本条回复格式无法解析，请重新发起请求。"

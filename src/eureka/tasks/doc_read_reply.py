@@ -13,6 +13,17 @@ MAX_DISPLAYED_KEYWORD_MATCHES = 3
 MAX_CARD_DOC_EXCERPT_CHARS = 1500
 KEYWORD_MATCH_SEPARATOR = "\n\n────────────\n\n"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+_EXCERPT_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_EXCERPT_HTML_RE = re.compile(r"</?(?:span|font|div|p|strong|em|b|i|u|sub|sup|mark)(?:\s+[^>\n]{0,160})?>", re.IGNORECASE)
+_EXCERPT_MD_ESCAPE_RE = re.compile(r"\\([+\-._*#~`!])")
+
+
+def _clean_excerpt_text(text: str) -> str:
+    """Strip noisy DingTalk adoc inline HTML and redundant escapes for plain-text previews."""
+    cleaned = _EXCERPT_BR_RE.sub("\n", text)
+    cleaned = _EXCERPT_HTML_RE.sub("", cleaned)
+    cleaned = _EXCERPT_MD_ESCAPE_RE.sub(r"\1", cleaned)
+    return cleaned.strip()
 
 
 def _escape_md_label(text: str) -> str:
@@ -128,6 +139,13 @@ def format_doc_read_reply(outcome, *, authorized: bool) -> str:
     if outcome.doc is not None and outcome.doc.doc_url:
         links.extend([(_escape_md_label(outcome.doc.name), outcome.doc.doc_url),
                       ("打开原文档", outcome.doc.doc_url)])
+    has_summary = (
+        outcome.status == "ok"
+        and not (getattr(outcome, "content_keyword", "") or "").strip()
+        and getattr(getattr(outcome, "summary", None), "markdown", "")
+    )
+    if has_summary:
+        return ReplyContent(text, emphasis=True, links=links, markdown=True)
     return ReplyContent(text, links=links)
 
 
@@ -247,8 +265,13 @@ def _format_doc_read_reply(outcome, *, authorized: bool) -> str:
         blocks.append(f"（{summary.coverage_note()}）")
         return "\n\n".join(blocks)
 
-    display_truncated = outcome.truncated or len(content) > MAX_CARD_DOC_EXCERPT_CHARS
-    excerpt = content[:MAX_CARD_DOC_EXCERPT_CHARS].rstrip() if len(content) > MAX_CARD_DOC_EXCERPT_CHARS else content
+    cleaned_content = _clean_excerpt_text(content)
+    display_truncated = outcome.truncated or len(cleaned_content) > MAX_CARD_DOC_EXCERPT_CHARS
+    excerpt = (
+        cleaned_content[:MAX_CARD_DOC_EXCERPT_CHARS].rstrip()
+        if len(cleaned_content) > MAX_CARD_DOC_EXCERPT_CHARS
+        else cleaned_content
+    )
     lines = [header]
     if getattr(outcome, "summary_failed", False):
         lines.extend(("", "暂时无法生成文档摘要，以下先展示文档前段原文预览："))

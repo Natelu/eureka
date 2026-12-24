@@ -473,3 +473,38 @@ def test_progress_tracker_replaces_previous_progress_and_recalls_all():
     assert tracker.active_keys == ()
     assert tracker.recall_all() is False
     assert sent[0][1].startswith("⏳ ")
+
+
+def test_doc_read_reply_enables_controlled_markdown_for_summary_and_strips_adoc_spans():
+    from eureka.integrations.dingtalk.dws_docs import DwsDocItem
+    from eureka.integrations.dingtalk.presentation import rich_reply
+    from eureka.tasks.doc_read_reply import format_doc_read_reply
+    from eureka.tools.gateway_documents import DocReadOutcome
+
+    doc = DwsDocItem("n1", "实践探索--Eureka", doc_url="https://alidocs.dingtalk.com/i/nodes/fixture1")
+    summary = DocumentSummaryResult(
+        markdown="### 核心结论\n- **优势**：能力闭环\n- **问题**：交互待优化",
+        tier="single_pass", total_chars=800, covered_chars=800, chunks_total=1, chunks_covered=1,
+    )
+    summary_reply = format_doc_read_reply(
+        DocReadOutcome("ok", "实践探索", doc=doc, content="原文", summary=summary), authorized=True,
+    )
+    assert summary_reply.markdown is True
+    assert summary_reply.emphasis is True
+    rendered_summary = rich_reply(summary_reply, structured=True)["text"]
+    assert "### 核心结论" in rendered_summary
+    assert "- **优势**：能力闭环\n- **问题**：交互待优化" in rendered_summary
+    assert "[打开原文档](https://alidocs.dingtalk.com/i/nodes/fixture1)" in rendered_summary
+
+    raw_adoc = (
+        '#### **case1 - codex \\+ dws**\n'
+        '- <span style="background-color: #B7DCFB;">AI全流程接管</span>：详情<br/>下一行'
+    )
+    excerpt_reply = format_doc_read_reply(
+        DocReadOutcome("ok", "实践探索", doc=doc, content=raw_adoc), authorized=True,
+    )
+    assert excerpt_reply.markdown is False
+    assert "<span" not in excerpt_reply
+    assert "</span>" not in excerpt_reply
+    assert "AI全流程接管：详情" in excerpt_reply
+    assert "codex + dws" in excerpt_reply

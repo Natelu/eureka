@@ -47,6 +47,10 @@ def _literal_markdown(value):
 
 
 _RICH_SPAN = re.compile(r"\[([^\]\n]{1,254})\]\((https://[^\s()<>]+)\)|\*\*([^*\n]{1,100})\*\*")
+_MD_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MD_BULLET = re.compile(r"^([ ]{0,4})[-*]\s+(.+)$")
+_MD_ORDERED = re.compile(r"^([ ]{0,4})(\d+\.)\s+(.+)$")
+_MD_QUOTE = re.compile(r"^>\s*(.+)$")
 
 
 def _render_line(value, *, emphasis=False, links=()):
@@ -67,6 +71,37 @@ def _render_line(value, *, emphasis=False, links=()):
     return "".join(parts)
 
 
+def _render_markdown_blocks(body, *, emphasis=False, links=()):
+    """Render server-sanitized Markdown structure while keeping all external markup escaped."""
+    blocks = []
+    list_buf = []
+
+    def flush_list():
+        if list_buf:
+            blocks.append("\n".join(list_buf))
+            list_buf.clear()
+
+    for raw in body.splitlines():
+        if not raw.strip():
+            flush_list()
+            continue
+        if m := _MD_HEADING.match(raw):
+            flush_list()
+            blocks.append(f"{m.group(1)} {_render_line(m.group(2), emphasis=emphasis, links=links)}")
+        elif m := _MD_BULLET.match(raw):
+            list_buf.append(f"{m.group(1)}- {_render_line(m.group(2), emphasis=emphasis, links=links)}")
+        elif m := _MD_ORDERED.match(raw):
+            list_buf.append(f"{m.group(1)}{m.group(2)} {_render_line(m.group(3), emphasis=emphasis, links=links)}")
+        elif m := _MD_QUOTE.match(raw):
+            flush_list()
+            blocks.append(f"> {_render_line(m.group(1), emphasis=emphasis, links=links)}")
+        else:
+            flush_list()
+            blocks.append(_render_line(raw, emphasis=emphasis, links=links))
+    flush_list()
+    return blocks
+
+
 def rich_reply(text, *, title="Eureka", structured=False, status=None):
     """Return the sampleMarkdown contract. Literal data is the default; typed spans opt in.
 
@@ -79,9 +114,14 @@ def rich_reply(text, *, title="Eureka", structured=False, status=None):
         AI_SIGNATURE, STANDARD_AI_SIGNATURE, f"*{AI_SIGNATURE}*", f"*{STANDARD_AI_SIGNATURE}*"
     }:
         body = "\n".join(body.splitlines()[:-1]).rstrip()
-    lines = [_render_line(line, emphasis=getattr(text, "emphasis", False), links=getattr(text, "links", ()))
-             for line in body.splitlines() if line.strip()]
-    if structured and lines:
+    emphasis = getattr(text, "emphasis", False)
+    links = getattr(text, "links", ())
+    if getattr(text, "markdown", False):
+        lines = _render_markdown_blocks(body, emphasis=emphasis, links=links)
+    else:
+        lines = [_render_line(line, emphasis=emphasis, links=links)
+                 for line in body.splitlines() if line.strip()]
+    if structured and lines and not lines[0].startswith("#"):
         lines[0] = "**" + lines[0] + "**"
     if status:
         lines.insert(0, "**" + status + "**")

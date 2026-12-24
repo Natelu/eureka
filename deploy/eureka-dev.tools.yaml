@@ -28,6 +28,7 @@ dwsMcp:
   groupSearchEnabled: true
   groupMessagesEnabled: true
   docSearchEnabled: true
+  docSummaryEnabled: true
   messageSearchFollowup: true
   secretName: eureka-v2-dws-mcp
 confirmationCard:
