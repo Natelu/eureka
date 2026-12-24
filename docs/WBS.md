@@ -1,5 +1,10 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-24 · E-OPS-005 · 编号版发布 DONE，真人复核 IN_PROGRESS
+
+- 按最新要求撤销姓名展示，a36f4d6 已构建但未上线。cd08491 调整 src/eureka/ops、web/admin/src、测试与手册。0072 只读视图预建，正式 Alembic 版本仍为 0071，入口角色无映射查询权。两人编号可区分。仅滚动 eureka-dev/eureka-ops-oa，镜像见 scripts/ops_dev_console.py。回退 c5d57a5f 会恢复名单姓名逻辑。
+- pytest 全量 1229 passed / 72 skipped，原群搜索 read_identity 断言仍失败。定向 PostgreSQL、OA、TypeScript、Vite、Chrome 合成场景通过。公网脚本与构建一致，双企业跳转 303，匿名 401，名单版本、API、Bot、Worker 和网关配置未变。API 健康 200，采集 6 路无丢弃。未用真人账号或触发回调。
+
 ## 2026-12-24 · E-OPS-001 · 真实采集配置 DONE，真实对话验收 IN_PROGRESS
 
 - kubernetes-admin@kubernetes / eureka-dev，向 eureka_ops_write 授予本库 CONNECT。仅对两台 Worker 和一个 Bot 用 kubectl patch 依次启用事件与全安装明细采集，复用原 Secret 和镜像 8d42e56e。空闲检查、服务端预演、滚动更新（不可用上限 0，额外 1，稳定 40 秒）后恢复原策略。API 与网关配置指纹、Pod UID 不变，存活与就绪均 200。
