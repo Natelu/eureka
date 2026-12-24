@@ -28,6 +28,7 @@ import type { EvalCase, EvalDetail, EvalRun, EvalSide, EventRow, Overview, Page,
 import './styles.css';
 import './conversations.css';
 import { Diagnosis, reason, receipt, classes, type Failure } from './diagnosis';
+import { Issues } from './issues';
 import { Conversations, ReviewBox, type Filters } from './conversations';
 
 const { Title, Text, Paragraph } = Typography;
@@ -55,7 +56,7 @@ const safeId = (x: string | null | undefined): x is string => Boolean(x && uuid.
 const screens = {
   overview: { label: '总览', description: '区分请求、模型用量和采集缺口。' },
   requests: { label: '对话中心', description: '按用户和会话追踪提问、工具调用、回复与投递。' },
-  issues: { label: '问题中心', description: '按请求受理时间筛选团队标记的问题，进入详情更新处理进度。' },
+  issues: { label: '问题中心', description: '自动归并异常，查看请求证据并跟进。对话中的人工标记独立保留。' },
   tools: { label: '工具中心', description: '分层查看工具、接口和业务结果。各层独立计数，点击名称查看调用记录。' },
   users: { label: '用户', description: '按用户编号统计用量。点击编号查看对话，悬停查看完整编号。' },
   quality: { label: '采集质量',description:'检查记录覆盖率、阶段耗时和发布信息。' },
@@ -491,8 +492,9 @@ function App() {
          {route.screen==='tools'&&<div hidden={!!trace}><Tools hours={hours} refresh={refresh} show={showTrace}/></div>}
         <Suspense fallback={loading}>{trace && (route.screen==='requests'||route.screen==='issues'||route.screen==='tools') ? <RequestView id={trace} refresh={refresh} reload={reload}/> :
           trace ? <TraceView id={trace} refresh={refresh} reload={reload} /> :
-          oa && (route.screen==='requests'||route.screen==='issues') ? <Conversations key={route.screen+hours}
-            issues={route.screen==='issues'} hours={hours} refresh={refresh} filters={filters} change={setFilters} show={showTrace}/> :
+          oa && route.screen==='issues' ? <Issues key={hours} hours={hours} refresh={refresh} filters={filters} change={setFilters} show={showTrace}/> :
+          oa && route.screen==='requests' ? <Conversations key={hours}
+            issues={false} hours={hours} refresh={refresh} filters={filters} change={setFilters} show={showTrace}/> :
           route.screen==='requests' ? <ListView<RequestRow> key={'requests-'+hours} path="requests" hours={hours} refresh={refresh} reload={reload} columns={requestCols(showTrace)} rowKey={r=>r.task_id}/> :
           run ? <EvalView id={run} refresh={refresh} reload={reload} /> :
           oa && route.screen==='quality' ? <Quality hours={hours} refresh={refresh}/> :

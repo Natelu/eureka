@@ -178,7 +178,8 @@ def mount(router, scope, oa, connection, guard, dsn, key, headers):
                         SELECT %s,%s,unnest(%s::uuid[]),%s""", (*scope, ids, operator))
         conn.commit()
 
-    from eureka.ops import quality
+    from eureka.ops import issues, quality
+    issues.mount(router, scope, review_db, key)
     quality.mount(router, scope, connection, review_db, audit, key)
 
     @router.post("/api/conversations")
