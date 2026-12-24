@@ -4,6 +4,8 @@
 
 ### 下次先做
 
+- E-OPS-006 在真实运维台问题中心复核 OA 登录、自动证据跳转与原对话标记。入口 web/admin/src/issues.tsx。验收需原评价可见、异常可定位、正常请求不误记，继续观察独立分析负载。
+
 - **E-009（真实环境文档总结与受控 Markdown 验收）**：已在 `eureka-dev/eureka-v2-worker` 开启 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`（2/2 就绪，保留运维采集），并在 `codex/agent-loop-ops`（`a7fb94e`，已推远端）完成文档总结受控 Markdown 渲染（`ReplyContent(..., markdown=True)` 保留标题/加粗/紧凑列表/白名单原文档链接，仍转义 HTML 与外链）、原文预览清洗 adoc `<span>` 标签，以及在 `deploy/eureka-dev.tools.yaml` 写入 `dwsMcp.docSummaryEnabled: true`。Alpha（`alpha-eureka-v2-worker`）已发布 `sha256:827f5e2d...`。下一步：① 先在 `alpha-eureka-dev`（EurekaLocal）真机验通 Markdown 总结效果；② 将 `codex/agent-loop-ops` 合入 `agent-loop` 并发布 `eureka-dev`，让真实环境同时获得受控 Markdown 渲染并持久化 `docSummaryEnabled: true` 与 `opsAdmin` 采集开关。
 
 - E-OPS-005 从真实运维台工具中心核对人员搜索与关联请求的已授权正文，入口 web/admin/src/tools.tsx。两版有真实样本后复核对比。按用户要求常规改动只跑定向测试，特别大的更新才跑全量。
@@ -20,6 +22,8 @@
 - E-OPS-005/006 继续沿用 12 月 23 日 Alpha 运维台人工复核清单。
 
 ### 当前状态
+
+- E-OPS-006 6.5 本地 4d9ff4c，未推 Git。真实运维台和独立分析镜像 5cfc94ccae83，取代工具中心版，数据库预建 0073，业务版本不动。定向 7 通过，Chrome 合成验证通过。真实账号验收待做。详见 WBS。
 
 - **E-009（15:59 更新）**：提交 `a7fb94e` 已推送 `origin/codex/agent-loop-ops`（定向单测 68 passed，`helm lint` 0 failed）。`eureka-dev/eureka-v2-worker` 已热开启 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`（2/2 Running、0 重启，容器内核验 `doc_search=True`、`doc_summary=True`、`ops_capture=1`、`ops_detail=1`，未改镜像；回滚可 `kubectl --context kubernetes-admin@kubernetes -n eureka-dev rollout undo deploy/eureka-v2-worker`）。`alpha-eureka-dev/alpha-eureka-v2-worker` 已更新至 `crpi-vys6y3heliree4l3.cn-beijing.personal.cr.aliyuncs.com/guanyuex-eureka/eureka-v2@sha256:827f5e2d36c03f5c6065e30565076332634b1cae69faee0f40f674de3cb34ff8`（`EUREKA_BUILD_SHA=a7fb94e`），带受控 Markdown 渲染与 adoc `<span>` 清洗；真机总结 Markdown 视觉效果待验。
 
@@ -41,6 +45,8 @@
 - **未验证项**：钉钉单聊真机端到端验收（IM-06 动态表态撤回/重贴节奏、IM-05 拟角标与分段条视觉效果、文档总结进度消息撤回与最终总结输出）。
 
 ### 本日记录
+
+- 16:46 · E-OPS-006 自动问题与人工管理上线，真实 4 个请求命中 5 类问题，人工评价未变。空闲已降至 120 秒，业务和回调部署未变，API 健康。
 
 - 15:59 · E-009 排查 `eureka-dev` 15:32 文档请求 `9979b351` 出现 `<span>`/`####` 源码根因（PR #8 已入镜像但未开 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED`，退回读原文并触发中断兜底，且新版 `rich_reply` 默认转义 `#`/`**`）。提交并推送 `a7fb94e` 新增文档总结受控 Markdown 渲染（`ReplyContent.markdown=True`）、原文预览清洗 adoc `<span>` 与 `\+` 转义，并在 `deploy/eureka-dev.tools.yaml` 写入 `dwsMcp.docSummaryEnabled: true`（定向单测 68 passed，`helm lint` 通过）；在 `eureka-dev/eureka-v2-worker` 开启 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`（2/2 就绪、保留 `ops_capture/ops_detail`），并滚动发布 Alpha `alpha-eureka-v2-worker` 至 `sha256:827f5e2d36c03f5c6065e30565076332634b1cae69faee0f40f674de3cb34ff8`，真机待验。
 

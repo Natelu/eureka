@@ -1,5 +1,15 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-24 · E-OPS-006 · 6.5 问题中心自动发现及人工管理发布 DONE，真人复核 IN_PROGRESS
+
+- 本地 4d9ff4c。涉及 src/eureka/ops/{analysis,issues,reviews}.py、web/admin/src、0073_ops_issues、deploy/ops-analysis-grants.sql、scripts/ops_dev_analysis.py 和定向测试。独立分析进程不调用模型，不解密正文，仅对现有 events、spans 和 traces 的结构化证据做判断。保留原对话评价及跟进，另支持独立手动建单、加密备注、优先级、解决、误报、忽略。按阶段、原因、组件归并，每个请求每类计一次，解决时间后再发生显示复发，不覆盖人工记录。已恢复的单步异常也可出现，不能把命中数计作失败请求数。确认步骤或业务结果仍以详情为准。
+- 首轮从近 30 天事件开始。15 秒缓冲，时间和唯一标识游标，单轮 80 条源记录，含待复查最多 20 个请求，每个请求每类来源加载最近 256 条。每 15 分钟在追平后回看 5 分钟，并最多清 500 条过期命中。超长请求、超过回看容限才入库的旧事件、只有历史终态的记录可能不全。无正文语义判分。单步 30 秒、累计 10 万 Token、同一 MCP 调用 5 次为提示，需人工核对。正常问候与能力咨询不作任务失败。手动问题及处理历史独立保存，备注仅填脱敏摘要。
+- 单副本 Recreate，单连接用完释放，角色连接上限 2。单 SQL 超时 1 秒，锁等待 200 ms，积压 5 秒、活跃 10 秒、空闲 30/60/120 秒，异常回滚并退避到最多 300 秒。事务内持久化进度和命中。超过 6 分钟无心跳提示延迟。分析账号不能读正文、人工评价或处理备注，不改业务表。
+- 验证 pytest tests/test_ops_issues.py tests/test_ops_oa.py tests/test_ops_admin.py::test_business_trace_and_audited_evidence 共 7 通过，限制详情读取后重跑问题用例 2 通过。alembic heads 单头 0073，tsc --noEmit、vite build、node scripts/ops_issues_check.cjs 合成 Chrome 流程通过，构建仍有大包提示。按要求未跑全量。
+- kubernetes-admin@kubernetes / eureka-dev。复用原 PostgreSQL 持久卷，仅在运维 schema 预建 0073 幂等对象（先回滚预演），业务 Alembic 版本仍为 0071_merge_agent_loop_activity。独立 Secret 和受限角色。新增 eureka-ops-analysis，无 Service，更新 eureka-ops-oa 的 console 镜像，两者同用 scripts/ops_dev_console.py 的 CONSOLE_IMAGE，摘要 5cfc94ccae83。两次 rollout 成功。机器人、API、Worker、Nginx、数据库部署、Alpha 身份与运维配置指纹及安装 Secret 版本不变。API live/ready 均 200。公网钉钉登录页 200、未认证列表 401，新资源与构建一致。未发钉钉消息、未用真人身份写入。
+- 真实库 EXPLAIN ANALYZE 源查询首轮 1.301 ms、空闲 2.927 ms，仅单次小样本。三轮追平，空闲 62/41/54 ms（含连接）逐步到 120 秒，休眠无分析连接。受限账号查询 24 小时 5 类 6 条，涉及 4 个请求。原 1 条人工评价校验一致。长期压力与真人 OA 验收待观察。
+- 回滚先将 eureka-ops-analysis 缩至 0，eureka-ops-oa 仅将 console 镜像退回同仓 sha256:5226e7da00c81072ae0db5754c5327536e92466a3a2a62afd4858e139a4439aa，保留运维数据和人工处理记录。
+
 ## 2026-12-24 · E-OPS-005 · 真实工具中心发布 DONE，真人复核 IN_PROGRESS
 
 - 476ccac 修改 src/eureka/ops/admin.py、tool_stats.py、web/admin/src、定向测试与 Chrome 脚本。Agent 事件和步骤明细配对，接口与已核实写入独立统计，见运维手册。
