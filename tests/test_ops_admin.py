@@ -440,3 +440,55 @@ def test_usage_actor_view_keeps_full_key_mapping(database, tmp_path, monkeypatch
             assert response.status_code == 200
             assert response.json()["items"][0]["user_key"] == key
             assert "display_name" not in response.text and "staff" not in response.text
+
+
+def test_tool_center_pairs_calls_scopes_builds_and_separates_results(database, tmp_path):
+    task = uuid4()
+    name = "workplace.people.search"
+    with psycopg.connect(database) as db:
+        def span(kind, label, outcome, duration, build="v1", tenant="T", step=2):
+            db.execute("""INSERT INTO eureka_ops.spans VALUES
+                (%s,'I',%s,%s,%s,%s,%s,%s,%s,%s,now(),false,'session')""",
+                (tenant, task, uuid4(), kind, label, outcome, step, duration, build))
+
+        def event(kind, outcome, label=name, event_type="agent_tool_result"):
+            db.execute("""INSERT INTO eureka_ops.events VALUES
+                ('T','I',%s,%s,%s,'actor',%s,%s,%s,NULL,NULL,NULL,%s,now())""",
+                (uuid4(), task, task, kind, label, outcome,
+                 Jsonb(dict(step_id=2, build="v1", event_type=event_type))))
+
+        event("tool", "resolved")
+        span("tool", name, "ok", 120)
+        span("tool", name, "timeout", 240)
+        span("tool", name, "no_match", 60, "v2", step=3)
+        span("tool", name, "pending", None, "v2", step=4)
+        span("tool", name, "unrecognized", None, "v2", step=5)
+        span("tool", name, "returned", None, "v2", step=6)
+        span("tool", name, "error", 1, tenant="another")
+        span("proposal", name, "recorded", 0)
+        span("mcp", "query_busy_status", "ok", 34)
+        event("business", "verified", "calendar.update", "write_transition_staged")
+        event("business", "verified", "calendar.update", "ops_write_verified")
+        event("tool", "resolved", "event_only")
+
+    with mount(database, tmp_path) as client:
+        url = "/admin/api/tools"
+        assert client.get(url).status_code == client.get(url+"/calls").status_code == 401
+        response = client.get(url+"?catalog=true", auth=AUTH)
+        assert response.status_code == 200
+        report = response.json()
+        assert "agent.tool_search" in report["agent"]
+        rows = {(r["name"],r["build"]):r for r in report["items"]}
+        total = rows[name,None]
+        assert [total[k] for k in ("calls","successes","failures","active_users","avg_ms")] == [6,1,1,1,140]
+        assert all(total[k] == 1 for k in ("pending","unmatched","returned","unknown"))
+        assert rows[name,"v1"]["calls"] == 2 and rows[name,"v2"]["calls"] == 4
+        assert rows["event_only",None]["successes"] == 1
+        assert rows["query_busy_status",None]["layer"] == "provider"
+        assert rows["calendar.update",None]["calls"] == 1
+        args = dict(layer="agent", name=name, build="v1")
+        history = client.get(url+"/calls", params=args, auth=AUTH).json()["items"]
+        assert sorted(r["state"] for r in history) == ["failure","success"]
+        assert all(r["request_id"] is None and "actor_key" not in r for r in history)
+        assert client.get(url+"/calls", params={**args,"layer":"provider"}, auth=AUTH).json()["items"] == []
+        assert client.get(url+"/calls", params={**args,"layer":"invalid"}, auth=AUTH).status_code == 422

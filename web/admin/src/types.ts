@@ -34,16 +34,6 @@ export interface Overview {
   recent: EventRow[];
 }
 
-export interface ToolRow {
-  name: string;
-  calls: number;
-  successes: number;
-  failures: number;
-  verified_writes?: number | null;
-  active_users: number | null;
-  p95_ms: number | null;
-}
-
 export interface UserRow {
   user_key: string;
   requests: number;

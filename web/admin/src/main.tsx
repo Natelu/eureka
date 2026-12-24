@@ -1,3 +1,4 @@
+import {Tools} from './tools';
 import {Quality,Benchmark,GroupsTable} from './quality';
 import React, { Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -23,7 +24,7 @@ import zhCN from 'antd/locale/zh_CN';
 import 'antd/dist/reset.css';
 import { api, useRead, root, oa } from './api';
 import type { Load } from './api';
-import type { EvalCase, EvalDetail, EvalRun, EvalSide, EventRow, Overview, Page, ToolRow, Trace, UserRow } from './types';
+import type { EvalCase, EvalDetail, EvalRun, EvalSide, EventRow, Overview, Page, Trace, UserRow } from './types';
 import './styles.css';
 import './conversations.css';
 import { Diagnosis, reason, receipt, classes, type Failure } from './diagnosis';
@@ -42,7 +43,6 @@ const date = new Intl.DateTimeFormat('zh-CN', {
   hourCycle: 'h23',
 });
 const fmt = (x: number | null | undefined) => x == null ? '未知' : number.format(x);
-const pct = (n: number, d: number) => d > 0 ? `${(100 * n / d).toFixed(1)}%` : '—';
 const ms = (x: number | null | undefined) => x == null ? '未知' : `${number.format(x)} ms`;
 const time = (x: string | null | undefined) => {
   if (!x) return '—';
@@ -56,7 +56,7 @@ const screens = {
   overview: { label: '总览', description: '区分请求、模型用量和采集缺口。' },
   requests: { label: '对话中心', description: '按用户和会话追踪提问、工具调用、回复与投递。' },
   issues: { label: '问题中心', description: '按请求受理时间筛选团队标记的问题，进入详情更新处理进度。' },
-  tools: { label: '工具', description: '工具执行次数与写入结果分开。已核实写入只计入提交后确认的结果，不计尝试或确认卡。' },
+  tools: { label: '工具中心', description: '分层查看工具、接口和业务结果。各层独立计数，点击名称查看调用记录。' },
   users: { label: '用户', description: '按用户编号统计用量。点击编号查看对话，悬停查看完整编号。' },
   quality: { label: '采集质量',description:'检查记录覆盖率、阶段耗时和发布信息。' },
   benchmark: { label: '评测中心',description:'从对话中心建立脱敏案例，按相同标准对比版本。' },
@@ -204,16 +204,6 @@ function ListView<T extends object>({ path, hours, refresh, reload, columns, row
   </Card>}</LoadPanel>;
 }
 
-const toolsCols: TableColumnsType<ToolRow> = [
-  { title: '工具', dataIndex: 'name' },
-  { title: '执行次数', dataIndex: 'calls', align: 'right', render: fmt },
-  { title: '使用人数', dataIndex: 'active_users', align: 'right', render: fmt },
-  { title: '成功', dataIndex: 'successes', align: 'right', render: fmt },
-  { title: '失败', dataIndex: 'failures', align: 'right', render: fmt },
-  { title: '成功率', align: 'right', render: (_, row) => pct(row.successes, row.calls) },
-  { title: '耗时 P95', dataIndex: 'p95_ms', align: 'right', render: ms },
-  { title: '已核实写入', dataIndex: 'verified_writes', align: 'right', render: fmt },
-];
 const usersCols = (open:(key:string)=>void): TableColumnsType<UserRow> => [
   { title: '用户编号', dataIndex: 'user_key', render: (key: string) =>
     <Button type="link" disabled={!oa} title={key} onClick={()=>open(key)}>用户 <Text type="secondary">#{key.slice(0, 6)}</Text></Button> },
@@ -498,7 +488,8 @@ function App() {
             <Button onClick={reload}>刷新</Button>
           </Flex>
         </section>
-        <Suspense fallback={loading}>{trace && (route.screen==='requests'||route.screen==='issues') ? <RequestView id={trace} refresh={refresh} reload={reload}/> :
+         {route.screen==='tools'&&<div hidden={!!trace}><Tools hours={hours} refresh={refresh} show={showTrace}/></div>}
+        <Suspense fallback={loading}>{trace && (route.screen==='requests'||route.screen==='issues'||route.screen==='tools') ? <RequestView id={trace} refresh={refresh} reload={reload}/> :
           trace ? <TraceView id={trace} refresh={refresh} reload={reload} /> :
           oa && (route.screen==='requests'||route.screen==='issues') ? <Conversations key={route.screen+hours}
             issues={route.screen==='issues'} hours={hours} refresh={refresh} filters={filters} change={setFilters} show={showTrace}/> :
@@ -507,7 +498,7 @@ function App() {
           oa && route.screen==='quality' ? <Quality hours={hours} refresh={refresh}/> :
           oa && route.screen==='benchmark' ? <Benchmark refresh={refresh} show={id=>go({screen:'requests',trace:id,run:null})}/> :
           route.screen === 'overview' ? <OverviewView hours={hours} refresh={refresh} reload={reload} showTrace={showTrace} /> :
-          route.screen === 'tools' ? <ListView<ToolRow> key={`tools-${hours}`} path="tools" hours={hours} refresh={refresh} reload={reload} columns={toolsCols} rowKey={r => r.name} /> :
+          route.screen === 'tools' ? null :
           route.screen === 'users' ? <ListView<UserRow> key={`users-${hours}`} path="users" hours={hours} refresh={refresh} reload={reload} columns={usersCols(user=>{setFilters({user});go({screen:'requests',trace:null,run:null})})} rowKey={r => r.user_key} /> :
           <ListView<EvalRun> key={`eval-${evalHours}`} path="eval/runs" hours={evalHours} refresh={refresh} reload={reload} columns={evalCols} rowKey={r => r.run_id} />}</Suspense>
       </div>

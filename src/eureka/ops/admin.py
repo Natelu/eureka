@@ -29,8 +29,6 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                                "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
 }
-GOOD = ("ok", "no_match", "partial", "success", "verified")
-BAD = ("failed", "failure", "denied", "unavailable", "unsupported", "error", "timeout")
 
 
 @dataclass(frozen=True)
@@ -224,21 +222,8 @@ def mount_ops_admin(app: FastAPI, settings: Settings | None = None, *, oa=None):
             """, (*scope,hours)).fetchone())
         return {**metrics, **health, "recent": failures, "business": business}
 
-    @router.get("/api/tools")
-    def tools(response: Response, hours: int = Query(24, ge=1, le=720),
-              limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0, le=5000)):
-        with connection(response) as conn:
-            items = conn.execute(f"""
-                SELECT name,count(*) AS calls,count(DISTINCT user_key) AS active_users,
-                  count(*) FILTER (WHERE outcome=ANY(%s)) AS successes,
-                  count(*) FILTER (WHERE outcome=ANY(%s)) AS failures,
-                  count(*) FILTER (WHERE kind='business') AS verified_writes,
-                  round(percentile_cont(.95) WITHIN GROUP (ORDER BY duration_ms))::integer p95_ms
-                FROM eureka_ops.events WHERE {recent}
-                  AND (kind='tool' OR (kind='business' AND details->>'event_type'='ops_write_verified'))
-                GROUP BY name ORDER BY calls DESC,name LIMIT %s OFFSET %s
-            """, (list(GOOD), list(BAD), *scope, hours, limit, offset)).fetchall()
-        return {"items": items, "limit": limit, "offset": offset}
+    from eureka.ops import tool_stats
+    tool_stats.mount(router, scope, connection)
 
     @router.get("/api/users")
     def users(response: Response, hours: int = Query(24, ge=1, le=720),
