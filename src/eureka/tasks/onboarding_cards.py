@@ -7,8 +7,10 @@ import hmac
 import json
 import re
 from time import time
+from types import SimpleNamespace
 from uuid import UUID
 
+from eureka.agent.capabilities import admitted_capabilities
 from eureka.identity.admission import actor_admitted, valid_employee
 from eureka.integrations.dingtalk.presentation import attribution_component
 from eureka.tasks import memory_clear
@@ -72,10 +74,22 @@ def _card_capabilities(sender, actor: str) -> tuple[str, ...]:
     )
     if not nl_ready:
         return ()
-    sections: list[str] = []
     can_cal_read = actor_admitted(actor, getattr(sender, "calendar_read_actor", None))
     can_cal_write = actor_admitted(actor, getattr(sender, "calendar_write_actor", None))
     can_contact = actor_admitted(actor, getattr(sender, "contact_search_actors", ()))
+    can_todo_write = actor_admitted(actor, getattr(sender, "todo_write_actor", None))
+    flags = SimpleNamespace(
+        calendar_enabled=can_cal_read, calendar_write_enabled=can_cal_write,
+        meeting_invite_enabled=can_cal_write and can_contact,
+        todo_read_enabled=can_todo_write or actor_admitted(actor, getattr(sender, "todo_read_actors", ())),
+        todo_write_enabled=can_todo_write, todo_manage_enabled=False,
+        contact_search_enabled=can_contact,
+        group_search_enabled=actor_admitted(actor, getattr(sender, "group_search_actors", ())),
+        group_messages_enabled=actor_admitted(actor, getattr(sender, "group_messages_actors", ())),
+        doc_search_enabled=actor_admitted(actor, getattr(sender, "doc_search_actors", ())),
+    )
+    visible = {spec.key: spec for spec in admitted_capabilities(flags)}
+    sections: list[str] = []
     if can_cal_read or can_cal_write:
         items = []
         if can_cal_read:
@@ -84,19 +98,18 @@ def _card_capabilities(sender, actor: str) -> tuple[str, ...]:
             items.append("约同事开会、改期、取消或增删参会人" if can_contact else "新建、改期或取消日程")
         sections.append(f"📅 **日程**：{' '.join(items)}")
 
-    can_todo_write = actor_admitted(actor, getattr(sender, "todo_write_actor", None))
-    can_todo_read = can_todo_write or actor_admitted(actor, getattr(sender, "todo_read_actors", ()))
+    can_todo_read = "todo_read" in visible
     if can_todo_read or can_todo_write:
         items = ["还有哪些待办没完成？"] if can_todo_read else []
         if can_todo_write:
-            items.append("创建、指派或更新待办" if can_contact else "创建待办")
+            items.append("创建或指派待办" if can_contact else "创建待办")
         sections.append(f"✅ **待办**：{' '.join(items)}")
 
-    if can_contact:
-        sections.append("👤 **同事**：帮我找某位同事，查邮箱或部门")
+    if "contacts" in visible:
+        sections.append(visible["contacts"].help_example)
 
-    can_group_search = actor_admitted(actor, getattr(sender, "group_search_actors", ()))
-    can_group_msgs = actor_admitted(actor, getattr(sender, "group_messages_actors", ()))
+    can_group_search = "groups" in visible
+    can_group_msgs = "messages" in visible
     if can_group_search or can_group_msgs:
         items = []
         if can_group_search:
@@ -105,8 +118,8 @@ def _card_capabilities(sender, actor: str) -> tuple[str, ...]:
             items.append("搜消息、总结讨论、查看未读和@我")
         sections.append(f"💬 **群聊**：{'、'.join(items)}")
 
-    if actor_admitted(actor, getattr(sender, "doc_search_actors", ())):
-        sections.append("📄 **文档**：帮我找周报、读文档或找文件夹")
+    if "documents" in visible:
+        sections.append(visible["documents"].help_example)
     return tuple(sections)
 
 

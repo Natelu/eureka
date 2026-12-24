@@ -9,6 +9,7 @@ import time
 from uuid import UUID
 
 from eureka.integrations.dingtalk.presentation import AI_SIGNATURE_MARKDOWN
+from eureka.agent.activity import report_step_label
 DEFAULT_AI_CARD_TEMPLATE_ID = "382e4302-551d-4880-bf29-a30acfab2e71.schema"
 DEFAULT_AI_CARD_CONTENT_KEY = "msgContent"
 CANCELLED_CARD_TEXT = f"办公请求已撤回。\n\n{AI_SIGNATURE_MARKDOWN}"
@@ -89,12 +90,14 @@ def interruption_notice(reason, *, saved_results="", verified_writes=0):
         "goal_conflict": "下一步操作与原请求不符，已暂停。",
         "repeated_write": "为避免重复操作，已暂停提交。",
         "continuation_limit": "本次请求较长，建议分成几步处理。",
+        "request_too_large": "本次请求与会话上下文超出处理范围，请缩短请求或分步处理。",
         "timeout": "处理超时，请稍后再试。",
         "response_deadline_exceeded": "处理超时，请稍后再试。",
         "transport_error": "服务连接失败，请稍后再试。",
         "rate_limited": "服务繁忙，请稍后再试。",
         "access_denied": "当前服务无法访问，请联系管理员。",
         "invalid_proposal": "暂时无法确认下一步需要的信息。",
+        "invalid_reply": "本次未能生成有效回复，请换一种说法或重新尝试。",
     }.get(reason, "服务暂时不可用，请稍后再试。")
     parts = []
     if verified_writes:
@@ -188,6 +191,7 @@ class AICardStreamReporter:
         return self._started
 
     def start_step(self, label: str) -> None:
+        report_step_label(label)
         if self._closed or not self.enabled:
             return
         if not isinstance(label, str) or not label.strip():

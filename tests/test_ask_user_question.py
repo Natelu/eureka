@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from eureka.agent.planner import CALENDAR_ZONE, ChatPlanner, PastMeetingTimeError, PlanningFailed
+from eureka.agent.planner import parse_private_reply
 from eureka.tasks.pending_question import PENDING_QUESTION_TTL, PendingQuestion
 from eureka.tasks.request_context import RequestContext
 from eureka.tools.ask_user_question import ASK, ASK_USER_QUESTION, ask_user_question
@@ -59,6 +60,35 @@ def test_dynamic_question_count_answers_and_history():
     assert current["history"][0]["answer"] == "明天，改成小陈参加"
     assert current["current"]["selected"] == [{"label": "线下", "ref": None}]
     assert "小陈" not in repr(latest) and "评审" not in repr(first)
+
+
+def test_social_reply_during_pending_question_keeps_original_question(monkeypatch):
+    reply = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+        "reply": "在的，随时继续。", "kind": "conversation", "relation": "social",
+    })}}]}
+    decision = resume(monkeypatch, reply, answer="谢谢")
+    assert decision.kind == "REPLY" and decision.dialogue_relation == "social"
+    assert parse_private_reply(reply).reason == "conversation"
+    legacy = {"choices": [{"finish_reason": "stop", "message": {"content": '{"reply":"谢谢"}'}}]}
+    assert parse_private_reply(legacy).dialogue_relation is None
+
+
+def test_task_picker_only_uses_signed_verified_task_choices():
+    from eureka.tasks.question_card import _question
+
+    task_id = __import__("uuid").uuid4()
+    refs = {"Q1": "第一项任务", "Q2": "第二项任务"}
+    asked = ask({"question": "继续哪个任务？", "candidate_refs": ["Q1", "Q2"]},
+                tool=ask_user_question(candidates=refs))
+    picker = PendingQuestion.start("第一个", NOW, task_id, asked, business_tool="task_choice")
+    from dataclasses import replace
+    picker = replace(picker, task_choices={"Q1": "task-1", "Q2": "task-2"})
+    cipher = SimpleNamespace(open_meeting_clarification=lambda *args: picker.encode())
+    item = _question(cipher, None, task_id, None)
+    assert item["task_selector"] and item["candidate_refs"] == ["Q1", "Q2"]
+    assert asked.selection("A") == [{"label": "第一项任务", "ref": "Q1"}]
+    assert _question(SimpleNamespace(open_meeting_clarification=lambda *args: replace(
+        picker, task_choices={"Q1": "task-1"}).encode()), None, task_id, None) is None
 
 
 def test_candidates_are_bound_to_trusted_choices():

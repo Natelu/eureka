@@ -30,9 +30,15 @@ migration:
   runtimeRole: ""
   # Existing database-owner Secret with DATABASE_URL for the dedicated V2 database.
   secretName: ""
+agentActivity:
+  enabled: false
+  frames: "◐,◓,◑,◒"
+  intervalSeconds: 3
 model:
   askEnabled: false
   disableThinking: false
+  # Verified provider window in tokens; zero means unknown (never assume).
+  contextWindowTokens: 0
   questionSecretName: ""
   providerSecretName: ""
 calendarPilot:

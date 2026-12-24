@@ -9,7 +9,7 @@ GRANTS = (
     "SELECT, UPDATE (lock_marker) ON public.installations",
     "SELECT, INSERT ON public.event_inbox, public.self_profile_checks",
     "SELECT, INSERT, UPDATE ON public.write_operations, public.batch_selections",
-    "SELECT, INSERT, UPDATE ON public.tasks, public.reply_outbox",
+    "SELECT, INSERT, UPDATE ON public.tasks, public.reply_outbox, public.message_activity",
     "SELECT, INSERT, UPDATE, DELETE ON public.jobs, public.oauth_states, public.personal_grants",
     "SELECT, INSERT, UPDATE, DELETE ON public.mcp_oauth_states, public.mcp_grants",
     "SELECT, INSERT, UPDATE, DELETE ON eureka_secrets.delegated_tokens",

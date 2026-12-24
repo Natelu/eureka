@@ -66,31 +66,44 @@ class RobotReplies:
 
     def send_group_interaction(self, kind, destination, message):
         return self._send_rich(kind, destination, message)
-    EMOTION_PROCESSING = "处理中"
-    EMOTION_COMPLETED = "已完成"
 
-    def _post_emotion(self, path, conversation, message, label):
-        token = self._token()
-        if token is None:
-            return False
+    def _text_emotion(self, token, conversation, message, label, action="reply"):
         try:
             response = requests.post(
-                ORIGIN + path,
+                ORIGIN + f"/v1.0/robot/emotion/{action}",
                 headers={"x-acs-dingtalk-access-token": token},
                 json={"robotCode": self.robot_code, "openMsgId": message, "openConversationId": conversation,
                       "emotionType": 2, "emotionName": label, "textEmotion": {
                           "emotionId": "2659900", "emotionName": label, "text": label, "backgroundId": "im_bg_1"}},
-                allow_redirects=False, timeout=(2, 4))
-            return response.status_code == 200
+                allow_redirects=False, timeout=(3, 5))
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = None
+                return "FAILED" if isinstance(data, dict) and (
+                    data.get("success") is False or data.get("result") is False
+                ) else "ACCEPTED"
+            return "FAILED" if response.status_code in (400, 401, 403, 404) else "UNKNOWN"
         except requests.RequestException:
-            return False
+            return "UNKNOWN"
 
     def mark_received(self, conversation, message):
-        return self._post_emotion("/v1.0/robot/emotion/reply", conversation, message, self.EMOTION_PROCESSING)
+        token = self._token()
+        return bool(token and self._text_emotion(token, conversation, message, "收到") == "ACCEPTED")
 
-    def mark_completed(self, conversation, message):
-        self._post_emotion("/v1.0/robot/emotion/recall", conversation, message, self.EMOTION_PROCESSING)
-        return self._post_emotion("/v1.0/robot/emotion/reply", conversation, message, self.EMOTION_COMPLETED)
+    def replace_activity_emotion(self, conversation, message, prior, label):
+        """Recall our previous text emotion and add the new stage; no blind retry."""
+        if not conversation or not message or not label:
+            return "FAILED"
+        token = self._token()
+        if not token:
+            return "FAILED"
+        if prior and prior != label:
+            recalled = self._text_emotion(token, conversation, message, prior, "recall")
+            if recalled != "ACCEPTED":
+                return recalled
+        return self._text_emotion(token, conversation, message, label)
 
     def send_help(self, kind, destination):
         if kind != "private":

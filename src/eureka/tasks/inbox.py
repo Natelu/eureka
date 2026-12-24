@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-from psycopg import Connection
+from psycopg import Connection, Error
 from psycopg.pq import TransactionStatus
 
 from eureka.ops.collector import ingress_event
@@ -53,7 +53,7 @@ def receive(connection: Connection, event: InboundEvent, **payload) -> UUID:
 
 def _receive(connection, event, *, question=None, calendar_request=None, todo_request=None, todo_draft=None,
              group_payload=None, quoted_write=None, cipher=None, user_action=False, on_received=None,
-             sender_display_name=None):
+             sender_display_name=None, track_activity=False):
     if (event.command == "group_interaction") != (group_payload is not None):
         raise ValueError("unexpected group interaction payload")
     if group_payload is not None and (
@@ -131,6 +131,15 @@ def _receive(connection, event, *, question=None, calendar_request=None, todo_re
             INSERT INTO tasks (tenant_id, installation_id, event_key, task_id, status)
             VALUES (%s, %s, %s, %s, 'QUEUED')
         """, (*identity, task_id))
+        if track_activity and user_action and event.command == "model_query" and event.conversation_kind == "private":
+            # A projection failure must not roll back the authoritative inbox.
+            try:
+                with connection.transaction():
+                    connection.execute("""
+                        INSERT INTO message_activity (tenant_id,installation_id,task_id) VALUES (%s,%s,%s)
+                    """, (*installation,task_id))
+            except Error:
+                pass
         if event.command == memory_clear.COMMAND:
             memory_clear.complete_clear(connection, event, task_id)
             return task_id

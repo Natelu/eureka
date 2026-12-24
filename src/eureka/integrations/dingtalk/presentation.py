@@ -1,7 +1,10 @@
 """DingTalk presentation-only attribution, separate from business content."""
 import re
 
+from eureka.agent.context_usage import context_usage_visual_label
+
 AI_SIGNATURE = "由 AI 代发"
+STANDARD_AI_SIGNATURE = "由 AI 发送"
 # DingTalk card Markdown supports themed color tokens and auxiliary font size.
 # Native sampleText and the shared form template cannot carry this Markdown safely.
 AI_SIGNATURE_MARKDOWN = f"<font color=common_level3_base_color size=12>{AI_SIGNATURE}</font>"
@@ -43,17 +46,48 @@ def _literal_markdown(value):
     return "".join(parts)
 
 
+_RICH_SPAN = re.compile(r"\[([^\]\n]{1,254})\]\((https://[^\s()<>]+)\)|\*\*([^*\n]{1,100})\*\*")
+
+
+def _render_line(value, *, emphasis=False, links=()):
+    if not (emphasis or links):
+        return _literal_markdown(value)
+    parts, end = [], 0
+    for match in _RICH_SPAN.finditer(value):
+        label, url, bold = match.groups()
+        if label is not None and (label, url) in links:
+            rendered = "[" + _MARKUP.sub(r"\\\1", label) + "](" + url + ")"
+        elif bold is not None and emphasis:
+            rendered = "**" + _MARKUP.sub(r"\\\1", bold) + "**"
+        else:
+            continue
+        parts.extend((_literal_markdown(value[end:match.start()]), rendered))
+        end = match.end()
+    parts.append(_literal_markdown(value[end:]))
+    return "".join(parts)
+
+
 def rich_reply(text, *, title="Eureka", structured=False, status=None):
-    """Return the sampleMarkdown contract. All content is treated as literal data.
+    """Return the sampleMarkdown contract. Literal data is the default; typed spans opt in.
 
     Formatting falls back to common Markdown syntax, without unverified HTML colors.
     Status is selected by the already-authorized delivery method, never parsed from text.
     """
-    body = plain_attribution(text).removesuffix(AI_SIGNATURE).rstrip()
-    lines = [_literal_markdown(line) for line in body.splitlines() if line.strip()]
+    body = text.rstrip()
+    # Accept old/new attribution from legacy stored replies but never trust it as metadata.
+    while body.splitlines() and body.splitlines()[-1].strip() in {
+        AI_SIGNATURE, STANDARD_AI_SIGNATURE, f"*{AI_SIGNATURE}*", f"*{STANDARD_AI_SIGNATURE}*"
+    }:
+        body = "\n".join(body.splitlines()[:-1]).rstrip()
+    lines = [_render_line(line, emphasis=getattr(text, "emphasis", False), links=getattr(text, "links", ()))
+             for line in body.splitlines() if line.strip()]
     if structured and lines:
         lines[0] = "**" + lines[0] + "**"
     if status:
         lines.insert(0, "**" + status + "**")
-    lines.append("*" + AI_SIGNATURE + "*")
+    usage = context_usage_visual_label()
+    # Markdown block quote creates a subdued, indented auxiliary area without
+    # changing message type or relying on undocumented HTML/font attributes.
+    # This is a badge-like footer inside the robot bubble, not a native badge.
+    lines.append(f"> *{STANDARD_AI_SIGNATURE}*" + (f" · {usage}" if usage else ""))
     return {"title": title, "text": "\n\n".join(lines)}

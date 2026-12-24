@@ -764,7 +764,7 @@ def test_cross_domain_and_write_progress(conn, database, monkeypatch, path):
     assert "待办创建" in sender.send_calendar_read_result.call_args.args[1]
 
 
-@pytest.mark.parametrize("case", ["interruption", "choose", "switch"])
+@pytest.mark.parametrize("case", ["interruption", "choose", "switch", "social", "native_picker", "ordinal_picker"])
 def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     from eureka.integrations.dingtalk.calendar import CalendarEvent, CalendarResult
 
@@ -772,7 +772,8 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     oauth = _oauth(database, cipher)
     _grant(conn, ACTOR_A, cipher)
     pilot = WritePilot("A", cipher)
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture")
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "fixture",
+                          runtime_turns=case in {"native_picker", "social", "ordinal_picker"})
     day = datetime.now(SHANGHAI).date() + timedelta(days=1)
     start = datetime.combine(day, datetime.min.time(), tzinfo=SHANGHAI) + timedelta(hours=14)
     events = CalendarResult("ok", (CalendarEvent("private-event", start, start + timedelta(hours=1), "项目例会"),))
@@ -784,7 +785,10 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
         assert "private-event" not in content + prompt
         if phase == "initial":
             if content == first or content == "无关问题" or case != "interruption":
-                name, args = "ask_user_question", {"questions": [{"question": "请提供时间"}]}
+                question_args = ({"question": "几点合适？", "parameter": "time",
+                                  "options": ["14:00", "15:00"]} if case == "ordinal_picker"
+                                 else {"question": "请提供时间"})
+                name, args = "ask_user_question", {"questions": [question_args]}
             else:
                 name, args = "list_my_calendar_events", {"start_date": str(day), "end_date": str(day)}
         elif phase == "unified_agent_step":
@@ -797,7 +801,11 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
             def control(value):
                 return {"choices": [{"finish_reason": "stop", "message": {"content": value}}]}
             if answer == second:
+                assert "First decide the relation" in prompt and "standalone additional request" in prompt
                 return control("NEW_REQUEST")
+            if answer == "你能做什么":
+                return control(json.dumps({"reply": "可以帮你查日程、处理待办。", "kind": "capability",
+                                           "relation": "meta"}, ensure_ascii=False))
             if goal == second:
                 if answer == "取消待办":
                     assert "task_choices" not in data
@@ -814,7 +822,7 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
                     "summary": "设计评审", "is_all_day": False,
                     "start_at": f"{day}T16:00:00+08:00", "end_at": f"{day}T17:00:00+08:00"}
             else:
-                assert goal == first and answer == "取消刚才那项"
+                assert goal == first and answer == ("第一个" if case == "ordinal_picker" else "取消刚才那项")
                 return control("CANCEL")
         assert name in [tool.name for tool in tools]
         return {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
@@ -838,16 +846,49 @@ def test_suspended_tasks_keep_goals_separate(conn, database, monkeypatch, case):
     states = conn.execute("SELECT state FROM eureka_secrets.agent_goals ORDER BY state").fetchall()
     other = "COMPLETED" if case == "interruption" else "WAITING_INPUT"
     assert states == [(other,), ("WAITING_INPUT",)]
+    if case == "social":
+        assert "日程" in turn("你能做什么")
+        assert conn.execute("SELECT state FROM eureka_secrets.agent_goals ORDER BY state").fetchall() == states
+        assert conn.execute("SELECT count(*) FROM eureka_secrets.meeting_clarifications WHERE resumed_by IS NOT NULL").fetchone() == (0,)
     if case == "interruption":
         turn("那就明天下午四点", deliver=False)
         assert conn.execute("SELECT count(*) FROM eureka_secrets.calendar_requests").fetchone() == (1,)
     else:
-        result = turn("取消刚才那项")
-        if case == "choose":
+        result = turn("第一个" if case == "ordinal_picker" else "取消刚才那项")
+        if case in {"choose", "social", "ordinal_picker"}:
             assert first in result and second in result
             result = turn("B")
+        elif case == "native_picker":
+            from eureka.tasks.batch_selection import parse_stream_form_callback
+            from eureka.tasks.question_card import handle_question_form_callback, question_card_params
+
+            assert first in result and second in result
+            picker_task, = conn.execute("""
+                SELECT c.task_id FROM eureka_secrets.meeting_clarifications c
+                JOIN tasks t USING (tenant_id,installation_id,task_id)
+                JOIN event_inbox e USING (tenant_id,installation_id,event_key)
+                WHERE e.actor_ref='A' AND e.conversation_ref='dm-A'
+                ORDER BY e.received_at DESC LIMIT 1
+            """).fetchone()
+            params = question_card_params(conn, ACTOR_A, picker_task, cipher, questions)
+            assert params is not None
+            fields = json.loads(params["form"])["fields"]
+            selected = fields[0]["options"][1]["value"]
+            callback = parse_stream_form_callback({
+                "userId": "A", "outTrackId": params["question_id"],
+                "content": {"params": {"form": json.dumps({fields[0]["name"]: selected})}},
+            })
+            assert handle_question_form_callback(conn, oauth.binding, callback, questions).status == "submitted"
+            assert handle_question_form_callback(conn, oauth.binding, callback, questions).status == "already_submitted"
+            answer_task = process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                                              calendar_actor="A", calendar_pilot=pilot, todo_pilot=pilot)
+            assert answer_task is not None
+            sender = Mock()
+            sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+            assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A")
+            result = sender.send_calendar_read_result.call_args.args[1]
         assert "已取消" in result
-        assert responses[-1] == (first, "取消刚才那项")
+        assert responses[-1] == (first, "第一个" if case == "ordinal_picker" else "取消刚才那项")
         assert "已取消" in turn("取消待办")
         assert responses[-1] == (second, "取消待办")
     assert not conn.execute("SELECT 1 FROM write_operations").fetchone()
@@ -1761,14 +1802,18 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
     cipher, questions = _cipher(b"5"), _cipher(b"6")
     oauth = _oauth(database, cipher)
     _grant(conn, ACTOR_A, cipher)
-    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True, context_window_tokens=16000)
     def fake_post(url, **kwargs):
         assert url == "https://model.invalid/v1/chat/completions"
         system = kwargs["json"]["messages"][0]["content"]
         assert "Do not introduce yourself or list capabilities again" in system
         assert "transport owns attribution" in system
+        payload = {"reply": text}
+        if utterance.startswith("谢谢"):
+            payload.update(kind="conversation", relation="social")
         return _json_resp({"choices": [{"finish_reason": "stop", "message": {
-            "content": json.dumps({"reply": text}, ensure_ascii=False)}}]})
+            "content": json.dumps(payload, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 30}})
     http = Mock(side_effect=fake_post)
     monkeypatch.setattr("requests.post", http)
     task = receive(conn, InboundEvent("T", "I", "chat-reply", "A", "dm-A", "private", "model_query"),
@@ -1786,8 +1831,16 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
         conn.execute("UPDATE jobs SET lease_until=clock_timestamp() WHERE task_id=%s", (task,))
     assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth) == task
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (task,)).fetchone() == ("SUCCEEDED",)
+    usage = conn.execute("SELECT model_context_usage FROM tasks WHERE task_id=%s", (task,)).fetchone()[0]
+    assert usage["peak_input_tokens"] == 1200 and usage["peak_window_tokens"] == 1230
+    assert usage["window_limit_tokens"] == 16000 and usage["peak_request_bytes"] > 0
     sender = Mock()
-    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    def captured_send(destination, message):
+        from eureka.integrations.dingtalk.presentation import rich_reply
+        rendered = rich_reply(message)["text"]
+        assert "> *由 AI 发送* · Context ▱▱▱▱▱▱▱▱▱▱ 8%（1,230/16,000 tokens） · 请求预算" in rendered
+        return ("ACCEPTED", None)
+    sender.send_calendar_read_result.side_effect = captured_send
     assert deliver_one(conn, "T", "I", sender, oauth=oauth)
     assert sender.send_calendar_read_result.call_args.args[1] == text
     assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
@@ -1795,6 +1848,8 @@ def test_private_conversation_reply_through_worker_and_outbox(conn, database, mo
     def second_post(url, **kwargs):
         assert "conversation" in kwargs["json"]["messages"][0]["content"]
         assert text in kwargs["json"]["messages"][0]["content"]
+        if utterance.startswith("谢谢"):
+            assert '"dialogue_relation":"social"' in kwargs["json"]["messages"][0]["content"]
         return _json_resp({"choices": [{"finish_reason": "stop", "message": {
             "content": json.dumps({"reply": "好的。"}, ensure_ascii=False)}}]})
     monkeypatch.setattr("requests.post", second_post)
@@ -1902,3 +1957,90 @@ def test_question_envelope_does_not_accept_user_supplied_metadata():
     assert decode_request_question(encode_question(raw, None)) == (raw, None, None)
     old = '\x1equote-write:{"question":"你好","quote":null}'
     assert decode_request_question(old) == ("你好", None, None)
+
+
+def test_verified_preference_options_render_signed_card_and_resume(conn, database, monkeypatch):
+    from eureka.tasks.batch_selection import parse_stream_form_callback
+    from eureka.tasks.question_card import handle_question_form_callback
+
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    args = {"questions": [{"question": "你希望查哪一天？", "parameter": "date",
+                           "options": ["2026-12-24", "2026-12-25"]}]}
+    def first(_url, **kwargs):
+        return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": "ask_user_question", "arguments": json.dumps(args)}
+        }]}}]})
+    monkeypatch.setattr("requests.post", first)
+    task = receive(conn, InboundEvent("T", "I", "date-pref", "A", "dm-A", "private", "model_query"),
+                   question="查一下圣诞节前后的某天日程", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth,
+                               calendar_actor="A", form_card_enabled=True) == task
+    sender = Mock()
+    sender.send_form_card.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, calendar_read_actor="A",
+                       form_card_enabled=True, question_card_cipher=questions)
+    sent = sender.send_form_card.call_args.kwargs
+    option, second = json.loads(sent["card_param_map"]["form"])["fields"][0]["options"]
+    assert option["text"] == "2026-12-24" and second["text"] == "2026-12-25"
+    callback = parse_stream_form_callback({
+        "corpId": "T", "userId": "A", "outTrackId": sent["out_track_id"],
+        "content": {"params": {"user_cancel": False, "form": {"selected_items": [option["value"]]}}},
+    })
+    assert handle_question_form_callback(conn, StreamBinding("T", "I", "bot"), callback, questions).status == "submitted"
+    assert handle_question_form_callback(conn, StreamBinding("T", "I", "bot"), callback, questions).status == "already_submitted"
+    resumed, = conn.execute("SELECT resumed_by FROM eureka_secrets.meeting_clarifications WHERE task_id=%s", (task,)).fetchone()
+    assert resumed is not None
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("valid_after_repair", [True, False])
+def test_bad_private_reply_never_delivers_onboarding_help(conn, database, monkeypatch, valid_after_repair):
+    from eureka.tasks.calendar_read_reply import PRIVATE_NOTICE
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "fixture", "key", runtime_turns=True)
+    bodies = ["不客气", json.dumps({"reply": "不用客气。", "kind": "conversation"}) if valid_after_repair else "",
+              "invalid"]
+    model = Mock(side_effect=lambda *a, **kw: _json_resp({"choices": [{
+        "finish_reason": "stop", "message": {"content": bodies.pop(0)}
+    }]}))
+    monkeypatch.setattr("requests.post", model)
+    task = receive(conn, InboundEvent("T", "I", "invalid-reply", "A", "dm-A", "private", "model_query"),
+                   question="谢谢，辛苦了", cipher=questions)
+    assert process_model_query(conn, "T", "I", cipher, planner, questions, oauth=oauth) == task
+    assert conn.execute("SELECT template FROM reply_outbox WHERE task_id=%s", (task,)).fetchone() == (PRIVATE_NOTICE,)
+    sender = Mock()
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", None)
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth)
+    message = sender.send_calendar_read_result.call_args.args[1]
+    assert ("不用客气" if valid_after_repair else "未能生成有效回复") in message
+    assert model.call_count == (2 if valid_after_repair else 3)
+    sender.send_help.assert_not_called()
+    sender.send_confirmation_card.assert_not_called()
+    assert conn.execute("SELECT count(*) FROM write_operations").fetchone() == (0,)
+
+
+def test_activity_updates_during_real_runtime_entry_and_stops_after_outbox(conn,database,monkeypatch):
+    from eureka.tasks.message_activity import deliver_activity_one
+    cipher, questions = _cipher(b"5"), _cipher(b"6")
+    oauth = _oauth(database, cipher)
+    _grant(conn, ACTOR_A, cipher)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions","fixture","key",runtime_turns=True)
+    task = receive(conn, InboundEvent("T","I","activity-runtime","A","dm-A","private","model_query"),
+                   question="你好",cipher=questions,track_activity=True)
+    def fake_post(url, **kwargs):
+        phase = conn.execute("SELECT phase FROM message_activity WHERE task_id=%s",(task,)).fetchone()[0]
+        assert phase == "understand"
+        return _json_resp({"choices":[{"finish_reason":"stop","message":{"content":'{"reply":"你好"}'}}]})
+    monkeypatch.setattr("requests.post",fake_post)
+    assert process_model_query(conn,"T","I",cipher,planner,questions,oauth=oauth,activity_enabled=True)==task
+    sender=Mock()
+    sender.replace_activity_emotion.return_value="ACCEPTED"
+    sender.send_calendar_read_result.return_value=("ACCEPTED","receipt")
+    assert deliver_one(conn,"T","I",sender,oauth=oauth)
+    assert deliver_activity_one(conn,"T","I",sender)
+    sender.replace_activity_emotion.assert_called_once_with("dm-A","activity-runtime",None,"✅ 已回复")

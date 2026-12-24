@@ -529,3 +529,141 @@ def test_contact_search_and_detail_in_one_goal(conn, database, monkeypatch):
     detail.assert_called_once()
     assert detail.call_args.args[3] == candidate
     assert detail.call_args.kwargs["expected_ref"] == ref
+
+
+@pytest.mark.parametrize("coverage", ["ok", "partial", "no_match"])
+@pytest.mark.parametrize("with_social", [False, True])
+@pytest.mark.parametrize("knowledge_base", [False, True])
+def test_delivered_doc_query_scope_refinement_after_restart(conn, database, monkeypatch, coverage,
+                                                            with_social, knowledge_base):
+    from unittest.mock import Mock
+    from eureka.tasks.reply_content import ReplyContent
+    cipher = _cipher(b"1")
+    oauth = _oauth(database, cipher)
+    _grant_employee(conn, ACTOR_A, cipher, access="synthetic-token")
+    dws = DwsMcpSettings(StreamBinding("T", "I", "bot"), frozenset({"A"}), doc_search_enabled=True)
+    item = DwsDocItem("hidden-old-node", "旧周报", doc_url="https://alidocs.dingtalk.com/i/nodes/fixture")
+    calls = []
+
+    def search(*args, **kwargs):
+        calls.append((args[3], kwargs.get("folder"), kwargs.get("extensions")))
+        if len(calls) == 1:
+            return DocSearchOutcome(coverage, "周报", (item,) if coverage != "no_match" else ())
+        return DocSearchOutcome("ok", "周报", folder="研发资料", items=())
+
+    monkeypatch.setattr(model_tool_executors, "search_my_docs", search)
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "test", "key", runtime_turns=True)
+    first = enqueue(conn, question="/find-doc 周报")
+    assert process_model_query(conn, "T", "I", cipher, planner, _cipher(b"2"), oauth=oauth, dws_mcp=dws) == first
+    sender = Mock()
+    sender.send_group_read_result.return_value = ("ACCEPTED", "receipt")
+    sender.send_calendar_read_result.return_value = ("ACCEPTED", "receipt")
+    assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors)
+    sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.session_turns WHERE task_id=%s", (first,)).fetchone()
+    stored = json.loads(cipher.open_session_turn(ACTOR_A, first, sealed))[3]
+    assert set(stored["document_query"]) == {"keyword", "folder", "extensions", "recent_mode", "coverage"}
+    assert stored["document_meta"]["state_version"] == 2
+    if coverage != "no_match":
+        assert isinstance(sender.send_group_read_result.call_args.args[1], ReplyContent)
+
+    if with_social:
+        monkeypatch.setattr(requests, "post", lambda *args, **kwargs: _json_resp({
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+                "reply": "不客气。", "kind": "conversation", "relation": "social",
+            })}}],
+        }))
+        thanks = enqueue(conn, question="谢谢")
+        with psycopg.connect(database, autocommit=True) as worker:
+            assert process_model_query(worker, "T", "I", cipher, planner, _cipher(b"2"),
+                                       oauth=oauth, dws_mcp=dws) == thanks
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors)
+
+    def model(url, **kwargs):
+        messages = kwargs["json"]["messages"]
+        system, user = messages[0]["content"], messages[1]["content"]
+        if "goal_evidence" in user:
+            data = json.loads(user)
+            review = {"completed": list(data["observations"]["goal_items"]), "remaining": []}
+            return _json_resp({"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(review)}}]})
+        assert "周报" in system and '"document_query"' in system and coverage in system
+        assert "hidden-old-node" not in system
+        tool = next(t["function"] for t in kwargs["json"]["tools"] if t["function"]["name"] == DOC_SEARCH.name)
+        assert "query_relation" in tool["parameters"]["properties"]
+        return _json_resp({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{
+            "type": "function", "function": {"name": DOC_SEARCH.name,
+            "arguments": json.dumps({"folder": "AICC团队知识库" if knowledge_base and "知识库" in user else "研发资料",
+                                     "query_relation": "scope_refinement", "remaining": []})}
+        }]}}]})
+    monkeypatch.setattr(requests, "post", model)
+    follow = enqueue(conn, question="在AICC团队知识库里查找" if knowledge_base else "在研发资料里查找")
+    with psycopg.connect(database, autocommit=True) as worker:
+        assert process_model_query(worker, "T", "I", cipher, planner, _cipher(b"2"),
+                                   oauth=oauth, dws_mcp=dws) == follow
+    if knowledge_base:
+        assert calls == [("周报", None, None)]
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors)
+        assert "知识库的完整检索范围" in sender.send_calendar_read_result.call_args.args[1]
+        next_turn = enqueue(conn, question="改在研发资料文件夹里查找")
+        with psycopg.connect(database, autocommit=True) as worker:
+            assert process_model_query(worker, "T", "I", cipher, planner, _cipher(b"2"),
+                                       oauth=oauth, dws_mcp=dws) == next_turn
+        assert calls == [("周报", None, None), ("周报", "研发资料", None)]
+    else:
+        assert calls == [("周报", None, None), ("周报", "研发资料", None)]
+        assert deliver_one(conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors)
+        assert "研发资料" in sender.send_group_read_result.call_args.args[1]
+
+
+def test_scope_refinement_is_bound_to_latest_delivered_query_and_keeps_filters():
+    from eureka.agent.session import DocumentQuery
+    from eureka.tools.doc_tools import DOC_SEARCH
+    query = DocumentQuery("周报", "原范围", ("pdf",), coverage="partial")
+    turn = ReadTurn("documents", document_query=query)
+    context = ConversationContext(SessionView(((uuid4(), turn),)))
+    bound, = context.bind([DOC_SEARCH])
+    p = bound.parse_arguments({"folder": "测试范围", "query_relation": "scope_refinement"})
+    assert p.doc_query == "周报" and p.doc_extensions == ("pdf",) and p.doc_folder == "测试范围"
+    for args in ({"folder": "测试范围"}, {"query_relation": "scope_refinement"},
+                 {"folder": "测试范围", "query_relation": "scope_refinement", "keyword": "其他"},
+                 {"folder": "测试范围", "query_relation": "scope_refinement", "extensions": ["docx"]}):
+        with pytest.raises(ValueError):
+            bound.parse_arguments(args)
+    changed_keyword = bound.parse_arguments({"keyword": "计划", "query_relation": "keyword_refinement"})
+    assert changed_keyword.doc_folder == "原范围" and changed_keyword.doc_extensions == ("pdf",)
+    new = bound.parse_arguments({"folder": "测试范围", "query_relation": "new_search"})
+    assert new.doc_query is None
+    changed = ConversationContext(SessionView(((uuid4(), ReadTurn("conversation")), (uuid4(), turn))))
+    assert changed.bind([DOC_SEARCH])[0] == DOC_SEARCH
+    gap = ConversationContext(SessionView(((uuid4(), turn),), latest_is_contiguous=False))
+    assert gap.bind([DOC_SEARCH])[0] == DOC_SEARCH
+
+
+def test_explicit_social_turn_preserves_only_document_query_focus():
+    from eureka.agent.session import DocumentQuery
+    from hashlib import sha256
+
+    doc = ReadTurn("documents", nodes=("hidden-node",),
+                   document_query=DocumentQuery("周报", extensions=("pdf",), coverage="partial",
+                                                displayed_count=1))
+    social = ReadTurn("conversation", dialogue_relation="social", summary="谢谢")
+    view = SessionView(((uuid4(), social), (uuid4(), doc)), query_focus_index=1)
+    context = ConversationContext(view)
+    assert view.document_count == 0
+    assert view.latest_document_query.keyword == "周报"
+    proposal = context.bind([DOC_SEARCH])[0].parse_arguments({
+        "folder": "研发资料", "query_relation": "scope_refinement",
+    })
+    assert proposal.doc_query == "周报" and proposal.doc_extensions == ("pdf",)
+    assert context.evidence_key != ConversationContext(
+        SessionView(((uuid4(), social), (uuid4(), doc)), query_focus_index=None)
+    ).evidence_key
+    unverified = ReadTurn("documents", document_query=DocumentQuery(
+        "周报", folder="未定位的文件夹", coverage="partial", scope_verified=False,
+    ))
+    assert SessionView(((uuid4(), unverified),)).latest_document_query is None
+    legacy_task = uuid4()
+    legacy_turn = ReadTurn("documents", document_query=DocumentQuery("周报"))
+    legacy = SessionView(((legacy_task, legacy_turn),), query_focus_index=0)
+    old_payload = [True, [(str(legacy_task), legacy_turn.view())]]
+    assert legacy.evidence_key == sha256(json.dumps(old_payload, sort_keys=True).encode()).hexdigest()
+    assert DocumentQuery("周报", state_version=2).view()["state_version"] == 2

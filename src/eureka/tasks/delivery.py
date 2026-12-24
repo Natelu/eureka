@@ -5,6 +5,7 @@ from time import monotonic
 from psycopg.pq import TransactionStatus
 
 from eureka.agent.telemetry import log_fields
+from eureka.agent.context_usage import reply_context_usage
 from eureka.ops import detail
 from eureka.identity.admission import INSTALLATION, actor_list
 from eureka.tasks.leases import EARLIER_PRIVATE_REPLY
@@ -86,7 +87,8 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
     pending_card = None
     with conn.transaction():
         target = conn.execute("""
-            SELECT o.conversation_kind, o.destination_ref, i.active, o.template FROM reply_outbox o
+            SELECT o.conversation_kind, o.destination_ref, i.active, o.template, t.model_context_usage FROM reply_outbox o
+            JOIN tasks t USING (tenant_id, installation_id, task_id)
             JOIN installations i USING (tenant_id, installation_id)
             WHERE tenant_id=%s AND installation_id=%s AND task_id=%s AND template=%s
               AND delivery_status='SENDING'
@@ -94,7 +96,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         """, key).fetchone()
         if target is None:
             return False
-        kind, destination, active, template = target
+        kind, destination, active, template, usage = target
         status, receipt = "FAILED", None
         if active and kind == "private" and template in REQUEST_CONTROL_REPLIES:
             bound = conn.execute("""
@@ -138,7 +140,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
                 group_cipher=group_cipher, public_groups=public_groups, question_card_cipher=question_card_cipher,
             )
             binding = detail.delivery_target(scope, row, kind, destination)
-            with detail.delivery(binding):
+            with detail.delivery(binding), reply_context_usage(usage if kind == "private" else None):
                 result = dispatch_delivery(ctx)
             if isinstance(result, PendingCard):
                 pending_card = result
@@ -160,7 +162,7 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         if status == "FAILED":
             with conn.transaction():
                 delete_confirmation_card(conn, pending_card.operation_id)
-            with detail.delivery(binding):
+            with detail.delivery(binding), reply_context_usage(usage if kind == "private" else None):
                 status, receipt = pending_card.fallback_send(pending_card.destination, pending_card.message.to_fallback_text())
         with conn.transaction():
             conn.execute("""
@@ -172,13 +174,6 @@ def deliver_one(conn, tenant, installation, sender, *, invite=None, todo_mcp_inv
         "reply_send_finished", task_id=row[0], trace_id=row[2], template=row[1], outcome=status,
         elapsed_ms=int((monotonic() - started) * 1000),
     ))
-    if (row[6] == "model_query" and status in ("ACCEPTED", "DELIVERED")
-            and row[4] and row[7] and ":" not in row[7]
-            and callable(getattr(sender, "mark_completed", None))):
-        try:
-            sender.mark_completed(row[4], row[7])
-        except Exception:
-            pass
     return True
 
 

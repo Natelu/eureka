@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from uuid import UUID
 
-from eureka.agent.session import ReadTurn
+from eureka.agent.session import DocumentQuery, ReadTurn
 from eureka.tasks.ai_card_stream import query_summary
 from eureka.integrations.dingtalk.reply import PROFILE_REPLIES
 from eureka.tasks.calendar_read_reply import TEMPLATE as CALENDAR_REPLY, format_calendar_reply
@@ -127,15 +127,28 @@ def unread_chats_outcome(result, credential_ref):
                       (query_summary("未读会话", result.status, True), "未读会话查询未完成"), group_kind="messages", raw=result)
 
 
-def doc_search_outcome(result, credential_ref):
+def doc_search_outcome(result, credential_ref, proposal=None):
     label = "已检索文件夹" if result.folder else "已搜索文档"
     label = query_summary("文档", result.status, True, success=label)
     if result.folder_issue:
         label = "未能定位文件夹"
     return _formatted(result.status, credential_ref, GROUP_REPLY, _QUERY_OK,
                       partial(format_doc_search_reply, result), (label, "文档搜索未完成"), group_kind="documents",
-                      turn=ReadTurn("documents", nodes=tuple(item.node_id for item in result.items[:MAX_DISPLAYED_DOCS])),
-                      raw=result)
+                      turn=ReadTurn(
+                          "documents",
+                          nodes=tuple(item.node_id for item in result.items[:MAX_DISPLAYED_DOCS])
+                          if result.status == "ok" else (),
+                          document_query=DocumentQuery(
+                              keyword=proposal.doc_query if proposal else result.keyword,
+                              folder=proposal.doc_folder if proposal else result.folder or None,
+                              extensions=proposal.doc_extensions if proposal else (),
+                              recent_mode=proposal.doc_recent_mode if proposal else result.recent_mode or None,
+                              coverage=result.status,
+                              scope_verified=not bool(result.folder_issue),
+                              displayed_count=min(len(result.items), MAX_DISPLAYED_DOCS),
+                              state_version=2,
+                          ),
+                      ), raw=result)
 
 
 def doc_read_outcome(result, credential_ref):

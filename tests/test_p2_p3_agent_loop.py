@@ -739,3 +739,18 @@ def test_reply_presentation_does_not_change_business_read_identity():
     expected = sha256(json.dumps(old_data, sort_keys=True, default=str).encode()).hexdigest()
     assert read_identity(action, date(2026, 12, 22))[0] == expected
     assert read_identity(replace(action, presentation="calendar_overview"), date(2026, 12, 22))[0] == expected
+
+
+@pytest.mark.parametrize("first", ["不客气", "", '{"unknown":1}'])
+def test_invalid_first_reply_is_repaired_not_converted_to_finish(monkeypatch, first):
+    planner = ChatPlanner("https://model.invalid/v1/chat/completions", "model", "key", runtime_turns=True)
+    responses = [
+        {"choices": [{"finish_reason": "stop", "message": {"content": first}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"content": '```json\n{"reply":"不客气。"}\n```'}}]},
+    ]
+    post = Mock(side_effect=[_streamed(body) for body in responses])
+    monkeypatch.setattr(requests, "post", post)
+    decision = planner.decide(_dm_ctx("谢谢"), caps=_caps())
+    assert decision.kind == "REPLY" and decision.reply == "不客气。"
+    assert post.call_count == 2
+    assert "invalid_reply" in post.call_args.kwargs["json"]["messages"][0]["content"]

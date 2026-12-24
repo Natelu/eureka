@@ -63,8 +63,8 @@ def test_help_lists_enabled_private_commands_and_uses_footer():
     content = json.loads(post.call_args.kwargs["json"]["msgParam"])["text"]
     assert all(command in content for command in ("/help", "/authorize", "/whoami", "/revoke"))
     assert "/ask" not in content
-    assert content.endswith("\n\n*由 AI 代发*")
-    assert content.count("由 AI 代发") == 1
+    assert content.endswith("\n\n> *由 AI 发送*")
+    assert content.count("由 AI 发送") == 1
 
 
 def test_help_lists_admitted_natural_language_capabilities_only_for_admitted_private_actor():
@@ -115,8 +115,8 @@ def test_rich_reply_marks_verified_status_and_preserves_visible_urls():
     data = rich_reply("结果\n" + url + "\n由 AI 代发", structured=True, status="✅ 已回查确认")
     assert data["text"].startswith("**✅ 已回查确认**\n\n**结果**")
     assert url in data["text"]
-    assert data["text"].endswith("*由 AI 代发*")
-    assert data["text"].count("由 AI 代发") == 1
+    assert data["text"].endswith("> *由 AI 发送*")
+    assert data["text"].count("由 AI 发送") == 1
 
 
 def test_rich_reply_treats_external_markup_as_literal():
@@ -126,31 +126,6 @@ def test_rich_reply_treats_external_markup_as_literal():
     assert r"\!\[图\]\(" in body
     assert r"\<font" in body
     assert "✅ 已回查确认" not in body
-
-
-def test_emotion_reaction_marks_processing_then_recalls_and_marks_completed(monkeypatch):
-    from unittest.mock import Mock
-    from eureka.integrations.dingtalk.reply import RobotReplies
-
-    calls = []
-
-    def fake_post(url, *, headers=None, json=None, allow_redirects=False, timeout=None):
-        calls.append((url, json))
-        if url.endswith("/oauth2/accessToken"):
-            return Mock(status_code=200, json=Mock(return_value={"accessToken": "tok"}))
-        return Mock(status_code=200)
-
-    monkeypatch.setattr("eureka.integrations.dingtalk.reply.requests.post", fake_post)
-    sender = RobotReplies("cid", "csec", "bot")
-    assert sender.mark_received("conv-1", "msg-1") is True
-    assert sender.mark_completed("conv-1", "msg-1") is True
-
-    emotion_calls = [(u, j["emotionName"]) for u, j in calls if "/emotion/" in u]
-    assert emotion_calls == [
-        ("https://api.dingtalk.com/v1.0/robot/emotion/reply", "处理中"),
-        ("https://api.dingtalk.com/v1.0/robot/emotion/recall", "处理中"),
-        ("https://api.dingtalk.com/v1.0/robot/emotion/reply", "已完成"),
-    ]
 
 
 def test_send_private_progress_and_recall_uses_oto_batch_apis(monkeypatch):
@@ -180,3 +155,74 @@ def test_send_private_progress_and_recall_uses_oto_batch_apis(monkeypatch):
     assert send_body["userIds"] == ["A"]
     recall_body = next(j for u, j in calls if u.endswith("/otoMessages/batchRecall"))
     assert recall_body["processQueryKeys"] == ["pq-prog-1"]
+
+
+def test_rich_response_contract_survives_encrypted_outbox_encoding():
+    from eureka.integrations.dingtalk.presentation import rich_reply
+    from eureka.tasks.reply_content import ReplyContent, encode_reply_content, decode_reply_content
+
+    url = "https://alidocs.dingtalk.com/document/edit?dentryKey=fixture&x=1"
+    payload = ReplyContent(
+        "**日程**\n[周报](" + url + ")\n[冒充](" + url + ")\n![图片](https://evil.invalid/a)",
+        emphasis=True, links=(("周报", url), ("图片", "https://evil.invalid/a")),
+    )
+    body = rich_reply(decode_reply_content(encode_reply_content(payload)))["text"]
+    assert "**日程**" in body
+    assert "[周报](" + url + ")" in body
+    assert r"\[冒充\]" in body and r"\!\[图片\]" in body
+    literal = rich_reply(str(payload))["text"]
+    assert r"\*\*日程\*\*" in literal and r"\[周报\]" in literal
+    assert decode_reply_content(encode_reply_content("\x1ereureka-response-v1:fake")) == "\x1ereureka-response-v1:fake"
+
+
+def test_document_result_only_activates_links_from_actual_candidates():
+    from eureka.integrations.dingtalk.dws_docs import DwsDocItem
+    from eureka.integrations.dingtalk.presentation import rich_reply
+    from eureka.tasks.doc_read_reply import format_doc_search_reply
+    from eureka.tools.gateway_documents import DocSearchOutcome
+
+    url = "https://alidocs.dingtalk.com/document/edit?dentryKey=fixture&x=1"
+    docs = tuple(DwsDocItem(str(n), "周报" + str(n), doc_url=url + str(n)) for n in range(12))
+    text = format_doc_search_reply(DocSearchOutcome("partial", "周报", docs), authorized=True)
+    body = rich_reply(text, structured=True)["text"]
+    assert "[周报0](" + url + "0)" in body
+    assert "仅展示" in body and body.count("仅展示") == 1
+    assert "周报11" not in body
+
+
+def test_standard_footer_uses_plain_label_and_task_peak_only():
+    from eureka.agent.context_usage import reply_context_usage
+    from eureka.integrations.dingtalk.presentation import rich_reply
+
+    usage = {"peak_request_bytes": 24576, "peak_input_tokens": 3500,
+             "peak_window_tokens": 4000, "window_limit_tokens": 16000}
+    with reply_context_usage(usage):
+        text = rich_reply("查询结果\n由 AI 代发")["text"]
+        assert text.endswith("> *由 AI 发送* · Context ▰▰▱▱▱▱▱▱▱▱ 25%（4,000/16,000 tokens） · 请求预算 75%")
+        assert text.count("由 AI 发送") == 1
+        assert "由 AI 代发" not in text
+    assert rich_reply("你好")["text"] == "你好\n\n> *由 AI 发送*"
+    assert "请求预算" not in rich_reply("你好")["text"]
+
+
+def test_unknown_model_window_does_not_invent_ratio():
+    from eureka.agent.context_usage import context_usage_label
+    assert context_usage_label({"peak_input_tokens": 1200, "peak_request_bytes": 40960}) == (
+        "输入峰值 1,200 tokens · 请求预算 125%"
+    )
+    assert context_usage_label({"peak_request_bytes": 16384}) == "请求预算 50%"
+    assert context_usage_label({"peak_input_tokens": "untrusted", "peak_request_bytes": True}) == ""
+
+
+@pytest.mark.parametrize("usage,expected", [
+    ({"peak_input_tokens": 7568, "peak_request_bytes": 32520, "window_limit_tokens": 0},
+     "请求预算 ▰▰▰▰▰▰▰▰▰▱ 99% · 输入 7,568 tokens"),
+    ({"peak_request_bytes": 40960}, "请求预算 ▰▰▰▰▰▰▰▰▰▰ 125%"),
+    ({"peak_request_bytes": 0}, "请求预算 ▱▱▱▱▱▱▱▱▱▱ 0%"),
+    ({"peak_request_bytes": 32768}, "请求预算 ▰▰▰▰▰▰▰▰▰▰ 100%"),
+    ({"peak_input_tokens": 1200}, "输入 1,200 tokens"),
+    (None, ""),
+])
+def test_visual_context_bar_preserves_limit_semantics(usage, expected):
+    from eureka.agent.context_usage import context_usage_visual_label
+    assert context_usage_visual_label(usage) == expected

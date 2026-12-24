@@ -26,6 +26,9 @@ from eureka.tools.participant_selection import (
 )
 from eureka.tools.domain_tools import LOCAL_TOOLS
 from eureka.agent.telemetry import log_fields, task_log_context
+from eureka.agent.context_usage import capture_context_usage
+from eureka.tasks.context_usage import persist_context_usage
+from eureka.tasks.message_activity import runtime_activity
 from eureka.ops import detail
 from eureka.ops.collector import task_event, diagnose
 from eureka.tasks.session_memory import load_session, resolve_document, resolve_reference, store_turn
@@ -33,6 +36,7 @@ from eureka.identity.admission import actor_admitted
 from eureka.identity.authorization import Principal
 from eureka.integrations.dingtalk.calendar import CalendarResult
 from eureka.integrations.dingtalk.dws_contacts import ContactSearchResult
+from eureka.integrations.dingtalk.dws_docs import is_dingtalk_doc_url
 from eureka.integrations.dingtalk.profile import SELF_PROFILE_SCOPE, ProfileCheck
 from eureka.integrations.dingtalk.todo import COMMAND as TODO_COMMAND
 from eureka.workplace.entities import Candidate, Resolution
@@ -57,6 +61,7 @@ from eureka.tasks.selection_routing import (
 )
 from eureka.tasks.todo_read_reply import MCP_TEMPLATE as TODO_MCP_REPLY, TEMPLATE as TODO_REPLY, stage_todo_message
 from eureka.tasks.agent_outcomes import BatchHandoff, ConversationReplyOutcome, OfficeNoticeOutcome, WriteHandoff, VerifiedGoal
+from eureka.tasks.reply_content import ReplyContent
 from eureka.tasks.agent_execution import UNIFIED_READ_TOOL_IDS, execute_unified_agent_loop, saved_reply
 from eureka.tasks.agent_message_search import observe_scoped_message_search
 from eureka.tasks.agent_model_steps import DelegationChanged, take_followup
@@ -125,7 +130,10 @@ def _short_text(text: str, limit: int = 300) -> str:
 
 
 def _remember_read(conn, lease, principal, cipher, result, *, card=False):
-    if isinstance(result, ReadOutcome) and result.turn and result.status == "ok":
+    if (isinstance(result, ReadOutcome) and result.turn
+            and (result.status == "ok" or (
+                result.turn.document_query is not None and result.status in {"partial", "no_match"}
+            ))):
         template, turn = result.template, result.turn
     elif isinstance(result, CalendarReadOutcome) and result.result.status in {"ok", "no_match"}:
         template = CALENDAR_REPLY
@@ -221,7 +229,8 @@ def _remember_read(conn, lease, principal, cipher, result, *, card=False):
     elif isinstance(result, ConversationReplyOutcome):
         # A conversation reply is not a verified office read or reference.
         template = result.template
-        turn = ReadTurn("conversation", summary=_short_text(result.message))
+        turn = ReadTurn("conversation", summary=_short_text(result.message),
+                        dialogue_relation=result.dialogue_relation)
     elif isinstance(result, OfficeNoticeOutcome) and not isinstance(result, CalendarSceneNotice) \
             and result.ok and result.pending_question is None and result.message:
         template = result.template
@@ -235,7 +244,7 @@ def _finish_read(conn, lease, principal, cipher, result: ReadOutcome, *, authori
     if result.template in PROFILE_REPLIES:
         code = "CredentialRevoked" if result.status == "OK" and not authorized else result.status
         record_profile_check(conn, lease, code)
-        finish_profile_reply(conn, lease, code, unsupported_as_help=True)
+        finish_profile_reply(conn, lease, code)
     else:
         _, body = result.render(authorized)
         credential = result.credential_ref if authorized else None
@@ -265,7 +274,7 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                         ai_card_sender=None, card_sender=None,
                         ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
                         ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, message_search_followup=False,
-                        conditional_todo_mode=None, auto_authorize=False):
+                        conditional_todo_mode=None, auto_authorize=False, activity_enabled=False):
     if isinstance(planner, ChatPlanner):
         goal_continuation.enqueue_verified(conn, tenant, installation, cipher, question_cipher)
     return _process(conn, tenant, installation, cipher, command="model_query",
@@ -274,7 +283,7 @@ def process_model_query(conn, tenant, installation, cipher, planner, question_ci
                     todo_mcp=todo_mcp, dws_mcp=dws_mcp, form_card_enabled=form_card_enabled,
                     ai_card_sender=ai_card_sender, card_sender=card_sender,
                     ai_card_template_id=ai_card_template_id,
-                    ai_card_content_key=ai_card_content_key, auto_authorize=auto_authorize)
+                    ai_card_content_key=ai_card_content_key, auto_authorize=auto_authorize, activity_enabled=activity_enabled)
 
 
 def _stage_auto_authorize(conn, lease) -> bool:
@@ -649,7 +658,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
              oauth=None, calendar_actor=None, calendar_pilot=None, todo_pilot=None, todo_mcp=None,
              dws_mcp=None, form_card_enabled=False, ai_card_sender=None, card_sender=None,
              ai_card_template_id=DEFAULT_AI_CARD_TEMPLATE_ID,
-             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, auto_authorize=False):
+             ai_card_content_key=DEFAULT_AI_CARD_CONTENT_KEY, auto_authorize=False, activity_enabled=False):
     with conn.transaction():
         lease = claim(conn, tenant, installation, command=command, seconds=120)
         if lease is None:
@@ -658,11 +667,9 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         if ai_card_sender and command == "model_query" and has_earlier_reply(conn, lease):
             # Keep the final reply behind an earlier pending text instead of overtaking it via a card.
             ai_card_sender = None
-        dispatched, checkpoint_paused, previous_progress, origin_conversation, origin_event_key = conn.execute("""
-            SELECT t.read_card_dispatched, t.checkpoint_paused, t.ai_progress_reserved,
-                   e.conversation_ref, e.event_key
-            FROM tasks t JOIN event_inbox e USING (tenant_id, installation_id, event_key)
-            WHERE (t.tenant_id,t.installation_id,t.task_id)=(%s,%s,%s)
+        dispatched, checkpoint_paused, previous_progress = conn.execute("""
+            SELECT read_card_dispatched, checkpoint_paused, ai_progress_reserved FROM tasks
+            WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s)
         """, lease.key).fetchone()
         if dispatched:
             _finish_task_without_outbox(conn, lease, None, status="UNKNOWN", command=command)
@@ -688,18 +695,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             # A replacement worker or the cancellation outbox owns the card.
             logging.getLogger(__name__).info("Progress cleanup skipped after lease loss")
 
-    def finish_reaction():
-        if (command != "model_query" or not origin_conversation or not origin_event_key
-                or ":" in origin_event_key or cleanup_sender is None):
-            return
-        mark_done = getattr(cleanup_sender, "mark_completed", None)
-        if callable(mark_done):
-            try:
-                mark_done(origin_conversation, origin_event_key)
-            except Exception:
-                pass
-
-    mark_done_on_exit = False
     doc_progress = None
     if (command == "model_query" and lease.kind == "private" and cleanup_sender is not None
             and callable(getattr(cleanup_sender, "send_private_progress", None))
@@ -709,13 +704,20 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     try:
         if previous_progress and not checkpoint_paused:
             close_pending()
-        with task_log_context(lease):
+        with task_log_context(lease), capture_context_usage() as usage, runtime_activity(
+                conn, lease, enabled=activity_enabled and command == "model_query"):
             result, stream = _read(
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                 form_card_enabled=form_card_enabled, stream=progress, card_sender=cleanup_sender,
                 doc_progress=doc_progress,
             )
+        if command == "model_query" and usage.snapshot() is not None:
+            # Numeric metadata belongs to this exact leased task, not the user session.
+            # Persist before staging an Outbox result so another worker can render it.
+            with conn.transaction():
+                _require_owner(conn, lease)
+                persist_context_usage(conn, lease, usage.snapshot())
         if progress.attempted and not progress.started:
             close_pending()
         if (progress.started and (stream is None or isinstance(result, (WriteHandoff, BatchHandoff)))
@@ -738,7 +740,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     logging.getLogger(__name__).info("reply_card_finished", extra=log_fields(
                         "reply_card_finished", outcome="UNKNOWN" if stream.final_delivery_unknown else "ACCEPTED",
                     ))
-                mark_done_on_exit = True
                 return lease.task_id
         with goal_controller.finish_turn(conn, lease, command):
             actor = profile_subject(conn, lease)
@@ -748,7 +749,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 ok = cipher.credential_is_current(conn, principal, result.credential_ref)
                 _finish_task_without_outbox(conn, lease, None, status="SUCCEEDED" if ok else "FAILED",
                                             command=command)
-                mark_done_on_exit = True
                 return lease.task_id
             if command == "model_query" and not (isinstance(result, BatchHandoff) and result.replaces):
                 # A draft replacement is scoped by its delivered, encrypted batch, not session memory.
@@ -767,7 +767,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 )
             if isinstance(result, WriteHandoff):
                 if _handoff_write_proposal(conn, lease, principal, result, cipher):
-                    mark_done_on_exit = True
                     return lease.task_id
                 result = ReadResult(ProfileCheck("CredentialRevoked"))
             if isinstance(result, BatchHandoff):
@@ -776,7 +775,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     if stage_batch_selection(conn, lease, principal, result.credential_ref,
                                              result.spec, result.active_cipher, replaces=result.replaces,
                                              refresh_from=result.refresh_from):
-                        mark_done_on_exit = True
                         return lease.task_id
                 except MeetingSelectionAlreadyOpen:
                     blocked_by_open_card = True
@@ -894,7 +892,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                     finish_with_reply(conn, lease, template="help_v1", status="SUCCEEDED")
                     return lease.task_id
                 if _stage_auto_authorize(conn, lease):
-                    mark_done_on_exit = True
                     return lease.task_id
             conn.execute("""
                 INSERT INTO self_profile_checks (tenant_id, installation_id, task_id, result_code)
@@ -914,13 +911,11 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
             else:
                 finish_with_reply(conn, lease, template="profile_unavailable_v1", status="FAILED")
     except CheckpointPaused:
-        mark_done_on_exit = False
         progress.pause()
         with task_log_context(lease):
             logging.getLogger(__name__).info("agent_paused", extra=log_fields("agent_paused", outcome="PAUSED"))
         return lease.task_id
     except PermissionError:
-        mark_done_on_exit = False
         with conn.transaction():
             cancelled = conn.execute("""
                 SELECT 1 FROM tasks WHERE (tenant_id,installation_id,task_id)=(%s,%s,%s) AND status='CANCELLED'
@@ -932,7 +927,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
         # A replacement worker or disabled installation owns the next transition.
         return None
     except Exception:
-        mark_done_on_exit = False
         # Keep the original error and checkpoint recovery semantics. Cancellation,
         # a replacement worker or an unavailable DB must not be bypassed.
         if progress.attempted:
@@ -944,8 +938,6 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
     finally:
         if doc_progress is not None:
             doc_progress.recall_all()
-        if mark_done_on_exit:
-            finish_reaction()
     return lease.task_id
 
 
@@ -1173,8 +1165,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                   and (t.business_tool == "agent" or
                                        (t.business_tool == CALENDAR_PROPOSE_TOOL and caps.calendar_write_enabled) or
                                        (t.business_tool == TODO_PROPOSE_TOOL and caps.todo_write_enabled)))
-                previous = suspended[0] if suspended else None
-                if card_source and not previous:
+                previous = (next((t for t in suspended if t.call_id == str(card_source)), None)
+                            if card_source and not picker else suspended[0] if suspended else None)
+                if card_source and not previous and not picker:
                     diagnose(lease, "resume", "resume_expired")
                     return OfficeNoticeOutcome("所选任务已过期或不可用。", credential_ref,
                                                ok=False, template=PRIVATE_NOTICE), None
@@ -1205,6 +1198,9 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                         suspended = (previous,)
                         question = picker.goal
                         request_ctx = replace(request_ctx, question=question)
+                    elif card_source:
+                        return OfficeNoticeOutcome("请选择有效任务；原任务仍可继续。", credential_ref,
+                                                   ok=False, template=PRIVATE_NOTICE), None
                 conversation = ConversationContext(session, suspended, previous)
                 request_ctx = replace(request_ctx, conversation=conversation)
                 opening = onboarding_kind(question) if not suspended else None
@@ -1277,6 +1273,16 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return result, reporter
 
             def run_tool(proposal, *, recent_node_id=None, message_step=None):
+                if (proposal.tool_id == DOC_SEARCH.tool_id and "知识库" in question
+                        and not (proposal.doc_folder and is_dingtalk_doc_url(proposal.doc_folder))):
+                    prior_query = conversation.latest_document_query if conversation else None
+                    suffix = ("我会沿用刚才的关键词，搜索该文件夹当前层级。"
+                              if prior_query and prior_query.keyword else "我可以搜索该文件夹当前层级。")
+                    return ConversationReplyOutcome(
+                        ReplyContent("目前无法核实该知识库的完整检索范围。请提供其中具体文件夹的链接，"
+                                     + suffix, emphasis=True),
+                        credential_ref, template=PRIVATE_NOTICE, dialogue_relation="meta",
+                    ), None
                 require_tool_dispatch(conn, lease, execution, cipher)
                 prior = lookup(proposal.context_ref) if proposal.context_ref else None
                 if proposal.calendar_modify and refers_to_recent_meeting(question) and conversation:
@@ -1431,6 +1437,24 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 except ValueError:
                     raise PlanningFailed("invalid group clarification") from None
                 return ask(initial_question)
+            if previous and not card_source and len(suspended) > 1:
+                matching = [task for task in suspended
+                            if task.asked and task.asked.selection(question)]
+                if len(matching) > 1:
+                    keys = [key for key, task in conversation.task_index().items() if task in matching]
+                    labels = conversation.task_labels()
+                    selector = ask_user_question(candidates=labels).parse_arguments({
+                        "questions": [{"question": "你要把刚才的回答用于哪个任务？",
+                                       "candidate_refs": keys}],
+                    }).user_questions
+                    picker = PendingQuestion.start(question, execution.received_at, lease.task_id, selector,
+                                                   business_tool="task_choice")
+                    return OfficeNoticeOutcome(
+                        selector.render(), credential_ref, template=PRIVATE_NOTICE,
+                        pending_question=replace(picker, task_choices={
+                            key: conversation.task_index()[key].call_id for key in keys
+                        }),
+                    ), None
             decision = None
             if resumed:
                 if not checkpoint:
@@ -1499,7 +1523,15 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                             return dispatch(draft)
                     decision = planner.decide(request_ctx, caps=caps, checkpoint=checkpoint,
                                               pending_question=previous, loop_memory=memory)
-                    if card_source and (decision.reason == "NEW_REQUEST" or decision.reason.startswith("SWITCH ")):
+                    logging.getLogger(__name__).info("pending_dialogue_decision", extra=log_fields(
+                        "pending_dialogue_decision", outcome=("new_request" if decision.reason == "NEW_REQUEST"
+                            else "switch" if decision.reason.startswith("SWITCH ")
+                            else "cancel" if decision.reason == "CANCEL"
+                            else "reply" if decision.kind == "REPLY" else "resume"),
+                        tool_id=decision.tool_id,
+                    ))
+                    if card_source and (decision.kind == "REPLY" or decision.reason == "NEW_REQUEST"
+                                        or decision.reason.startswith("SWITCH ")):
                         raise PlanningFailed("card selection cannot change the bound goal")
                     if not decision.reason.startswith("SWITCH "):
                         break
@@ -1535,6 +1567,11 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                                                            business_tool="task_choice")
                             return OfficeNoticeOutcome(asked.render(), credential_ref, template=PRIVATE_NOTICE,
                                                        pending_question=replace(picker, task_choices=choices)), None
+                    if decision.kind == "REPLY" and decision.reply and not card_source:
+                        return ConversationReplyOutcome(
+                            ReplyContent(decision.reply, emphasis=True), credential_ref,
+                            template=PRIVATE_NOTICE, dialogue_relation=decision.dialogue_relation,
+                        ), None
                     if decision.review:
                         if not claim_pending(conn, lease, execution, cipher, previous):
                             return OfficeNoticeOutcome("该任务已处理或不可用。", credential_ref,
@@ -1583,14 +1620,25 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 else:
                     proposal = planner.plan_tool(question, now=execution.received_at, **caps.to_planner_kwargs())
             if decision is not None:
+                logging.getLogger(__name__).info("private_dialogue_decision", extra=log_fields(
+                    "private_dialogue_decision", outcome=decision.kind, tool_id=decision.tool_id,
+                    reply_kind=decision.reason if decision.kind == "REPLY" else None,
+                ))
                 if (decision.kind == "REPLY" and decision.reply and previous is None
                         and not (quote or card_source or resumed)):
                     return ConversationReplyOutcome(
-                        decision.reply, credential_ref, template=PRIVATE_NOTICE,
+                        ReplyContent(decision.reply, emphasis=True), credential_ref, template=PRIVATE_NOTICE,
+                        dialogue_relation=decision.dialogue_relation,
                     ), None
                 proposal = decision.proposal
             if proposal is None:
                 diagnose(lease, "planning", "no_proposal")
+                if getattr(planner, "runtime_turns", False):
+                    logging.getLogger(__name__).info("private_decision_unresolved", extra=log_fields(
+                        "private_decision_unresolved", outcome="no_action",
+                    ))
+                    return OfficeNoticeOutcome("暂时没能理解本次请求。可以换一种说法，我再帮你处理。",
+                                               credential_ref, ok=False, template=PRIVATE_NOTICE), None
                 return ReadResult(ProfileCheck("Unsupported")), None
             if proposal.tool_id == ASK:
                 return ask(proposal)

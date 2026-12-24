@@ -10,6 +10,8 @@ oauth:
   conditionalTodo: true
 model:
   askEnabled: true
+agentActivity:
+  enabled: true
 calendarPilot:
   enabled: true
   secretName: eureka-v2-calendar-pilot

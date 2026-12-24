@@ -57,7 +57,7 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
                     *, authorization_enabled=False, profile_enabled=False, model_cipher=None,
                     calendar_confirmation_cipher=None, calendar_pilot_actor=None,
                     todo_confirmation_cipher=None, todo_pilot_actor=None,
-                    todo_mcp_actor=None, group_interaction_enabled=False, on_received=None) -> UUID | None:
+                    todo_mcp_actor=None, group_interaction_enabled=False, on_received=None, agent_activity_enabled=False) -> UUID | None:
     """Return a committed task or None for an intentionally ignored event."""
     if not isinstance(data, dict):
         raise ValueError("invalid callback data")
@@ -207,5 +207,6 @@ def accept_callback(connection: Connection, binding: StreamBinding, topic: str, 
         binding.tenant_id, binding.installation_id, data.get("msgId"),
         data.get("senderStaffId"), data.get("conversationId"), kind, command, bot_user_ref,
     ), question=question, cipher=model_cipher,
-       on_received=on_received if command == "model_query" else None,
+       on_received=on_received if command == "model_query" and not agent_activity_enabled else None,
+       track_activity=agent_activity_enabled and command == "model_query",
        sender_display_name=data.get("senderNick") if command == "model_query" else None)

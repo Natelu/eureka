@@ -9,6 +9,7 @@ import os
 from uuid import NAMESPACE_OID, uuid5
 
 from eureka.ops.collector import emit as emit_ops
+from eureka.agent.activity import observe_event
 
 
 _TASK = ContextVar("agent_task_log", default=None)
@@ -50,6 +51,7 @@ def log_fields(event, *, task_id=None, trace_id=None, **fields):
     payload = {"event": event, **context, **fields}
     if context:
         emit_ops(payload, _ACTOR.get())
+        observe_event(event, fields)
     return {"agent_event": payload}
 
 

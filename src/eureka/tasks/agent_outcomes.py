@@ -56,3 +56,4 @@ class OfficeNoticeOutcome:
 @dataclass(frozen=True)
 class ConversationReplyOutcome(OfficeNoticeOutcome):
     """Text-only private response; never an office evidence or write receipt."""
+    dialogue_relation: str | None = None

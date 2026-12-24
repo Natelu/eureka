@@ -2,7 +2,7 @@
 from dataclasses import asdict
 import json
 
-from eureka.agent.session import MAX_LOOKBACK, ReadTurn, SessionView
+from eureka.agent.session import DocumentQuery, MAX_LOOKBACK, ReadTurn, SessionView
 from eureka.tasks.agent_model_steps import DelegationChanged
 from eureka.tasks.leases import _require_owner
 from eureka.tasks import memory_clear
@@ -27,7 +27,17 @@ def store_turn(conn, lease, principal, cipher, credential_ref, turn, template, *
             raise PermissionError("calendar reference requires verified write evidence")
     if not cipher.credential_is_current(conn, principal, credential_ref):
         return
-    data = json.dumps([chat, str(credential_ref), template, asdict(turn)])
+    snapshot = asdict(turn)
+    if snapshot["document_query"] is not None:
+        query = snapshot["document_query"]
+        metadata = {key: query.pop(key) for key in (
+            "scope_verified", "displayed_count", "state_version",
+        )}
+        # Older workers unpack the nested query with DocumentQuery(**data).
+        # Extra top-level metadata is ignored by their explicit ReadTurn loader.
+        if metadata["state_version"] >= 2:
+            snapshot["document_meta"] = metadata
+    data = json.dumps([chat, str(credential_ref), template, snapshot])
     conn.execute("""
         INSERT INTO eureka_secrets.session_turns
             (tenant_id, installation_id, task_id, credential_ref, ciphertext, card_accepted_at)
@@ -88,6 +98,8 @@ def load_session(conn, lease, execution, cipher, caps):
         """, (*principal.scope, chat, execution.received_at, MAX_LOOKBACK, actor)).fetchall()
     turns = []
     latest_is_contiguous = True
+    focus_open = True
+    query_focus_index = None
     for idx, (task, task_status, sealed, stored_ref, not_expired, card_at, template, text_at, live_message) in enumerate(rows):
         if stored_ref is not None and stored_ref != ref:
             if idx == 0:
@@ -103,6 +115,7 @@ def load_session(conn, lease, execution, cipher, caps):
             break
         accepted = card_at or text_at
         if task_status != "SUCCEEDED" or not sealed or not accepted or accepted >= execution.received_at:
+            focus_open = False
             if idx == 0:
                 latest_is_contiguous = False
             continue
@@ -113,9 +126,11 @@ def load_session(conn, lease, execution, cipher, caps):
                     latest_is_contiguous = False
                 break
             if not allowed.get(data["topic"]):
+                focus_open = False
                 if idx == 0:
                     latest_is_contiguous = False
                 continue
+            document_meta = data.get("document_meta") or {}
             turn = ReadTurn(
                 data["topic"],
                 tuple(data.get("dates") or ()),
@@ -124,14 +139,38 @@ def load_session(conn, lease, execution, cipher, caps):
                 tuple(data.get("groups") or ()),
                 data.get("summary") or "",
                 tuple(tuple(row) for row in data.get("references", ()) if live_message or row[0] != "M"),
+                DocumentQuery(
+                    keyword=data["document_query"].get("keyword"),
+                    folder=data["document_query"].get("folder"),
+                    extensions=tuple(data["document_query"].get("extensions") or ()),
+                    recent_mode=data["document_query"].get("recent_mode"),
+                    coverage=data["document_query"].get("coverage", "ok"),
+                    scope_verified=document_meta.get("scope_verified", data["document_query"].get(
+                        "scope_verified",
+                        not (data["document_query"].get("folder")
+                             and data["document_query"].get("coverage") != "ok"),
+                    )),
+                    displayed_count=document_meta.get("displayed_count", data["document_query"].get("displayed_count", 0)),
+                    state_version=document_meta.get("state_version", data["document_query"].get("state_version", 1)),
+                )
+                if data.get("document_query") else None,
+                data.get("dialogue_relation") if data.get("dialogue_relation") in {"social", "meta"} else None,
             )
         except (PermissionError, ValueError, KeyError, TypeError):
             # An unauthenticated or tampered snapshot stops lookback immediately.
             if idx == 0:
                 latest_is_contiguous = False
             break
+        if focus_open:
+            if turn.topic == "documents" and turn.document_query is not None:
+                if turn.document_query.scope_verified:
+                    query_focus_index = len(turns)
+                focus_open = False
+            elif turn.topic != "conversation" or turn.dialogue_relation not in {"social", "meta"}:
+                focus_open = False
         turns.append((task, turn))
-    return SessionView(tuple(turns), latest_is_contiguous=latest_is_contiguous)
+    return SessionView(tuple(turns), latest_is_contiguous=latest_is_contiguous,
+                       query_focus_index=query_focus_index)
 
 
 def resolve_document(conn, lease, execution, cipher, caps, session, position):

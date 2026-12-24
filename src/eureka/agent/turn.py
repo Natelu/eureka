@@ -1,10 +1,13 @@
 """Private runtime assembly. Scope candidates before binding model-visible variants."""
 from dataclasses import dataclass, replace
 
+from eureka.agent.capabilities import capability_guidance
 from eureka.agent.goal_policy import next_objective, pending_outcomes, prerequisite
 from eureka.agent.skills import turn_guidance
 from eureka.agent.tool_availability import disclose_loop_followup_tools, domain_guidance
 from eureka.tools.calendar_tools import CALENDAR_RANGE
+from eureka.tools.doc_tools import DOC_SEARCH
+from eureka.tools.ask_user_question import ASK, ask_user_question
 from eureka.tools.domain_tools import admitted_domains, plan_task_tool, tool_search
 from eureka.tools.group_tools import MESSAGE_SEARCH
 from eureka.tools.todo_tools import TODO_LIST
@@ -162,6 +165,10 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
             continue
         tool, spec = handler.tool, handler.spec
         goals.update(spec.goals)
+        if tool.tool_id == ASK:
+            # No observed candidates yet. Validated dates/times/duration are real
+            # preferences; free-form model guesses are not selectable entities.
+            tool = ask_user_question(candidates={}, allow_preference_options=True)
         if tool.tool_id == CONTACT_DETAIL.tool_id:
             # Do not advertise a callable detail tool until identity is uniquely resolved.
             if detail_refs:
@@ -169,8 +176,20 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
                 visible.add(spec.domain)
             continue
         # A plan already selects an admitted goal and its prerequisites.
+        direct_refinement = (
+            initial and tool.tool_id == DOC_SEARCH.tool_id and conversation is not None
+            and getattr(conversation, "latest_document_query", None) is not None
+        )
+        # A delivered document focus adds a bound search schema and needs its
+        # previous query in the model context. Defer unrelated write schemas
+        # until the model discovers them or selects a declared goal. The same
+        # scoped catalog is rebuilt during tool-search execution and replay.
+        document_focused = (initial and conversation is not None
+                            and getattr(conversation, "latest_document_query", None) is not None)
+        defer_write = document_focused and spec.category == "propose"
         if (constraints.kind is None and spec.category != "clarify"
-                and tool.name not in _DIRECT_TOOLS and tool.name not in discovered):
+                and (tool.name not in _DIRECT_TOOLS or defer_write)
+                and tool.name not in discovered and not direct_refinement):
             deferred.add(tool.name)
             continue
         tools.append(tool)
@@ -194,4 +213,4 @@ def assemble_turn(caps, facts, *, group_count=0, doc_count=0, history_groups=Fal
     admitted_tools(*tools)
     guidance = turn_guidance(visible, planning=planning, discovery=bool(deferred))
     hints = domain_guidance(writes | (visible & {"contacts", "messages", "docs"}), caps)
-    return Turn(tuple(tools), " ".join(filter(None, (guidance, hints))))
+    return Turn(tuple(tools), " ".join(filter(None, (guidance, hints, capability_guidance(caps, tools)))))
