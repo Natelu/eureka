@@ -132,6 +132,21 @@ make status              # 查看远端状态
 
 构建要求 Git 工作区干净。本地和 SSH 构建均归档当前 Git 提交，并写入 OCI 标签 `org.opencontainers.image.revision`。推送按 Tag 发布并记录仓库 Digest，部署读取该 Digest。一键发布在开始时确定 Tag，后续步骤沿用该值。部署失败时沿用 Helm atomic 机制，停止后续步骤。
 
+### 运维平台独立发布
+
+现有业务发布默认保持不变（`TARGET=business`）。已有 Ops 工作负载的环境可使用同一次构建、推送和不可变镜像摘要：
+
+```bash
+make deploy TARGET=all                      # 服务端预演，不修改资源
+make release TARGET=all APPLY=1              # 业务迁移、Helm 升级及健康检查成功后更新 Ops
+make release TARGET=ops APPLY=1 OPS_SCHEMA_COMPATIBLE=1  # 仅 Ops
+```
+
+`TARGET=ops` 不执行迁移；仅当已核实候选镜像与现有数据库 schema、角色授权及采集协议兼容时才设置 `OPS_SCHEMA_COMPATIBLE=1`。存在新迁移时走 `all`。业务升级或健康检查失败不触发 Ops 更新。联合发布要求 Helm release 与 namespace 对应：`eureka-dev/eureka-v2` 或 `alpha-eureka-dev/alpha-eureka-v2`。
+`eureka-dev` 更新既有 `eureka-ops-oa`、`eureka-ops-analysis`；`alpha-eureka-dev` 仅更新既有 `alpha-ops-oa`。跨 namespace 的 `ops-identity` 不隐式更新（如有认证协议变更，需另行协调）。不创建 Deployment、不更改启动命令、Secret、权限、入口或采集配置。目标 Ops Pod 必须能通过现有节点/拉取凭证访问指定镜像仓库；预演不验证实际镜像拉取。
+
+Ops 逐个校验版本并等待 rollout readiness；分析进程须额外观察分析心跳，OA 需独立实测。联合发布不是跨 Helm 与 Ops 的原子事务：业务成功后 Ops 失败会停止并报错，不自动回滚业务或数据库。故障时核实各工作负载实际 digest；仅在确认 schema 兼容后按各 Deployment 回退至先前已验证摘要。
+
 ### 2.4 排障与回滚
 
 ```bash

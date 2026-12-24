@@ -1,5 +1,12 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-24 · E-OPS-REL · 业务/运维联合发布入口 本地 DONE，真实发布待验
+
+- 当前分支 codex/agent-loop-ops，不新建分支。Makefile 与 scripts/deploy.sh 新增 TARGET=business（默认）、ops、all。仍按 Git SHA 构建一次、推送一次、按不可变 digest 发布。all 先对目标 Ops 预演，沿用 Helm 迁移及升级并检查 API live/ready，成功后仅替换既有 Ops 镜像。ops-only 显式核实现有 schema/角色/协议兼容后设置 OPS_SCHEMA_COMPATIBLE=1，不执行迁移。
+- scripts/deploy_ops.py 明确 namespace、工作负载与容器身份，eureka-dev 同步 console 和 analysis、Alpha 仅 console，不越 namespace 更新 ops-identity；保持凭证、启动命令、资源、权限、采集配置和入口；JSON Patch 校验 resourceVersion，服务端预演、逐个 rollout 和目标摘要就绪复核。scripts/smoke-test.sh 支持当前 Helm release 名。无新增依赖、迁移或业务逻辑变更。
+- 离线：tests/test_deploy_ops.py 21 passed（含真实命令入口的模拟 Helm/Python/kubectl；业务、运维、联合、预演、失败拒绝、同镜像重复运行及隔离），make verify-release-target 合法目标退出 0，错误 release 配对及 Ops-only 未确认 schema 均退出 2。未跑全量、镜像构建或真实集群。未验证公司镜像实际拉取及 OA/分析心跳。
+- 联合发布非跨组件原子操作：任一步失败停止，业务已成功时不自动回滚；逐个检查实际摘要，按已验证 schema 兼容的旧版本回滚，禁止直接降级数据库。公司授权人员在确认目标、凭证、数据库及权限后执行，详见 README。
+
 ## 2026-12-24 · E-OPS-006 · 6.5 问题中心自动发现及人工管理发布 DONE，真人复核 IN_PROGRESS
 
 - 本地 4d9ff4c。涉及 src/eureka/ops/{analysis,issues,reviews}.py、web/admin/src、0073_ops_issues、deploy/ops-analysis-grants.sql、scripts/ops_dev_analysis.py 和定向测试。独立分析进程不调用模型，不解密正文，仅对现有 events、spans 和 traces 的结构化证据做判断。保留原对话评价及跟进，另支持独立手动建单、加密备注、优先级、解决、误报、忽略。按阶段、原因、组件归并，每个请求每类计一次，解决时间后再发生显示复发，不覆盖人工记录。已恢复的单步异常也可出现，不能把命中数计作失败请求数。确认步骤或业务结果仍以详情为准。

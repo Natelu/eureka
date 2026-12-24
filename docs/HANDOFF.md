@@ -4,6 +4,8 @@
 
 ### 下次先做
 
+- E-OPS-REL：联合发布入口本地已完成。下一步仅在明确授权后，先由有公司镜像仓库权限的发布者进行服务端预演，确认 Ops 镜像可拉、迁移/角色兼容，再执行 TARGET=all 并核验 OA、分析心跳、业务探针；不隐式更新跨 namespace 身份桥。入口 Makefile / scripts/deploy_ops.py。
+
 - E-OPS-006 在真实运维台问题中心复核 OA 登录、自动证据跳转与原对话标记。入口 web/admin/src/issues.tsx。验收需原评价可见、异常可定位、正常请求不误记，继续观察独立分析负载。
 
 - **E-009（真实环境文档总结与受控 Markdown 验收）**：已在 `eureka-dev/eureka-v2-worker` 开启 `EUREKA_DWS_MCP_DOC_SUMMARY_ENABLED=1`（2/2 就绪，保留运维采集），并在 `codex/agent-loop-ops`（`a7fb94e`，已推远端）完成文档总结受控 Markdown 渲染（`ReplyContent(..., markdown=True)` 保留标题/加粗/紧凑列表/白名单原文档链接，仍转义 HTML 与外链）、原文预览清洗 adoc `<span>` 标签，以及在 `deploy/eureka-dev.tools.yaml` 写入 `dwsMcp.docSummaryEnabled: true`。Alpha（`alpha-eureka-v2-worker`）已发布 `sha256:827f5e2d...`。下一步：① 先在 `alpha-eureka-dev`（EurekaLocal）真机验通 Markdown 总结效果；② 将 `codex/agent-loop-ops` 合入 `agent-loop` 并发布 `eureka-dev`，让真实环境同时获得受控 Markdown 渲染并持久化 `docSummaryEnabled: true` 与 `opsAdmin` 采集开关。
@@ -22,6 +24,8 @@
 - E-OPS-005/006 继续沿用 12 月 23 日 Alpha 运维台人工复核清单。
 
 ### 当前状态
+
+- E-OPS-REL：当前分支新增发布目标开关（默认业务不变）、独立 Ops 摘要更新及前置业务健康检查。21 条定向离线测试通过，Makefile 参数校验通过；无真实部署，镜像拉取权限及真实验收待确认。
 
 - E-OPS-006 6.5 本地 4d9ff4c，未推 Git。真实运维台和独立分析镜像 5cfc94ccae83，取代工具中心版，数据库预建 0073，业务版本不动。定向 7 通过，Chrome 合成验证通过。真实账号验收待做。详见 WBS。
 
@@ -45,6 +49,8 @@
 - **未验证项**：钉钉单聊真机端到端验收（IM-06 动态表态撤回/重贴节奏、IM-05 拟角标与分段条视觉效果、文档总结进度消息撤回与最终总结输出）。
 
 ### 本日记录
+
+- 16:54 · E-OPS-REL 联合/独立发布入口、README、WBS 与定向回归完成；21 passed，Make 参数守卫通过。未构建推送镜像、未改集群。
 
 - 16:46 · E-OPS-006 自动问题与人工管理上线，真实 4 个请求命中 5 类问题，人工评价未变。空闲已降至 120 秒，业务和回调部署未变，API 健康。
 
