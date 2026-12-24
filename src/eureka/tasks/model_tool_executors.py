@@ -160,6 +160,7 @@ class ToolContext:
     selected_staff: dict = field(default_factory=dict, repr=False)
     received_at: datetime | None = None
     doc_summarizer: object | None = field(default=None, repr=False)
+    doc_progress: object | None = field(default=None, repr=False)
 
 
 from eureka.tasks.agent_outcomes import BatchHandoff, WriteDomain, WriteHandoff
@@ -441,11 +442,21 @@ def _exec_doc_read(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
         and bool(getattr(ctx.caps, "doc_summary_enabled", False))
         and ctx.doc_summarizer is not None
     )
+    def report_doc_progress(msg: str) -> None:
+        ctx.stream.start_step(msg)
+        if ctx.doc_progress is not None:
+            # Force milestone updates so users see every phase transition cleanly.
+            is_milestone = any(tag in msg for tag in ("正在读取", "已读取", "综合生成", "整理并发送"))
+            ctx.doc_progress.update(msg, force=is_milestone)
+
     if proposal.doc_content_keyword:
         ctx.stream.start_step(f"在文档中检索：「{proposal.doc_content_keyword}」")
     elif want_summary:
-        label = f"围绕「{proposal.doc_summary_focus}」总结文档" if proposal.doc_summary_focus else "读取并总结文档内容"
-        ctx.stream.start_step(label)
+        label = (
+            f"正在定位文档并准备总结（关注点：{proposal.doc_summary_focus}）…"
+            if proposal.doc_summary_focus else "正在定位文档并准备总结…"
+        )
+        report_doc_progress(label)
     else:
         ctx.stream.start_step("读取文档内容")
     outcome = read_my_doc_by_query(
@@ -455,7 +466,7 @@ def _exec_doc_read(ctx: ToolContext, proposal: ToolProposal) -> ToolExecution:
         summarize=want_summary,
         summary_focus=proposal.doc_summary_focus if want_summary else None,
         summarizer=ctx.doc_summarizer if want_summary else None,
-        on_progress=ctx.stream.start_step if want_summary else None,
+        on_progress=report_doc_progress if want_summary else None,
         dws_mcp=ctx.dws_mcp, credential_ref=ctx.credential_ref,
     )
     return doc_read_outcome(outcome, ctx.credential_ref), ctx.stream

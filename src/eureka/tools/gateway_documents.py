@@ -700,6 +700,11 @@ def read_my_doc_by_query(
     if want_summary and summarizer is not None:
         from eureka.agent.doc_summary import MAX_DOC_SUMMARY_INPUT_CHARS
         summary_input_budget = max(max_chars, MAX_DOC_SUMMARY_INPUT_CHARS)
+        if on_progress is not None:
+            if cleaned_focus:
+                on_progress(f"正在读取并解析文档内容（关注点：{cleaned_focus}）…")
+            else:
+                on_progress("正在读取并解析文档内容…")
     fetch_budget = max(max_chars, MAX_SEARCHABLE_TEXT_CHARS) if cleaned_ckw else summary_input_budget
     body = read_doc_content_dws_mcp(
         principal=principal,

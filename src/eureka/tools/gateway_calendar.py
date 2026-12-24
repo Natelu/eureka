@@ -216,15 +216,31 @@ def run_calendar_batch_pilot(conn, oauth, pilot=None, *, todo_pilot=None, dws_mc
                 if on_step is not None and len(chosen) > 1:
                     verb = "总结" if want_summary else "读取"
                     on_step(f"{verb}第 {idx}/{len(chosen)} 篇文档：{spec_data['name']}")
-                outcome = read_my_doc_by_query(
-                    db_conn, oauth, lease, spec_data["query"],
-                    node_id=spec_data["node_id"],
-                    content_keyword=spec_data["content_keyword"] or None,
-                    summarize=want_summary,
-                    summary_focus=spec_data.get("summary_focus") or None,
-                    summarizer=doc_summarizer if want_summary else None,
-                    dws_mcp=dws_mcp, credential_ref=credential_ref,
-                )
+                card_progress = None
+                if (want_summary and sender is not None
+                        and callable(getattr(sender, "send_private_progress", None))
+                        and callable(getattr(sender, "recall_private_messages", None))):
+                    from eureka.agent.doc_summary import DocSummaryProgressTracker
+                    card_progress = DocSummaryProgressTracker(sender, principal.actor)
+                try:
+                    outcome = read_my_doc_by_query(
+                        db_conn, oauth, lease, spec_data["query"],
+                        node_id=spec_data["node_id"],
+                        content_keyword=spec_data["content_keyword"] or None,
+                        summarize=want_summary,
+                        summary_focus=spec_data.get("summary_focus") or None,
+                        summarizer=doc_summarizer if want_summary else None,
+                        on_progress=(
+                            (lambda msg: card_progress.update(
+                                msg, force=any(t in msg for t in ("正在读取", "已读取", "综合生成", "整理并发送")),
+                            ))
+                            if card_progress is not None else None
+                        ),
+                        dws_mcp=dws_mcp, credential_ref=credential_ref,
+                    )
+                finally:
+                    if card_progress is not None:
+                        card_progress.recall_all()
                 authorized = outcome.status not in ("denied", "unavailable")
                 if authorized:
                     any_ok = True

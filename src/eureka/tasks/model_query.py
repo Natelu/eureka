@@ -700,6 +700,12 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 pass
 
     mark_done_on_exit = False
+    doc_progress = None
+    if (command == "model_query" and lease.kind == "private" and cleanup_sender is not None
+            and callable(getattr(cleanup_sender, "send_private_progress", None))
+            and callable(getattr(cleanup_sender, "recall_private_messages", None))):
+        from eureka.agent.doc_summary import DocSummaryProgressTracker
+        doc_progress = DocSummaryProgressTracker(cleanup_sender, lease.actor)
     try:
         if previous_progress and not checkpoint_paused:
             close_pending()
@@ -708,6 +714,7 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 calendar_pilot, todo_pilot, todo_mcp, dws_mcp=dws_mcp,
                 form_card_enabled=form_card_enabled, stream=progress, card_sender=cleanup_sender,
+                doc_progress=doc_progress,
             )
         if progress.attempted and not progress.started:
             close_pending()
@@ -935,6 +942,8 @@ def _process(conn, tenant, installation, cipher, *, command, planner=None, quest
                 logging.getLogger(__name__).warning("Progress cleanup deferred (%s)", type(cleanup_error).__name__)
         raise
     finally:
+        if doc_progress is not None:
+            doc_progress.recall_all()
         if mark_done_on_exit:
             finish_reaction()
     return lease.task_id
@@ -1035,7 +1044,7 @@ def _previous_message(conn, lease, execution, cipher, position, oauth, dws_mcp,
 
 def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
           calendar_pilot=None, todo_pilot=None, todo_mcp=None, *, dws_mcp=None,
-          form_card_enabled=False, stream=None, card_sender=None):
+          form_card_enabled=False, stream=None, card_sender=None, doc_progress=None):
     tool = SELF_PROFILE_TOOL
     if planner is not None:
         try:
@@ -1238,7 +1247,8 @@ def _read(conn, lease, cipher, planner, question_cipher, oauth, calendar_actor,
                 return ToolContext(conn, lease, credential_ref, cipher, oauth, stream, caps,
                                    calendar_actor, calendar_pilot, todo_pilot, todo_mcp, dws_mcp,
                                    previous.source_group if previous else request_ctx.source_group_id, question_cipher,
-                                   received_at=execution.received_at, doc_summarizer=doc_summarizer)
+                                   received_at=execution.received_at, doc_summarizer=doc_summarizer,
+                                   doc_progress=doc_progress)
 
             def dispatch(proposal, *, recent_node_id=None, message_step=None, participant_resume=None):
                 if participant_resume is not None:

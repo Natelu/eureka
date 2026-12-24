@@ -224,7 +224,23 @@ def test_tier1_single_pass_doc_summary_end_to_end_postgres(conn, database):
             })
         raise AssertionError(f"unexpected post call: {url} {tool}")
 
-    sender = SimpleNamespace(send_group_read_result=Mock(return_value=("ACCEPTED", "rcpt")))
+    progress_events = []
+    recalled_keys = []
+
+    def fake_progress(emp, text):
+        key = f"pq-prog-{len(progress_events) + 1}"
+        progress_events.append((emp, text, key))
+        return key
+
+    def fake_recall(keys):
+        recalled_keys.extend(keys)
+        return True
+
+    sender = SimpleNamespace(
+        send_group_read_result=Mock(return_value=("ACCEPTED", "rcpt")),
+        send_private_progress=fake_progress,
+        recall_private_messages=fake_recall,
+    )
 
     with (
         patch.object(planner._session, "post", side_effect=fake_model_post),
@@ -232,11 +248,15 @@ def test_tier1_single_pass_doc_summary_end_to_end_postgres(conn, database):
         patch("requests.post", side_effect=fake_post),
     ):
         assert process_model_query(
-            conn, "T", "I", cred_cipher, planner, q_cipher, oauth=oauth, dws_mcp=dws,
+            conn, "T", "I", cred_cipher, planner, q_cipher, oauth=oauth, dws_mcp=dws, card_sender=sender,
         ) is not None
         assert deliver_one(
             conn, "T", "I", sender, oauth=oauth, doc_search_actors=dws.actors,
         ) is True
+
+    # Progress messages were sent during summarization and every one was recalled before delivery.
+    assert len(progress_events) >= 2
+    assert set(recalled_keys) == {key for _, _, key in progress_events}
 
     actor, body = sender.send_group_read_result.call_args.args
     assert actor == "A"

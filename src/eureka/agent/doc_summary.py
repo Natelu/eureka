@@ -64,6 +64,76 @@ class DocumentSummaryFailed(Exception):
     """Raised when the summarizer model cannot produce a valid summary."""
 
 
+class DocSummaryProgressTracker:
+    """Thread-safe tracker that shows live 1:1 progress messages and recalls them upon completion."""
+
+    def __init__(self, sender, employee: str, *, min_interval_seconds: float = 2.0):
+        self._sender = sender
+        self._employee = employee
+        self._min_interval = max(0.0, float(min_interval_seconds))
+        self._lock = threading.Lock()
+        self._active_keys: list[str] = []
+        self._last_text: str = ""
+        self._last_sent_at: float = 0.0
+
+    @property
+    def active_keys(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._active_keys)
+
+    def update(self, message: str, *, force: bool = False) -> bool:
+        if self._sender is None or not self._employee:
+            return False
+        send = getattr(self._sender, "send_private_progress", None)
+        if not callable(send):
+            return False
+        clean = " ".join(str(message).split()).strip()
+        if not clean:
+            return False
+        text = clean if clean.startswith("⏳") else f"⏳ {clean}"
+        now = monotonic()
+        with self._lock:
+            if text == self._last_text:
+                return False
+            if not force and self._last_sent_at and (now - self._last_sent_at) < self._min_interval:
+                return False
+        try:
+            new_key = send(self._employee, text)
+        except Exception:
+            return False
+        if not isinstance(new_key, str) or not new_key.strip():
+            return False
+        new_key = new_key.strip()
+        with self._lock:
+            old_keys = list(self._active_keys)
+            self._active_keys = [new_key]
+            self._last_text = text
+            self._last_sent_at = monotonic()
+        if old_keys:
+            recall = getattr(self._sender, "recall_private_messages", None)
+            if callable(recall):
+                try:
+                    recall(old_keys)
+                except Exception:
+                    pass
+        return True
+
+    def recall_all(self) -> bool:
+        with self._lock:
+            keys = list(self._active_keys)
+            self._active_keys.clear()
+            self._last_text = ""
+        if not keys or self._sender is None:
+            return False
+        recall = getattr(self._sender, "recall_private_messages", None)
+        if not callable(recall):
+            return False
+        try:
+            return bool(recall(keys))
+        except Exception:
+            return False
+
+
 @dataclass(frozen=True)
 class DocumentChunk:
     index: int
@@ -807,6 +877,10 @@ class DocumentSummarizer:
                     f"第 {pdf_pages[0].page_number}–{pdf_pages[-1].page_number} 页"
                     if len(pdf_pages) > 1 else f"第 {pdf_pages[0].page_number} 页"
                 )
+            short_title = _clean_inline(clean_title, max_len=28)
+            size_hint = f"{total_units_label}，约 {len(clean_content):,} 字" if total_units_label else f"约 {len(clean_content):,} 字"
+            if on_progress is not None:
+                on_progress(f"已读取《{short_title}》（{size_hint}），正在生成总结…")
             meta_line = f"标题：{clean_title}\n类型：{clean_type}\n长度：约 {len(clean_content)} 字"
             if total_units_label:
                 meta_line += f"（{total_units_label}）"
@@ -831,6 +905,8 @@ class DocumentSummarizer:
                 raise DocumentSummaryFailed("invalid single-pass summary") from exc
             if on_heartbeat is not None:
                 on_heartbeat()
+            if on_progress is not None:
+                on_progress("总结已生成，正在整理并发送…")
             return DocumentSummaryResult(
                 markdown=safe_md,
                 tier="single_pass",
@@ -873,8 +949,10 @@ class DocumentSummarizer:
                 truncated_by_budget=plan.truncated_by_budget,
             ),
         )
+        short_title = _clean_inline(clean_title, max_len=28)
+        size_hint = f"{plan.total_units_label}，约 {plan.total_chars:,} 字" if plan.total_units_label else f"约 {plan.total_chars:,} 字"
         if on_progress is not None:
-            on_progress(f"文档较长，正在分 {len(plan.chunks)} 段提炼核心要点")
+            on_progress(f"已读取《{short_title}》（{size_hint}），文档较长，正在分 {len(plan.chunks)} 段提炼要点（0/{len(plan.chunks)}）…")
 
         outline_xml = (
             f"<document_outline>\n{_escape_xml_text(plan.outline)}\n</document_outline>\n\n"
@@ -911,6 +989,7 @@ class DocumentSummarizer:
         has_completion_tokens = False
 
         workers = min(self.max_map_workers, len(plan.chunks))
+        completed_chunks = 0
         if workers <= 1:
             for chunk in plan.chunks:
                 try:
@@ -926,6 +1005,9 @@ class DocumentSummarizer:
                     raise
                 except (DocumentSummaryFailed, ValueError):
                     failed_chunks += 1
+                completed_chunks += 1
+                if on_progress is not None and completed_chunks < len(plan.chunks):
+                    on_progress(f"正在分 {len(plan.chunks)} 段提炼要点（已完成 {completed_chunks}/{len(plan.chunks)} 段）…")
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 future_map = {pool.submit(map_one, chunk): chunk for chunk in plan.chunks}
@@ -944,6 +1026,9 @@ class DocumentSummarizer:
                         denied_exc = exc
                     except (DocumentSummaryFailed, ValueError):
                         failed_chunks += 1
+                    completed_chunks += 1
+                    if denied_exc is None and on_progress is not None and completed_chunks < len(plan.chunks):
+                        on_progress(f"正在分 {len(plan.chunks)} 段提炼要点（已完成 {completed_chunks}/{len(plan.chunks)} 段）…")
                 if denied_exc is not None:
                     raise denied_exc
 
@@ -953,7 +1038,7 @@ class DocumentSummarizer:
         if on_heartbeat is not None:
             on_heartbeat()
         if on_progress is not None:
-            on_progress("正在综合各章节要点生成最终摘要")
+            on_progress(f"已完成全部章节提炼（{len(notes_by_index)}/{len(plan.chunks)}），正在综合生成最终总结…")
 
         ordered_notes: list[str] = []
         for idx in sorted(notes_by_index):
@@ -996,6 +1081,8 @@ class DocumentSummarizer:
             raise DocumentSummaryFailed("invalid reduced summary") from exc
         if on_heartbeat is not None:
             on_heartbeat()
+        if on_progress is not None:
+            on_progress("总结已生成，正在整理并发送…")
 
         covered_chars = (
             plan.covered_chars

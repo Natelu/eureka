@@ -1,5 +1,21 @@
 # Eureka 每日开发交接
 
+## 2026-12-24
+
+### 下次先做
+
+- **E-009（文档总结可撤回进度提示）**：本地已完成实现及定向单测（`57 passed`）与隔离 PostgreSQL 集成测试（`2 passed`），入口 `src/eureka/agent/doc_summary.py`（`DocSummaryProgressTracker`）、`src/eureka/integrations/dingtalk/reply.py`（`send_private_progress`）、`src/eureka/tasks/model_query.py`、`src/eureka/tasks/model_tool_executors.py`、`src/eureka/tools/gateway_calendar.py`。下一步经用户确认后提交并部署至 `alpha-eureka-dev/alpha-eureka-v2-worker`，在钉钉单聊真机验收进度推送、阶段更替撤旧发新以及完成后撤回进度再发原生 Markdown 总结。
+- E-OPS-005/006 继续沿用 12 月 23 日 Alpha 运维台人工复核清单。
+
+### 当前状态
+
+- 工作区（`codex/agent-loop-ops`，基线 `5af005a` 已同步远端）新增文档总结进度消息与自动撤回逻辑，复用钉钉零新增权限的单聊 `oToMessages/batchSend`（`sampleText`，不污染 Ops 正文采集）与 `otoMessages/batchRecall`，零 DB 迁移、零新增依赖。本地定向单元测试 `57 passed`（`test_doc_summary.py`、`test_robot_replies.py`、`test_dws_docs.py`），PostgreSQL 端到端集成测试 `2 passed`（`test_doc_summary_postgres.py`）。未提交、未部署，真机撤回视觉节奏待验。
+- Alpha 当前运行 `alpha-eureka-v2-worker` 为昨日镜像 `sha256:4690dbb9...`（`b93e5f5`），`alpha-ops-oa` 为 `5c9c8f81`。
+
+### 本日记录
+
+- 09:36 · E-009 本地实现文档总结实时进度显示与完成后自动撤回：新增 `RobotReplies.send_private_progress` 与线程安全 `DocSummaryProgressTracker`（阶段更新先发新后撤旧，窗口最多保留 1 条进度；`_process` 与选卡回调 `finally` 统一撤回所有进度消息，避免残留）。定向单测 57 passed，PostgreSQL 端到端集成 2 passed；未提交、未部署。
+
 ## 2026-12-23
 
 ### 下次先做

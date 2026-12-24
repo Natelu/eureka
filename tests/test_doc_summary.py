@@ -9,6 +9,7 @@ import pytest
 
 from eureka.agent.conversation import ConversationContext
 from eureka.agent.doc_summary import (
+    DocSummaryProgressTracker,
     DocumentSummaryDenied,
     DocumentSummaryFailed,
     DocumentSummaryResult,
@@ -237,7 +238,9 @@ def test_tier3_map_reduce_handles_partial_chunk_failure_and_preserves_order():
     assert "2/3 个分块" in result.coverage_note()
     assert result.prompt_tokens == 700
     assert result.completion_tokens == 260
-    assert len(progress) == 2
+    assert any("分 3 段提炼要点" in p for p in progress)
+    assert any("综合生成最终总结" in p for p in progress)
+    assert any("整理并发送" in p for p in progress)
 
 
 def test_map_reduce_stops_immediately_when_grant_revoked():
@@ -438,3 +441,35 @@ def test_gateway_read_my_doc_by_query_summarizes_and_handles_fallback_and_switch
     assert res_denied.status == "denied"
     assert res_denied.content == ""
     assert res_denied.summary is None
+
+
+def test_progress_tracker_replaces_previous_progress_and_recalls_all():
+    sent = []
+    recalled = []
+
+    def fake_send(emp, text):
+        key = f"pq-{len(sent) + 1}"
+        sent.append((emp, text, key))
+        return key
+
+    def fake_recall(keys):
+        recalled.append(list(keys))
+        return True
+
+    sender = SimpleNamespace(send_private_progress=fake_send, recall_private_messages=fake_recall)
+    tracker = DocSummaryProgressTracker(sender, "A", min_interval_seconds=10.0)
+
+    assert tracker.update("正在读取文档…", force=True) is True
+    # Throttled non-forced update within 10s is skipped.
+    assert tracker.update("正在分 3 段提炼（1/3）…", force=False) is False
+    # Forced milestone replaces old progress message by sending new then recalling old.
+    assert tracker.update("已完成全部章节提炼，正在综合生成最终总结…", force=True) is True
+    assert recalled == [["pq-1"]]
+    assert tracker.active_keys == ("pq-2",)
+
+    # Final cleanup recalls the last progress message and is idempotent.
+    assert tracker.recall_all() is True
+    assert recalled == [["pq-1"], ["pq-2"]]
+    assert tracker.active_keys == ()
+    assert tracker.recall_all() is False
+    assert sent[0][1].startswith("⏳ ")

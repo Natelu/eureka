@@ -418,6 +418,39 @@ class RobotReplies:
         except (requests.RequestException, ValueError):
             return False
 
+    def send_private_progress(self, employee: str, text: str) -> str | None:
+        """Send a lightweight, recallable 1:1 progress message (never recorded as final reply)."""
+        if not isinstance(employee, str) or not employee.strip() or not isinstance(text, str) or not text.strip():
+            return None
+        token = self._token()
+        if token is None:
+            return None
+        body = {
+            "robotCode": self.robot_code,
+            "userIds": [employee.strip()],
+            "msgKey": "sampleText",
+            "msgParam": json.dumps({"content": text.strip()}, ensure_ascii=False),
+        }
+        try:
+            response = requests.post(
+                ORIGIN + "/v1.0/robot/oToMessages/batchSend",
+                json=body, headers={"x-acs-dingtalk-access-token": token},
+                allow_redirects=False, timeout=(2, 4),
+            )
+            if response.status_code != 200:
+                return None
+            data = response.json()
+            if not isinstance(data, dict):
+                return None
+            for field in ("invalidStaffIdList", "filteredStaffIdList", "flowControlledStaffIdList"):
+                values = data.get(field, [])
+                if isinstance(values, list) and employee.strip() in values:
+                    return None
+            receipt = data.get("processQueryKey")
+            return receipt.strip() if isinstance(receipt, str) and receipt.strip() else None
+        except (requests.RequestException, ValueError):
+            return None
+
     def start_ai_card(self, employee, *, out_track_id, template_id, content_key, initial_content,
                       title: str = "Eureka") -> str:
         """Create and deliver a DingTalk official AI streaming card in INPUTING state."""
