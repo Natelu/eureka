@@ -428,9 +428,24 @@ def _deliver_write_result(ctx: DeliveryContext, command, message, fallback, *arg
                 label = VERIFIED_CARD_LABELS.get(spec.tool, message)
             else:
                 label = message
+            if message in (CALENDAR_VERIFIED_REPLY, TODO_VERIFIED_REPLY):
+                header_title = {
+                    "calendar.create": "日程已创建",
+                    "calendar.update": "日程已修改",
+                    "calendar.add_attendees": "参会人已添加",
+                    "calendar.remove_attendees": "参会人已移除",
+                    "calendar.delete": "日程已取消",
+                    "todo.create": "待办已创建",
+                    "todo.complete": "待办已完成",
+                    "todo.reopen": "待办已恢复",
+                    "todo.update": "待办已修改",
+                    "todo.delete": "待办已删除",
+                }.get(spec.tool, "操作已完成")
+            else:
+                header_title = "操作结果待核实" if ctx.template.endswith("_unknown_v1") else "操作未完成"
             status = ctx.sender.update_confirmation_card(
                 card_biz_id=str(operation_id),
-                card_data=build_resolved_card(spec, status_label=label),
+                card_data=build_resolved_card(spec, status_label=label, header_title=header_title),
             )
             if status != "FAILED":
                 return status, None

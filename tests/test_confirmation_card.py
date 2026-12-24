@@ -64,7 +64,8 @@ def test_build_pending_and_resolved_standard_cards():
     assert [b["id"] for b in buttons] == [ACTION_CONFIRM, ACTION_CANCEL]
     assert all(b["actionType"] == "request" for b in buttons)
 
-    resolved = build_resolved_card(spec, status_label=STATUS_CONFIRMED)
+    resolved = build_resolved_card(spec, status_label=STATUS_CONFIRMED, header_title="已确认，正在执行")
+    assert resolved["header"]["title"]["text"] == "已确认，正在执行"
     assert resolved["config"]["enableForward"] is False
     assert len(resolved["contents"]) == 2
     assert resolved["contents"][-1]["id"] == "eureka_ai_attribution"

@@ -1305,6 +1305,7 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     parent_task = accept_callback(
         conn, binding, BOT_TOPIC, msg,
         authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
+        agent_activity_enabled=True,
     )
 
     reply_json = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
@@ -1337,6 +1338,15 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     assert conn.execute("SELECT status FROM tasks WHERE task_id=%s", (parent_task,)).fetchone() == ("SUCCEEDED",)
 
     sender = Mock()
+    sender.replace_activity_emotion.return_value = "ACCEPTED"
+    from eureka.tasks.message_activity import deliver_activity_one
+
+    def activity(expected, done):
+        conn.execute("UPDATE message_activity SET next_at=clock_timestamp() WHERE task_id=%s", (parent_task,))
+        assert deliver_activity_one(conn, "T", "I", sender)
+        label, actual_done = conn.execute("SELECT last_label,done FROM message_activity WHERE task_id=%s",
+                                          (parent_task,)).fetchone()
+        assert expected in label and actual_done is done
     sender.send_calendar_confirmation.return_value = ("ACCEPTED", "cal-confirm-receipt")
     sender.send_todo_confirmation.return_value = ("ACCEPTED", "todo-confirm-receipt")
     sender.send_calendar_verified.return_value = ("ACCEPTED", "cal-verified-receipt")
@@ -1350,6 +1360,7 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
         assert deliver_one(conn, "T", "I", sender, todo_confirmation_cipher=todo_vault, todo_pilot_actor="A")
         recipient, preview = sender.send_todo_confirmation.call_args.args
         assert recipient == "A" and "提交周报" in preview and "/confirm-todo " in preview
+        activity("等待确认", False)
         return
 
     cal_source = OwnCalendarSource(principal, "union-a", "primary-cal", "fixture-dingtalk-token", lambda: True, ref)
@@ -1358,6 +1369,7 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
     assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A")
     recipient, preview = sender.send_calendar_confirmation.call_args.args
     assert recipient == "A"
+    activity("等待确认", False)
     if scenario == "calendar_confirmed":
         assert "评审会" in preview
         for absent_label in ("地点：", "描述：", "提醒：", "视频会议："):
@@ -1381,6 +1393,9 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
         authorization_enabled=True, profile_enabled=True, model_cipher=prompt_vault,
         calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A",
     ) == child_task
+    activity("执行并核验", False)
+    # The durable handoff must survive the transient goal disappearing.
+    conn.execute("DELETE FROM eureka_secrets.agent_goals WHERE current_task=%s", (parent_task,))
 
     if scenario == "calendar_confirmed":
         # DingTalk attaches a default 15m reminder when omitted; readback MUST still pass when unrequested.
@@ -1449,7 +1464,9 @@ def test_natural_language_write_proposals_reuse_confirmation_and_readback_ledger
         sender.send_calendar_verified.assert_not_called()
         assert conn.execute("SELECT count(*) FROM eureka_secrets.session_turns WHERE task_id=%s", (child_task,)).fetchone() == (0,)
         return
+    activity("正在回复", False)
     assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cal_vault, calendar_pilot_actor="A")
+    activity("✅ 已完成", True)
     sender.send_calendar_verified.assert_called_once_with("A")
     sealed, = conn.execute("SELECT ciphertext FROM eureka_secrets.session_turns WHERE task_id=%s",
                            (child_task,)).fetchone()
@@ -3392,6 +3409,7 @@ def test_calendar_update_and_delete_card_end_to_end(conn, database, monkeypatch,
                            calendar_pilot_actor="A", card_callback=card_settings)
         sender.update_confirmation_card.assert_called_once()
         assert "日程已修改，并通过钉钉日历回查确认。" in sender.update_confirmation_card.call_args.kwargs["card_data"]["contents"][0]["text"]
+        assert sender.update_confirmation_card.call_args.kwargs["card_data"]["header"]["title"]["text"] == "日程已修改"
 
         # 2. Delete flow: propose -> send card -> click confirm -> DELETE + GET 404 readback -> in-place verified card
         del_req = serialize_calendar_request({

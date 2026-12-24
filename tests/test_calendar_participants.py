@@ -170,9 +170,16 @@ from test_inbox_postgres import _stage_write, conn, database  # noqa: E402,F401
     ("remove_attendees", ("union-old", "union-new"), ("union-old",), "attendeesToRemove"),
 ])
 @pytest.mark.parametrize("drift", [False, True])
-def test_participant_confirmation_worker_single_dispatch_and_readback(conn, monkeypatch, action, initial, final, key, drift):
+@pytest.mark.parametrize("interactive", [False, True])
+def test_participant_confirmation_worker_single_dispatch_and_readback(conn, monkeypatch, action, initial, final, key, drift, interactive):
     from base64 import b64encode
     from dataclasses import replace
+    from urllib.parse import urlsplit
+    from uuid import UUID
+
+    from eureka.apps.card_callback import CardCallbackSettings
+    from eureka.integrations.dingtalk.inbound import StreamBinding
+    from eureka.tasks.confirmation_card import ParsedCardCallback, handle_card_click
 
     from eureka.identity.vault import CredentialCipher
     from eureka.tasks.calendar_confirmation import accept_calendar_confirmation, prepare_calendar_confirmation
@@ -189,19 +196,37 @@ def test_participant_confirmation_worker_single_dispatch_and_readback(conn, monk
     actor, _, _ = _stage_write(conn, p, command=COMMAND, prepare=prepare)
     cipher = CredentialCipher(b64encode(bytes(32)).decode())
     sender = Mock()
+    binding = StreamBinding("T", "I", "bot")
+    card_settings = CardCallbackSettings(
+        binding=binding, cipher=cipher, callback_url="https://fixture.invalid/callbacks/dingtalk/card",
+        callback_path="/callbacks/dingtalk/card", client_id="fixture", client_secret="fixture", dsn="fixture",
+    ) if interactive else None
+    sender.send_confirmation_card.return_value = ("ACCEPTED", "fixture-card")
+    sender.update_confirmation_card.return_value = "ACCEPTED"
     sender.send_calendar_confirmation.return_value = ("ACCEPTED", "fixture-preview")
     sender.send_calendar_verified.return_value = ("ACCEPTED", "fixture-result")
     post = Mock(return_value=Mock(status_code=204))
     monkeypatch.setattr(write.requests, "post", post)
     monkeypatch.setattr(write.requests, "put", Mock(side_effect=AssertionError("never replace event")))
     monkeypatch.setattr(write.requests, "delete", Mock(side_effect=AssertionError("never delete event")))
-    assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cipher)
-    text = sender.send_calendar_confirmation.call_args.args[1]
-    assert "参会人" in text and "测试同事" in text and "union-new" not in text
-    command, = [line for line in text.splitlines() if line.startswith("/confirm-calendar ")]
+    assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cipher, card_callback=card_settings)
     post.assert_not_called()
-    assert accept_calendar_confirmation(conn, actor, "private", command, cipher)
-    assert not accept_calendar_confirmation(conn, actor, "private", command, cipher)
+    if interactive:
+        card = sender.send_confirmation_card.call_args.kwargs
+        text = card["card_data"]["contents"][0]["text"]
+        assert "参会人" in text and "测试同事" in text and "union-new" not in text
+        assert card["card_data"]["header"]["title"]["text"] == ("请确认添加参会人" if action == "add_attendees" else "请确认移除参会人")
+        op = UUID(card["card_biz_id"])
+        token = urlsplit(card["callback_url"]).path.rsplit("/",1)[-1]
+        callback = ParsedCardCallback("T", op, "A", "confirm")
+        assert handle_card_click(conn, binding, token, callback, cipher).status == "confirmed"
+        assert handle_card_click(conn, binding, token, callback, cipher).status.startswith("already_")
+    else:
+        text = sender.send_calendar_confirmation.call_args.args[1]
+        assert "参会人" in text and "测试同事" in text and "union-new" not in text
+        command, = [line for line in text.splitlines() if line.startswith("/confirm-calendar ")]
+        assert accept_calendar_confirmation(conn, actor, "private", command, cipher)
+        assert not accept_calendar_confirmation(conn, actor, "private", command, cipher)
     ref, = conn.execute("SELECT credential_ref FROM write_operations").fetchone()
     bound = replace(SOURCE, credential_ref=ref)
     if drift:
@@ -225,6 +250,13 @@ def test_participant_confirmation_worker_single_dispatch_and_readback(conn, monk
         assert conn.execute("SELECT t.status FROM tasks t JOIN write_operations w USING (tenant_id, installation_id, task_id)").fetchone() == ("SUCCEEDED",)
     assert process_calendar_write(conn, "T", "I", cipher, resolve_source, pilot_actor="A") is None
     assert post.call_count == (0 if drift else 1)
+    if interactive:
+        assert deliver_one(conn, "T", "I", sender, calendar_confirmation_cipher=cipher, card_callback=card_settings)
+        updated_card = sender.update_confirmation_card.call_args.kwargs["card_data"]
+        expected = "操作未完成" if drift else ("参会人已添加" if action == "add_attendees" else "参会人已移除")
+        assert updated_card["header"]["title"]["text"] == expected
+        assert all(c["type"] != "action" for c in updated_card["contents"])
+
 
 
 @pytest.mark.parametrize("action,reply", [

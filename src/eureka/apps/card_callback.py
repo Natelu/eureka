@@ -147,6 +147,15 @@ def _refresh_resolved_card(conn, updater, outcome):
                 card_biz_id=str(outcome.operation_id),
                 card_data=build_resolved_card(
                     outcome.spec, include_details=refresh[0],
+                    header_title={
+                        "confirmed": "已确认，正在执行",
+                        "cancelled": "已取消操作",
+                        "already_cancelled": "已取消操作",
+                        "expired": "确认已过期",
+                        "already_expired": "确认已过期",
+                        "rescheduled": "正在调整时间",
+                        "grant_revoked": "授权已失效",
+                    }.get(outcome.status, "操作状态"),
                     status_label=(outcome.status_label if refresh[0]
                                   else "个人授权已失效，请在钉钉核对操作状态。"),
                 ),

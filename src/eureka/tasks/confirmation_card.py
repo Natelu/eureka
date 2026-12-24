@@ -254,7 +254,8 @@ def build_pending_card(spec: ConfirmationCardSpec) -> dict:
     }
 
 
-def build_resolved_card(spec: ConfirmationCardSpec, *, status_label: str, include_details: bool = True) -> dict:
+def build_resolved_card(spec: ConfirmationCardSpec, *, status_label: str, include_details: bool = True,
+                        header_title: str = "操作状态") -> dict:
     """Build a button-free StandardCard showing the final confirmation or cancellation status."""
     return {
         "config": {
@@ -264,7 +265,7 @@ def build_resolved_card(spec: ConfirmationCardSpec, *, status_label: str, includ
         "header": {
             "title": {
                 "type": "text",
-                "text": spec.title if include_details else "Eureka 操作状态",
+                "text": header_title if include_details else "Eureka 操作状态",
             },
         },
         "contents": [

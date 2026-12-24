@@ -26,6 +26,11 @@
 
 - 10:14 · E-005 / E-009 合并 `origin/agent-loop@88d19b7` 至 `codex/agent-loop-ops`（`5b96108`，优先保留 `agent-loop` 逻辑，新增单一迁移头 `0071_merge_agent_loop_activity`），定向测试合计 176 passed（单测 128 + PG 集成 48）、`helm lint` 通过并推送远端；在 `alpha-eureka-dev` 完成 `0065`/`0066` 幂等建表与 `eureka_alpha_runtime` 授权，构建推送 `sha256:c5d57a5f7b3164254b76ceda1ec125ec25d4b8deae6c7de1e0e5ce2178ae4695` 并滚动更新 `api`/`bot`/`worker`，健康探针与容器内配置核验全部通过，待真机验收。
 - 09:36 · E-009 本地实现文档总结实时进度显示与完成后自动撤回：新增 `RobotReplies.send_private_progress` 与线程安全 `DocSummaryProgressTracker`（阶段更新先发新后撤旧，窗口最多保留 1 条进度；`_process` 与选卡回调 `finally` 统一撤回所有进度消息，避免残留）。定向单测 57 passed，PostgreSQL 端到端集成 2 passed；已本地提交 `bae9077`。
+- 08:55 · 用户授权发布 `88d19b7` 至 eureka-dev rev54；0066 迁移、四个 Pod 就绪、smoke 通过，动态表态三秒四帧启用。
+- 09:36 · 真机追加参会人：用户从独立日历确认已生效；只读查询证实写子任务 SUCCEEDED / VERIFIED、确认卡 DELIVERED、最终回执 ACCEPTED。卡片正文成功但标题仍“请确认添加参会人”；原消息已被误标记 done，停在“等待确认”，goal 此时已不存在。
+- 本地修复：原消息按租户/安装/发送人/会话/父任务及 trace 精确关联持久写子任务，等待确认静态轮询不结束；确认后显示执行与核验，只有 VERIFIED + 最终投递 ACCEPTED/DELIVERED 显示“已完成”。卡片标题按实际处理/终态更新，失败不冒充成功。无迁移、无重放历史写入、不改业务权限。参会人增删、单次确认、失败分支及自然语言写子任务回归 53 项通过；全量 1235 passed / 51 skipped，Helm lint 通过。
+- 下一步：待授权发布，再用测试会议实测单点确认、卡片标题终态、原消息状态从等待到执行到完成；历史 rev54 已终止表态不自动补发。当前 rev54 不变。
+
 
 ## 2026-12-23
 
