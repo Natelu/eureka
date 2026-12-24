@@ -9,7 +9,8 @@
 ### 后续机器人发布
 
 - 预建仅适用于 `0066_message_activity`，不推进业务迁移版本。后续合并必须包含本分支带预建标记识别的 `0064_ops_traces.py`。旧版迁移会重复创建对象。先在隔离 PostgreSQL 运行 `tests/test_ops_dev_console.py`，再由合并后的发布流程正常执行 Alembic 升级，禁止手动跳过业务迁移。
-- 当前只启用运维读库与审阅连接。需要采集时，另行核对并授权采集角色连接数据库，复用已预置的 collector Secret，匹配当前加密与身份密钥，配置采集开关及版本。不要使用仍针对旧迁移头的 `ops_dev.py migrate/worker/bot`。独立运维发布不修改业务容器。
+- 真实环境已为 Bot 和 Worker 开启基础和明细采集。后续发布带上新版 Chart 和 `deploy/eureka-dev.tools.yaml`，保留 `opsAdmin.runtimeCaptureEnabled=true`、`detailEnabled=true`、`captureEnabled=false` 与原采集 Secret 引用，检查新镜像摘要。公共开关会同时影响 API。首次上线直接更新两个 Deployment，Helm 旧版 release 值没有同步。禁止直接使用仍针对旧迁移头的 `ops_dev.py migrate/worker/bot`。
+- 验收时每个进程有基础、明细两路心跳。切换实例后应等待旧心跳过期。回退仅对 Bot 和 Worker 分批移除本次新增的七项环境变量，避免同时停止所有副本，保留历史数据与加密密钥。
 - 历史任务状态来自只读视图。采集前的问答、工具参数及结果不会因此自动恢复。
 
 ## 采集质量和评测中心

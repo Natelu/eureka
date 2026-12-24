@@ -1,5 +1,17 @@
 # 研发 WBS 与验收清单
 
+## 2026-12-24 · E-OPS-001 · 真实采集配置 DONE，真实对话验收 IN_PROGRESS
+
+- kubernetes-admin@kubernetes / eureka-dev，向 eureka_ops_write 授予本库 CONNECT。仅对两台 Worker 和一个 Bot 用 kubectl patch 依次启用事件与全安装明细采集，复用原 Secret 和镜像 8d42e56e。空闲检查、服务端预演、滚动更新（不可用上限 0，额外 1，稳定 40 秒）后恢复原策略。API 与网关配置指纹、Pod UID 不变，存活与就绪均 200。
+- 新实例均就绪且 0 重启，六路心跳、0 丢弃。采集账号合成事件、步骤、加密正文插入成功后回滚。未发钉钉消息，真实问答与回调未实测。Helm lint 通过，模拟渲染 Bot、Worker 各七项配置，API 字节一致。Helm release 57 未升级，后续合入 deploy/helm/eureka 与 deploy/eureka-dev.tools.yaml。回退见 docs/ops-admin.md。
+
+## 2026-12-24 · E-OPS-001 · 真实运维部署 DONE，真人验收 IN_PROGRESS
+
+- 1939dc4 适配 scripts/ops_dev.py、ops_dev_console.py、0064_ops_traces、tests/test_ops_dev_console.py、docs/ops-admin.md。kubernetes-admin@kubernetes 的 eureka-dev/eureka-ops-oa、alpha-eureka-dev/ops-identity 复用阿里云 c5d57a5f。旧 Alpha 运维镜像 5c9c8f81 不含跨企业工厂，新增认证服务改用前者。内部证书 2027-12-24 前轮换。两个安装的名单各 2、3 人。
+- ops_dev_console check 回滚预演通过，schema、roles、console 完成。补齐读库和审阅 CONNECT，采集未启用。只读查询近 30 天 234 条，异常筛选 47 条，原文和工具链未采集。ops_edge.py dev-apply 平滑加载，旧配置去除新增段后哈希一致，dev-rollback 可撤入口。API、Bot、Worker 与网关 UID 不变，重启 0，健康探针 200。匿名接口 401、无效状态 403、两企业跳转 303，未用真人授权或触发业务回调。
+- pytest 全量 1227 passed / 72 skipped / 1 failed，test_reply_presentation_does_not_change_business_read_identity 在 403a096 同样失败。OA 与评测定向 19 passed。新增迁移测试初跑 pgserver 编码错误，PYTHONUTF8=0 后 2 passed。
+- 预建运维表期间远端 agent-loop 已合并旧版 403a096。并发任务 eureka-v2-db-upgrade 报 42P07。隔离 PostgreSQL 16 用 c4acfd8 复现 traces 重复，兼容升级至 0071 后重试通过。未操作其他人的 Job。并行发布随后推进到 0071 并更新业务镜像 8d42e56e。复核 API、Bot、两台 Worker 就绪且重启 0，健康探针 200。运维权限、两企业跳转、匿名拒绝和旧网关配置复核通过。无采集心跳，未启用机器人采集。
+
 ## 2026-12-23 · E-OPS-005 · Alpha 多轮时间线发布 DONE，真人复核 IN_PROGRESS
 
 - 0d4c8d5 修改 web/admin/src/conversations.tsx、conversations.css 及 scripts/ops_thread_check.cjs。独立打开近 30 天同会话时间线，定位当前轮，按页审计预览，关闭后保留原筛选。

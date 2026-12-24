@@ -96,6 +96,8 @@ opsAdmin:
   # Alpha: expose only via an approved private HTTPS route. Never publish through the bot ingress.
   enabled: false
   captureEnabled: false
+  # Enable collection only in Bot and Worker, leaving API unchanged.
+  runtimeCaptureEnabled: false
   adminSecretName: ""
   collectorSecretName: ""
   # Collection uses the runtime source fingerprint and image.digest.

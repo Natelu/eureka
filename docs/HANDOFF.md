@@ -4,6 +4,8 @@
 
 ### 下次先做
 
+- E-OPS-001 先从 /ops/admin/ 用两家企业名单账号分别验证 OA 登录与数据范围，入口 src/eureka/ops/oa.py。见 [WBS](WBS.md)。等自然对话后复查问题、回复、工具链与密文计数。后续 Helm 发布须合入独立开关和真实环境配置。
+
 - **E-005 / E-009（Alpha 真机联合验收）**：已将 `origin/agent-loop@88d19b7` 全部新能力（对话决策/文档范围续接、IM-05 富文本拟角标与上下文用量条、IM-06 动态执行表态四帧动画）合并至 `codex/agent-loop-ops`（`5b96108`，保留 E-009 文档总结与可撤回进度提示、E-OPS 采集）并全量发布至 `kubernetes-admin@kubernetes` / `alpha-eureka-dev` 的 `alpha-eureka-v2-api`、`bot`、`worker`。下一步在钉钉单聊真机验收：
   1. **IM-06 动态表态**：原问题出现 `收到` → `理解请求/搜索文档/读取文档/整理结果`（3 秒四帧 `◐◓◑◒`）→ `✅ 已回复` / `⏳ 等待补充` / `⏳ 等待确认`；
   2. **IM-05 富文本拟角标**：机器人回复底部引用块显示 `由 AI 发送` 与请求预算/输入 token 分段条，固定命令（如 `/whoami`）不带用量统计；
@@ -12,6 +14,10 @@
 - E-OPS-005/006 继续沿用 12 月 23 日 Alpha 运维台人工复核清单。
 
 ### 当前状态
+
+- E-OPS-001 真实 Bot、Worker 已开启采集，API 未开启。直接更新 Deployment，Helm release 57 未更改。独立开关及发布配置本地保存，未推送。
+
+- E-OPS-001 真实运维入口已上线，1939dc4 本地提交，未推送。独立运维与内部认证健康。本次未操作业务 Pod。并行发布已将真实库推进至 0071，机器人已独立更新，复查全部就绪。
 
 - **Git 分支**：`codex/agent-loop-ops` 已合入 `origin/agent-loop@88d19b7`（提交 `5b96108` 并已推送远端 `origin/codex/agent-loop-ops`），合并迁移头唯一：`0071_merge_agent_loop_activity`。冲突优先保留 `origin/agent-loop` 逻辑（含 `MAX_MODEL_REQUEST_BYTES = 32 KiB`、IM-06 取代旧版固定 `处理中→已完成` 回应、能力说明走 `capabilities.py` 并兼容 `doc_summary_enabled`）。
 - **本地验证**：`alembic heads` 单头 `0071_merge_agent_loop_activity`；`helm lint deploy/helm/eureka` 0 failed；定向单测 `128 passed`（`test_doc_summary.py`、`test_dws_docs.py`、`test_robot_replies.py`、`test_agent_model_metrics.py`、`test_ask_user_question.py`）；隔离 PostgreSQL 集成 `15 passed`（`test_doc_summary_postgres.py`、`test_legacy_memory_migration.py`、`test_message_activity.py`）与 `33 passed`（`test_session_memory.py`）。
@@ -23,6 +29,12 @@
 - **未验证项**：钉钉单聊真机端到端验收（IM-06 动态表态撤回/重贴节奏、IM-05 拟角标与分段条视觉效果、文档总结进度消息撤回与最终总结输出）。
 
 ### 本日记录
+
+- 11:25 · E-OPS-001 同镜像依次更新 Worker、Bot，恢复原策略。6 路采集心跳，0 丢弃，合成写入已回滚。API 与网关配置及 Pod 不变，真实对话待验。
+
+- 11:14 · E-OPS-001 并行发布已解除 42P07 阻塞，无需再次接管。业务 API 健康 200，机器人和运维 Pod 均就绪。复查原网关配置一致、双企业登录跳转与匿名拒绝正常。
+
+- 11:12 · E-OPS-001 独立发布运维台，两个 OA 入口 303，匿名接口 401，旧网关配置比对一致。并发迁移 42P07，已在本地 PostgreSQL 复现并验证兼容方案，待处理。
 
 - 10:14 · E-005 / E-009 合并 `origin/agent-loop@88d19b7` 至 `codex/agent-loop-ops`（`5b96108`，优先保留 `agent-loop` 逻辑，新增单一迁移头 `0071_merge_agent_loop_activity`），定向测试合计 176 passed（单测 128 + PG 集成 48）、`helm lint` 通过并推送远端；在 `alpha-eureka-dev` 完成 `0065`/`0066` 幂等建表与 `eureka_alpha_runtime` 授权，构建推送 `sha256:c5d57a5f7b3164254b76ceda1ec125ec25d4b8deae6c7de1e0e5ce2178ae4695` 并滚动更新 `api`/`bot`/`worker`，健康探针与容器内配置核验全部通过，待真机验收。
 - 09:36 · E-009 本地实现文档总结实时进度显示与完成后自动撤回：新增 `RobotReplies.send_private_progress` 与线程安全 `DocSummaryProgressTracker`（阶段更新先发新后撤旧，窗口最多保留 1 条进度；`_process` 与选卡回调 `finally` 统一撤回所有进度消息，避免残留）。定向单测 57 passed，PostgreSQL 端到端集成 2 passed；已本地提交 `bae9077`。
