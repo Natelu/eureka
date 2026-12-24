@@ -65,9 +65,9 @@ def bridge():
     print("Renew before",cert.not_valid_after_utc.date())
 
 
-def roles():
+def roles(expected=HEAD, benchmark=False):
     if sql("select current_database(),version_num,current_setting('log_statement'),"
-           "current_setting('log_min_duration_statement') from alembic_version;") != DB+"|"+HEAD+"|none|-1":
+           "current_setting('log_min_duration_statement') from alembic_version;") != DB+"|"+expected+"|none|-1":
         raise SystemExit("Check migration or logging")
     if sql("select count(*) from pg_roles where rolname like 'eureka_ops_%';") != "0":
         raise SystemExit("Existing roles")
@@ -83,6 +83,7 @@ def roles():
     statements = "".join(f"CREATE ROLE eureka_ops_{role} LOGIN CONNECTION LIMIT 8 PASSWORD '{value}';"
                          for role,value in passwords.items())
     sql("BEGIN; SET LOCAL lock_timeout='1s';"+statements+"""
+      GRANT CONNECT ON DATABASE eureka_v2_dev TO eureka_ops_read,eureka_ops_review;
       GRANT USAGE ON SCHEMA eureka_ops TO eureka_ops_read,eureka_ops_review,eureka_ops_write;
       GRANT SELECT ON eureka_ops.events,eureka_ops.collector_health,eureka_ops.eval_runs,
         eureka_ops.spans,eureka_ops.traces,eureka_ops.deliveries,eureka_ops.backlog,
@@ -92,7 +93,8 @@ def roles():
       GRANT SELECT ON eureka_ops.payloads,eureka_ops.spans,eureka_ops.traces TO eureka_ops_review;
       GRANT INSERT ON eureka_ops.access_audit TO eureka_ops_review;
       GRANT EXECUTE ON FUNCTION eureka_ops.purge_expired() TO eureka_ops_write;
-    """+Path("deploy/ops-review-grants.sql").read_text("utf8")+"COMMIT;")
+    """+Path("deploy/ops-review-grants.sql").read_text("utf8")+
+        (Path("deploy/ops-benchmark-grants.sql").read_text("utf8") if benchmark else "")+"COMMIT;")
     print("Scoped roles ready")
 
 

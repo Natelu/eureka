@@ -1,4 +1,16 @@
-# Eureka 运维台与回归库（alpha）
+# Eureka 运维台与回归库
+
+## eureka-dev 独立发布
+
+运维入口为 `/ops/admin/`，默认使用本企业钉钉身份。选择 Alpha 企业登录时，凭证交换及名单检查由 Alpha 内部的 `ops-identity` 执行，业务数据始终限定在 eureka-dev 安装范围。两端分别挂载各自安装的名单。内部认证使用固定证书和服务令牌，证书到期前需要协调轮换两端的 bridge Secret 并重新加载。两个钉钉应用均需允许正式运维登录跳转，须用各自白名单身份实测。
+
+部署入口为 `python -m scripts.ops_dev_console`。仅在首次配置且资源尚不存在时，先执行 `python -m scripts.ops_dev bridge`，再按顺序使用独立入口的 `identity`、`check`、`schema`、`roles`、`console`。镜像固定到摘要。先在集群内部验证两家企业的身份配置、拒绝路径和数据库只读查询，再用 `python scripts/ops_edge.py dev-check` 预检，`dev-apply` 新增独立入口。网关回退用 `dev-rollback`，先确认配置没有并发变更。保留运维数据和密钥，必要时只缩容新增的两个服务。
+
+### 后续机器人发布
+
+- 预建仅适用于 `0066_message_activity`，不推进业务迁移版本。后续合并必须包含本分支带预建标记识别的 `0064_ops_traces.py`。旧版迁移会重复创建对象。先在隔离 PostgreSQL 运行 `tests/test_ops_dev_console.py`，再由合并后的发布流程正常执行 Alembic 升级，禁止手动跳过业务迁移。
+- 当前只启用运维读库与审阅连接。需要采集时，另行核对并授权采集角色连接数据库，复用已预置的 collector Secret，匹配当前加密与身份密钥，配置采集开关及版本。不要使用仍针对旧迁移头的 `ops_dev.py migrate/worker/bot`。独立运维发布不修改业务容器。
+- 历史任务状态来自只读视图。采集前的问答、工具参数及结果不会因此自动恢复。
 
 ## 采集质量和评测中心
 

@@ -7,8 +7,7 @@ branch_labels = None
 depends_on = None
 
 
-def upgrade():
-    op.execute("""
+DDL = """
         CREATE VIEW eureka_ops.traces WITH (security_barrier=true) AS
         SELECT e.tenant_id,e.installation_id,t.task_id,e.received_at AS created_at,
                e.conversation_kind,t.status,t.trace_id AS runtime_trace_id,
@@ -62,7 +61,18 @@ def upgrade():
             SELECT ctid FROM eureka_ops.events WHERE created_at<now()-interval '90 days' LIMIT 500 FOR UPDATE SKIP LOCKED);
         $body$;
         REVOKE ALL ON FUNCTION eureka_ops.purge_expired() FROM PUBLIC;
-    """)
+    """
+PREINSTALLED = "eureka-ops-bootstrap:0064_ops_traces:v1"
+
+
+def upgrade():
+    # A standalone console can precede the robot release. Only adopt our
+    # transactionally installed projection, never an arbitrary existing table.
+    if not op.get_context().as_sql and op.get_bind().exec_driver_sql(
+        "SELECT obj_description(to_regclass('eureka_ops.spans'), 'pg_class')"
+    ).scalar() == PREINSTALLED:
+        return
+    op.execute(DDL)
 
 
 def downgrade():
